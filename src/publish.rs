@@ -18,11 +18,12 @@
 //! folder each, and `<repo>` is the `origin` URL folded into a file name, so
 //! every clone of a repo names it the same way.
 //!
-//! When the shared folder is a git checkout, the publish also commits its own
+//! When the shared folder is itself a git clone, the publish also commits its own
 //! file, pulls with rebase and pushes. Each VM writes only its own file, so
 //! the pulls of different VMs never meet in one file.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
@@ -155,7 +156,7 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
     write_file(&path, &csv, &dir)?;
     // Still under the lock: a second publish on this VM must not commit
     // between the first one's write and its push.
-    let pushed = share_by_git(&path)?;
+    let pushed = share_by_git(&dir, &path)?;
     Ok(Outcome::Wrote { path, rows, pushed })
 }
 
@@ -473,63 +474,145 @@ fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Run `git` in `dir` and return its output, or an error that carries git's
-/// own message so a person can read what refused.
-fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("cannot run `git {}`: is git installed?", args.join(" ")))?;
-    Ok(out)
+/// How long one git call to the shared clone may run. The publish lock is held
+/// the whole time and a second publish gives up on it after 30 seconds, so a
+/// transport that stalls must be cut off rather than wait for ever.
+const GIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// What a finished git call printed.
+struct GitRun {
+    success: bool,
+    /// How the exit reads, such as `exit status: 2`.
+    status: String,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `git` in `dir` and return its output whatever its exit status. The
+/// errors are git failing to start and git still running at [`GIT_LIMIT`].
+///
+/// Prompts are off, so a clone that asks for a password fails instead of
+/// waiting for a person who is not there, as the scheduled publish has none.
+fn git_in(dir: &Path, args: &[&str]) -> Result<GitRun> {
+    let shown = args.join(" ");
+    let outcome = crate::mux::git_bounded(
+        dir,
+        args,
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        GIT_LIMIT,
+        &crate::mux::GitCapture {
+            stdout: true,
+            stderr: true,
+            at_deadline: &|_| {},
+        },
+    );
+    match outcome {
+        crate::mux::GitWithin::NotRun => {
+            bail!("cannot run `git {shown}`: git did not start. Install git, or put it on PATH")
+        }
+        crate::mux::GitWithin::TimedOut => bail!(
+            "`git {shown}` in {} did not finish within {} seconds and was stopped. Check that \
+             this VM can reach `origin`, then run `spoolway publish` again",
+            dir.display(),
+            GIT_LIMIT.as_secs()
+        ),
+        crate::mux::GitWithin::Finished {
+            success,
+            stdout,
+            stderr,
+            status,
+        } => Ok(GitRun {
+            success,
+            status,
+            stdout: String::from_utf8_lossy(&stdout).trim().to_string(),
+            stderr: scrub_userinfo(String::from_utf8_lossy(&stderr).trim()),
+        }),
+    }
 }
 
 /// Like [`git_in`], but a refusal is an error holding git's message.
 fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = git_in(dir, args)?;
-    if !out.status.success() {
+    let run = git_in(dir, args)?;
+    if !run.success {
         bail!(
             "`git {}` in {} failed: {}",
             args.join(" "),
             dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            run.stderr
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(run.stdout)
 }
 
-/// When `path` is inside a git checkout, commit it, pull and push, and return
-/// the remote's URL. Outside a checkout, return `None` and touch nothing.
+/// `text` without the `user:password@` part of any URL in it.
+///
+/// A clone made as `https://x-access-token:<token>@github.com/acme/shared.git`
+/// holds its token in `origin`, and the URL is printed on the `pushed` line
+/// and quoted in git's own errors, which the timer records. A `user@host:path`
+/// address has no `://` and names no secret, so it stays as it is.
+fn scrub_userinfo(text: &str) -> String {
+    static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]*@").expect("a valid pattern")
+    });
+    USERINFO.replace_all(text, "$1").into_owned()
+}
+
+/// When `shared` is itself a git clone, commit this VM's file in it, pull and
+/// push, and return the remote's URL. In any other folder, return `None` and
+/// touch nothing.
+///
+/// The clone's top level has to be `shared`. A folder that merely sits inside
+/// some other checkout, such as a home directory kept as a dotfiles repo or
+/// the project itself, is a plain folder: committing there would push that
+/// repo's unpushed commits and rewrite them with the rebase.
 ///
 /// Only `path` is named to `git add` and `git commit`, so a file the person
 /// left changed in the clone is never committed. Each VM writes only its own
-/// file, so the rebase pull never has to merge one. `--autostash` lets that
+/// file, so the rebase pull has nothing to merge. `--autostash` lets that
 /// pull run while such a file is still changed.
 ///
-/// A push another VM beat is pulled and pushed once more. A second refusal is
-/// an error, so the caller can record it.
-fn share_by_git(path: &Path) -> Result<Option<String>> {
-    let Some(folder) = path.parent() else {
-        return Ok(None);
-    };
-    let inside = git_in(folder, &["rev-parse", "--is-inside-work-tree"])?;
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+/// A push that fails is pulled and pushed once more, since another VM may
+/// have pushed in between. A second failure is an error that names both. A
+/// pull that fails is not retried: it is put back as it was and reported.
+fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
+    let top = git_in(shared, &["rev-parse", "--show-toplevel"])?;
+    if !top.success || !same_folder(Path::new(&top.stdout), shared) {
         return Ok(None);
     }
-    let file = path.to_string_lossy();
-    git_ok(folder, &["add", "--", &file])?;
+    // Checked before anything is committed, so a clone in a state that cannot
+    // be pushed is never given a commit it cannot send.
+    // `symbolic-ref` answers on a fresh clone with no commit yet, which
+    // `rev-parse HEAD` does not, and fails only on a detached HEAD.
+    let named = git_in(shared, &["symbolic-ref", "-q", "--short", "HEAD"])?;
+    if !named.success {
+        bail!(
+            "the shared folder {} is on a detached HEAD, so there is no branch to push. Check \
+             out a branch there with `git -C {} switch <branch>`",
+            shared.display(),
+            shared.display()
+        );
+    }
+    let branch = named.stdout;
+    let remote = scrub_userinfo(&git_ok(shared, &["remote", "get-url", "origin"]).map_err(
+        |err| {
+            err.context(
+                "the shared folder is a git checkout with no `origin` to push to. Add one with \
+                 `git remote add origin <url>`",
+            )
+        },
+    )?);
+    let relative = path.strip_prefix(shared).unwrap_or(path);
+    let file = relative.to_string_lossy();
+    git_ok(shared, &["add", "--", &file])?;
     // Nothing staged for this file means the CSV is as last published, so no
     // empty commit is made.
-    let unchanged = git_in(folder, &["diff", "--cached", "--quiet", "--", &file])?
-        .status
-        .success();
+    let unchanged = git_in(shared, &["diff", "--cached", "--quiet", "--", &file])?.success;
     if !unchanged {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         git_ok(
-            folder,
+            shared,
             &[
                 "commit",
                 "-q",
@@ -540,61 +623,80 @@ fn share_by_git(path: &Path) -> Result<Option<String>> {
             ],
         )?;
     }
-    let branch = git_ok(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if branch == "HEAD" {
-        bail!(
-            "the shared folder {} is on a detached HEAD, so there is no branch to push. Check \
-             out a branch there with `git -C {} switch <branch>`",
-            folder.display(),
-            folder.display()
-        );
-    }
-    let remote = git_ok(folder, &["remote", "get-url", "origin"]).map_err(|err| {
-        err.context(
-            "the shared folder is a git checkout with no `origin` to push to. Add one with \
-             `git remote add origin <url>`",
-        )
-    })?;
-    if let Err(first) = pull_and_push(folder, &branch) {
-        // Another VM pushed first. Its commit touches another file, so the
-        // second pull rebases cleanly and the push goes through.
-        // The remedy follows git's message, so it is built as one sentence
-        // rather than a context, which would print before the cause.
-        if let Err(second) = pull_and_push(folder, &branch) {
+    pull(shared, &branch)?;
+    if let Err(first) = push(shared, &branch)? {
+        pull(shared, &branch)?;
+        if let Err(second) = push(shared, &branch)? {
+            // The remedy follows git's message, so it is built as one
+            // sentence rather than a context, which would print before the
+            // cause.
             bail!(
-                "the push was refused twice (first: {first:#}; second: {second:#}). Check that \
-                 this VM can push to {remote}, then run `spoolway publish` again"
+                "the push was refused twice (first: {first}; second: {second}). Check that this \
+                 VM can push to {remote}, then run `spoolway publish` again"
             );
         }
     }
     Ok(Some(remote))
 }
 
-/// Rebase onto what `origin` holds for `branch`, then push. A remote without
-/// the branch yet, as in a freshly made bare repo, is pushed to as it is.
-fn pull_and_push(folder: &Path, branch: &str) -> Result<()> {
+/// Whether `a` and `b` are one folder once links are followed.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Rebase onto what `origin` holds for `branch`. A remote without the branch
+/// yet, as in a freshly made bare repo, has nothing to pull.
+///
+/// A pull that stops is aborted. Left mid-rebase, the clone would be on a
+/// detached HEAD and refuse every later publish until a person repaired it.
+fn pull(shared: &Path, branch: &str) -> Result<()> {
     let listed = git_in(
-        folder,
+        shared,
         &["ls-remote", "--exit-code", "--heads", "origin", branch],
     )?;
-    match listed.status.code() {
-        Some(0) => {
-            git_ok(
-                folder,
-                &["pull", "-q", "--rebase", "--autostash", "origin", branch],
-            )?;
-        }
-        // `--exit-code` answers 2 for a remote that answered but lacks the branch.
-        Some(2) => {}
-        _ => bail!(
+    match listed.success {
+        true => {}
+        // `--exit-code` answers 2 for a remote that answered but lacks the
+        // branch, which is told apart from one that did not answer.
+        false if listed.status.ends_with(": 2") => return Ok(()),
+        false => bail!(
             "cannot reach `origin` from {}: {}. Check that the remote is up and this VM can \
-             read it",
-            folder.display(),
-            String::from_utf8_lossy(&listed.stderr).trim()
+             read it, then run `spoolway publish` again",
+            shared.display(),
+            listed.stderr
         ),
     }
-    git_ok(folder, &["push", "-q", "-u", "origin", branch])?;
+    let pulled = git_in(
+        shared,
+        &["pull", "-q", "--rebase", "--autostash", "origin", branch],
+    )?;
+    if !pulled.success {
+        // Fails harmlessly when no rebase is under way.
+        let _ = git_in(shared, &["rebase", "--abort"]);
+        bail!(
+            "pulling `origin` {branch} into {} failed, and the clone was put back as it was: {}. \
+             Resolve it with `git -C {} pull --rebase origin {branch}`, then run `spoolway \
+             publish` again",
+            shared.display(),
+            pulled.stderr,
+            shared.display()
+        );
+    }
     Ok(())
+}
+
+/// Push `branch` to `origin`. The outer error is git failing to start or to
+/// finish; the inner one is a push git refused, with its message.
+fn push(shared: &Path, branch: &str) -> Result<std::result::Result<(), String>> {
+    let pushed = git_in(shared, &["push", "-q", "-u", "origin", branch])?;
+    Ok(if pushed.success {
+        Ok(())
+    } else {
+        Err(pushed.stderr)
+    })
 }
 
 /// `1204` as `1,204`, as the mockup prints a row count.
@@ -638,6 +740,20 @@ mod tests {
 
     /// The three remote spellings of one repo fold to one name, and a name
     /// with no host keeps its path.
+    #[test]
+    fn a_token_in_a_url_is_dropped_and_a_scp_address_kept() {
+        assert_eq!(
+            scrub_userinfo(
+                "fatal: unable to access 'https://x-access-token:abc@github.com/a/b.git/'"
+            ),
+            "fatal: unable to access 'https://github.com/a/b.git/'"
+        );
+        assert_eq!(
+            scrub_userinfo("git@github.com:acme/shared.git"),
+            "git@github.com:acme/shared.git"
+        );
+    }
+
     #[test]
     fn remotes_fold_to_one_name() {
         let want = (

@@ -1005,13 +1005,17 @@ dir = "~/Sync/team-spoolway"
 # enabled = false
 ```
 
-A team can share the folder as a git repository. Each person clones it and sets `dir` to the clone.
-spoolway never clones it. When `dir` is inside a git checkout, a publish also commits this VM's
-file, pulls with rebase and pushes `origin`. Only that one file is staged and committed, so
-other files changed in the clone are never committed. A change the person had staged is left
-unstaged after a publish, with its content kept. A refused push is pulled and pushed once more.
-A second refusal makes `spoolway publish` exit with an error that holds git's message. A `dir`
-outside any git checkout is written to and nothing more.
+A team can share the folder as a git repository. Each person clones it and sets `dir` to the
+clone. spoolway never clones it. When `dir` is the top level of a git clone, a publish also
+commits this VM's file, pulls with rebase and pushes `origin`. A `dir` that is only a folder inside
+some other checkout is written to and nothing more, so a home directory kept in git is never pushed.
+
+Only that one file is staged and committed, so other files changed in the clone are never
+committed. A change the person had staged is left unstaged after a publish, with its content kept.
+A push that fails is pulled and pushed once more. A second failure makes `spoolway publish` exit
+with an error that holds git's message. A pull that stops on a conflict is aborted, so the clone is
+left as it was, and the error says so. Each git call is stopped after 60 seconds and never asks for
+a password. Any `user:password@` in the remote's URL is dropped from what is printed.
 
 A value that cannot be read, such as `publish_every = "soon"` or `enabled = "maybe"`, is refused
 like any other key. So is a relative `dir`, because one tracked line would then name a different

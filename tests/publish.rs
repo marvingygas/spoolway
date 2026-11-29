@@ -363,7 +363,7 @@ fn publish_into(project: &Project, clone: &Path) {
 }
 
 /// Two publishes with another VM's push between them both reach the bare
-/// repo, the file another person left changed is not committed, and a second
+/// repo, a file left changed in the clone is not committed, and a second
 /// publish with nothing new makes no commit.
 #[test]
 fn a_git_folder_is_committed_pulled_and_pushed() {
@@ -466,4 +466,94 @@ fn a_refused_push_is_tried_once_more_then_reported() {
     assert!(err.contains("no access for alice"), "{err}");
     assert!(err.contains("refused twice"), "{err}");
     assert!(err.contains("then run `spoolway publish` again"), "{err}");
+}
+
+/// A pull that stops on a conflict puts the clone back on its branch, says
+/// the fault is the pull and not the push, and leaves no rebase behind.
+#[test]
+fn a_pull_conflict_is_aborted_and_named() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    project.ok(&["publish"]);
+
+    // Another clone rewrites this VM's own file, as two VMs that share a
+    // folder name would.
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let file = git_at(&other, &["ls-files"]);
+    fs::write(other.join(&file), "someone else's rows\n").unwrap();
+    git_at(&other, &["commit", "-qam", "theirs"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+
+    for _ in 0..2 {
+        let out = project.spoolway(&["publish"]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("pulling `origin` main"), "{err}");
+        assert!(err.contains("put back as it was"), "{err}");
+        assert!(!err.contains("refused"), "{err}");
+        assert_eq!(
+            git_at(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert!(!clone.join(".git/rebase-merge").exists());
+        assert!(!clone.join(".git/rebase-apply").exists());
+    }
+}
+
+/// A folder inside a checkout whose top level is some other folder is a plain
+/// folder: nothing is committed or pushed there.
+#[test]
+fn a_folder_inside_a_larger_checkout_is_not_pushed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    let inner = clone.join("team");
+    fs::create_dir_all(&inner).unwrap();
+    publish_into(&project, &inner);
+
+    let said = project.ok(&["publish"]);
+
+    assert!(!said.contains("pushed"), "{said}");
+    assert_eq!(project.csvs().len(), 0);
+    assert!(git_at(&clone, &["status", "--porcelain"]).contains("team/"));
+    assert!(git_at(&clone, &["rev-list", "--all", "--count"]) == "0");
+    assert_eq!(git_at(&bare, &["for-each-ref"]), "");
+}
+
+/// A token in `origin`'s URL is not printed in the error a failed publish
+/// ends with.
+#[test]
+fn a_token_in_the_origin_url_is_not_printed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (_bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    git_at(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "http://x-access-token:s3cr3t@127.0.0.1:1/shared.git",
+        ],
+    );
+
+    let out = project.spoolway(&["publish"]);
+
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot reach `origin`"), "{err}");
+    assert!(!err.contains("s3cr3t"), "{err}");
 }

@@ -1137,7 +1137,7 @@ It prints the file and the number of rows:
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
 ```
 
-When the shared folder is a git checkout, it also prints the remote it pushed to:
+When the shared folder is a git clone, it also prints the remote it pushed to:
 
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
@@ -1154,8 +1154,8 @@ for what the rows hold. Only the ledger is read, so no transcript or message tex
 | `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
 | `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
 | The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
-| The shared folder is a git checkout | The command commits this VM's file alone, pulls with rebase, and pushes `origin`. Nothing is committed when the file did not change. A refused push is pulled and pushed once more. A second refusal exits with an error that holds git's message. |
-| The shared folder is not in a git checkout | The file is written and nothing else happens. No `pushed` line is printed. |
+| The shared folder is the top level of a git clone | The command commits this VM's file alone, pulls with rebase, and pushes `origin`. Nothing is committed when the file did not change. A push that fails is pulled and pushed once more. A second failure exits with an error that holds git's message. A pull that stops on a conflict is aborted, the clone is left as it was, and the command exits with an error that says so. |
+| The shared folder is not the top level of a git clone | The file is written and nothing else happens. No `pushed` line is printed. |
 
 Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
 
