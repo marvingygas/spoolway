@@ -1008,7 +1008,8 @@ dir = "~/Sync/team-spoolway"
 A team can share the folder as a git repository. Each person clones it and sets `dir` to the clone.
 spoolway never clones it. When `dir` is inside a git checkout, a publish also commits this VM's
 file, pulls with rebase and pushes `origin`. Only that one file is staged and committed, so
-other files changed in the clone are left alone. A refused push is pulled and pushed once more.
+other files changed in the clone are never committed. A change the person had staged is left
+unstaged after a publish, with its content kept. A refused push is pulled and pushed once more.
 A second refusal makes `spoolway publish` exit with an error that holds git's message. A `dir`
 outside any git checkout is written to and nothing more.
 

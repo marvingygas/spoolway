@@ -558,9 +558,14 @@ fn share_by_git(path: &Path) -> Result<Option<String>> {
     if let Err(first) = pull_and_push(folder, &branch) {
         // Another VM pushed first. Its commit touches another file, so the
         // second pull rebases cleanly and the push goes through.
-        pull_and_push(folder, &branch).map_err(|second| {
-            second.context(format!("the push was refused twice (first: {first:#})"))
-        })?;
+        // The remedy follows git's message, so it is built as one sentence
+        // rather than a context, which would print before the cause.
+        if let Err(second) = pull_and_push(folder, &branch) {
+            bail!(
+                "the push was refused twice (first: {first:#}; second: {second:#}). Check that \
+                 this VM can push to {remote}, then run `spoolway publish` again"
+            );
+        }
     }
     Ok(Some(remote))
 }

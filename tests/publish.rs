@@ -465,4 +465,5 @@ fn a_refused_push_is_tried_once_more_then_reported() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no access for alice"), "{err}");
     assert!(err.contains("refused twice"), "{err}");
+    assert!(err.contains("then run `spoolway publish` again"), "{err}");
 }
