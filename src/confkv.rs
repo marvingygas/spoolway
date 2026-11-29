@@ -897,6 +897,18 @@ pub fn check_typed(key: &str, input: &str) -> Result<()> {
     {
         bail!("{key}: it {problem}");
     }
+    // The tracked line is read in every checkout, so a relative folder would
+    // name a different place in each, and `spoolway publish` refuses it. Said
+    // here as well, so the mistake is caught when it is typed.
+    if key == "shared.dir" {
+        let dir = input.trim();
+        if !dir.is_empty() && !dir.starts_with('~') && !std::path::Path::new(dir).is_absolute() {
+            bail!(
+                "`{key}` must be an absolute path or start with ~, got `{input}`; write the \
+                 whole path, for example `spoolway config set {key} ~/Sync/team-spoolway`"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1772,6 +1784,19 @@ mod tests {
         assert_eq!(kind("agents.claude.session_reuse_ctx"), Kind::Number);
         assert_eq!(kind("agents.pi.kind"), Kind::Text);
         assert_eq!(kind("housekeeping.update_check"), Kind::Bool);
+    }
+
+    /// A relative `shared.dir` is refused when typed, and blank, absolute and
+    /// `~` ones are not.
+    #[test]
+    fn a_relative_shared_dir_is_refused_when_typed() {
+        for ok in ["", "/mnt/team", "~", "~/Sync/team"] {
+            check_typed("shared.dir", ok).unwrap();
+        }
+        let err = check_typed("shared.dir", "team/share")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("absolute path or start with ~"), "{err}");
     }
 
     /// A list of scalars is one editable field, whichever key it sits under —

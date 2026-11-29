@@ -542,6 +542,18 @@ mod tests {
         );
     }
 
+    /// A cost keeps every digit the ledger wrote: reading it as a float and
+    /// printing it back would turn 0.21599600000000002 into 0.215996.
+    #[test]
+    fn a_cost_keeps_the_digits_the_ledger_wrote() {
+        let path = crate::scratch::root("publish-float").join("usage.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{\"ts\":\"t\",\"cost_usd\":0.21599600000000002}\n").unwrap();
+        let (csv, _) = render("p", "h", "r", &read_ledger(&path).unwrap());
+        assert_eq!(csv.lines().nth(1).unwrap(), "p,h,r,t,0.21599600000000002");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     /// An empty ledger is a header and no rows, not an error.
     #[test]
     fn an_empty_ledger_is_a_header_alone() {

@@ -269,11 +269,25 @@ fn bad_values_are_refused() {
             .status
             .success()
     );
-    let relative = project.spoolway(&["config", "set", "shared.dir", "team/share"]);
-    assert!(
-        relative.status.success(),
-        "a relative dir is accepted by config"
-    );
+    for args in [
+        &["config", "set", "shared.dir", "team/share"][..],
+        &["config", "override", "--set", "shared.dir=team/share"][..],
+    ] {
+        let relative = project.spoolway(args);
+        assert!(!relative.status.success(), "{args:?} saved a relative dir");
+        let err = String::from_utf8_lossy(&relative.stderr);
+        assert!(err.contains("absolute path or start with ~"), "{err}");
+    }
+    // A value written by hand gets past `config set`, and `publish` still
+    // refuses it.
+    let config = project.root.join(".spoolway/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("dir = \"\""), "{text}");
+    fs::write(
+        &config,
+        text.replacen("dir = \"\"", "dir = \"team/share\"", 1),
+    )
+    .unwrap();
     let out = project.spoolway(&["publish"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
