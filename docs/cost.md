@@ -114,7 +114,8 @@ project and from any spoolway process. That includes a transcript outside every 
 which has no ledger line to mark it as read.
 
 A transcript counts as unchanged only while its size and modification time match the index. A
-transcript that grew, shrank or was replaced is read again from the start. The file is only a
+transcript that grew is read again, and one that shrank or was replaced is read from the
+start. The file is only a
 shortcut. If it is missing or damaged, spoolway reads the transcripts as it did before and writes
 a fresh one. Entries for transcripts that are no longer on disk are dropped.
 

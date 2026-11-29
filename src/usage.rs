@@ -1298,7 +1298,7 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         return state.last;
     }
 
-    let (text, whole) = new_whole_lines(path, state.offset)?;
+    let (text, whole) = new_whole_lines(path, state.offset, None)?;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -1390,12 +1390,26 @@ impl<M: Default + 'static> PerThreadMemo<M> {
 /// newline yet, and parsing its half would drop the turn for good once the
 /// offset moved past it; the caller advances by the returned length, which
 /// ends at the last newline, so the next read starts that line over.
-fn new_whole_lines(path: &Path, offset: u64) -> Option<(String, u64)> {
-    note_transcript_open();
-    let mut file = std::fs::File::open(path).ok()?;
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).ok()?;
+///
+/// `open` is a handle the caller already holds on `path`, read from instead
+/// of opening the file again — see [`open_once`].
+fn new_whole_lines(
+    path: &Path,
+    offset: u64,
+    open: Option<&mut std::fs::File>,
+) -> Option<(String, u64)> {
+    let mut opened;
+    let file = match open {
+        Some(file) => file,
+        None => {
+            note_transcript_open();
+            opened = std::fs::File::open(path).ok()?;
+            &mut opened
+        }
+    };
+    std::io::Seek::seek(file, std::io::SeekFrom::Start(offset)).ok()?;
     let mut raw = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut raw).ok()?;
+    std::io::Read::read_to_end(file, &mut raw).ok()?;
     let whole = raw
         .iter()
         .rposition(|byte| *byte == b'\n')
@@ -1700,7 +1714,18 @@ pub fn touched_at(path: &Path) -> Option<std::time::SystemTime> {
 }
 
 fn harvest_file(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice>) -> Option<Harvest> {
-    let total = read_transcript(kind, path, prices).total?;
+    harvest_file_in(kind, path, prices, None)
+}
+
+/// [`harvest_file`], reading through `open` when the caller already holds a
+/// handle on `path`.
+fn harvest_file_in(
+    kind: &str,
+    path: &Path,
+    prices: &BTreeMap<String, ModelPrice>,
+    open: Option<&mut std::fs::File>,
+) -> Option<Harvest> {
+    let total = read_transcript_in(kind, path, prices, open).total?;
     Some(settle_root(kind, path, prices, total))
 }
 
@@ -1862,6 +1887,17 @@ struct Transcript {
 /// another price, which is what `spoolway models refresh` mid-lane does to a
 /// model with no `[models]` row.
 fn read_transcript(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice>) -> Transcript {
+    read_transcript_in(kind, path, prices, None)
+}
+
+/// [`read_transcript`], reading through `open` when the caller already holds a
+/// handle on `path`.
+fn read_transcript_in(
+    kind: &str,
+    path: &Path,
+    prices: &BTreeMap<String, ModelPrice>,
+    open: Option<&mut std::fs::File>,
+) -> Transcript {
     let none = Transcript {
         total: None,
         context: 0,
@@ -1896,7 +1932,7 @@ fn read_transcript(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice
         fold: TranscriptFold::default(),
     });
     if !(kept.offset == identity.len && kept.identity == identity) {
-        let Some((text, whole)) = new_whole_lines(path, kept.offset) else {
+        let Some((text, whole)) = new_whole_lines(path, kept.offset, open) else {
             return none;
         };
         for line in text.lines() {
@@ -4382,12 +4418,18 @@ fn sweep_dirs(
 
             // The directory a transcript ran in never changes, so the index
             // answers it for as long as the file looks as it did when read.
+            //
+            // One handle serves the directory read and everything after it,
+            // so a transcript the index has not met is opened once even when
+            // it turns out to be a watched one that must be read in full.
+            let mut opened: Option<std::fs::File> = None;
             let cwd = match stamp.and_then(|stamp| index.dir(&path, stamp)) {
                 Some(cwd) => cwd,
                 None => {
-                    let Some(cwd) = transcript_cwd(&path) else {
+                    let Some((cwd, file)) = transcript_cwd_open(&path) else {
                         continue;
                     };
+                    opened = Some(file);
                     if let Some(stamp) = stamp {
                         index.record_dir(&path, stamp, &cwd);
                     }
@@ -4399,7 +4441,10 @@ fn sweep_dirs(
             // belongs on that task's own step, not on the project row a
             // watched root or a bare `git worktree list` entry would give it.
             if let Some(task_id) = matching_task_worktree(&cwd, &task_roots) {
-                let Some(started_at) = session_span_at(&path).map(|(first, _)| first) else {
+                let Some(started_at) = open_once(&mut opened, &path)
+                    .and_then(session_span_in)
+                    .map(|(first, _)| first)
+                else {
                     continue;
                 };
                 let Some((step, carry)) = task_step_at(repo, ledger, task_id, started_at) else {
@@ -4409,7 +4454,12 @@ fn sweep_dirs(
                     // at least one line.
                     continue;
                 };
-                let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+                let Some(harvest) = harvest_file_in(
+                    adapter.kind,
+                    &path,
+                    &repo.config.models,
+                    open_once(&mut opened, &path),
+                ) else {
                     continue;
                 };
                 // Marked here, on the carry, since the task's own line it
@@ -4460,7 +4510,12 @@ fn sweep_dirs(
                 continue;
             };
 
-            let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+            let Some(harvest) = harvest_file_in(
+                adapter.kind,
+                &path,
+                &repo.config.models,
+                open_once(&mut opened, &path),
+            ) else {
                 continue;
             };
             let banked = bank_dir_session(
@@ -4689,26 +4744,54 @@ fn dir_candidates(home: &Path, adapter: &crate::agent::Adapter) -> Vec<(String, 
 /// writes, so the first line that has it is read and the rest of a
 /// transcript that can run to tens of megabytes is never touched — the same
 /// one-line cost [`last_record`] pays for a different question.
+#[cfg(test)]
 fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+    transcript_cwd_open(path).map(|(cwd, _)| cwd)
+}
+
+/// [`transcript_cwd`], and the file it opened to answer it, so a caller that
+/// goes on to read the same transcript does not open it a second time.
+fn transcript_cwd_open(path: &Path) -> Option<(PathBuf, std::fs::File)> {
     note_transcript_open();
-    let file = std::fs::File::open(path).ok()?;
-    for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_until(&mut reader, b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
         // A line that will not even read as UTF-8 is skipped like any other
         // unparseable one — see [`read_transcript`]'s own `filter_map`.
         // Returning out of the whole search on the first bad byte would make
         // a transcript unbankable on every sweep for a reason indistinguishable
         // from having no `cwd` at all.
-        let Ok(line) = line else {
+        let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             continue;
         };
         if let Some(cwd) = value.get("cwd").and_then(|c| c.as_str()) {
-            return Some(PathBuf::from(cwd));
+            return Some((PathBuf::from(cwd), reader.into_inner()));
         }
     }
-    None
+}
+
+/// The handle in `opened`, opening `path` first when nothing has yet.
+///
+/// A candidate in [`sweep_dirs`] is read for its directory, then for its
+/// session span, then for its spend. Each used to open the file on its own;
+/// they now share this one handle, so a transcript costs one open however
+/// many of them it needs.
+fn open_once<'a>(
+    opened: &'a mut Option<std::fs::File>,
+    path: &Path,
+) -> Option<&'a mut std::fs::File> {
+    if opened.is_none() {
+        note_transcript_open();
+        *opened = Some(std::fs::File::open(path).ok()?);
+    }
+    opened.as_mut()
 }
 
 /// The most specific watched root `cwd` sits under, or `None` outside every
@@ -4805,6 +4888,14 @@ pub fn session_span(kind: &str, session: &str) -> Option<(jiff::Timestamp, jiff:
 fn session_span_at(path: &Path) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
     note_transcript_open();
     span_in_raw(&std::fs::read_to_string(path).ok()?)
+}
+
+/// [`session_span_at`] through a handle the caller already holds on the file.
+fn session_span_in(file: &mut std::fs::File) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+    let mut raw = String::new();
+    std::io::Seek::seek(file, std::io::SeekFrom::Start(0)).ok()?;
+    std::io::Read::read_to_string(file, &mut raw).ok()?;
+    span_in_raw(&raw)
 }
 
 /// [`session_span_at`]'s own parse, pulled out so [`read_session`] can run it
@@ -9885,6 +9976,25 @@ mod tests {
         let before = TRANSCRIPT_OPENS.with(|opens| opens.get());
         let out = f();
         (out, TRANSCRIPT_OPENS.with(|opens| opens.get()) - before)
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched and none banked, a first load with no index opens each
+    /// transcript once. A watched one is opened once although it is read for
+    /// its directory and then in full.
+    #[test]
+    fn the_first_load_with_no_index_opens_each_transcript_once() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-first");
+        let (home, _) = many_directory_sessions("index-first", &root, 200, 25);
+
+        let (appended, opens) = crate::platform::test_home::with_home(&home, || {
+            opens_during(|| out_of_lane(|| sweep(&repo)))
+        });
+        assert_eq!(appended.len(), 25, "the watched transcripts are banked");
+        assert_eq!(opens, 5000, "one open for each of the 5,000 transcripts");
+
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// On a store of 5,000 transcripts in 200 project folders, one of them
