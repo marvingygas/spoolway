@@ -15924,6 +15924,51 @@ mod tests {
         assert_eq!(repo.task("gate").unwrap().stage(), loaded_next);
     }
 
+    /// A second reading over an unchanged project parses no snapshot, reads no
+    /// pipeline file and loads no `config.toml`; an edit, an added file or a
+    /// removed one is read again on the very next reading. Fails before the
+    /// caches existed, when every reading parsed all three.
+    #[test]
+    fn a_second_reading_over_unchanged_files_parses_none_of_them() {
+        let (repo, _root_guard) = fixture("reading-reuses-files");
+        let dir = Pipelines::dir_in(&repo.root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
+        repo.config.save(&repo.root).unwrap();
+        let pipelines = Pipelines::builtin();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
+
+        let waiting = || {
+            let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
+            (reading.waiting.pipelines, reading.waiting.keys)
+        };
+        let counts = crate::pipeline_snapshot::parsed::counts;
+
+        assert_eq!(waiting(), (vec![], vec![]));
+        let first = counts();
+        assert!(first.0 > 0 && first.1 > 0 && first.2 > 0, "{first:?}");
+        assert_eq!(waiting(), (vec![], vec![]));
+        assert_eq!(counts(), first, "the second reading read a file again");
+
+        // A different length from the old text, so the size differs whatever
+        // the clock says.
+        std::fs::write(dir.join("t.yml"), "# edited by a person\n").unwrap();
+        assert_eq!(waiting().0, vec!["t.yml".to_string()]);
+        std::fs::write(dir.join("added.yml"), "steps: []\n").unwrap();
+        assert_eq!(waiting().0, vec!["added.yml", "t.yml"]);
+        std::fs::remove_file(dir.join("added.yml")).unwrap();
+        std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
+        assert_eq!(waiting().0, Vec::<String>::new());
+
+        // `config.toml` is read again once it changes: the lock records the
+        // mode it started in, and the file now says the other one.
+        let mut config = repo.config.clone();
+        config.unattended.enabled = !config.unattended.enabled;
+        config.save(&repo.root).unwrap();
+        assert_eq!(waiting().1, vec!["unattended.enabled".to_string()]);
+    }
+
     /// A row's NEXT — the board's column and `queue list`'s — names the step
     /// `spoolway resume` takes: the dispatcher's copy while one runs, the
     /// files once none does.
