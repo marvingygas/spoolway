@@ -1122,6 +1122,34 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 
 See [Comparing pipelines](eval.md).
 
+### `spoolway publish`
+
+Write this VM's whole ledger as one CSV file into the shared folder named by
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
+```
+spoolway publish
+```
+
+It prints the file and the number of rows:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+```
+
+The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](cost.md#published-as-csv)
+for what the rows hold. Only the ledger is read, so no transcript or message text can reach the file.
+
+| Case | What happens |
+|---|---|
+| `[shared] dir` is blank, or `enabled = false` | Nothing is written. The command says why and exits 0. |
+| The project has no `origin` remote | Nothing is written. The command exits with an error that names the two ways out: `git remote add origin <url>`, or `enabled = false` under `[shared]` in the overrides file. |
+| `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
+| `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
+| The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
+
+Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
+
 ## When something needs you
 
 ### `spoolway lane [<lane>]`

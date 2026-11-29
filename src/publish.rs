@@ -1,0 +1,638 @@
+//! Publish this VM's ledger as one CSV file into a folder a team shares.
+//!
+//! The ledger (`usage.jsonl`) lives on the VM that wrote it, and no line says
+//! who that was. A team that wants its spend, pass rate and time side by side
+//! has no way to read them together. This module turns the whole ledger into
+//! one CSV per VM and repo, at a path no other VM writes, so any number of VMs
+//! can publish into the same folder with no merging and no locking between
+//! them. Whoever reads the folder needs no spoolway.
+//!
+//! The only input is the ledger. Nothing here reads a transcript, a prompt or
+//! a chat message, so none can reach the file. The columns are `person`,
+//! `host` and `project`, then every key any ledger line holds, with a nested
+//! object such as `tokens` spread over `tokens_input`, `tokens_output` and so
+//! on. A line that lacks a key leaves that cell empty.
+//!
+//! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
+//! prefix of the machine id, so two VMs cloned from one image still get a
+//! folder each, and `<repo>` is the `origin` URL folded into a file name, so
+//! every clone of a repo names it the same way.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+
+use crate::fmt::csv_field;
+use crate::lock::PublishLock;
+use crate::platform::home_dir;
+use crate::repo::Repo;
+
+/// The columns that come first, before any ledger key.
+const LEADING: [&str; 3] = ["person", "host", "project"];
+
+/// Ledger columns that are placed in this order when a ledger has them, so the
+/// file reads like the ledger's own lines. Every other key follows, in the
+/// order the ledger first shows it, so a key spoolway adds later is a new
+/// column at the end rather than one that shifts the rest.
+const PREFERRED: [&str; 28] = [
+    "ts",
+    "task",
+    "plan",
+    "step",
+    "pipeline",
+    "version",
+    "agent",
+    "kind",
+    "model",
+    "session",
+    "round",
+    "run",
+    "outcome",
+    "commit",
+    "dir",
+    "turns",
+    "ctx_peak",
+    "wall_s",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write_5m",
+    "tokens_cache_write_1h",
+    "tokens_reasoning",
+    "cost_usd",
+    "reported_usd",
+    "blocked",
+    "complexity",
+];
+
+/// How many characters of the machine id name a VM in its folder. Four is what
+/// keeps the folder name readable, and a collision needs two VMs of one
+/// person with one hostname to share them as well.
+const ID_LEN: usize = 4;
+
+/// What [`publish`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sharing is off, for the reason given. Nothing was written.
+    Off(String),
+    /// The file now at `path` holds `rows` ledger lines.
+    Wrote { path: PathBuf, rows: usize },
+}
+
+/// Publish this project's ledger, or say why sharing is off.
+pub fn publish(repo: &Repo) -> Result<Outcome> {
+    let shared = &repo.config.shared;
+    if !shared.enabled {
+        return Ok(Outcome::Off(
+            "`enabled = false` under [shared] stops this VM publishing".to_string(),
+        ));
+    }
+    if shared.dir.trim().is_empty() {
+        return Ok(Outcome::Off(
+            "[shared] `dir` is not set. Name the shared folder with \
+             `spoolway config set shared.dir <folder>`"
+                .to_string(),
+        ));
+    }
+    let home = home_dir().context("no home directory: $HOME is unset or empty")?;
+    let dir = expand_dir(&shared.dir, &home)?;
+
+    let Some(origin) = origin(repo) else {
+        bail!(
+            "this project is not published, because it has no git origin to name it by. \
+             Add one with `git remote add origin <url>`, or set `enabled = false` under \
+             [shared] in {}",
+            repo.overrides_dir().join("config.toml").display()
+        );
+    };
+    let (project, repo_name) = remote_names(&origin);
+
+    let person = match shared.person.trim() {
+        "" => repo
+            .git(&["config", "user.name"])
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        named => named.to_string(),
+    };
+    if person.is_empty() {
+        bail!(
+            "cannot tell who is publishing: `shared.person` is blank and `git config \
+             user.name` has no answer. Set one with `spoolway config override --set \
+             shared.person=<name>`, or `git config --global user.name <name>`"
+        );
+    }
+    let host = host_name(&home);
+
+    let path = dir
+        .join(path_safe(&person)?)
+        .join(&host)
+        .join(format!("{}.csv", path_safe(&repo_name)?));
+
+    // One publish per VM at a time: two would write the same `<file>.tmp`,
+    // and the slower one's rename would find the file already gone.
+    let _lock = PublishLock::acquire(&home.join(".spoolway").join("publish.lock"))?;
+
+    let ledger = read_ledger(&repo.usage_file())?;
+    let (csv, rows) = render(&person, &host, &project, &ledger);
+    write_file(&path, &csv, &dir)?;
+    Ok(Outcome::Wrote { path, rows })
+}
+
+/// `raw` as an absolute path. `~` and `~/` stand for `home`.
+///
+/// A relative path is refused rather than read against the checkout: the line
+/// is tracked, so one relative value would name a different folder in every
+/// clone, and a publish would quietly write into whichever repo it ran in.
+fn expand_dir(raw: &str, home: &Path) -> Result<PathBuf> {
+    let raw = raw.trim();
+    let expanded = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !expanded.is_absolute() {
+        bail!(
+            "[shared] `dir` is `{raw}`, which is not an absolute path. Write the whole path, \
+             or start it with ~, for example `spoolway config set shared.dir ~/Sync/team-spoolway`"
+        );
+    }
+    Ok(expanded)
+}
+
+/// The project's `origin` URL, or `None` without one.
+fn origin(repo: &Repo) -> Option<String> {
+    let url = repo.git(&["remote", "get-url", "origin"]).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+/// An `origin` URL as the `project` column spells it
+/// (`github.com/acme/webshop`) and as the file is named
+/// (`github.com-acme-webshop`).
+///
+/// `git@github.com:acme/webshop.git`, `https://github.com/acme/webshop` and
+/// `ssh://git@github.com/acme/webshop.git` all name the same repo, so they
+/// all give the same answer. The user, the port, a trailing `.git` and a
+/// trailing slash are dropped, and the host is lower-cased.
+pub fn remote_names(url: &str) -> (String, String) {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = authority.split(':').next().unwrap_or(authority);
+        (host.to_string(), path.to_string())
+    } else if let Some((authority, path)) = url.split_once(':')
+        && !authority.contains('/')
+    {
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        (host.to_string(), path.to_string())
+    } else {
+        // A path on this machine, such as `/srv/git/webshop`.
+        (String::new(), url.to_string())
+    };
+    let path = path.trim_matches('/');
+    let project = match (host.is_empty(), path.is_empty()) {
+        (true, _) => path.to_string(),
+        (false, true) => host.to_lowercase(),
+        (false, false) => format!("{}/{path}", host.to_lowercase()),
+    };
+    let repo_name = project.replace('/', "-");
+    (project, repo_name)
+}
+
+/// `name` as one folder or file name: anything but letters, digits, `.`, `_`
+/// and `-` becomes `-`. A person's git name may hold a space or a slash, and
+/// the share it lands on may be Windows or a sync client that refuses either.
+fn path_safe(name: &str) -> Result<String> {
+    let safe: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // `.` and `..` would climb out of the shared folder, and a name made only
+    // of replacements names nobody.
+    if safe.trim_matches(['.', '-']).is_empty() {
+        bail!(
+            "`{name}` cannot be used as a folder name in the shared folder. Pick one with \
+             letters or digits in it"
+        );
+    }
+    Ok(safe)
+}
+
+/// `<hostname>-<id>`: this VM's folder under the person's.
+fn host_name(home: &Path) -> String {
+    let hostname = std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "host".to_string());
+    let id = machine_id(
+        Path::new("/etc/machine-id"),
+        &home.join(".spoolway").join("machine-id"),
+    );
+    // A hostname that cannot be a folder name falls back to a fixed word
+    // rather than failing the publish: the id still keeps the VM apart.
+    let hostname = path_safe(&hostname).unwrap_or_else(|_| "host".to_string());
+    format!("{hostname}-{id}")
+}
+
+/// A short, stable id for this machine.
+///
+/// `/etc/machine-id` where the machine has one. macOS has none, and a
+/// container may not either, so the fallback is an id made once and kept in
+/// `fallback`, which stays the same on every later publish. Without that, a
+/// VM that changed its id would leave its old file behind as if it were a
+/// second machine.
+fn machine_id(source: &Path, fallback: &Path) -> String {
+    let short = |text: &str| {
+        text.trim()
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(ID_LEN)
+            .collect::<String>()
+    };
+    if let Ok(text) = std::fs::read_to_string(source) {
+        let id = short(&text);
+        if id.len() == ID_LEN {
+            return id;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(fallback) {
+        let id = short(&text);
+        if id.len() == ID_LEN {
+            return id;
+        }
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    fallback.hash(&mut hasher);
+    let made = format!("{:016x}\n", hasher.finish());
+    if let Some(parent) = fallback.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Not kept is not fatal: the id is only as stable as the file, and the
+    // publish itself is still right.
+    let _ = std::fs::write(fallback, &made);
+    short(&made)
+}
+
+/// Every ledger line that parses as a JSON object, oldest first.
+///
+/// Read as raw JSON and not as [`crate::usage::Entry`], so a key an older or
+/// newer spoolway wrote still gets its column. A line that does not parse is
+/// skipped, as every other reader of the ledger does.
+fn read_ledger(path: &Path) -> Result<Vec<Map<String, Value>>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        })
+        .collect())
+}
+
+/// `value` spread over `out`, a nested object's fields named
+/// `<prefix>_<field>`.
+fn flatten(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                let name = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}_{key}")
+                };
+                flatten(&name, inner, out);
+            }
+        }
+        Value::Null => out.push((prefix.to_string(), String::new())),
+        Value::String(text) => out.push((prefix.to_string(), text.clone())),
+        // A list has no column of its own to spread over, so it keeps its JSON
+        // spelling in one cell.
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// The CSV for `ledger` and the number of rows in it.
+///
+/// The header is the union of every key across the whole ledger, so a lane
+/// line, a command step line and a directory line fit one file. Lines that
+/// lack a key leave its cell empty.
+fn render(
+    person: &str,
+    host: &str,
+    project: &str,
+    ledger: &[Map<String, Value>],
+) -> (String, usize) {
+    let rows: Vec<Vec<(String, String)>> = ledger
+        .iter()
+        .map(|line| {
+            let mut cells = Vec::new();
+            flatten("", &Value::Object(line.clone()), &mut cells);
+            cells
+        })
+        .collect();
+
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, _) in rows.iter().flatten() {
+        if !seen.contains(&name.as_str()) {
+            seen.push(name);
+        }
+    }
+    let mut columns: Vec<&str> = PREFERRED
+        .iter()
+        .copied()
+        .filter(|c| seen.contains(c))
+        .collect();
+    columns.extend(seen.iter().filter(|c| !PREFERRED.contains(c)));
+
+    let mut out = String::new();
+    let header: Vec<&str> = LEADING
+        .iter()
+        .copied()
+        .chain(columns.iter().copied())
+        .collect();
+    out.push_str(&header.join(","));
+    out.push('\n');
+    for cells in &rows {
+        let mut fields: Vec<String> = [person, host, project]
+            .iter()
+            .map(|text| csv_field(text).into_owned())
+            .collect();
+        for column in &columns {
+            let value = cells
+                .iter()
+                .find(|(name, _)| name == column)
+                .map_or("", |(_, value)| value.as_str());
+            fields.push(csv_field(value).into_owned());
+        }
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+    (out, rows.len())
+}
+
+/// Put `csv` at `path` so no reader ever sees half of it: write
+/// `<path>.tmp`, then rename it over `path`.
+///
+/// `shared` is named in the error, since it is the thing a person has to fix
+/// when the folder is not mounted or not writable.
+fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
+    let parent = path.parent().context("the CSV path has no folder")?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "cannot write into {}. Mount the shared folder, or set `dir` under [shared] to \
+             one this VM can write",
+            shared.display()
+        )
+    })?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::write(&tmp, csv).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// `1204` as `1,204`, as the mockup prints a row count.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `spoolway publish`.
+pub fn run(repo: &Repo) -> Result<()> {
+    match publish(repo)? {
+        Outcome::Off(why) => println!("not publishing: {why}"),
+        Outcome::Wrote { path, rows } => {
+            let noun = if rows == 1 { "row" } else { "rows" };
+            println!("wrote   {}  {} {noun}", path.display(), thousands(rows));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<Map<String, Value>> {
+        text.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|v| v.as_object().unwrap().clone())
+            .collect()
+    }
+
+    /// The three remote spellings of one repo fold to one name, and a name
+    /// with no host keeps its path.
+    #[test]
+    fn remotes_fold_to_one_name() {
+        let want = (
+            "github.com/acme/webshop".to_string(),
+            "github.com-acme-webshop".to_string(),
+        );
+        for url in [
+            "git@github.com:acme/webshop.git",
+            "https://github.com/acme/webshop",
+            "https://user@GitHub.com:8443/acme/webshop.git/",
+            "ssh://git@github.com/acme/webshop.git",
+        ] {
+            assert_eq!(remote_names(url), want, "{url}");
+        }
+        assert_eq!(remote_names("/srv/git/shop.git").1, "srv-git-shop");
+    }
+
+    /// A folder name cannot climb out of the shared folder or be blank.
+    #[test]
+    fn path_safe_refuses_names_that_climb_or_vanish() {
+        assert_eq!(path_safe("Marvin Gygas").unwrap(), "Marvin-Gygas");
+        assert!(path_safe("..").is_err());
+        assert!(path_safe("///").is_err());
+    }
+
+    /// A lane line, a command step line and a directory line share one file:
+    /// the header is the union of their keys, the nested `tokens` object is
+    /// flattened, and a key a line lacks is an empty cell.
+    #[test]
+    fn one_file_holds_every_kind_of_line() {
+        let ledger = lines(
+            r#"{"ts":"t1","task":"a","step":"implement","kind":"claude","tokens":{"input":5,"output":7},"cost_usd":1.5,"outcome":"pass"}
+{"ts":"t2","kind":"command","command":{"id":"c1","exit":0},"wall_s":3}
+{"ts":"t3","kind":"pi","dir":"/home/a, b/src","hand":true}"#,
+        );
+        let (csv, rows) = render("alice", "vm-1a2b", "github.com/acme/webshop", &ledger);
+        assert_eq!(rows, 3);
+        let mut it = csv.lines();
+        assert_eq!(
+            it.next().unwrap(),
+            "person,host,project,ts,task,step,kind,outcome,dir,wall_s,tokens_input,\
+             tokens_output,cost_usd,command_id,command_exit,hand"
+        );
+        assert_eq!(
+            it.next().unwrap(),
+            "alice,vm-1a2b,github.com/acme/webshop,t1,a,implement,claude,pass,,,5,7,1.5,,,"
+        );
+        assert_eq!(
+            it.next().unwrap(),
+            "alice,vm-1a2b,github.com/acme/webshop,t2,,,command,,,3,,,,c1,0,"
+        );
+        assert_eq!(
+            it.next().unwrap(),
+            "alice,vm-1a2b,github.com/acme/webshop,t3,,,pi,,\"/home/a, b/src\",,,,,,,true"
+        );
+    }
+
+    /// The writer reads only the ledger, so every column is `person`, `host`,
+    /// `project` or a ledger key, whatever else sits in the home.
+    #[test]
+    fn every_column_comes_from_the_ledger_or_the_three_leading_ones() {
+        let ledger = lines(r#"{"ts":"t","tokens":{"input":1},"future_key":"x"}"#);
+        let (csv, _) = render("p", "h", "r", &ledger);
+        let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+        assert_eq!(
+            header,
+            [
+                "person",
+                "host",
+                "project",
+                "ts",
+                "tokens_input",
+                "future_key"
+            ]
+        );
+    }
+
+    /// An empty ledger is a header and no rows, not an error.
+    #[test]
+    fn an_empty_ledger_is_a_header_alone() {
+        assert_eq!(
+            render("p", "h", "r", &[]),
+            ("person,host,project\n".to_string(), 0)
+        );
+    }
+
+    /// A machine without `/etc/machine-id` takes an id kept in the home, and
+    /// the same one every time after.
+    #[test]
+    fn a_missing_machine_id_falls_back_to_a_kept_one() {
+        let dir = crate::scratch::root("publish-machine-id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let absent = dir.join("no-such-machine-id");
+        let kept = dir.join("kept");
+        let first = machine_id(&absent, &kept);
+        assert_eq!(first.len(), ID_LEN);
+        assert!(kept.exists());
+        assert_eq!(machine_id(&absent, &kept), first);
+
+        let real = dir.join("machine-id");
+        std::fs::write(&real, "3f9a1c0de5b84a7f\n").unwrap();
+        assert_eq!(machine_id(&real, &kept), "3f9a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A second publish waits for the first to finish instead of racing it,
+    /// and takes the lock once the first lets go.
+    #[test]
+    fn a_second_publish_waits_for_the_first() {
+        let dir = crate::scratch::root("publish-lock");
+        let path = dir.join("publish.lock");
+        let first = PublishLock::acquire(&path).unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = released.clone();
+        let waiter = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _second = PublishLock::acquire(&path).unwrap();
+                flag.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(first);
+        assert!(
+            waiter.join().unwrap(),
+            "the second took the lock before the first let go"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn row_counts_read_with_separators() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1204), "1,204");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+    }
+
+    /// A write leaves the finished file and no `.tmp` beside it, and a second
+    /// write replaces the first.
+    #[test]
+    fn a_write_leaves_no_temp_file() {
+        let dir = crate::scratch::root("publish-write");
+        let path = dir.join("alice").join("vm").join("r.csv");
+        write_file(&path, "a\n", &dir).unwrap();
+        write_file(&path, "b\n", &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["r.csv"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_relative_dir_is_refused_and_a_tilde_one_is_expanded() {
+        let home = Path::new("/home/a");
+        assert_eq!(
+            expand_dir("~/Sync/t", home).unwrap(),
+            Path::new("/home/a/Sync/t")
+        );
+        assert_eq!(expand_dir("/mnt/t", home).unwrap(), Path::new("/mnt/t"));
+        let err = expand_dir("team/share", home).unwrap_err().to_string();
+        assert!(
+            err.contains("not an absolute path") && err.contains("~"),
+            "{err}"
+        );
+    }
+}

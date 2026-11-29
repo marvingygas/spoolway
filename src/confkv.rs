@@ -194,6 +194,27 @@ pub const REFERENCE: &[Reference] = &[
                     tickets. false = open every group's tickets without asking.",
     },
     Reference {
+        key: "shared.dir",
+        values: "folder, or blank",
+        sentence: "The folder every VM publishes its ledger into as CSV, absolute or starting \
+                    with ~. Blank = publish nothing.",
+    },
+    Reference {
+        key: "shared.publish_every",
+        values: "time, e.g. 1h",
+        sentence: "How often a running dispatcher publishes this VM's CSV.",
+    },
+    Reference {
+        key: "shared.person",
+        values: "name, or blank",
+        sentence: "Whose rows these are. Blank = git's user.name.",
+    },
+    Reference {
+        key: "shared.enabled",
+        values: "true, false",
+        sentence: "false = this VM publishes nothing, whatever dir says.",
+    },
+    Reference {
         key: "agents.<profile>.kind",
         values: "claude, codex, pi",
         sentence: "Which agent program this profile starts.",

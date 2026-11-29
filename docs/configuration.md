@@ -972,6 +972,42 @@ Both scripts sweep the whole group on any merge in it, the same way: a stack mer
 last still finds every sibling merged and closes the group once. Neither ships in the binary
 or in `spoolway init`; they belong to this repository only.
 
+## `[shared]` — publish the ledger for a team
+
+```toml
+[shared]
+dir = "/mnt/team/spoolway"
+publish_every = "1h"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dir` | blank | The shared folder, absolute or `~`-relative. Blank means nothing is published. |
+| `publish_every` | `1h` | How often a running dispatcher publishes. It reads the same spellings as `housekeeping.calibrate_window`. |
+| `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
+| `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
+
+Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM running spoolway then
+writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
+in a spreadsheet, with no spoolway installed. See [Published as CSV](cost.md#published-as-csv).
+
+Put `dir` and `publish_every` in the tracked config, so the whole repo shares once. Each person's
+[overrides layer](#the-overrides-layer) then holds only what is theirs. The folder sits at a
+different path on each VM, so a person sets their own `dir`. They can set `person` too, and
+`enabled = false` to opt out:
+
+```toml
+# ~/.spoolway/<project>/overrides/config.toml
+[shared]
+person = "alice"
+dir = "~/Sync/team-spoolway"
+# enabled = false
+```
+
+A value that cannot be read, such as `publish_every = "soon"` or `enabled = "maybe"`, is refused
+like any other key. A relative `dir` is accepted by the config but refused by `spoolway publish`,
+because one tracked line would then name a different folder in every checkout.
+
 ## `[agents.*]` — who runs a step
 
 ```toml

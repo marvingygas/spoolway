@@ -113,6 +113,16 @@ pub enum Command {
     /// Read the lane ledger: by group, task, pipeline, step or version.
     Eval(EvalArgs),
 
+    /// Write this VM's ledger as one CSV file into the shared folder.
+    #[command(long_about = "Writes the whole ledger, one row per line, to \
+            `<dir>/<person>/<hostname>-<id>/<repo>.csv` under `[shared] dir`, so a team can \
+            read everyone's spend, pass rate and time in a spreadsheet without spoolway.\n\n\
+            Only ledger data is written, never a transcript or a message. Each VM writes a \
+            file of its own, so VMs can publish into one folder without meeting. A project \
+            with no `origin` remote is not published. With `[shared] dir` blank or `enabled = \
+            false`, nothing is written.")]
+    Publish,
+
     /// Report the outcome of a step. This is what prompts call when done.
     Report(ReportArgs),
 
@@ -313,7 +323,9 @@ pub struct ModelsRefreshArgs {
 pub const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Your work:",
-        &["queue", "group", "issue", "dispatch", "jobs", "eval"],
+        &[
+            "queue", "group", "issue", "dispatch", "jobs", "eval", "publish",
+        ],
     ),
     ("When something needs you:", &["lane", "resume", "restart"]),
     (
@@ -2550,7 +2562,9 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["queue", "group", "issue", "dispatch", "jobs", "eval"]
+            vec![
+                "queue", "group", "issue", "dispatch", "jobs", "eval", "publish"
+            ]
         );
     }
 

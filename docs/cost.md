@@ -1,6 +1,6 @@
 ---
 domain: cost
-covers: ["src/usage.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
+covers: ["src/usage.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs", "src/publish.rs"]
 ---
 
 # Cost accounting
@@ -307,6 +307,41 @@ record no cost, so the price table answers for them, one turn at a time.
 
 Each line records the `pipeline_version` its pipeline file carried when the lane started, and
 what the lane reported. See [Comparing pipelines](eval.md).
+
+## Published as CSV
+
+`spoolway publish` writes the whole ledger as one CSV file into the shared folder named by
+[`[shared] dir`](configuration.md#shared--publish-the-ledger-for-a-team). No ledger line says which
+person or VM wrote it, so the file adds that.
+
+```
+<dir>/<person>/<hostname>-<id>/<repo>.csv
+```
+
+`<id>` is the first four characters of `/etc/machine-id`, so two VMs cloned with one hostname still
+get a folder each. A machine without that file, such as macOS, takes an id made once and kept in
+`~/.spoolway/machine-id`. `<repo>` is the `origin` remote URL folded into a file name, such as
+`github.com-acme-webshop`. `git@github.com:acme/webshop.git` and `https://github.com/acme/webshop`
+give the same name. Any character in `<person>`, `<hostname>` or `<repo>` other than a letter, a
+digit, `.`, `_` or `-` becomes `-`. No two VMs write one file, so any number can publish into one
+folder.
+
+The file has one row per ledger line. Its first three columns are `person`, `host`, the same
+`<hostname>-<id>` as the folder, and `project`, the remote URL as `github.com/acme/webshop`. Every
+key any ledger line holds is a column after them. A nested object spreads over one column per field,
+so `tokens` becomes `tokens_input`, `tokens_output`, `tokens_cache_read`, `tokens_cache_write_5m`,
+`tokens_cache_write_1h` and `tokens_reasoning`, and a command step's `command` becomes `command_id`
+and `command_exit`. A line that lacks a key leaves its cell empty, so lane lines, command step lines
+and directory lines share one header. A directory line's `dir` path is kept as it is.
+
+The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `agent`, `kind`, `model`,
+`session`, `round`, `run`, `outcome`, `commit`, `dir`, `turns`, `ctx_peak`, `wall_s`, the token
+columns and `cost_usd` come first when the ledger has them. Any other key follows, in the order the
+ledger first shows it.
+
+Only `usage.jsonl` is read. The file holds names, ids, counts, costs and paths, never a prompt, a
+reply or a message. A publish writes `<file>.tmp` and renames it over the old file, so a reader
+never sees half a file. A project with no `origin` remote is not published.
 
 ## One ledger per project
 

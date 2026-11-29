@@ -44,6 +44,7 @@ mod pipeline_snapshot;
 mod platform;
 mod problem_log;
 mod prompt;
+mod publish;
 mod release;
 mod release_notes;
 mod reload;
@@ -488,6 +489,7 @@ fn run() -> Result<()> {
                     )
                 }
                 Command::Eval(args) => eval::run(&repo, args, cli.json, graph.as_ref().ok()),
+                Command::Publish => publish::run(&repo),
                 Command::Report(args) => {
                     // The one place the lane's own step is read. Everything
                     // below takes it as an argument.
