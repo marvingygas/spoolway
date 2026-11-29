@@ -1117,6 +1117,10 @@ impl Herdr {
     /// touching the process-wide `PATH`.
     fn list_lanes_via(&self, program: &str, limit: Duration) -> Result<Vec<Lane>> {
         let args = ["agent", "list"];
+        // Counted like every call through `repo::run`, so a test of how often
+        // a reading calls herdr still sees this one.
+        #[cfg(test)]
+        crate::repo::note_process_run(&self.cwd);
         match bounded(
             program,
             &self.cwd,

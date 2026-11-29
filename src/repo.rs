@@ -5725,7 +5725,9 @@ pub fn toplevel_raw(cwd: &Path) -> Result<PathBuf> {
 /// Run a command in `cwd` and return its stdout, or an error carrying stderr.
 ///
 /// Every `git` call and every `herdr` call the multiplexer backend makes runs
-/// through here, so a test can count them — see [`PROCESS_RUNS`]. Other
+/// through here, so a test can count them — see [`PROCESS_RUNS`]. The
+/// board's time-limited `agent list` is the one exception, and counts itself.
+/// Other
 /// processes, such as a lane's agent started by `herdr agent start` or a
 /// `kill`, are started elsewhere and are not counted.
 pub fn run(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
@@ -5960,6 +5962,15 @@ pub(crate) fn running_hook_name(cwd: &Path, group: u32, hooks: &[&str]) -> Optio
 #[cfg(test)]
 static PROCESS_RUNS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Counts one process started outside [`run`] but standing in for one of its
+/// calls, such as the board's bounded `herdr agent list`.
+#[cfg(test)]
+pub(crate) fn note_process_run(cwd: &Path) {
+    if let Ok(mut runs) = PROCESS_RUNS.lock() {
+        runs.push((cwd.to_path_buf(), std::thread::current().id()));
+    }
+}
 
 /// How many processes [`run`] has started with `cwd` under `dir` so far, on
 /// any thread — see [`PROCESS_RUNS`].
