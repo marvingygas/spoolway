@@ -4009,6 +4009,26 @@ fn banked_or_nothing_to_bank(
     banked.is_some() || banked_delta(session, ledger, harvest).is_none()
 }
 
+/// Remember that nothing can be banked from `path` as it looked like `stamp`,
+/// because reading it gave no harvest: a session that never had an assistant
+/// turn, or a file with no timestamps. The answer follows from the file alone,
+/// so it holds for every ledger, and without it such a transcript would be
+/// read in full on every load.
+///
+/// A read that failed gives the same answer. The file then stays unread until
+/// its size or time moves, which is the most a failed read could be retried
+/// on anyway.
+fn remember_nothing_to_bank(
+    index: &mut crate::transcript_index::TranscriptIndex,
+    path: &Path,
+    stamp: Option<crate::transcript_index::Stamp>,
+    project: &str,
+) {
+    if let Some(stamp) = stamp {
+        index.record_settled(path, stamp, project, false);
+    }
+}
+
 /// Catch one settled lane session up to its transcript, given what the
 /// ledger already says about it.
 #[allow(clippy::too_many_arguments)]
@@ -4058,7 +4078,7 @@ fn catch_up_with_facts(
         .zip(std::fs::metadata(path).ok())
         .and_then(|(at, meta)| crate::transcript_index::Stamp::new(meta.len(), at));
     if let Some(stamp) = stamp
-        && index.settled(path, stamp, project)
+        && index.settled(path, stamp, project, true)
     {
         return None;
     }
@@ -4082,7 +4102,8 @@ fn catch_up_with_facts(
     if let Some(stamp) = stamp
         && banked_or_nothing_to_bank(&banked, session, ledger, &harvest)
     {
-        index.record_settled(path, stamp, project);
+        // A lane being caught up has a line in the ledger by construction.
+        index.record_settled(path, stamp, project, true);
     }
     banked
 }
@@ -4281,12 +4302,21 @@ fn sweep_dirs(
     // its `ts` is the mtime gate's watermark and its `dir` is reused rather
     // than re-read off the transcript every sweep.
     let mut dir_lines: BTreeMap<&str, (jiff::Timestamp, &str)> = BTreeMap::new();
+    // The sessions this ledger has any line for, which is what the index asks
+    // before it believes a transcript was banked: see
+    // [`crate::transcript_index::TranscriptIndex::settled`].
+    let mut with_lines: HashSet<&str> = HashSet::new();
+    // The tasks a lane has banked a line for, which a session in a task's
+    // worktree needs before it can be given a step.
+    let mut lane_tasks: HashSet<&str> = HashSet::new();
     for entry in ledger {
         if entry.session.is_empty() {
             continue;
         }
+        with_lines.insert(&entry.session);
         if entry.is_lane() {
             lane_sessions.insert(&entry.session);
+            lane_tasks.insert(&entry.task);
             if entry.hand {
                 hand_lines.insert(entry.session.clone(), entry.clone());
             }
@@ -4310,11 +4340,13 @@ fn sweep_dirs(
     }
 
     let mut appended = Vec::new();
-    // The walk below passes every transcript to `mark_seen`, so the index may
-    // forget the paths it no longer finds.
-    index.mark_walked();
     for adapter in watched_kinds() {
         let mut candidates = dir_candidates(&home, adapter);
+        // Every transcript under this store is passed to `mark_seen` below, so
+        // the index may forget the paths under it that it no longer finds.
+        if let Some(accounting) = &adapter.accounting {
+            index.mark_walked(&home.join(accounting.sessions_dir));
+        }
         // Root transcripts first, subagents after — a stable sort, so the
         // walk's own order holds within each. See this function's own doc on
         // why a subagent needs its parent classified before it.
@@ -4335,8 +4367,9 @@ fn sweep_dirs(
             // Taken before anything below opens the file, so a line that lands
             // during the read leaves a stamp the next sweep sees as changed.
             let stamp = crate::transcript_index::Stamp::of(&path);
+            let has_line = with_lines.contains(session.as_str());
             if let Some(stamp) = stamp
-                && index.settled(&path, stamp, project)
+                && index.settled(&path, stamp, project, has_line)
             {
                 continue;
             }
@@ -4356,6 +4389,7 @@ fn sweep_dirs(
             // doc), so there is nothing new to classify here.
             if let Some((_, dir)) = known {
                 let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
                 let banked = bank_dir_session(
@@ -4370,7 +4404,7 @@ fn sweep_dirs(
                 if let Some(stamp) = stamp
                     && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
                 {
-                    index.record_settled(&path, stamp, project);
+                    index.record_settled(&path, stamp, project, true);
                 }
                 appended.extend(banked);
                 continue;
@@ -4390,6 +4424,7 @@ fn sweep_dirs(
                 if let Some(carry) = hand_lines.get(&parent) {
                     let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models)
                     else {
+                        remember_nothing_to_bank(index, &path, stamp, project);
                         continue;
                     };
                     let banked = bank_lane_at(
@@ -4406,7 +4441,7 @@ fn sweep_dirs(
                     if let Some(stamp) = stamp
                         && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
                     {
-                        index.record_settled(&path, stamp, project);
+                        index.record_settled(&path, stamp, project, has_line || banked.is_some());
                     }
                     appended.extend(banked);
                     continue;
@@ -4441,17 +4476,23 @@ fn sweep_dirs(
             // belongs on that task's own step, not on the project row a
             // watched root or a bare `git worktree list` entry would give it.
             if let Some(task_id) = matching_task_worktree(&cwd, &task_roots) {
+                // No lane line has ever been banked for this task, so there
+                // is nothing yet to carry the pipeline, agent and run from —
+                // try again once the lane itself has banked at least one
+                // line. Asked before the file is opened, and nothing is
+                // remembered: the transcript will not have changed when the
+                // line lands, yet it must then be read.
+                if !lane_tasks.contains(task_id) {
+                    continue;
+                }
                 let Some(started_at) = open_once(&mut opened, &path)
                     .and_then(session_span_in)
                     .map(|(first, _)| first)
                 else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
                 let Some((step, carry)) = task_step_at(repo, ledger, task_id, started_at) else {
-                    // No lane line has ever been banked for this task, so
-                    // there is nothing yet to carry the pipeline, agent and
-                    // run from — try again once the lane itself has banked
-                    // at least one line.
                     continue;
                 };
                 let Some(harvest) = harvest_file_in(
@@ -4460,6 +4501,7 @@ fn sweep_dirs(
                     &repo.config.models,
                     open_once(&mut opened, &path),
                 ) else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
                 // Marked here, on the carry, since the task's own line it
@@ -4484,7 +4526,7 @@ fn sweep_dirs(
                 if let Some(stamp) = stamp
                     && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
                 {
-                    index.record_settled(&path, stamp, project);
+                    index.record_settled(&path, stamp, project, has_line || banked.is_some());
                 }
                 if let Some(entry) = banked {
                     hand_lines.insert(session.clone(), entry.clone());
@@ -4516,6 +4558,7 @@ fn sweep_dirs(
                 &repo.config.models,
                 open_once(&mut opened, &path),
             ) else {
+                remember_nothing_to_bank(index, &path, stamp, project);
                 continue;
             };
             let banked = bank_dir_session(
@@ -4530,7 +4573,7 @@ fn sweep_dirs(
             if let Some(stamp) = stamp
                 && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
             {
-                index.record_settled(&path, stamp, project);
+                index.record_settled(&path, stamp, project, has_line || banked.is_some());
             }
             appended.extend(banked);
         }
@@ -4738,19 +4781,14 @@ fn dir_candidates(home: &Path, adapter: &crate::agent::Adapter) -> Vec<(String, 
 }
 
 /// The working directory a transcript's records were written from, off the
-/// cheapest read that can answer it.
+/// cheapest read that can answer it, and the file it opened to answer it, so a
+/// caller that goes on to read the same transcript does not open it a second
+/// time.
 ///
 /// The field is carried verbatim on (nearly) every record a lane-capable kind
 /// writes, so the first line that has it is read and the rest of a
 /// transcript that can run to tens of megabytes is never touched — the same
 /// one-line cost [`last_record`] pays for a different question.
-#[cfg(test)]
-fn transcript_cwd(path: &Path) -> Option<PathBuf> {
-    transcript_cwd_open(path).map(|(cwd, _)| cwd)
-}
-
-/// [`transcript_cwd`], and the file it opened to answer it, so a caller that
-/// goes on to read the same transcript does not open it a second time.
 fn transcript_cwd_open(path: &Path) -> Option<(PathBuf, std::fs::File)> {
     note_transcript_open();
     let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
@@ -9785,7 +9823,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         assert_eq!(
-            transcript_cwd(&path),
+            transcript_cwd_open(&path).map(|(cwd, _)| cwd),
             Some(PathBuf::from("/home/someone/work")),
             "the bad line must cost only itself"
         );
@@ -10073,6 +10111,106 @@ mod tests {
         assert_eq!(appended[0].tokens.output, 42);
         let text = std::fs::read_to_string(&index_file).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A watched transcript with no assistant turn has nothing to bank. It is
+    /// opened on the load that finds it and then left alone, as any other
+    /// unchanged transcript is.
+    #[test]
+    fn a_watched_transcript_with_no_turns_is_not_opened_again() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-no-turns");
+        let session = "0198e2c0-8888-4000-8000-00000000d008";
+        let prompt_only = format!(
+            "{}\n",
+            serde_json::json!({"type": "user", "cwd": root.to_string_lossy(),
+                "message": {"role": "user", "content": "hello"}})
+        );
+        let home = claude_home_with("index-no-turns", session, &prompt_only);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep(&repo)))
+            })
+        };
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty(), "no turns, nothing to bank");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "a file that gave nothing is remembered");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A ledger deleted and set up again at the same path banks what the old
+    /// one had, even though the index remembers the transcript as banked.
+    #[test]
+    fn a_recreated_ledger_banks_what_the_index_remembers_as_settled() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-new-ledger");
+        let session = "0198e2c0-8888-4000-8000-00000000d009";
+        let home = claude_home_with(
+            "index-new-ledger",
+            session,
+            &transcript_in(&root, &[("", 42)]),
+        );
+        let sweep_here =
+            || crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+
+        assert_eq!(sweep_here().len(), 1, "banked the first time");
+        assert!(sweep_here().is_empty(), "and settled");
+
+        std::fs::remove_file(ledger_path(&repo)).unwrap();
+        let again = sweep_here();
+        assert_eq!(again.len(), 1, "the new ledger is given the spend again");
+        assert_eq!(again[0].tokens.output, 42);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A session in a task's worktree that no lane has banked a line for yet
+    /// is not opened on each load, and is banked once a lane line lands even
+    /// though the transcript has not changed since.
+    #[test]
+    fn a_session_waiting_for_its_tasks_first_line_is_banked_when_it_lands() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-waiting");
+        let worktree = root.join("nonexistent-task-worktree");
+        write_task(&repo.queue_dir(), "wt-task", "review", &worktree);
+        let session = "0198e2c0-8888-4000-8000-00000000d00a";
+        let lines = hand_session_record(&worktree, "2026-08-04T07:00:00.000Z", 42);
+        let home = claude_home_with("index-waiting", session, &lines);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep(&repo)))
+            })
+        };
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty(), "no lane line to carry it yet");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "waiting costs no read");
+
+        let lane = Entry {
+            ts: "2026-08-04T06:00:00+00:00".into(),
+            task: "wt-task".into(),
+            step: "implement".into(),
+            pipeline: "default".into(),
+            agent: "claude".into(),
+            kind: "claude".into(),
+            session: "sL".into(),
+            run: Some("r1".into()),
+            ..plain_entry()
+        };
+        append(&repo, &lane).unwrap();
+        let (appended, _) = sweep_here();
+        assert_eq!(appended.len(), 1, "banked once its task has a line");
+        assert_eq!(appended[0].tokens.output, 42);
 
         std::fs::remove_dir_all(&home).ok();
     }

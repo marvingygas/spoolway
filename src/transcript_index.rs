@@ -14,7 +14,10 @@
 //! directory is a fact about the machine, not about one project. A project's
 //! own ledger decides what is banked, so the "nothing left to bank" answer is
 //! kept per project: two projects that both watch a directory would otherwise
-//! hide a transcript from the second one.
+//! hide a transcript from the second one. It is trusted only while that
+//! ledger still has a line for the session, or when no ledger could ever have
+//! had one: a ledger a person deleted and set up again must bank what the old
+//! one had, and a transcript with nothing to bank has nothing to lose.
 //!
 //! The index is only ever a shortcut. A missing, unreadable or corrupt file
 //! reads as empty, a failed write is ignored, and two processes writing at
@@ -69,9 +72,14 @@ struct Entry {
     #[serde(flatten)]
     stamp: Option<Stamp>,
     /// The projects whose ledger already carried everything this transcript
-    /// held at `stamp`.
+    /// held at `stamp`, and held a line for its session when it did.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     settled: BTreeSet<String>,
+    /// The projects that found nothing to bank in this transcript at `stamp`
+    /// and had no line for its session. A ledger can be recreated without
+    /// that answer changing, so it is not tied to one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    nothing: BTreeSet<String>,
 }
 
 /// The index, loaded once per sweep and written back once at its end.
@@ -80,7 +88,8 @@ pub struct TranscriptIndex {
     path: Option<PathBuf>,
     entries: BTreeMap<String, Entry>,
     seen: HashSet<String>,
-    walked: bool,
+    /// The store folders the walk covered, whose unseen entries are stale.
+    walked: Vec<PathBuf>,
     dirty: bool,
 }
 
@@ -97,7 +106,7 @@ impl TranscriptIndex {
             path,
             entries,
             seen: HashSet::new(),
-            walked: false,
+            walked: Vec::new(),
             dirty: false,
         }
     }
@@ -107,12 +116,16 @@ impl TranscriptIndex {
         self.seen.insert(key(path));
     }
 
-    /// Note that every store was walked and each transcript found was passed
-    /// to [`TranscriptIndex::mark_seen`], so [`TranscriptIndex::save`] may
-    /// drop the paths that were not. Without it a sweep that returned before
-    /// the walk would forget every transcript it never looked at.
-    pub fn mark_walked(&mut self) {
-        self.walked = true;
+    /// Note that the store folder `root` was walked and each transcript found
+    /// under it was passed to [`TranscriptIndex::mark_seen`], so
+    /// [`TranscriptIndex::save`] may drop the paths under it that were not.
+    ///
+    /// Only a walked folder vouches for its own paths. A sweep that returned
+    /// before the walk, or that never walks a lane transcript's folder, must
+    /// not forget what it did not look at: another project's sweep marks
+    /// those.
+    pub fn mark_walked(&mut self, root: &Path) {
+        self.walked.push(root.to_path_buf());
     }
 
     /// The directory recorded for `path`, while the file still matches `at`.
@@ -125,10 +138,16 @@ impl TranscriptIndex {
     }
 
     /// Whether `project`'s ledger already held everything in `path` at `at`.
-    pub fn settled(&self, path: &Path, at: Stamp, project: &str) -> bool {
-        self.entries
-            .get(&key(path))
-            .is_some_and(|entry| entry.stamp == Some(at) && entry.settled.contains(project))
+    ///
+    /// `has_line` says whether that ledger has a line for the session now. A
+    /// fact learned from a line is not believed without one, since a ledger
+    /// that was deleted and started again has lost what it said.
+    pub fn settled(&self, path: &Path, at: Stamp, project: &str, has_line: bool) -> bool {
+        self.entries.get(&key(path)).is_some_and(|entry| {
+            entry.stamp == Some(at)
+                && (entry.nothing.contains(project)
+                    || (has_line && entry.settled.contains(project)))
+        })
     }
 
     /// Record the directory read off `path` while it looked like `at`.
@@ -141,10 +160,17 @@ impl TranscriptIndex {
     ///
     /// Call it only once the line is in the ledger, or the bank found nothing
     /// to add: a record made before the append would hide spend whose append
-    /// failed.
-    pub fn record_settled(&mut self, path: &Path, at: Stamp, project: &str) {
+    /// failed. `has_line` is whether the project's ledger then has a line for
+    /// the session. Without one there was nothing to bank in the file, which
+    /// holds for any ledger.
+    pub fn record_settled(&mut self, path: &Path, at: Stamp, project: &str, has_line: bool) {
         let entry = self.entry_at(path, at);
-        entry.settled.insert(project.to_string());
+        let set = if has_line {
+            &mut entry.settled
+        } else {
+            &mut entry.nothing
+        };
+        set.insert(project.to_string());
     }
 
     /// The entry for `path` at `at`, starting a fresh one when what is held
@@ -163,13 +189,19 @@ impl TranscriptIndex {
 
     /// Write the index back, without the paths the walk no longer found.
     ///
-    /// Written to a temporary file and renamed, so a reader never sees half
-    /// an index.
+    /// A path outside every walked folder is kept while its file exists, so
+    /// the index cannot grow without bound on lane transcripts of a kind the
+    /// walk does not cover. Written to a temporary file and renamed, so a
+    /// reader never sees half an index.
     pub fn save(mut self) {
-        if self.walked {
+        if !self.walked.is_empty() {
             let before = self.entries.len();
-            let seen = &self.seen;
-            self.entries.retain(|path, _| seen.contains(path));
+            let (seen, walked) = (&self.seen, &self.walked);
+            self.entries.retain(|path, _| {
+                seen.contains(path)
+                    || (!walked.iter().any(|root| Path::new(path).starts_with(root))
+                        && Path::new(path).exists())
+            });
             self.dirty |= self.entries.len() != before;
         }
         if !self.dirty {
@@ -201,15 +233,73 @@ mod tests {
         let grown = Stamp::new(20, UNIX_EPOCH + std::time::Duration::from_secs(5)).unwrap();
         let mut index = TranscriptIndex::default();
         index.record_dir(path, old, Path::new("/work"));
-        index.record_settled(path, old, "p");
+        index.record_settled(path, old, "p", true);
 
         assert_eq!(index.dir(path, old), Some(PathBuf::from("/work")));
-        assert!(index.settled(path, old, "p"));
-        assert!(!index.settled(path, old, "other"), "settled is per project");
+        assert!(index.settled(path, old, "p", true));
+        assert!(!index.settled(path, old, "other", true), "per project");
         assert_eq!(index.dir(path, grown), None);
-        assert!(!index.settled(path, grown, "p"));
+        assert!(!index.settled(path, grown, "p", true));
 
         index.record_dir(path, grown, Path::new("/elsewhere"));
-        assert!(!index.settled(path, grown, "p"), "a new state starts empty");
+        assert!(!index.settled(path, grown, "p", true), "starts empty");
+    }
+
+    /// A fact learned from a ledger line is not believed once the ledger has
+    /// lost its line for the session, and one learned with no line to begin
+    /// with is believed whatever the ledger holds.
+    #[test]
+    fn a_settled_fact_needs_the_ledger_line_it_was_learned_from() {
+        let path = Path::new("/store/a.jsonl");
+        let at = Stamp::new(10, UNIX_EPOCH + std::time::Duration::from_secs(5)).unwrap();
+        let mut index = TranscriptIndex::default();
+        index.record_settled(path, at, "banked", true);
+        index.record_settled(path, at, "empty", false);
+
+        assert!(index.settled(path, at, "banked", true));
+        assert!(
+            !index.settled(path, at, "banked", false),
+            "ledger recreated"
+        );
+        assert!(index.settled(path, at, "empty", false));
+        assert!(index.settled(path, at, "empty", true));
+    }
+
+    /// Saving forgets the paths a walked folder no longer holds and keeps
+    /// every path outside the walked folders while its file exists, so one
+    /// project's sweep does not drop what another project's own marks.
+    #[test]
+    fn save_forgets_only_what_its_walk_covered() {
+        let dir = crate::scratch::root("transcript-index-prune");
+        let walked = dir.join("walked");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&walked).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let kept_outside = outside.join("lane.jsonl");
+        std::fs::write(&kept_outside, "{}\n").unwrap();
+        let (found, gone) = (walked.join("found.jsonl"), walked.join("gone.jsonl"));
+        let deleted = outside.join("deleted.jsonl");
+        let at = Stamp::new(1, UNIX_EPOCH + std::time::Duration::from_secs(5)).unwrap();
+
+        let file = dir.join("transcript-index");
+        let mut index = TranscriptIndex {
+            path: Some(file.clone()),
+            ..TranscriptIndex::default()
+        };
+        for path in [&found, &gone, &kept_outside, &deleted] {
+            index.record_dir(path, at, Path::new("/work"));
+        }
+        index.mark_walked(&walked);
+        index.mark_seen(&found);
+        index.save();
+
+        let saved: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let paths: Vec<&str> = saved.keys().map(String::as_str).collect();
+        let mut want = vec![found.to_str().unwrap(), kept_outside.to_str().unwrap()];
+        want.sort();
+        assert_eq!(paths, want);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
