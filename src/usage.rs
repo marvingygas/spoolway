@@ -2491,9 +2491,13 @@ fn session_file(kind: &str, session: &str) -> Option<PathBuf> {
 /// For a kind whose transcripts share the agent's home, the first search
 /// looks through the transcript index and, failing that, walks every session
 /// the agent has ever written. A found path is remembered, and later asks cost
-/// one existence check. A lane that has
-/// written nothing yet, and a kind with a home of its own, are looked up each
-/// time.
+/// one existence check. A lane that has written nothing yet, and a kind with a
+/// home of its own, are looked up each time.
+///
+/// The index holds what a sweep or an eval load has met, which can lag the
+/// disk. A session whose transcript rolled onto a newer file may be answered
+/// with the older one until the index has seen the newer, and the answer is
+/// then remembered like a walked one.
 pub fn session_path(kind: &str, session: &str) -> Option<PathBuf> {
     session_file(kind, session)
 }
@@ -2549,7 +2553,8 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
     // "no transcript" for a lane that has one elsewhere. The remembered path
     // wins for as long as it exists, so a newer file that later appears with
     // the same id is not picked up; that is the price of not walking every
-    // pass, and the walk below is `newest_matching`'s only for the first ask.
+    // pass. Only the first ask of a process looks further, in the index and
+    // then in the store.
     if let Some(path) = remembered.filter(|path| path.is_file()) {
         return Some(path);
     }
@@ -5264,7 +5269,9 @@ fn cached_session_read_from_path(
 /// holds a read made of this file as it is now, and stored there after a
 /// read otherwise.
 ///
-/// The parent comes off the path, so it is never stored. The stamp is taken
+/// The parent comes off the path, so it is never stored. A transcript that
+/// cannot be read is answered empty and is not stored, so a failure that
+/// passes does not outlive itself in the index. The stamp is taken
 /// before the file is opened, so a line written during the read leaves a
 /// stored read that no longer matches and is made again next time.
 fn session_read_through_index(
@@ -5285,7 +5292,12 @@ fn session_read_through_index(
     if let Ok(mut reads) = SESSION_READS.lock() {
         reads.push(path.to_path_buf());
     }
-    let read = session_read_from_path(path);
+    let Some(read) = try_read_session(path) else {
+        return SessionRead {
+            parent: parent_of_transcript(path),
+            ..SessionRead::default()
+        };
+    };
     if let (Some(index), Some(at)) = (index, stamp) {
         index.record_session_read(path, at, &read.skills, read.span);
     }
@@ -5308,15 +5320,16 @@ fn forget_memory_cached_reads() {
     }
 }
 
-/// Every transcript [`cached_session_read_from_path`] actually read rather
-/// than answered from its cache, in the order it read them. Test-only, so a
+/// Every transcript [`session_read_through_index`] actually read rather than
+/// answered from the memory cache or the transcript index, in the order it
+/// read them. Test-only, so a
 /// test can count its own reads exactly — by the paths under its own scratch
 /// directory — instead of timing two loads against each other while the rest
 /// of the suite competes for the same cores.
 #[cfg(test)]
 static SESSION_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// How many transcripts under `dir` [`cached_session_read_from_path`] has
+/// How many transcripts under `dir` [`session_read_through_index`] has
 /// actually read so far, in this process — see [`SESSION_READS`].
 #[cfg(test)]
 pub(crate) fn session_reads_under(dir: &Path) -> usize {
@@ -5342,20 +5355,27 @@ struct CachedSessionRead {
 /// — shared with [`read_sessions`], which resolves a whole batch of paths
 /// before reading any of them.
 fn session_read_from_path(path: &Path) -> SessionRead {
-    // `parent_of_transcript` only inspects the path's own components, so it
-    // costs nothing extra and does not depend on the file being readable.
-    let parent = parent_of_transcript(path);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return SessionRead {
-            parent,
-            ..SessionRead::default()
-        };
-    };
-    SessionRead {
-        parent,
+    try_read_session(path).unwrap_or_else(|| SessionRead {
+        // `parent_of_transcript` only inspects the path's own components, so
+        // it does not depend on the file being readable.
+        parent: parent_of_transcript(path),
+        ..SessionRead::default()
+    })
+}
+
+/// What the transcript at `path` holds, or `None` when it cannot be read.
+///
+/// Kept apart from the empty read of a transcript that holds nothing, so the
+/// transcript index can store the one and not the other: an unreadable file
+/// keeps its size and modification time, and a stored "nothing" would outlive
+/// the failure that caused it.
+fn try_read_session(path: &Path) -> Option<SessionRead> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    Some(SessionRead {
+        parent: parent_of_transcript(path),
         skills: markers_in_raw(&raw),
         span: span_in_raw(&raw),
-    }
+    })
 }
 
 /// [`read_session`], over every one of `requests`' `(kind, session)` pairs
@@ -5375,13 +5395,18 @@ pub fn read_sessions<'a>(
     let Some(home) = home_dir() else {
         return out;
     };
-    // Reads stored by an earlier process answer before any transcript is
-    // opened; what this call reads is stored for the next one.
-    let mut index = crate::transcript_index::TranscriptIndex::load();
     let mut by_kind: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (kind_name, session) in requests {
         by_kind.entry(kind_name).or_default().push(session);
     }
+    // Nothing asked for costs no parse of the index, which holds a line for
+    // every transcript on the machine.
+    if by_kind.is_empty() {
+        return out;
+    }
+    // Reads stored by an earlier process answer before any transcript is
+    // opened; what this call reads is stored for the next one.
+    let mut index = crate::transcript_index::TranscriptIndex::load();
     for (kind_name, sessions) in by_kind {
         // `OwnHome` has no id legible off a filename for `session_files_in`
         // to index by — see its own doc comment — so a kind of that shape
@@ -6357,7 +6382,15 @@ mod tests {
     #[test]
     fn a_stored_session_read_spares_a_new_process_the_transcript() {
         let session = "0198e2c0-5555-4000-8000-0000000000a1";
-        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let skilled = CLAUDE_TRANSCRIPT.to_string()
+            + &jsonl(&[
+                typed_command("u-plan", "/spoolway-plan"),
+                load_line(
+                    SkillLink::Parent("u-plan"),
+                    &from_folder("/w/spoolway/.claude/skills/spoolway-plan"),
+                ),
+            ]);
+        let home = home_with("claude", session, &skilled);
         let path = session_file_in(&home, "claude", session).expect("not found");
         let file = crate::transcript_index::file_in(&home);
         let pass = || {
@@ -6370,6 +6403,8 @@ mod tests {
 
         let (first, opened) = pass();
         assert_eq!(opened, 1, "an unseen transcript is read");
+        assert_eq!(first.skills, BTreeSet::from(["/spoolway-plan".to_string()]));
+        assert!(first.span.is_some());
         let (second, opened) = pass();
         assert_eq!(opened, 0, "a matching entry is not read again");
         assert_eq!(second.span, first.span);
@@ -6390,6 +6425,26 @@ mod tests {
         assert_eq!(fourth.span, third.span);
 
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A transcript that cannot be read keeps its size and modification time,
+    /// so what is stored for it would outlive the failure. Nothing is stored,
+    /// and the next load reads it again.
+    #[test]
+    fn a_transcript_that_cannot_be_read_is_not_stored_as_empty() {
+        let dir = crate::scratch::root("usage-unreadable-read");
+        // A directory with a transcript's name has a stamp and no content.
+        let path = dir.join("unreadable.jsonl");
+        std::fs::create_dir_all(&path).unwrap();
+        let file = crate::transcript_index::file_in(&dir);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file));
+
+        let read = session_read_through_index(&path, Some(&mut index));
+        assert!(read.skills.is_empty() && read.span.is_none());
+        let at = crate::transcript_index::Stamp::of(&path).unwrap();
+        assert!(index.session_read(&path, at).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A stored read made by another format version is not believed.
@@ -6416,8 +6471,9 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
-    /// A lane the index knows is found without walking the store, and an
-    /// indexed path that has since gone falls back to the walk.
+    /// A lane the index knows is found without walking the store, an indexed
+    /// path that has since moved falls back to the walk, and a session the
+    /// index has never met is walked for.
     #[test]
     fn a_transcript_in_the_index_is_found_without_a_walk() {
         let session = "0198e2c0-5555-4000-8000-0000000000a3";
@@ -6435,6 +6491,16 @@ mod tests {
             Some(path.clone())
         );
         assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 0);
+
+        // The indexed file moves: the index's path is passed over and one walk
+        // finds it where it went.
+        let moved = home.join(".claude/projects/-elsewhere");
+        std::fs::create_dir_all(&moved).unwrap();
+        let moved = moved.join(path.file_name().unwrap());
+        std::fs::rename(&path, &moved).unwrap();
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(session_file_in(&home, "claude", session), Some(moved));
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 1);
 
         let other = "0198e2c0-5555-4000-8000-0000000000a4";
         let before = STORE_WALKS.with(|walks| walks.get());

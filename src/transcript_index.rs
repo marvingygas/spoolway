@@ -19,18 +19,19 @@
 //! had one: a ledger a person deleted and set up again must bank what the old
 //! one had, and a transcript with nothing to bank has nothing to lose.
 //!
-//! Two more answers cost a read of the file, and both only change when the
-//! file does: the skill markers and time span the eval tab shows for a
-//! session, and which path holds the transcript of a session id. The first is
-//! stored per path under a format version, so a change to how markers are
-//! found reads as no entry rather than as an old answer. The second is found
-//! by looking through the paths held, so a lane whose transcript the index
-//! knows is located without walking the agent's whole store.
+//! The skill markers and time span the eval tab shows for a session cost a
+//! read of the file and only change when it does. They are stored per path
+//! under a format version, so a change to how markers are found reads as no
+//! entry rather than as an old answer. The index also answers which path
+//! holds a session id's transcript, by looking through the paths it holds, so
+//! a lane whose transcript it knows is found without walking the agent's
+//! whole store.
 //!
 //! The index is only ever a shortcut. A missing, unreadable or corrupt file
 //! reads as empty, a failed write is ignored, and two processes writing at
-//! once lose at most one update. The cost of every one of those is a file read
-//! the sweep would have made without the index.
+//! once lose at most one update. The cost of every one of those is the work
+//! the index would have saved: a transcript read for a sweep or an eval load,
+//! or a walk of the store for a lane lookup.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -111,7 +112,9 @@ struct Entry {
     nothing: BTreeSet<String>,
 }
 
-/// The index, loaded once per sweep and written back once at its end.
+/// The index, loaded once per sweep or eval read and written back once at its
+/// end. Lane lookups in [`crate::usage`] keep their own copy in memory, which
+/// they reload when the file's stamp changes, and never write.
 #[derive(Default)]
 pub struct TranscriptIndex {
     path: Option<PathBuf>,
