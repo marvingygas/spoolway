@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::pipeline_snapshot::Stamp;
+use crate::file_stamp::Stamp;
 
 /// The file every alias this project has reserved is recorded in.
 const FILE_NAME: &str = "lane_aliases.json";
@@ -109,27 +109,26 @@ fn load(path: &Path) -> Result<Records> {
 
 /// [`load`] for a reader that only looks. The board asks once per live lane on
 /// every reading, so a good read is kept per file and answered again while the
-/// file's [`Stamp`](crate::pipeline_snapshot::Stamp) is as it was. [`save`]
+/// file's [`Stamp`](crate::file_stamp::Stamp) is as it was. [`save`]
 /// renames a new file into place, which changes the inode and the change time.
 /// A file that fails to read or parse is never kept, so it fails the next call
 /// too, with its message, until it is repaired. [`modify`] stays on [`load`]:
 /// it holds the lock and must see the file as it is.
 fn load_shared(path: &Path) -> Result<Arc<Records>> {
     static CACHE: Mutex<BTreeMap<PathBuf, (Stamp, Arc<Records>)>> = Mutex::new(BTreeMap::new());
-    let Some(stamp) = crate::pipeline_snapshot::stamp(path) else {
+    let Some(stamp) = crate::file_stamp::stamp(path) else {
         // Absent reads as no records; any other failure is `load`'s to report.
         return load(path).map(Arc::new);
     };
-    if let Some((seen, records)) = crate::pipeline_snapshot::held(&CACHE).get(path)
+    if let Some((seen, records)) = crate::file_stamp::held(&CACHE).get(path)
         && *seen == stamp
     {
         return Ok(Arc::clone(records));
     }
     #[cfg(test)]
-    crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::ALIASES);
+    crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::ALIASES);
     let records = Arc::new(load(path)?);
-    crate::pipeline_snapshot::held(&CACHE)
-        .insert(path.to_path_buf(), (stamp, Arc::clone(&records)));
+    crate::file_stamp::held(&CACHE).insert(path.to_path_buf(), (stamp, Arc::clone(&records)));
     Ok(records)
 }
 
@@ -515,7 +514,7 @@ mod tests {
     /// before the cache existed, when every lookup parsed the file.
     #[test]
     fn a_lookup_over_an_unchanged_file_does_not_parse_it_again() {
-        use crate::pipeline_snapshot::parsed::ALIASES;
+        use crate::file_stamp::parsed::ALIASES;
         let parsed = || ALIASES.with(|c| c.get());
         let dir = tempdir();
         let alias = reserve(dir.path(), "task-a · implement", "w1:p1", &HashSet::new()).unwrap();

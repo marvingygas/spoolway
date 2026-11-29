@@ -3926,6 +3926,18 @@ fn resolve_lane_name(wire: &str, alias_lane: Option<&str>) -> String {
         .unwrap_or_else(|| from_agent_name(wire))
 }
 
+/// Writes `body` as an executable `herdr` stand-in in `dir`, for a test that
+/// lists lanes through [`Herdr::list_lanes_via`] without a real multiplexer.
+#[cfg(test)]
+pub(crate) fn herdr_stand_in(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("herdr");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5063,16 +5075,6 @@ mod tests {
         let lane = run_key("pr-review", "add-health-endpoint");
         let wire = to_agent_name(&lane);
         assert_eq!(resolve_lane_name(&wire, None), lane);
-    }
-
-    /// Writes `body` as an executable `herdr` stand-in in `dir`.
-    fn herdr_stand_in(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join("herdr");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
     }
 
     /// A herdr that never answers costs the board's listing its limit and

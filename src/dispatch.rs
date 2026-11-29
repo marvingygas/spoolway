@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9563,14 +9563,12 @@ pub fn our_checkouts(repo: &Repo, tasks: &[Task]) -> HashSet<PathBuf> {
         // backend that resolves symlinks when it reports a lane's `cwd`
         // (herdr) hands back the same directory under a different name, and
         // [`owns_cwd`] checks against whichever this set happens to hold.
-        let known = crate::pipeline_snapshot::held(&RESOLVED)
-            .get(&path)
-            .cloned();
+        let known = crate::file_stamp::held(&RESOLVED).get(&path).cloned();
         let canon = known.or_else(|| {
             #[cfg(test)]
-            crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::RESOLVED);
+            crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::RESOLVED);
             let canon = path.canonical().ok()?;
-            crate::pipeline_snapshot::held(&RESOLVED).insert(path.clone(), canon.clone());
+            crate::file_stamp::held(&RESOLVED).insert(path.clone(), canon.clone());
             Some(canon)
         });
         if let Some(canon) = canon {
@@ -9959,36 +9957,33 @@ pub(crate) fn step_started(repo: &Repo, step: &Step, task: &Task) -> bool {
 ///
 /// A reading asks several times — once, again for each live lane, and again
 /// for each agent-step row — so the parsed records are kept per file and read
-/// again only when its [`Stamp`](crate::pipeline_snapshot::Stamp) changes. The
+/// again only when its [`Stamp`](crate::file_stamp::Stamp) changes. The
 /// dispatcher rewrites the file by renaming a new one into place, which changes
 /// the inode and the change time, so a rewrite always shows on the next call.
 /// A file that does not parse is kept as the empty map under its stamp too,
 /// and read again once it is repaired.
 pub(crate) fn peek_lane_records(repo: &Repo) -> HashMap<String, LaneRecord> {
-    type Cached = (
-        crate::pipeline_snapshot::Stamp,
-        Arc<HashMap<String, LaneRecord>>,
-    );
+    type Cached = (crate::file_stamp::Stamp, HashMap<String, LaneRecord>);
     static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
     let path = lanes_path(repo);
-    let Some(stamp) = crate::pipeline_snapshot::stamp(&path) else {
+    let Some(stamp) = crate::file_stamp::stamp(&path) else {
         return HashMap::new();
     };
-    let mut cache = crate::pipeline_snapshot::held(&CACHE);
+    let mut cache = crate::file_stamp::held(&CACHE);
     if let Some((seen, records)) = cache.get(&path)
         && *seen == stamp
     {
-        return records.as_ref().clone();
+        return records.clone();
     }
     // Stamped before it is read, so a rewrite landing in between leaves the
     // old stamp on the new text and the next call reads it again.
     #[cfg(test)]
-    crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::LANES);
+    crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::LANES);
     let records: HashMap<String, LaneRecord> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    cache.insert(path, (stamp, Arc::new(records.clone())));
+    cache.insert(path, (stamp, records.clone()));
     records
 }
 

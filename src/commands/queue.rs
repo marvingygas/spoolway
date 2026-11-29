@@ -26080,9 +26080,8 @@ mod tests {
     /// every call in a reading parsed its file again.
     #[test]
     fn a_second_reading_with_live_lanes_parses_no_file_again() {
+        use crate::file_stamp::parsed::{ALIASES, JOBS, LANES, RESOLVED};
         use crate::jobs::Scope;
-        use crate::pipeline_snapshot::parsed::{ALIASES, JOBS, LANES, RESOLVED};
-        use std::os::unix::fs::PermissionsExt;
         let counts = || {
             (
                 LANES.with(|c| c.get()),
@@ -26129,17 +26128,10 @@ mod tests {
             records.insert(name, record);
         }
         crate::dispatch::save_lane_records(&repo, &records).unwrap();
-        let herdr_path = repo.root.join("herdr-stand-in");
-        std::fs::write(
-            &herdr_path,
-            format!(
-                "#!/bin/sh\necho '{{\"result\":{{\"agents\":[{}]}}}}'\n",
-                agents.join(",")
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&herdr_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+        let herdr_path = crate::mux::herdr_stand_in(
+            &repo.root,
+            &format!(r#"echo '{{"result":{{"agents":[{}]}}}}'"#, agents.join(",")),
+        );
         let herdr = crate::mux::Herdr::new(&repo.root, &repo.root, repo.home());
         let pipelines = crate::pipeline::Pipelines::builtin();
         let tasks = repo.tasks().unwrap();
@@ -26183,8 +26175,8 @@ mod tests {
     /// Fails before the cache existed, when every reload parsed both stores.
     #[test]
     fn reload_jobs_parses_no_store_that_has_not_changed() {
+        use crate::file_stamp::parsed::JOBS;
         use crate::jobs::Scope;
-        use crate::pipeline_snapshot::parsed::JOBS;
         let parsed = || JOBS.with(|c| c.get());
 
         let (repo, _root_guard) = fixture("routine-jobs-cached");

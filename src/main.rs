@@ -25,6 +25,7 @@ mod dispatch;
 mod editor;
 mod eval;
 mod fault;
+mod file_stamp;
 mod fmt;
 mod gitignore;
 mod graph;

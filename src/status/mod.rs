@@ -13777,7 +13777,7 @@ mod tests {
     /// reading parsed the file and resolved every task's path.
     #[test]
     fn a_second_reading_with_live_lanes_parses_and_resolves_nothing_again() {
-        use crate::pipeline_snapshot::parsed::{LANES, RESOLVED};
+        use crate::file_stamp::parsed::{LANES, RESOLVED};
         let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u32>>| {
             counter.with(|c| c.get())
         };
@@ -16010,7 +16010,7 @@ mod tests {
             let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
             (reading.waiting.pipelines, reading.waiting.keys)
         };
-        let counts = crate::pipeline_snapshot::parsed::counts;
+        let counts = crate::file_stamp::parsed::counts;
 
         assert_eq!(waiting(), (vec![], vec![]));
         let first = counts();
