@@ -1,6 +1,6 @@
 ---
 domain: cost
-covers: ["src/usage.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
+covers: ["src/usage.rs", "src/transcript_index.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
 ---
 
 # Cost accounting
@@ -105,6 +105,13 @@ A directory line carries no `task`, `step`, `pipeline`, `agent`, `outcome`, `run
 A session already banked as a lane is never banked again under `dir`. A transcript that has not
 changed since its last banked line is not read again.
 
+A subagent's transcript is banked as its own session line, under its own id. `spoolway eval`
+folds that line onto the session that ran it, so the directory table never shows a row for a
+subagent on its own. See [The directory table](eval.md#the-directory-table).
+
+codex sessions are not swept. Its session store records no working directory, so there is
+nothing to match against a watched root.
+
 ### The transcript index
 
 The sweep remembers what it learns about each transcript in `~/.local/state/spoolway/transcript-index`.
@@ -114,18 +121,12 @@ outside every watched directory is opened once on the machine, by whichever proj
 first. One inside a watched directory is opened once by each project that watches it.
 
 A transcript counts as unchanged only while its size and modification time match the index. A
-transcript that grew is read again, and one that shrank or was replaced is read from the
-start. The file is only a shortcut. If it is missing or damaged, spoolway reads the transcripts as
-it did before and writes a fresh one. If a project's ledger is deleted and set up again, its
-transcripts are read again and banked into the new one. Entries for transcripts that are no longer
-on disk are dropped.
+transcript that grew is read again. One that shrank or was replaced is read from the start.
 
-A subagent's transcript is banked as its own session line, under its own id. `spoolway eval`
-folds that line onto the session that ran it, so the directory table never shows a row for a
-subagent on its own. See [The directory table](eval.md#the-directory-table).
-
-codex sessions are not swept. Its session store records no working directory, so there is
-nothing to match against a watched root.
+The index is only a shortcut. If the file is missing or damaged, spoolway reads the transcripts
+and writes a fresh one. If a project's ledger is deleted and set up again, its transcripts are
+read again and banked into the new ledger. Entries for transcripts that are no longer on disk are
+dropped.
 
 ### Worktree spend
 
