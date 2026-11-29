@@ -37,10 +37,11 @@
 //! before this existed.
 //!
 //! The board reads all of this once a second, and almost nothing changes
-//! between two readings. So the board's readers keep what they parsed — the
-//! snapshot, the pipeline file texts and the two config files' unattended
-//! keys — and read a file again only when its [`Stamp`] differs. The
-//! dispatcher's own writes and its own pass never go through these caches.
+//! between two readings. So every reader of a live snapshot keeps what it
+//! parsed — the snapshot, the pipeline file texts and the two config files'
+//! unattended keys — and reads a file again only when its [`Stamp`] differs.
+//! The board is the one that gains. The dispatcher's own writes and its own
+//! pass never go through these caches.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -262,16 +263,23 @@ pub fn recorded_config(repo: &Repo) -> Result<Option<crate::config::Config>> {
 }
 
 /// What tells a file from the version a cache parsed: its size, its
-/// modification time and, where the platform has one, its inode.
+/// modification time and, where the platform has them, its inode and its
+/// change time.
 ///
-/// An edit that keeps both the size and the modification time is missed. The
-/// inode narrows that gap, because an editor that saves by renaming a new file
-/// into place changes it.
+/// A tool can set the modification time back, so an in-place rewrite that
+/// keeps the size and restores the time would pass for the old file. The
+/// change time cannot be set back: it moves on every content write, rename
+/// and permission change. That last one matters because a file that was
+/// unreadable when it was cached, and was fixed with `chmod`, changes neither
+/// size nor modification time. The inode adds the editor that saves by
+/// renaming a new file into place. Where the platform has no change time, an
+/// edit that keeps the size and the modification time is missed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     inode: Option<u64>,
+    changed: Option<(i64, i64)>,
 }
 
 /// `path`'s [`Stamp`], or `None` when it cannot be read. A link is followed,
@@ -279,16 +287,17 @@ struct Stamp {
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let inode = {
+    let (inode, changed) = {
         use std::os::unix::fs::MetadataExt;
-        Some(meta.ino())
+        (Some(meta.ino()), Some((meta.ctime(), meta.ctime_nsec())))
     };
     #[cfg(not(unix))]
-    let inode = None;
+    let (inode, changed) = (None, None);
     Some(Stamp {
         len: meta.len(),
         modified: meta.modified().ok(),
         inode,
+        changed,
     })
 }
 
@@ -756,8 +765,8 @@ type SourceTexts = Arc<BTreeMap<String, String>>;
 static SOURCE_CACHE: Mutex<BTreeMap<PathBuf, (SourceStamps, SourceTexts)>> =
     Mutex::new(BTreeMap::new());
 
-/// [`sources`] for the board's readers, reading a file again only when its
-/// [`Stamp`] changed.
+/// [`sources`] for a reader comparing against a live snapshot, reading a file
+/// again only when its [`Stamp`] changed.
 ///
 /// The folders are listed on every call, and the listing is part of what is
 /// compared. A pipeline file added or removed changes no other file's stamp,

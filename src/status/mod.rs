@@ -15969,6 +15969,36 @@ mod tests {
         assert_eq!(waiting().1, vec!["unattended.enabled".to_string()]);
     }
 
+    /// A `config.toml` that could not be read when a reading cached it is read
+    /// again once its permission is fixed, though the fix changes neither its
+    /// size nor its modification time.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_made_readable_again_shows_on_the_next_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _root_guard) = fixture("reading-sees-chmod");
+        let mut config = repo.config.clone();
+        config.unattended.enabled = !config.unattended.enabled;
+        config.save(&repo.root).unwrap();
+        let file = crate::config::Config::path_in(&repo.root);
+        let pipelines = Pipelines::builtin();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
+        let keys = || {
+            let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
+            reading.waiting.keys
+        };
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as a user that ignores permissions would read it anyway.
+        if std::fs::read_to_string(&file).is_ok() {
+            return;
+        }
+        assert_eq!(keys(), Vec::<String>::new());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(keys(), vec!["unattended.enabled".to_string()]);
+    }
+
     /// A row's NEXT — the board's column and `queue list`'s — names the step
     /// `spoolway resume` takes: the dispatcher's copy while one runs, the
     /// files once none does.
