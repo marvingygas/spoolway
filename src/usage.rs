@@ -4307,16 +4307,21 @@ fn sweep_dirs(
     // [`crate::transcript_index::TranscriptIndex::settled`].
     let mut with_lines: HashSet<&str> = HashSet::new();
     // The tasks a lane has banked a line for, which a session in a task's
-    // worktree needs before it can be given a step.
+    // worktree needs before it can be given a step. The rule is
+    // [`task_step_at`]'s own: any lane line with a readable `ts`, whether or
+    // not it names a session, since a ledger from an older release holds
+    // lane lines with none.
     let mut lane_tasks: HashSet<&str> = HashSet::new();
     for entry in ledger {
+        if entry.is_lane() && crate::clock::parse_rfc3339(&entry.ts).is_some() {
+            lane_tasks.insert(&entry.task);
+        }
         if entry.session.is_empty() {
             continue;
         }
         with_lines.insert(&entry.session);
         if entry.is_lane() {
             lane_sessions.insert(&entry.session);
-            lane_tasks.insert(&entry.task);
             if entry.hand {
                 hand_lines.insert(entry.session.clone(), entry.clone());
             }
@@ -10210,6 +10215,39 @@ mod tests {
         append(&repo, &lane).unwrap();
         let (appended, _) = sweep_here();
         assert_eq!(appended.len(), 1, "banked once its task has a line");
+        assert_eq!(appended[0].tokens.output, 42);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A task whose only lane line carries no session, as an older release
+    /// wrote them, still gives a session in its worktree a step to be banked
+    /// on.
+    #[test]
+    fn a_session_less_lane_line_still_lets_its_tasks_worktree_session_bank() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-anonymous-lane");
+        let worktree = root.join("nonexistent-task-worktree");
+        write_task(&repo.queue_dir(), "wt-task", "review", &worktree);
+        let lane = Entry {
+            ts: "2026-08-04T06:00:00+00:00".into(),
+            task: "wt-task".into(),
+            step: "implement".into(),
+            pipeline: "default".into(),
+            agent: "claude".into(),
+            kind: "claude".into(),
+            session: String::new(),
+            ..plain_entry()
+        };
+        append(&repo, &lane).unwrap();
+        let session = "0198e2c0-8888-4000-8000-00000000d00c";
+        let lines = hand_session_record(&worktree, "2026-08-04T07:00:00.000Z", 42);
+        let home = claude_home_with("index-anonymous-lane", session, &lines);
+
+        let appended =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        assert_eq!(appended.len(), 1, "banked on the task's step");
+        assert_eq!(appended[0].task, "wt-task");
         assert_eq!(appended[0].tokens.output, 42);
 
         std::fs::remove_dir_all(&home).ok();
