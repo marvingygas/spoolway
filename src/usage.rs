@@ -2488,9 +2488,10 @@ fn session_file(kind: &str, session: &str) -> Option<PathBuf> {
 /// The same lookup, for a caller that wants to know whether the transcript has
 /// changed before paying to read it.
 ///
-/// For a kind whose transcripts share the agent's home, the first search is a
-/// directory walk over every session the agent has ever written. A found path
-/// is remembered, and later asks cost one existence check. A lane that has
+/// For a kind whose transcripts share the agent's home, the first search
+/// looks through the transcript index and, failing that, walks every session
+/// the agent has ever written. A found path is remembered, and later asks cost
+/// one existence check. A lane that has
 /// written nothing yet, and a kind with a home of its own, are looked up each
 /// time.
 pub fn session_path(kind: &str, session: &str) -> Option<PathBuf> {
@@ -2557,10 +2558,13 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
     // because a subagent's transcript sits two levels deeper still, at
     // `<project-dir>/<parent-session>/subagents/agent-<id>.jsonl` — see
     // `dir_candidates`, which is what surfaces that id to callers in the
-    // first place.
-    let path = newest_matching(&home.join(agent.sessions_dir), |stem| {
-        format!("{stem}.jsonl").ends_with(&suffix)
-    })?;
+    // first place. The transcript index is asked first: a sweep or an eval
+    // load has usually met the file already, and a lane that is new to this
+    // process then costs a look through the index instead of the walk.
+    let root = home.join(agent.sessions_dir);
+    let matches = |stem: &str| format!("{stem}.jsonl").ends_with(&suffix);
+    let path =
+        indexed_transcript(home, &root, matches).or_else(|| newest_matching(&root, matches))?;
     // Only a found path is remembered: a lane that has not written its first
     // turn yet answers `None` and is looked for again on the next pass.
     if let Ok(mut found) = FOUND_TRANSCRIPTS.lock() {
@@ -2572,6 +2576,36 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
         found.insert(key, path.clone());
     }
     Some(path)
+}
+
+/// The transcript index as last read for a home, with the stamp its file had
+/// then, so [`indexed_transcript`] parses the file again only when it changed.
+static LANE_INDEX: std::sync::Mutex<
+    Option<(
+        PathBuf,
+        Option<crate::transcript_index::Stamp>,
+        crate::transcript_index::TranscriptIndex,
+    )>,
+> = std::sync::Mutex::new(None);
+
+/// The newest transcript under `root` that the transcript index holds and
+/// whose file stem `keep` accepts, if its file still exists.
+///
+/// The index is a shortcut and never an answer of its own: a miss, an
+/// unreadable file and a path that has since moved all give `None`, and the
+/// caller walks the store as it would without an index.
+fn indexed_transcript(home: &Path, root: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let file = crate::transcript_index::file_in(home);
+    let stamp = crate::transcript_index::Stamp::of(&file)?;
+    let mut held = LANE_INDEX.lock().ok()?;
+    let fresh = held
+        .as_ref()
+        .is_some_and(|(path, at, _)| *path == file && *at == Some(stamp));
+    if !fresh {
+        let index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        *held = Some((file, Some(stamp), index));
+    }
+    held.as_ref()?.2.find(root, keep)
 }
 
 process_memo!(
@@ -2725,7 +2759,7 @@ pub fn state_root() -> Option<PathBuf> {
     Some(state_root_in(&home_dir()?))
 }
 
-fn state_root_in(home: &Path) -> PathBuf {
+pub(crate) fn state_root_in(home: &Path) -> PathBuf {
     home.join(".local/state").join("spoolway")
 }
 
@@ -5148,9 +5182,13 @@ pub struct SessionRead {
 /// session whose transcript cannot be located or read comes back as
 /// [`SessionRead::default`], the same absence each of the three functions
 /// this replaces reports on its own.
-pub fn read_session(kind: &str, session: &str) -> SessionRead {
+pub fn read_session(
+    kind: &str,
+    session: &str,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
     match session_file(kind, session) {
-        Some(path) => cached_session_read_from_path(&path),
+        Some(path) => cached_session_read_from_path(&path, index),
         None => SessionRead::default(),
     }
 }
@@ -5161,6 +5199,9 @@ pub fn read_session(kind: &str, session: &str) -> SessionRead {
 /// fresh on every `[r]` and every filter-panel commit, over the very same
 /// transcripts each time, and a file that has not changed since the last
 /// call costs nothing to answer again here.
+///
+/// Behind the cache, which is empty in a new process, sits the transcript
+/// index when the caller passes one: see [`session_read_through_index`].
 ///
 /// Keyed by the resolved path rather than by `(kind, session)`: a session's
 /// path can itself change (a transcript rolled onto a fresh shard), and the
@@ -5180,7 +5221,10 @@ pub fn read_session(kind: &str, session: &str) -> SessionRead {
 /// read is already in flight on another thread can still be read twice here
 /// as the price of that: both finish with the same answer, and the second to
 /// finish simply overwrites the cache entry the first one just wrote.
-fn cached_session_read_from_path(path: &Path) -> SessionRead {
+fn cached_session_read_from_path(
+    path: &Path,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedSessionRead>>> =
         std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -5204,11 +5248,7 @@ fn cached_session_read_from_path(path: &Path) -> SessionRead {
     }
     // Read unlocked, so a slow parse on one thread never blocks every other
     // thread's cache hits — see this function's own doc comment.
-    #[cfg(test)]
-    if let Ok(mut reads) = SESSION_READS.lock() {
-        reads.push(path.to_path_buf());
-    }
-    let read = session_read_from_path(path);
+    let read = session_read_through_index(path, index);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
             path.to_path_buf(),
@@ -5218,6 +5258,38 @@ fn cached_session_read_from_path(path: &Path) -> SessionRead {
                 read: read.clone(),
             },
         );
+    }
+    read
+}
+
+/// [`session_read_from_path`], answered from the transcript index when it
+/// holds a read made of this file as it is now, and stored there after a
+/// read otherwise.
+///
+/// The parent comes off the path, so it is never stored. The stamp is taken
+/// before the file is opened, so a line written during the read leaves a
+/// stored read that no longer matches and is made again next time.
+fn session_read_through_index(
+    path: &Path,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
+    let stamp = crate::transcript_index::Stamp::of(path);
+    if let (Some(index), Some(at)) = (index.as_deref(), stamp)
+        && let Some((skills, span)) = index.session_read(path, at)
+    {
+        return SessionRead {
+            parent: parent_of_transcript(path),
+            skills,
+            span,
+        };
+    }
+    #[cfg(test)]
+    if let Ok(mut reads) = SESSION_READS.lock() {
+        reads.push(path.to_path_buf());
+    }
+    let read = session_read_from_path(path);
+    if let (Some(index), Some(at)) = (index, stamp) {
+        index.record_session_read(path, at, &read.skills, read.span);
     }
     read
 }
@@ -5289,6 +5361,9 @@ pub fn read_sessions<'a>(
     let Some(home) = home_dir() else {
         return out;
     };
+    // Reads stored by an earlier process answer before any transcript is
+    // opened; what this call reads is stored for the next one.
+    let mut index = crate::transcript_index::TranscriptIndex::load();
     let mut by_kind: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (kind_name, session) in requests {
         by_kind.entry(kind_name).or_default().push(session);
@@ -5302,19 +5377,21 @@ pub fn read_sessions<'a>(
             .is_some_and(|a| !matches!(a.store, Store::Transcript(FileShape::OwnHome { .. })));
         if !batched {
             for session in sessions {
-                out.insert(session.to_string(), read_session(kind_name, session));
+                let read = read_session(kind_name, session, Some(&mut index));
+                out.insert(session.to_string(), read);
             }
             continue;
         }
         let paths = session_files_in(&home, kind_name, sessions.iter().copied());
         for session in sessions {
             let read = match paths.get(session) {
-                Some(path) => cached_session_read_from_path(path),
+                Some(path) => cached_session_read_from_path(path, Some(&mut index)),
                 None => SessionRead::default(),
             };
             out.insert(session.to_string(), read);
         }
     }
+    index.save();
     out
 }
 
@@ -6256,6 +6333,99 @@ mod tests {
             );
         }
         assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 0);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A new process starts with an empty memory cache, so what it reads
+    /// comes from the index on disk. Each pass below loads the index afresh,
+    /// the way a new process does, and the memory cache is not consulted.
+    #[test]
+    fn a_stored_session_read_spares_a_new_process_the_transcript() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a1";
+        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let path = session_file_in(&home, "claude", session).expect("not found");
+        let file = crate::transcript_index::file_in(&home);
+        let pass = || {
+            let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+            let before = session_reads_under(&home);
+            let read = session_read_through_index(&path, Some(&mut index));
+            index.save();
+            (read, session_reads_under(&home) - before)
+        };
+
+        let (first, opened) = pass();
+        assert_eq!(opened, 1, "an unseen transcript is read");
+        let (second, opened) = pass();
+        assert_eq!(opened, 0, "a matching entry is not read again");
+        assert_eq!(second.span, first.span);
+        assert_eq!(second.skills, first.skills);
+        assert_eq!(second.parent, first.parent);
+
+        let mut grown = std::fs::read_to_string(&path).unwrap();
+        grown.push_str(
+            r#"{"type":"user","message":{"role":"user","content":"more"},"uuid":"z","timestamp":"2026-08-04T07:00:00.000Z"}
+"#,
+        );
+        std::fs::write(&path, grown).unwrap();
+        let (third, opened) = pass();
+        assert_eq!(opened, 1, "a changed transcript is read again");
+        assert_ne!(third.span, first.span);
+        let (fourth, opened) = pass();
+        assert_eq!(opened, 0, "and its new read replaced the stored one");
+        assert_eq!(fourth.span, third.span);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A stored read made by another format version is not believed.
+    #[test]
+    fn a_stored_session_read_of_another_version_is_read_again() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a2";
+        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let path = session_file_in(&home, "claude", session).expect("not found");
+        let file = crate::transcript_index::file_in(&home);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        session_read_through_index(&path, Some(&mut index));
+        index.save();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let old = text.replace("\"version\":1", "\"version\":0");
+        assert_ne!(old, text, "the stored read carries a version");
+        std::fs::write(&file, old).unwrap();
+
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file));
+        let before = session_reads_under(&home);
+        session_read_through_index(&path, Some(&mut index));
+        assert_eq!(session_reads_under(&home) - before, 1);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A lane the index knows is found without walking the store, and an
+    /// indexed path that has since gone falls back to the walk.
+    #[test]
+    fn a_transcript_in_the_index_is_found_without_a_walk() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a3";
+        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let path = newest_matching(&home.join(".claude/projects"), |_| true).expect("no file");
+        let file = crate::transcript_index::file_in(&home);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        let at = crate::transcript_index::Stamp::of(&path).unwrap();
+        index.record_dir(&path, at, Path::new("/work"));
+        index.save();
+
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(
+            session_file_in(&home, "claude", session),
+            Some(path.clone())
+        );
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 0);
+
+        let other = "0198e2c0-5555-4000-8000-0000000000a4";
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(session_file_in(&home, "claude", other), None);
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 1);
 
         std::fs::remove_dir_all(&home).ok();
     }
@@ -11527,7 +11697,7 @@ mod tests {
         let (batched, direct) = crate::platform::test_home::with_home(&home, || {
             (
                 read_sessions([("codex", session)]),
-                read_session("codex", session),
+                read_session("codex", session, None),
             )
         });
         let one = batched.get(session).expect("codex session missing");

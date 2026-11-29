@@ -19,6 +19,14 @@
 //! had one: a ledger a person deleted and set up again must bank what the old
 //! one had, and a transcript with nothing to bank has nothing to lose.
 //!
+//! Two more answers cost a read of the file, and both only change when the
+//! file does: the skill markers and time span the eval tab shows for a
+//! session, and which path holds the transcript of a session id. The first is
+//! stored per path under a format version, so a change to how markers are
+//! found reads as no entry rather than as an old answer. The second is found
+//! by looking through the paths held, so a lane whose transcript the index
+//! knows is located without walking the agent's whole store.
+//!
 //! The index is only ever a shortcut. A missing, unreadable or corrupt file
 //! reads as empty, a failed write is ignored, and two processes writing at
 //! once lose at most one update. The cost of every one of those is a file read
@@ -32,6 +40,11 @@ use serde::{Deserialize, Serialize};
 
 /// The file's name under the state root.
 const FILE: &str = "transcript-index";
+
+/// Where the index lives for the machine whose home is `home`.
+pub fn file_in(home: &Path) -> PathBuf {
+    crate::usage::state_root_in(home).join(FILE)
+}
 
 /// The size and modification time a transcript had when it was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +77,24 @@ impl Stamp {
     }
 }
 
+/// How the stored session reads were made. Raise it whenever the way skill
+/// markers or the time span are found changes, so reads stored by an older
+/// build are read again rather than believed.
+const READ_VERSION: u32 = 1;
+
+/// The skill markers and time span read off one transcript.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredRead {
+    version: u32,
+    skills: BTreeSet<String>,
+    span: Option<(jiff::Timestamp, jiff::Timestamp)>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Entry {
+    /// What the eval tab shows of the session, read off the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<StoredRead>,
     /// The directory the session ran in, once read off the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dir: Option<String>,
@@ -96,7 +125,12 @@ pub struct TranscriptIndex {
 impl TranscriptIndex {
     /// The index on disk, or an empty one when there is none to read.
     pub fn load() -> TranscriptIndex {
-        let path = crate::usage::state_root().map(|root| root.join(FILE));
+        TranscriptIndex::load_from(crate::usage::state_root().map(|root| root.join(FILE)))
+    }
+
+    /// The index file at `path`, which is where [`TranscriptIndex::save`]
+    /// writes it back; an empty one when it cannot be read.
+    pub fn load_from(path: Option<PathBuf>) -> TranscriptIndex {
         let entries = path
             .as_deref()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -148,6 +182,67 @@ impl TranscriptIndex {
                 && (entry.nothing.contains(project)
                     || (has_line && entry.settled.contains(project)))
         })
+    }
+
+    /// The skill markers and time span stored for `path`, while the file still
+    /// matches `at` and the read was made by the current format.
+    #[allow(clippy::type_complexity)]
+    pub fn session_read(
+        &self,
+        path: &Path,
+        at: Stamp,
+    ) -> Option<(BTreeSet<String>, Option<(jiff::Timestamp, jiff::Timestamp)>)> {
+        let entry = self.entries.get(&key(path))?;
+        let read = entry.read.as_ref()?;
+        if entry.stamp != Some(at) || read.version != READ_VERSION {
+            return None;
+        }
+        Some((read.skills.clone(), read.span))
+    }
+
+    /// Store the markers and span read off `path` while it looked like `at`,
+    /// in place of any read stored for another state of the file.
+    pub fn record_session_read(
+        &mut self,
+        path: &Path,
+        at: Stamp,
+        skills: &BTreeSet<String>,
+        span: Option<(jiff::Timestamp, jiff::Timestamp)>,
+    ) {
+        self.entry_at(path, at).read = Some(StoredRead {
+            version: READ_VERSION,
+            skills: skills.clone(),
+            span,
+        });
+    }
+
+    /// The most recently modified path under `root` whose file stem `keep`
+    /// accepts and that still exists, for finding a session's transcript
+    /// without walking the store.
+    ///
+    /// Existence is checked here, so an entry for a file that moved or was
+    /// cleaned up is passed over and the caller walks as it would without the
+    /// index.
+    pub fn find(&self, root: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
+        let mut best: Option<((u64, u32), PathBuf)> = None;
+        for (path, entry) in &self.entries {
+            let Some(stamp) = entry.stamp else { continue };
+            let path = Path::new(path);
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|ext| ext != "jsonl")
+                || !path.starts_with(root)
+                || !keep(stem)
+            {
+                continue;
+            }
+            let at = (stamp.mtime_s, stamp.mtime_ns);
+            if best.as_ref().is_none_or(|(prev, _)| at > *prev) && path.is_file() {
+                best = Some((at, path.to_path_buf()));
+            }
+        }
+        best.map(|(_, path)| path)
     }
 
     /// Record the directory read off `path` while it looked like `at`.
