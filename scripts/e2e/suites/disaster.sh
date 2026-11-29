@@ -814,6 +814,42 @@ works "the five refused adds name the group's root" \
   bash -c 'root=$(basename "$(ls "$1"/queue/race-*.md)" .md); [ "$(grep -l "has two tasks with no dependency in it" "$2"/*.log | wc -l)" -eq 5 ] && grep -q "$root" "$2"/*.log' _ "$SPOOLWAY_PROJECT_HOME" "$RACE_OUT"
 rm -f "$SPOOLWAY_PROJECT_HOME"/queue/race-*.md
 
+# ---------------- a publish that died mid-write, then two at once
+# `spoolway publish` writes `<file>.tmp` and renames it over the CSV, under a
+# per-VM lock in `~/.spoolway/publish.lock`. A publish killed between the two
+# leaves a half `.tmp` and a lock whose holder is gone, and the next pass has
+# to reap the one and overwrite the other. Two publishes started together must
+# also settle on one file: a second id folder would count the VM's rows twice
+# in a spreadsheet's folder import. A real dead pid, not an invented one.
+new_repo "$LIVE/pub"
+configure_project plan/pub
+PUB_HOME="$SPOOLWAY_PROJECT_HOME"
+must "an origin to name the project by" git remote add origin https://github.com/acme/webshop.git
+printf '%s\n' '{"ts":1,"kind":"lane","task":"a","cost_usd":0.5}' \
+  '{"ts":2,"kind":"lane","task":"b","cost_usd":0.25}' > "$PUB_HOME/usage.jsonl"
+PUB_DIR="$LIVE/team"
+must "a shared folder is named" "$SPOOLWAY" config set shared.dir "$PUB_DIR"
+must "a person is named" "$SPOOLWAY" config set shared.person ada
+true & DEAD=$!
+wait "$DEAD"
+mkdir -p "$HOME/.spoolway"
+printf '%s\n' "$DEAD" > "$HOME/.spoolway/publish.lock"
+works "a publish after a killed one reaps its dead lock and writes the CSV" "$SPOOLWAY" publish
+PUB_CSV=$(ls "$PUB_DIR"/ada/*/github.com-acme-webshop.csv 2>/dev/null)
+works "the CSV holds a header and both ledger lines" \
+  bash -c '[ -n "$1" ] && [ "$(wc -l < "$1")" -eq 3 ]' _ "$PUB_CSV"
+printf 'half a row,' > "$PUB_CSV.tmp"
+for n in 1 2 3 4; do
+  "$SPOOLWAY" publish >"$LIVE/pub-$n.log" 2>&1 &
+done
+wait
+works "four publishes at once all succeed" \
+  bash -c '! grep -il "error" "$@"' _ "$LIVE"/pub-?.log
+works "they leave one id folder, one CSV, and no .tmp or lock behind" \
+  bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/* | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
+works "the rewritten CSV is whole" \
+  bash -c '[ "$(wc -l < "$1")" -eq 3 ] && ! grep -q "half a row" "$1"' _ "$PUB_CSV"
+
 # ---------------- a home deleted by hand refuses, naming both files
 # `binding-record`'s own Goal names three ways the checkout's stamp and its
 # home's record can stop agreeing, and says each one "stops with an error
