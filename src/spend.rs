@@ -47,10 +47,15 @@ pub fn window_of(since: Option<&str>, until: Option<&str>) -> Result<crate::usag
 /// The default is this project alone, which is not a filter but the shape of
 /// the storage: a ledger lives inside its project. `--all` and `--project` are
 /// what reach past that, through the registry.
+///
+/// `own` is this project's ledger when the caller has already parsed it, which
+/// a load has once its sweep has: it stands in for reading the file again
+/// wherever this project's ledger is part of the answer. `None` reads it.
 pub fn collect_scoped(
     repo: &Repo,
     project: Option<&str>,
     all: bool,
+    own: Option<Vec<crate::usage::Entry>>,
 ) -> Result<(Vec<crate::usage::Entry>, Scope)> {
     use crate::usage::registry;
 
@@ -92,14 +97,22 @@ pub fn collect_scoped(
         };
 
         let what = format!("project `{}`", registry::name_of(&root));
-        return Ok((crate::usage::read_project(&root), Scope { what }));
+        let entries = match own {
+            Some(own) if root == repo.root => tagged(own, &root),
+            _ => crate::usage::read_project(&root),
+        };
+        return Ok((entries, Scope { what }));
     }
 
     if all {
         let roots = registry::list();
+        let mut own = own;
         let entries: Vec<crate::usage::Entry> = roots
             .iter()
-            .flat_map(|r| crate::usage::read_project(r))
+            .flat_map(|r| match own.take_if(|_| *r == repo.root) {
+                Some(own) => tagged(own, r),
+                None => crate::usage::read_project(r),
+            })
             .collect();
         return Ok((
             entries,
@@ -109,7 +122,10 @@ pub fn collect_scoped(
         ));
     }
 
-    let mut entries = crate::usage::read(repo)?;
+    let mut entries = match own {
+        Some(own) => own,
+        None => crate::usage::read(repo)?,
+    };
     let name = registry::name_of(&repo.root);
     for entry in &mut entries {
         entry.project = name.clone();
@@ -120,4 +136,17 @@ pub fn collect_scoped(
             what: format!("project `{name}`"),
         },
     ))
+}
+
+/// `entries`, a project's ledger as already read, tagged with the project's
+/// name the way [`crate::usage::read_project`] tags the ones it reads.
+fn tagged(
+    mut entries: Vec<crate::usage::Entry>,
+    root: &std::path::Path,
+) -> Vec<crate::usage::Entry> {
+    let name = crate::usage::registry::name_of(root);
+    for entry in &mut entries {
+        entry.project = name.clone();
+    }
+    entries
 }

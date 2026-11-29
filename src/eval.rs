@@ -98,11 +98,13 @@ fn run_to(
         .map(|text| parse_sort(args.by, text))
         .transpose()?;
 
-    // Reading is also what catches the ledger up — see `usage::sweep`.
-    crate::usage::sweep(repo);
+    // Reading is also what catches the ledger up — see `usage::sweep`. The
+    // ledger the sweep read, with what it appended, is the one read below.
+    let swept =
+        crate::usage::sweep_shared(repo, &mut crate::usage::StoreListing::default(), &|| false);
 
     let (mut entries, scope) =
-        crate::spend::collect_scoped(repo, args.project.as_deref(), args.all)?;
+        crate::spend::collect_scoped(repo, args.project.as_deref(), args.all, swept)?;
 
     // A command step's run is the third population: it spent no tokens and
     // belongs to no session, so it gets a table of its own below the lanes
@@ -4081,15 +4083,32 @@ struct Loaded {
 /// The next [`Loaded::generation`].
 static LOAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
 fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
-    crate::usage::sweep(repo);
+    load_until(repo, filters, &|| false)
+}
+
+/// [`load`], stopping early once `cancelled` answers `true`.
+///
+/// One walk of each transcript store and one parse of the ledger serve the
+/// whole load: the sweep's lane catch-up, its directory pass and the session
+/// reads below share the listing, and the table is built from the ledger the
+/// sweep already read with the lines it appended. A load that is told to stop
+/// leaves the ledger lock at the next session boundary instead of holding it
+/// against the load that replaced it.
+fn load_until(repo: &Repo, filters: &Filters, cancelled: &dyn Fn() -> bool) -> Result<Loaded> {
+    let mut listing = crate::usage::StoreListing::default();
+    let swept = crate::usage::sweep_shared(repo, &mut listing, cancelled);
+    if cancelled() {
+        bail!("this load was replaced by a newer one and stopped early; its result is not used");
+    }
 
     let (project, all) = match &filters.scope {
         Scope::Mine => (None, false),
         Scope::Named(name) => (Some(name.as_str()), false),
         Scope::All => (None, true),
     };
-    let (all_entries, _scope) = crate::spend::collect_scoped(repo, project, all)?;
+    let (all_entries, _scope) = crate::spend::collect_scoped(repo, project, all, swept)?;
 
     let mut entries: Vec<Entry> = all_entries
         .iter()
@@ -4128,6 +4147,7 @@ fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
         distinct
             .iter()
             .map(|(session, kind)| (kind.as_str(), session.as_str())),
+        &mut listing,
     );
 
     // A subagent has no session of its own to show: `agent-<id>` is only the
@@ -4180,6 +4200,7 @@ fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
         missing
             .iter()
             .filter_map(|session| Some((*parent_kind.get(session)?, *session))),
+        &mut listing,
     );
 
     let mut skills_by_session: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -5417,10 +5438,10 @@ enum Mode {
     /// `landed` holds a result that arrived while a shown spool still has to
     /// stay up out to [`spool::HOLD`], so it never flickers on and off.
     ///
-    /// The screen owns the only receiver, so a load replaced by a newer one,
-    /// or one still running when the person leaves the tab, sends into a
-    /// dropped channel: its thread finishes on its own and its result is
-    /// never read.
+    /// The screen owns the only [`Pending`], so a load replaced by a newer
+    /// one, or one still running when the person leaves the tab, is
+    /// cancelled when it is dropped: its thread stops at its next session
+    /// and its result is never read.
     Loading {
         pending: Pending,
         filters: Filters,
@@ -5443,7 +5464,35 @@ enum Mode {
 
 /// The result of a [`load`] running on its own thread — see
 /// [`load_in_background`].
-type Pending = std::sync::mpsc::Receiver<Result<Loaded>>;
+///
+/// Dropping it cancels the load: a load the screen has replaced with a newer
+/// one, or one still running when the person leaves the tab, stops at its next
+/// session boundary and lets go of the ledger lock, instead of making the
+/// newer load wait it out.
+struct Pending {
+    result: std::sync::mpsc::Receiver<Result<Loaded>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Pending {
+    fn new(result: std::sync::mpsc::Receiver<Result<Loaded>>) -> Pending {
+        Pending {
+            result,
+            cancel: Default::default(),
+        }
+    }
+
+    fn try_recv(&self) -> Result<Result<Loaded>, std::sync::mpsc::TryRecvError> {
+        self.result.try_recv()
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Run [`load`] on a thread of its own and hand back where its result will
 /// land. `load` sweeps the ledger and reads every session's transcript,
@@ -5454,11 +5503,15 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
     let failed = tx.clone();
     let repo = repo.clone();
     let filters = filters.clone();
+    let pending = Pending::new(rx);
+    let cancel = pending.cancel.clone();
     // The fallible builder, not `thread::spawn`, which panics when the OS
     // cannot start a thread: that reason reaches the person as a failed
     // load instead of tearing the whole shell down.
     if let Err(err) = std::thread::Builder::new().spawn(move || {
-        let result = load(&repo, &filters);
+        let result = load_until(&repo, &filters, &|| {
+            cancel.load(std::sync::atomic::Ordering::Relaxed)
+        });
         // The load's transcript buffers are freed by now. Without this, glibc
         // keeps them resident for the rest of the session.
         crate::memory::trim();
@@ -5476,7 +5529,7 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
             anyhow::Error::new(err).context("could not start the load")
         ));
     }
-    rx
+    pending
 }
 
 /// Hands freed memory back to the system when dropped — see the use in
@@ -5592,6 +5645,10 @@ impl ScreenState {
         filters: Filters,
         reset_cursor: bool,
     ) {
+        // The load being replaced, if one is running, is dropped first: that
+        // cancels it, so it has let go of the ledger lock by the time the new
+        // load's sweep asks for it.
+        self.mode = Mode::Browsing;
         self.mode = Mode::Loading {
             pending: start(&filters),
             filters,
@@ -9289,7 +9346,7 @@ mod screen_tests {
     fn load_now(repo: &Repo, filters: &Filters) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(load(repo, filters)).unwrap();
-        rx
+        Pending::new(rx)
     }
 
     /// [`run_screen_with`] over `repo`, loading through [`load_now`].
@@ -9484,7 +9541,7 @@ mod screen_tests {
     fn held(senders: &Senders) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
         senders.borrow_mut().push(tx);
-        rx
+        Pending::new(rx)
     }
 
     /// Hosted, switching to eval draws the strip and the eval frame before
@@ -9618,7 +9675,7 @@ mod screen_tests {
                 shorter.fallback = fallback_keys(&shorter.entries);
                 let (tx, rx) = std::sync::mpsc::channel();
                 tx.send(Ok(shorter)).unwrap();
-                rx
+                Pending::new(rx)
             },
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
@@ -10098,7 +10155,7 @@ mod screen_tests {
             let mut state = ScreenState::new(&no_args());
             let started = Duration::from_millis(1000);
             state.mode = Mode::Loading {
-                pending: rx,
+                pending: Pending::new(rx),
                 filters: no_filters(),
                 reset_cursor: false,
                 since: Instant::now() - started,
@@ -10152,7 +10209,7 @@ mod screen_tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut state = ScreenState::new(&no_args());
             state.mode = Mode::Loading {
-                pending: rx,
+                pending: Pending::new(rx),
                 filters: no_filters(),
                 reset_cursor: false,
                 since: Instant::now() - (DELAY + FLIP / 2),
@@ -10284,6 +10341,7 @@ mod screen_tests {
     fn load_in_background_lands_what_load_reads() {
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-thread");
         let landed = load_in_background(&repo, &no_filters())
+            .result
             .recv()
             .unwrap()
             .unwrap();
@@ -10866,7 +10924,7 @@ mod screen_tests {
                     cursor: 0,
                 },
                 Mode::Loading {
-                    pending: std::sync::mpsc::channel().1,
+                    pending: Pending::new(std::sync::mpsc::channel().1),
                     filters: no_filters(),
                     reset_cursor: false,
                     since: std::time::Instant::now(),
@@ -12030,6 +12088,91 @@ mod screen_tests {
              {BOUND}x, well under the {}x a quadratic read pattern would cost",
             SCALE * SCALE,
         );
+    }
+
+    /// One load walks the transcript store once and parses the ledger once,
+    /// however many places want the one and the other: a settled lane's
+    /// catch-up, the watched directory, and the sessions a table shows. Each
+    /// walked the store, and the table read the ledger the sweep had read,
+    /// before. The rows are the ones the ledger holds, the lane's among them.
+    #[test]
+    fn one_load_walks_the_store_once_and_parses_the_ledger_once() {
+        use crate::usage::lane_env::{AMBIENT_ENV, out_of_lane};
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 20;
+
+        let (repo, _guard) = fixture("eval-load-one-walk");
+        let home = many_sessions_home("one-walk", &repo, N, 10);
+        let project = home.join(".claude/projects/-nonsense-escaping-nobody-should-read");
+        // A settled lane with a transcript, so the lane catch-up has a store
+        // to look in as well as the directory pass and the session read.
+        std::fs::write(project.join("lane-0.jsonl"), perf_lines("lane-0", 20)).unwrap();
+        let old = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(600);
+        crate::usage::append(
+            &repo,
+            &Entry {
+                ts: crate::clock::rfc3339(old),
+                kind: "claude".into(),
+                agent: "claude".into(),
+                model: "claude-opus-5".into(),
+                session: "lane-0".into(),
+                ..lane_entry("demo", "implement")
+            },
+        )
+        .unwrap();
+
+        let (loaded, walks, parses) = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| {
+                let (walks, parses) = (crate::usage::store_walks(), crate::usage::ledger_parses());
+                let loaded = load(&repo, &no_filters()).unwrap();
+                (
+                    loaded,
+                    crate::usage::store_walks() - walks,
+                    crate::usage::ledger_parses() - parses,
+                )
+            })
+        });
+
+        assert_eq!(
+            walks,
+            crate::usage::store_count(),
+            "one walk of each store, however many places ask about it"
+        );
+        assert_eq!(parses, 1, "one parse of the ledger");
+        assert_eq!(loaded.dirs.len(), N * 2, "every directory session is a row");
+        assert_eq!(
+            loaded
+                .entries
+                .iter()
+                .filter(|e| e.session == "lane-0")
+                .count(),
+            1,
+            "the lane's own line is a row"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A load told to stop before it has swept returns without a table, and
+    /// takes no ledger lock on the way.
+    #[test]
+    fn a_cancelled_load_returns_without_a_table() {
+        let (repo, _guard) = fixture("eval-load-cancelled");
+        let Err(err) = load_until(&repo, &no_filters(), &|| true) else {
+            panic!("a cancelled load returned a table");
+        };
+        assert!(err.to_string().contains("replaced by a newer one"), "{err}");
+    }
+
+    /// Dropping a [`Pending`] cancels its load, which is what a newer load
+    /// does to the one it replaces.
+    #[test]
+    fn dropping_a_pending_load_cancels_it() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pending = Pending::new(rx);
+        let cancel = pending.cancel.clone();
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        drop(pending);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// A second `load` over the same `repo` with nothing changed on disk
