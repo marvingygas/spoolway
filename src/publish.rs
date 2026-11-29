@@ -589,7 +589,7 @@ fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
             "the shared folder {} is on a detached HEAD, so there is no branch to push. Check \
              out a branch there with `git -C {} switch <branch>`",
             shared.display(),
-            shared.display()
+            folder_arg(shared)
         );
     }
     let branch = named.stdout;
@@ -683,7 +683,7 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
                  of a rebase. Run `git -C {} rebase --abort`, then run `spoolway publish` again",
                 shared.display(),
                 pulled.stderr,
-                shared.display()
+                folder_arg(shared)
             );
         }
         bail!(
@@ -692,7 +692,7 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
              publish` again",
             shared.display(),
             pulled.stderr,
-            shared.display()
+            folder_arg(shared)
         );
     }
     // `--autostash` that cannot put the person's change back leaves the file
@@ -720,11 +720,18 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
              HEAD -- {args}` to drop the markers, then `git -C {} stash pop` to bring the change \
              back and settle it, then run `spoolway publish` again",
             shared.display(),
-            shared.display(),
-            shared.display()
+            folder_arg(shared),
+            folder_arg(shared)
         );
     }
     Ok(())
+}
+
+/// `shared` quoted to paste after `git -C` in a printed command. A shared
+/// folder often has a space in it, such as a synced `OneDrive - Team`, and an
+/// unquoted one would reach git as two arguments.
+fn folder_arg(shared: &Path) -> String {
+    crate::platform::quote(&shared.display().to_string())
 }
 
 /// Whether a rebase is still under way in `shared`. A git that cannot answer

@@ -565,12 +565,13 @@ fn a_token_in_the_origin_url_is_not_printed() {
 /// are not hidden: the publish stops before pushing, names each file and says
 /// the changes are in the stash. Dropping the markers with the checkout it
 /// names, and dropping the stash, bring the clone back, and the next publish
-/// goes through.
+/// goes through. The clone sits in a folder with a space in its name, so the
+/// printed command has to quote it.
 #[test]
 fn a_left_change_that_conflicts_is_named_and_recoverable() {
     let project = Project::new(Some("git@github.com:acme/webshop.git"));
     project.bank_ledger();
-    let (bare, clone) = shared_clone(&project, "mine");
+    let (bare, clone) = shared_clone(&project, "my clone");
     publish_into(&project, &clone);
     fs::write(clone.join("notes.txt"), "base\n").unwrap();
     fs::write(clone.join("ä b.txt"), "base\n").unwrap();
