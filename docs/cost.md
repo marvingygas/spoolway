@@ -326,9 +326,15 @@ give the same name. Any character in `<person>`, `<hostname>` or `<repo>` other 
 digit, `.`, `_` or `-` becomes `-`. No two VMs write one file, so any number can publish into one
 folder.
 
-The file has one row per ledger line. Its first three columns are `person`, `host`, the same
-`<hostname>-<id>` as the folder, and `project`, the remote URL as `github.com/acme/webshop`. Every
-key any ledger line holds is a column after them. A nested object spreads over one column per field,
+The file has one row per ledger line. Its first three columns are:
+
+| Column | Holds |
+|---|---|
+| `person` | Who publishes, from `[shared] person` or `git config user.name`. |
+| `host` | The same `<hostname>-<id>` as the folder. |
+| `project` | The remote URL as `github.com/acme/webshop`. |
+
+Every key any ledger line holds is a column after them. A nested object spreads over one column per field,
 so `tokens` becomes `tokens_input`, `tokens_output`, `tokens_cache_read`, `tokens_cache_write_5m`,
 `tokens_cache_write_1h` and `tokens_reasoning`, and a command step's `command` becomes `command_id`
 and `command_exit`. A line that lacks a key leaves its cell empty, so lane lines, command step lines
@@ -336,7 +342,7 @@ and directory lines share one header. A directory line's `dir` path is kept as i
 
 The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `pipeline_version`, `agent`, `kind`, `model`,
 `session`, `round`, `run`, `outcome`, `commit`, `dir`, `turns`, `ctx_peak`, `wall_s`, the token
-columns and `cost_usd` come first when the ledger has them. Any other key follows, in the order the
+columns, `cost_usd`, `reported_usd`, `blocked` and `complexity` come first when the ledger has them. Any other key follows, in the order the
 ledger first shows it.
 
 Only `usage.jsonl` is read. The file holds names, ids, counts, costs and paths, never a prompt, a
