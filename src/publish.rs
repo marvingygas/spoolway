@@ -21,11 +21,19 @@
 //! When the shared folder is itself a git clone, the publish also commits its own
 //! file, pulls with rebase and pushes. Each VM writes only its own file, so
 //! the pulls of different VMs never meet in one file.
+//!
+//! A running dispatcher publishes on a timer, with nobody watching its
+//! output, so a failure there would leave the team reading old numbers
+//! unseen. [`publish_recorded`] therefore keeps a small [`Record`] in the
+//! project home: when the last publish worked, and what went wrong in the last
+//! one that did not. `spoolway publish` writes the same record, and
+//! `spoolway doctor` reads it through [`notes`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::fmt::csv_field;
@@ -113,12 +121,7 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
     let dir = expand_dir(&shared.dir, &home)?;
 
     let Some(origin) = origin(repo) else {
-        bail!(
-            "this project is not published, because it has no git origin to name it by. \
-             Add one with `git remote add origin <url>`, or set `enabled = false` under \
-             [shared] in {}",
-            repo.overrides_dir().join("config.toml").display()
-        );
+        bail!("{}", no_origin_message(repo));
     };
     let (project, repo_name) = remote_names(&origin);
 
@@ -181,6 +184,17 @@ fn expand_dir(raw: &str, home: &Path) -> Result<PathBuf> {
         );
     }
     Ok(expanded)
+}
+
+/// Why a project with no `origin` is not published, and what to do about it.
+/// `spoolway publish` fails with it and `spoolway doctor` prints it.
+fn no_origin_message(repo: &Repo) -> String {
+    format!(
+        "this project is not published, because it has no git origin to name it by. \
+         Add one with `git remote add origin <url>`, or set `enabled = false` under \
+         [shared] in {}",
+        repo.overrides_dir().join("config.toml").display()
+    )
 }
 
 /// The project's `origin` URL, or `None` without one.
@@ -441,6 +455,23 @@ fn render(
     (out, rows.len())
 }
 
+/// The shared folder could not be made or written into. A type of its own, so
+/// that [`failure_of`] can tell this failure, which has one known fix, from a
+/// git failure, whose own message says what to do.
+#[derive(Debug)]
+struct NotWritable(PathBuf);
+
+impl std::fmt::Display for NotWritable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot write into {}. Mount the shared folder, or set `dir` under [shared] to \
+             one this VM can write",
+            self.0.display()
+        )
+    }
+}
+
 /// Put `csv` at `path` so no reader ever sees half of it: write
 /// `<path>.tmp`, then rename it over `path`.
 ///
@@ -448,13 +479,7 @@ fn render(
 /// when the folder is not mounted or not writable.
 fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
     let parent = path.parent().context("the CSV path has no folder")?;
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "cannot write into {}. Mount the shared folder, or set `dir` under [shared] to \
-             one this VM can write",
-            shared.display()
-        )
-    })?;
+    std::fs::create_dir_all(parent).with_context(|| NotWritable(shared.to_path_buf()))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -767,9 +792,142 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// The file in the project home that holds the [`Record`].
+const RECORD_FILE: &str = "shared-publish.json";
+
+/// What went wrong in the last publish that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    /// When it failed, as an RFC 3339 timestamp.
+    pub at: String,
+    /// What was wrong, in a sentence without a final stop.
+    pub cause: String,
+    /// What to do about it, in a sentence with a final stop.
+    pub fix: String,
+}
+
+/// How the last publishes went, kept in the project home so that a command
+/// other than the dispatcher can show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Record {
+    /// When a publish last worked, as an RFC 3339 timestamp.
+    pub last_good: Option<String>,
+    /// The last failure, which a later good publish clears.
+    pub failure: Option<Failure>,
+}
+
+impl Record {
+    /// The record in `repo`'s home. A missing or unreadable file is an empty
+    /// record: it only ever feeds a note, and a note must not fail a command.
+    pub fn read(repo: &Repo) -> Record {
+        std::fs::read_to_string(repo.home().join(RECORD_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, repo: &Repo) {
+        // Not fatal: a home that cannot be written to has bigger problems,
+        // and the publish itself has already finished.
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = crate::task::write_atomic(&repo.home().join(RECORD_FILE), text + "\n");
+        }
+    }
+}
+
+/// [`publish`], and the [`Record`] updated with how it went. The timer and
+/// `spoolway publish` both go through here, so the two never disagree about
+/// what the last publish did.
+///
+/// A good publish clears the last failure, so a record cannot go on naming a
+/// problem that has since been fixed. A sharing-off answer leaves the record
+/// as it is: nothing was tried.
+pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
+    let now = crate::clock::rfc3339(jiff::Timestamp::now());
+    let result = publish(repo);
+    let mut record = Record::read(repo);
+    match &result {
+        Ok(Outcome::Off(_)) => return result,
+        Ok(Outcome::Wrote { .. }) => {
+            record.last_good = Some(now);
+            record.failure = None;
+        }
+        Err(err) => {
+            let (cause, fix) = failure_of(repo, err);
+            record.failure = Some(Failure {
+                at: now,
+                cause,
+                fix,
+            });
+        }
+    }
+    record.write(repo);
+    result
+}
+
+/// The cause and the fix for a failed publish.
+///
+/// An unwritable folder has one fix, which is to mount it or name another. Any
+/// other failure already carries its own advice in its message, so the cause
+/// is that message whole, on one line, and the fix points back at it.
+fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
+    if let Some(NotWritable(dir)) = err.downcast_ref::<NotWritable>() {
+        return (
+            format!("{} is not there or cannot be written", dir.display()),
+            format!(
+                "Mount the shared folder, or set [shared] dir in {}, then run `spoolway publish`.",
+                repo.overrides_dir().join("config.toml").display()
+            ),
+        );
+    }
+    let cause = format!("{err:#}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (
+        cause.trim_end_matches('.').to_string(),
+        "Fix that, then run `spoolway publish`.".to_string(),
+    )
+}
+
+/// Whether this project is set to publish: sharing is on and names a folder.
+pub fn sharing_on(repo: &Repo) -> bool {
+    repo.config.shared.enabled && !repo.config.shared.dir.trim().is_empty()
+}
+
+/// The notes `spoolway doctor` prints about sharing: a project with no
+/// `origin`, and a last publish that failed. None while sharing is off.
+pub fn notes(repo: &Repo) -> Vec<String> {
+    if !sharing_on(repo) {
+        return Vec::new();
+    }
+    if origin(repo).is_none() {
+        // The failure of a publish with no origin is this same problem, so
+        // it is said once, in its own words.
+        return vec![format!("shared: {}.", no_origin_message(repo))];
+    }
+    let record = Record::read(repo);
+    let Some(failure) = record.failure else {
+        return Vec::new();
+    };
+    let at =
+        |raw: &str| crate::clock::format_local(raw, "%H:%M").unwrap_or_else(|| raw.to_string());
+    let good = match &record.last_good {
+        Some(good) => format!("Last good publish {}.", at(good)),
+        None => "No publish has worked yet.".to_string(),
+    };
+    vec![format!(
+        "shared publish failed at {}: {}. {good} {}",
+        at(&failure.at),
+        failure.cause,
+        failure.fix
+    )]
+}
+
 /// `spoolway publish`.
 pub fn run(repo: &Repo) -> Result<()> {
-    match publish(repo)? {
+    match publish_recorded(repo)? {
         Outcome::Off(why) => println!("not publishing: {why}"),
         Outcome::Wrote { path, rows, pushed } => {
             let noun = if rows == 1 { "row" } else { "rows" };

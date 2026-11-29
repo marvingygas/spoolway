@@ -187,6 +187,20 @@ for the list of agents once.
 A lane that ends is noticed on the next pass, because the list of agents no longer shows it.
 That pass also asks herdr for workspaces, panes and tabs.
 
+### Publishing for a team
+
+When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV. The first
+publish happens when the dispatcher starts, and then one happens every `publish_every`, which is
+one hour by default. With sharing off, the dispatcher never publishes.
+
+The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
+pass. A publish that is still running when the next interval comes is not joined by a second one.
+
+A failed publish does not stop or slow the dispatcher. The dispatcher tries again at the next
+interval, and not on every pass, so an unreachable folder is asked once per interval. Each publish
+writes `shared-publish.json` in the project home with the last good publish and the last failure.
+`spoolway doctor` reads it. See [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
 ## What runs next
 
 When more tasks are ready than there are free slots, the pass sorts them:

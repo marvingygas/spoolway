@@ -371,6 +371,10 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // What the multiplexer was last asked, carried across the dispatchers
     // built one per pass — see `crate::dispatch::PassMemory`.
     let mut pass_memory = crate::dispatch::PassMemory::default();
+    // Publishes this VM's CSV for the team every `[shared] publish_every`;
+    // see `crate::dispatch::PublishTimer`. A failure is written to the
+    // publish record for `spoolway doctor` and never stops the run.
+    let mut publish_timer = crate::dispatch::PublishTimer::default();
 
     // Whether the first pass has returned and said so in `first-pass`.
     let mut first_pass_stamped = false;
@@ -436,6 +440,9 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
             dispatcher.pass(&mut || {})
         });
         pass_memory = dispatcher.into_memory();
+        publish_timer.tick(&live, std::time::Instant::now(), |repo| {
+            let _ = crate::publish::publish_recorded(&repo);
+        });
         match outcome {
             Ok(report) => {
                 worked = skip_wait(&report, consecutive_working);

@@ -730,6 +730,84 @@ impl PassMemory {
     }
 }
 
+/// Publishes this VM's ledger for the team on a timer, off the dispatcher's
+/// own thread.
+///
+/// A slow mount or a slow push can take a minute, and a pass that waited for
+/// it would stop every lane from being looked at. The publish therefore runs
+/// on a thread of its own, and a pass only asks [`PublishTimer::tick`]
+/// whether one is due. The record of how it went is written by the publish
+/// itself; see [`crate::publish::publish_recorded`].
+///
+/// A try counts from when it starts, and a failed one is not tried again
+/// early, so a folder that stays unreachable is asked once per interval and
+/// not once per pass.
+#[derive(Default)]
+pub struct PublishTimer {
+    /// When the last try started; `None` before the first.
+    tried_at: Option<Instant>,
+    /// Set while a try is still running, so a hung publish is not joined by a
+    /// second one that would wait on its lock.
+    running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl PublishTimer {
+    /// Start `publish` on its own thread when one is due, and say whether it
+    /// did. The first try comes with the first tick, so a freshly started
+    /// dispatcher does not leave the file as old as the last run left it.
+    ///
+    /// Sharing turned off forgets the last try, so turning it on again
+    /// publishes at once instead of an interval later.
+    pub fn tick(
+        &mut self,
+        repo: &Repo,
+        now: Instant,
+        publish: impl FnOnce(Repo) + Send + 'static,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if !crate::publish::sharing_on(repo) {
+            self.tried_at = None;
+            return false;
+        }
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        let due = self
+            .tried_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= repo.config.shared.publish_every);
+        if !due {
+            return false;
+        }
+        self.tried_at = Some(now);
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.running = Some(running.clone());
+        let repo = repo.clone();
+        let spawned = std::thread::Builder::new()
+            .name("shared-publish".to_string())
+            .spawn(move || {
+                // Cleared by a guard, so a publish that panics does not
+                // leave the timer waiting on it for ever.
+                struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _done = Done(running);
+                publish(repo);
+            });
+        if spawned.is_err() {
+            // No thread to publish on: the next interval tries again.
+            self.running = None;
+        }
+        spawned.is_ok()
+    }
+}
+
 pub struct Dispatcher<'a> {
     // `pub(crate)`: read and written directly by `crate::teardown`'s own
     // `impl Dispatcher` block, the same way every method here already does.
@@ -34882,5 +34960,142 @@ exit 0"#,
         assert_eq!(lines.len(), 1, "banked once: {banked:?}");
         assert_eq!(lines[0].outcome, None, "{:?}", lines[0]);
         assert!(!lines[0].blocked, "{:?}", lines[0]);
+    }
+
+    /// Waits for the timer's publish thread to finish, so a test can read
+    /// what it did.
+    fn wait_for_publish(timer: &PublishTimer) {
+        let started = Instant::now();
+        while timer
+            .running
+            .as_ref()
+            .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire))
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the publish thread never finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A project that shares into `dir`, publishing every `every`.
+    fn sharing_project(name: &str, every: Duration) -> (Repo, FixtureRoot) {
+        let (mut repo, guard) = fixture(name);
+        repo.config.shared.dir = "/nowhere/team".to_string();
+        repo.config.shared.publish_every = every;
+        (repo, guard)
+    }
+
+    /// With sharing off the timer never starts a publish, whatever the time.
+    ///
+    /// Fails before `PublishTimer`: nothing decided whether to publish.
+    #[test]
+    fn the_timer_never_publishes_with_sharing_off() {
+        let (repo, _guard) = sharing_project("timer-off", Duration::from_secs(60));
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for off in [
+            |r: &mut Repo| r.config.shared.enabled = false,
+            |r: &mut Repo| r.config.shared.dir = String::new(),
+        ] {
+            let mut repo = repo.clone();
+            off(&mut repo);
+            for hours in 0..3 {
+                let tries = tries.clone();
+                assert!(!timer.tick(
+                    &repo,
+                    start + Duration::from_secs(hours * 3600),
+                    move |_| {
+                        tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                ));
+            }
+        }
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A publish that fails is tried again at the next interval and not
+    /// before, and a good one after it clears the failure.
+    ///
+    /// Fails before `PublishTimer`: nothing retried, and with a retry on
+    /// every pass the middle ticks would each start a try.
+    #[test]
+    fn a_failed_publish_is_tried_once_per_interval_and_a_good_one_clears_it() {
+        let every = Duration::from_secs(600);
+        let (repo, _guard) = sharing_project("timer-interval", every);
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tick = |timer: &mut PublishTimer, repo: &Repo, after: Duration| {
+            let tries = tries.clone();
+            let started = timer.tick(repo, start + after, move |repo| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = crate::publish::publish_recorded(&repo);
+            });
+            wait_for_publish(timer);
+            started
+        };
+
+        // The project has no `origin`, so every publish fails.
+        assert!(tick(&mut timer, &repo, Duration::ZERO));
+        let record = crate::publish::Record::read(&repo);
+        assert!(record.failure.is_some(), "{record:?}");
+        for pass in 1..10 {
+            assert!(
+                !tick(&mut timer, &repo, Duration::from_secs(pass * 59)),
+                "a failed publish was tried again inside its interval"
+            );
+        }
+        assert!(tick(&mut timer, &repo, every));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Once the cause is fixed, the next try clears the failure.
+        repo.git(&["remote", "add", "origin", "https://github.com/acme/web"])
+            .unwrap();
+        let mut fixed = repo.clone();
+        fixed.config.shared.dir = repo.home().join("shared").display().to_string();
+        fixed.config.shared.person = "alice".to_string();
+        assert!(tick(&mut timer, &fixed, every * 2));
+        let record = crate::publish::Record::read(&repo);
+        assert!(record.failure.is_none(), "{record:?}");
+        assert!(record.last_good.is_some(), "{record:?}");
+    }
+
+    /// A publish that never returns does not hold up a pass: the lanes are
+    /// still looked at, no second publish piles up behind the hung one, and
+    /// the timer goes on once it ends.
+    ///
+    /// Fails before `PublishTimer` ran its publish off the loop's thread: a
+    /// tick would have waited for the hung publish and this test with it.
+    #[test]
+    fn a_hung_publish_does_not_stall_the_lanes() {
+        let every = Duration::from_secs(60);
+        let (mut repo, _guard, mux) = project_with_a_running_lane("timer-hung");
+        repo.config.shared.dir = "/nowhere/team".to_string();
+        repo.config.shared.publish_every = every;
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(timer.tick(&repo, start, move |_| {
+            let _ = held.recv();
+        }));
+
+        // The publish is stuck, and a pass still settles the lane.
+        let (report, _memory) = pass_remembering(&repo, &mux, PassMemory::default());
+        assert!(report.lanes_live, "{report:?}");
+        assert_eq!(mux.take_asked(), ["list_lanes", "tabs_for_sweep"]);
+        assert!(
+            !timer.tick(&repo, start + every * 5, |_| unreachable!(
+                "a second publish"
+            )),
+            "a publish started while another was still running"
+        );
+
+        drop(release);
+        wait_for_publish(&timer);
+        assert!(timer.tick(&repo, start + every * 5, |_| {}));
+        wait_for_publish(&timer);
     }
 }

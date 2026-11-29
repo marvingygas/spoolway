@@ -1022,6 +1022,15 @@ says so. A clone with no `origin`, or one on a detached HEAD, also makes the com
 error that says what to run. Each git call is stopped after 60 seconds and never asks for a
 password. Any `user:password@` in the remote's URL is dropped from what is printed.
 
+A running dispatcher publishes on a timer. It publishes once when it starts, then once every
+`publish_every`, and never when sharing is off. A publish that fails is not tried again until the
+next interval. Each publish, from the timer or from `spoolway publish`, updates a small record in
+the project home, `shared-publish.json`. It holds the time of the last good publish, and the time,
+cause and fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
+note while the last publish failed, with the cause, the last good publish and what to do. It also
+prints a note for a project with no `origin` while sharing is on, because that project cannot be
+named and so is not published.
+
 A value that cannot be read, such as `publish_every = "soon"` or `enabled = "maybe"`, is refused
 like any other key. So is a relative `dir`, because one tracked line would then name a different
 folder in every checkout. `spoolway config set` and `config override --set` refuse it, and so does

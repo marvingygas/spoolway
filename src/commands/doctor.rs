@@ -527,6 +527,12 @@ pub fn doctor(
     let graph = Graph::build(&tasks, &repo.archive_dir());
 
     report.record_all(config_checks(repo, config_error, &config, Some(pipelines)));
+    report.record_all(
+        crate::publish::notes(repo)
+            .into_iter()
+            .map(Finding::Note)
+            .collect::<Vec<_>>(),
+    );
     report.record(editor_finding(
         &crate::editor::live_inputs(),
         backend_without_panes(&mux),

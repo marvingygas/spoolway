@@ -617,3 +617,112 @@ fn a_left_change_that_conflicts_is_named_and_recoverable() {
     let said = project.ok(&["publish"]);
     assert!(said.contains("pushed  "), "{said}");
 }
+
+/// What `spoolway doctor` printed, success or not: it exits non-zero when it
+/// finds a problem, and a note is not one, but the test reads both streams.
+fn doctor(project: &Project) -> String {
+    let out = project.spoolway(&["doctor"]);
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A publish into a folder that cannot be made fails, doctor then says when,
+/// why and what to do, and the next good publish takes the note away.
+///
+/// Fails before the record: doctor had nothing to say about a publish, and
+/// the failed one left no trace once its error scrolled by.
+#[test]
+fn a_failed_publish_is_a_doctor_note_until_a_good_one() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    // A folder under a regular file can never be made, whoever runs this.
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+
+    let out = project.spoolway(&["publish"]);
+    assert!(!out.status.success());
+
+    let said = doctor(&project);
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!("{} is not there", missing.display())),
+        "{note}"
+    );
+    assert!(note.contains("No publish has worked yet."), "{note}");
+    assert!(
+        note.contains("Mount the shared folder, or set [shared] dir in"),
+        "{note}"
+    );
+    assert!(note.contains("then run `spoolway publish`."), "{note}");
+
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["publish"]);
+    let said = doctor(&project);
+    assert!(!said.contains("shared publish failed"), "{said}");
+}
+
+/// A failure after a good publish names the time of the good one.
+#[test]
+fn a_failure_names_the_last_good_publish() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        blocker.join("team").to_str().unwrap(),
+    ]);
+    assert!(!project.spoolway(&["publish"]).status.success());
+
+    let said = doctor(&project);
+    assert!(said.contains("Last good publish "), "{said}");
+    assert!(!said.contains("No publish has worked yet."), "{said}");
+}
+
+/// A project with no `origin` gets one doctor note when sharing is on, and
+/// none when it is off.
+#[test]
+fn doctor_says_a_project_without_origin_is_not_published() {
+    let project = Project::new(None);
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+
+    let said = doctor(&project);
+    assert!(
+        said.contains("shared: this project is not published, because it has no git origin"),
+        "{said}"
+    );
+    assert!(said.contains("`git remote add origin <url>`"), "{said}");
+
+    project.ok(&["config", "set", "shared.enabled", "false"]);
+    assert!(!doctor(&project).contains("not published"));
+}
