@@ -1838,7 +1838,7 @@ fn stopped(task: &crate::task::Task) -> bool {
 /// list, handed to every lookup instead of each one asking `mux` again: a
 /// board of many rows on agent steps would otherwise make a herdr call per
 /// row on every reading.
-fn focusable_ids<'a>(
+pub(crate) fn focusable_ids<'a>(
     repo: &Repo,
     pipelines: &Pipelines,
     tasks: &[crate::task::Task],

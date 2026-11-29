@@ -1116,7 +1116,7 @@ impl Herdr {
     /// hangs would hold every reading, and the dispatch tab with it. `program`
     /// is a parameter so a test can put a stand-in in its place without
     /// touching the process-wide `PATH`.
-    fn list_lanes_via(&self, program: &str, limit: Duration) -> Result<Vec<Lane>> {
+    pub(crate) fn list_lanes_via(&self, program: &str, limit: Duration) -> Result<Vec<Lane>> {
         let args = ["agent", "list"];
         // Counted like every call through `repo::run`, so a test of how often
         // a reading calls herdr still sees this one.
