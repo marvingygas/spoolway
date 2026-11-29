@@ -1663,7 +1663,10 @@ override follows the same rule: `spoolway pipeline override` writes a patch file
 dispatcher uses it only after a restart or a reload. `spoolway pipeline check` names each
 pipeline file or override patch that differs from the loaded copy. The board's
 [`config changed` line](#the-config-changed-line) says when pipelines or config keys differ, and
-its `u` key reloads them. `spoolway pipeline check` prints:
+its `u` key reloads them. These commands and the board read the copy, each pipeline file and
+`config.toml` again only when its size, modification time, inode or change time is different. They
+list each pipeline folder every time, so an added or removed pipeline file shows on the next
+reading. `spoolway pipeline check` prints:
 
 ```
 $ spoolway pipeline check
