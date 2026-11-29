@@ -979,7 +979,7 @@ claude   slots 0/1 · 1 held
 pi   slots 1/∞   small-local   0/1 · 1 held
 ```
 
-The count is the number of slots started groups hold on that cap. The NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
+The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
 
 The job ledger lists every enabled job with its next firing:
 
