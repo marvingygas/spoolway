@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/reload.rs", "src/cut.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs"]
 ---
 
 # The dispatcher
@@ -1666,7 +1666,15 @@ pipeline file or override patch that differs from the loaded copy. The board's
 its `u` key reloads them. These commands and the board read the copy, each pipeline file and
 `config.toml` again only when its size, modification time, inode or change time is different. They
 list each pipeline folder every time, so an added or removed pipeline file shows on the next
-reading. `spoolway pipeline check` prints:
+reading.
+
+The board applies the same rule to `lanes.json`, `lane_aliases.json` and the two job stores. It
+reads each file again only when its size, modification time, inode or change time is different, so
+a change to any of them shows on the next reading. It resolves each task's `worktree_path` once,
+and resolves it again when the path in the task file changes. It works out the release channel
+once for each process.
+
+`spoolway pipeline check` prints:
 
 ```
 $ spoolway pipeline check
