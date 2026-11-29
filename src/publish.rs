@@ -17,6 +17,10 @@
 //! prefix of the machine id, so two VMs cloned from one image still get a
 //! folder each, and `<repo>` is the `origin` URL folded into a file name, so
 //! every clone of a repo names it the same way.
+//!
+//! When the shared folder is a git checkout, the publish also commits its own
+//! file, pulls with rebase and pushes. Each VM writes only its own file, so
+//! the pulls of different VMs never meet in one file.
 
 use std::path::{Path, PathBuf};
 
@@ -77,8 +81,13 @@ const ID_LEN: usize = 4;
 pub enum Outcome {
     /// Sharing is off, for the reason given. Nothing was written.
     Off(String),
-    /// The file now at `path` holds `rows` ledger lines.
-    Wrote { path: PathBuf, rows: usize },
+    /// The file now at `path` holds `rows` ledger lines. `pushed` names the
+    /// remote it was pushed to, when the shared folder is a git checkout.
+    Wrote {
+        path: PathBuf,
+        rows: usize,
+        pushed: Option<String>,
+    },
 }
 
 /// Publish this project's ledger, or say why sharing is off.
@@ -144,7 +153,10 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
-    Ok(Outcome::Wrote { path, rows })
+    // Still under the lock: a second publish on this VM must not commit
+    // between the first one's write and its push.
+    let pushed = share_by_git(&path)?;
+    Ok(Outcome::Wrote { path, rows, pushed })
 }
 
 /// `raw` as an absolute path. `~` and `~/` stand for `home`.
@@ -461,6 +473,125 @@ fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run `git` in `dir` and return its output, or an error that carries git's
+/// own message so a person can read what refused.
+fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot run `git {}`: is git installed?", args.join(" ")))?;
+    Ok(out)
+}
+
+/// Like [`git_in`], but a refusal is an error holding git's message.
+fn git_ok(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git_in(dir, args)?;
+    if !out.status.success() {
+        bail!(
+            "`git {}` in {} failed: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// When `path` is inside a git checkout, commit it, pull and push, and return
+/// the remote's URL. Outside a checkout, return `None` and touch nothing.
+///
+/// Only `path` is named to `git add` and `git commit`, so a file the person
+/// left changed in the clone is never committed. Each VM writes only its own
+/// file, so the rebase pull never has to merge one. `--autostash` lets that
+/// pull run while such a file is still changed.
+///
+/// A push another VM beat is pulled and pushed once more. A second refusal is
+/// an error, so the caller can record it.
+fn share_by_git(path: &Path) -> Result<Option<String>> {
+    let Some(folder) = path.parent() else {
+        return Ok(None);
+    };
+    let inside = git_in(folder, &["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Ok(None);
+    }
+    let file = path.to_string_lossy();
+    git_ok(folder, &["add", "--", &file])?;
+    // Nothing staged for this file means the CSV is as last published, so no
+    // empty commit is made.
+    let unchanged = git_in(folder, &["diff", "--cached", "--quiet", "--", &file])?
+        .status
+        .success();
+    if !unchanged {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        git_ok(
+            folder,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("publish {name}"),
+                "--",
+                &file,
+            ],
+        )?;
+    }
+    let branch = git_ok(folder, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch == "HEAD" {
+        bail!(
+            "the shared folder {} is on a detached HEAD, so there is no branch to push. Check \
+             out a branch there with `git -C {} switch <branch>`",
+            folder.display(),
+            folder.display()
+        );
+    }
+    let remote = git_ok(folder, &["remote", "get-url", "origin"]).map_err(|err| {
+        err.context(
+            "the shared folder is a git checkout with no `origin` to push to. Add one with \
+             `git remote add origin <url>`",
+        )
+    })?;
+    if let Err(first) = pull_and_push(folder, &branch) {
+        // Another VM pushed first. Its commit touches another file, so the
+        // second pull rebases cleanly and the push goes through.
+        pull_and_push(folder, &branch).map_err(|second| {
+            second.context(format!("the push was refused twice (first: {first:#})"))
+        })?;
+    }
+    Ok(Some(remote))
+}
+
+/// Rebase onto what `origin` holds for `branch`, then push. A remote without
+/// the branch yet, as in a freshly made bare repo, is pushed to as it is.
+fn pull_and_push(folder: &Path, branch: &str) -> Result<()> {
+    let listed = git_in(
+        folder,
+        &["ls-remote", "--exit-code", "--heads", "origin", branch],
+    )?;
+    match listed.status.code() {
+        Some(0) => {
+            git_ok(
+                folder,
+                &["pull", "-q", "--rebase", "--autostash", "origin", branch],
+            )?;
+        }
+        // `--exit-code` answers 2 for a remote that answered but lacks the branch.
+        Some(2) => {}
+        _ => bail!(
+            "cannot reach `origin` from {}: {}. Check that the remote is up and this VM can \
+             read it",
+            folder.display(),
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ),
+    }
+    git_ok(folder, &["push", "-q", "-u", "origin", branch])?;
+    Ok(())
+}
+
 /// `1204` as `1,204`, as the mockup prints a row count.
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -478,9 +609,12 @@ fn thousands(n: usize) -> String {
 pub fn run(repo: &Repo) -> Result<()> {
     match publish(repo)? {
         Outcome::Off(why) => println!("not publishing: {why}"),
-        Outcome::Wrote { path, rows } => {
+        Outcome::Wrote { path, rows, pushed } => {
             let noun = if rows == 1 { "row" } else { "rows" };
             println!("wrote   {}  {} {noun}", path.display(), thousands(rows));
+            if let Some(remote) = pushed {
+                println!("pushed  {remote}");
+            }
         }
     }
     Ok(())

@@ -2,6 +2,9 @@
 //! `origin` writes one CSV at `<dir>/<person>/<hostname>-<id>/<repo>.csv`, and
 //! a project without sharing, or without an `origin`, writes nothing.
 //!
+//! A shared folder that is a git clone is committed and pushed to as well: the
+//! tests below use a bare repo with two clones, as a team would.
+//!
 //! The ledger holds a lane line, a command step line and a directory line, so
 //! the header has to be the union of their keys, with the nested `tokens`
 //! object spread over columns.
@@ -94,6 +97,15 @@ impl Project {
             .find(|p| p.is_dir())
             .expect("init made a project home");
         fs::write(home.join("usage.jsonl"), LEDGER).unwrap();
+    }
+
+    fn bank_ledger_with(&self, ledger: &str) {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("init made a project home");
+        fs::write(home.join("usage.jsonl"), ledger).unwrap();
     }
 
     fn csvs(&self) -> Vec<PathBuf> {
@@ -305,4 +317,152 @@ fn bad_values_are_refused() {
         !out.status.success() && err.contains("not an absolute path"),
         "{err}"
     );
+}
+
+/// `git` in `dir`, panicking with git's message when it refuses.
+fn git_at(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A bare repo and a clone of it for `project` to publish into.
+fn shared_clone(project: &Project, name: &str) -> (PathBuf, PathBuf) {
+    let bare = project.base.join("bare.git");
+    git_at(
+        &project.base,
+        &["init", "-q", "--bare", "-b", "main", "bare.git"],
+    );
+    let clone = project.base.join(name);
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_at(&clone, &["config", "user.name", "t"]);
+    git_at(&clone, &["config", "user.email", "t@example.com"]);
+    (bare, clone)
+}
+
+fn publish_into(project: &Project, clone: &Path) {
+    project.ok(&["config", "set", "shared.dir", clone.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+}
+
+/// Two publishes with another VM's push between them both reach the bare
+/// repo, the file another person left changed is not committed, and a second
+/// publish with nothing new makes no commit.
+#[test]
+fn a_git_folder_is_committed_pulled_and_pushed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "mine").unwrap();
+    git_at(&clone, &["add", "notes.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "left changed").unwrap();
+    fs::write(clone.join("scratch.txt"), "untracked").unwrap();
+
+    let said = project.ok(&["publish"]);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert!(lines[0].starts_with("wrote   "), "{said}");
+    assert_eq!(lines[1], format!("pushed  {}", bare.display()));
+    let after_first = git_at(&bare, &["rev-list", "--count", "main"]);
+    assert_eq!(after_first, "2");
+    let committed = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        committed.contains("github.com-acme-webshop.csv"),
+        "{committed}"
+    );
+    assert_eq!(git_at(&bare, &["show", "main:notes.txt"]), "mine");
+    assert!(!committed.contains("scratch.txt"), "{committed}");
+    assert_eq!(
+        fs::read_to_string(clone.join("notes.txt")).unwrap(),
+        "left changed"
+    );
+    assert!(git_at(&clone, &["status", "--porcelain"]).contains("notes.txt"));
+
+    // Nothing changed: no commit, and the push has nothing to send.
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // Another VM pushes its own file, then this one publishes new rows.
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(other.join("bob")).unwrap();
+    fs::write(other.join("bob/theirs.csv"), "a,b\n").unwrap();
+    git_at(&other, &["add", "bob"]);
+    git_at(&other, &["commit", "-q", "-m", "bob"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "4");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("bob/theirs.csv"), "{tree}");
+    assert!(tree.contains("github.com-acme-webshop.csv"), "{tree}");
+}
+
+/// A push the bare repo refuses once is pulled and pushed again, and one it
+/// refuses twice ends the command with git's message.
+#[cfg(unix)]
+#[test]
+fn a_refused_push_is_tried_once_more_then_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    let hook = bare.join("hooks/pre-receive");
+    let count = project.base.join("refusals");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nn=$(cat '{0}' 2>/dev/null || echo 0)\necho $((n+1)) > '{0}'\n\
+             [ \"$n\" -ge \"$(cat '{1}')\" ] && exit 0\necho 'no access for alice' >&2\nexit 1\n",
+            count.display(),
+            project.base.join("allow_after").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Refused once, then accepted.
+    fs::write(project.base.join("allow_after"), "1").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("pushed  "), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "1");
+
+    // Refused for good.
+    fs::write(project.base.join("allow_after"), "99").unwrap();
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+    let out = project.spoolway(&["publish"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no access for alice"), "{err}");
+    assert!(err.contains("refused twice"), "{err}");
 }
