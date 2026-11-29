@@ -347,7 +347,9 @@ ledger first shows it.
 
 Only `usage.jsonl` is read. The file holds names, ids, counts, costs and paths, never a prompt, a
 reply or a message. A publish writes `<file>.tmp` and renames it over the old file, so a reader
-never sees half a file. A project with no `origin` remote is not published.
+never sees half a file. A project with no `origin` remote is not published. When the shared folder
+is a git clone, the publish also commits and pushes the file. See
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## One ledger per project
 
