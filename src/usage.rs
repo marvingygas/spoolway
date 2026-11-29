@@ -5225,9 +5225,7 @@ fn cached_session_read_from_path(
     path: &Path,
     index: Option<&mut crate::transcript_index::TranscriptIndex>,
 ) -> SessionRead {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedSessionRead>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cache = SESSION_READ_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
 
     let (len_now, mtime_now) = std::fs::metadata(path)
         .map(|meta| (meta.len(), meta.modified().ok()))
@@ -5292,6 +5290,22 @@ fn session_read_through_index(
         index.record_session_read(path, at, &read.skills, read.span);
     }
     read
+}
+
+/// [`cached_session_read_from_path`]'s memory cache, by transcript path.
+static SESSION_READ_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, CachedSessionRead>>,
+> = std::sync::OnceLock::new();
+
+/// Empty [`SESSION_READ_CACHE`], which is what a new process starts with, so a
+/// test can tell what the transcript index answers on its own.
+#[cfg(test)]
+fn forget_memory_cached_reads() {
+    if let Some(cache) = SESSION_READ_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.clear();
+    }
 }
 
 /// Every transcript [`cached_session_read_from_path`] actually read rather
@@ -10264,6 +10278,51 @@ mod tests {
         let (appended, opens) = sweep_here();
         assert!(appended.is_empty());
         assert_eq!(opens, 0, "a read that found nothing is remembered");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched, the first load of the watched sessions' reads opens each of
+    /// the 25 once. A new process, which starts with an empty memory cache,
+    /// opens none of them, and one that grew since is read again and answers
+    /// with its new read from then on.
+    #[test]
+    fn a_new_process_reads_no_watched_transcript_the_index_holds() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-reads");
+        let (home, watched) = many_directory_sessions("index-reads", &root, 200, 25);
+        let sessions: Vec<String> = watched
+            .iter()
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let load = || {
+            crate::platform::test_home::with_home(&home, || {
+                let before = session_reads_under(&home);
+                let reads = read_sessions(sessions.iter().map(|s| ("claude", s.as_str())));
+                (reads, session_reads_under(&home) - before)
+            })
+        };
+        crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+
+        let (first, opened) = load();
+        assert_eq!(opened, 25, "each watched transcript is read once");
+        forget_memory_cached_reads();
+        let (second, opened) = load();
+        assert_eq!(opened, 0, "a new process reads none the index holds");
+        for session in &sessions {
+            assert_eq!(second[session].span, first[session].span);
+            assert_eq!(second[session].skills, first[session].skills);
+        }
+
+        std::fs::write(&watched[0], transcript_in(&root, &[("", 42), ("", 7)])).unwrap();
+        forget_memory_cached_reads();
+        let (third, opened) = load();
+        assert_eq!(opened, 1, "only the changed transcript is read again");
+        forget_memory_cached_reads();
+        let (fourth, opened) = load();
+        assert_eq!(opened, 0, "its new read replaced the stored one");
+        assert_eq!(fourth[&sessions[0]].skills, third[&sessions[0]].skills);
 
         std::fs::remove_dir_all(&home).ok();
     }
