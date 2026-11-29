@@ -275,7 +275,7 @@ pub fn recorded_config(repo: &Repo) -> Result<Option<crate::config::Config>> {
 /// renaming a new file into place. Where the platform has no change time, an
 /// edit that keeps the size and the modification time is missed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     inode: Option<u64>,
@@ -284,7 +284,7 @@ struct Stamp {
 
 /// `path`'s [`Stamp`], or `None` when it cannot be read. A link is followed,
 /// since a `config.toml` linked into a dotfiles folder is edited at its target.
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     let (inode, changed) = {
@@ -303,7 +303,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 
 /// A lock held for the length of one lookup. A reader that panicked holding it
 /// leaves a cache that is merely stale, which the next stamp check catches.
-fn held<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn held<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cache.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -317,6 +317,10 @@ pub(crate) mod parsed {
         pub(super) static SNAPSHOTS: Cell<u32> = const { Cell::new(0) };
         pub(super) static SOURCES: Cell<u32> = const { Cell::new(0) };
         pub(super) static CONFIGS: Cell<u32> = const { Cell::new(0) };
+        pub static LANES: Cell<u32> = const { Cell::new(0) };
+        pub static ALIASES: Cell<u32> = const { Cell::new(0) };
+        pub static JOBS: Cell<u32> = const { Cell::new(0) };
+        pub static RESOLVED: Cell<u32> = const { Cell::new(0) };
     }
 
     pub fn bump(counter: &'static std::thread::LocalKey<Cell<u32>>) {
@@ -324,7 +328,8 @@ pub(crate) mod parsed {
     }
 
     /// Snapshots parsed, pipeline files read and configs loaded so far on
-    /// this thread.
+    /// this thread. The lane records, alias file, job stores and worktree
+    /// paths have their own counters, read directly.
     pub fn counts() -> (u32, u32, u32) {
         (SNAPSHOTS.get(), SOURCES.get(), CONFIGS.get())
     }

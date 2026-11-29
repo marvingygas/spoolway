@@ -26072,6 +26072,35 @@ mod tests {
         assert_eq!(state.jobs.as_ref().unwrap().len(), 1);
     }
 
+    /// Reloading the routines tab's jobs over unchanged stores parses neither
+    /// store, and a job written afterwards shows on the very next reload.
+    /// Fails before the cache existed, when every reload parsed both stores.
+    #[test]
+    fn reload_jobs_parses_no_store_that_has_not_changed() {
+        use crate::jobs::Scope;
+        use crate::pipeline_snapshot::parsed::JOBS;
+        let parsed = || JOBS.with(|c| c.get());
+
+        let (repo, _root_guard) = fixture("routine-jobs-cached");
+        seed_two_routines(&repo);
+        write_job(&repo, Scope::User, "whole", "maintenance");
+        let routines = super::super::routines::list_routines(&repo).unwrap();
+        let mut state = ScreenState::new();
+        state.mode = Mode::Routines(RoutineNav::new());
+
+        reload_jobs(&repo, &routines, &mut state);
+        let first = parsed();
+        assert_eq!(first, 1);
+        reload_jobs(&repo, &routines, &mut state);
+        assert_eq!(parsed(), first, "the second reload parsed a store");
+        assert_eq!(state.jobs.as_ref().unwrap().len(), 1);
+
+        write_job(&repo, Scope::Project, "later", "nightly");
+        reload_jobs(&repo, &routines, &mut state);
+        assert_eq!(parsed(), first + 1, "the new job was not read");
+        assert_eq!(state.jobs.as_ref().unwrap().len(), 2);
+    }
+
     /// A job points into a routine when its path is the folder or anything
     /// inside it; a job on another routine, even one whose name starts the
     /// same way, is left alone.

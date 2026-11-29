@@ -31,12 +31,14 @@
 //! make each live agent look like an unknown name, and the next reservation
 //! would save over the file and lose every other lane's record for good.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::pipeline_snapshot::Stamp;
 
 /// The file every alias this project has reserved is recorded in.
 const FILE_NAME: &str = "lane_aliases.json";
@@ -103,6 +105,32 @@ fn load(path: &Path) -> Result<Records> {
             path.display()
         )
     })
+}
+
+/// [`load`] for a reader that only looks. The board asks once per live lane on
+/// every reading, so a good read is kept per file and answered again while the
+/// file's [`Stamp`](crate::pipeline_snapshot::Stamp) is as it was. [`save`]
+/// renames a new file into place, which changes the inode and the change time.
+/// A file that fails to read or parse is never kept, so it fails the next call
+/// too, with its message, until it is repaired. [`modify`] stays on [`load`]:
+/// it holds the lock and must see the file as it is.
+fn load_shared(path: &Path) -> Result<Arc<Records>> {
+    static CACHE: Mutex<BTreeMap<PathBuf, (Stamp, Arc<Records>)>> = Mutex::new(BTreeMap::new());
+    let Some(stamp) = crate::pipeline_snapshot::stamp(path) else {
+        // Absent reads as no records; any other failure is `load`'s to report.
+        return load(path).map(Arc::new);
+    };
+    if let Some((seen, records)) = crate::pipeline_snapshot::held(&CACHE).get(path)
+        && *seen == stamp
+    {
+        return Ok(Arc::clone(records));
+    }
+    #[cfg(test)]
+    crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::ALIASES);
+    let records = Arc::new(load(path)?);
+    crate::pipeline_snapshot::held(&CACHE)
+        .insert(path.to_path_buf(), (stamp, Arc::clone(&records)));
+    Ok(records)
 }
 
 /// Run `change` over the records with the file locked against every other
@@ -232,11 +260,11 @@ pub fn remove_task(project_home: &Path, tasks: &[&str]) -> Result<()> {
 /// than trying to spell it out on the wire a second time. `Err` when the
 /// file on disk does not parse.
 pub fn alias_for(project_home: &Path, lane: &str) -> Result<Option<String>> {
-    Ok(load(&alias_store_path(project_home))?
+    Ok(load_shared(&alias_store_path(project_home))?
         .entries
-        .into_iter()
+        .iter()
         .find(|r| r.lane == lane)
-        .map(|r| r.alias))
+        .map(|r| r.alias.clone()))
 }
 
 /// The full lane name behind `alias`, if its record's pane still matches
@@ -251,11 +279,11 @@ pub fn alias_for(project_home: &Path, lane: &str) -> Result<Option<String>> {
 /// file on disk does not parse, which is not the same as a name with no
 /// record.
 pub fn lane_for(project_home: &Path, alias: &str, pane_id: &str) -> Result<Option<String>> {
-    Ok(load(&alias_store_path(project_home))?
+    Ok(load_shared(&alias_store_path(project_home))?
         .entries
-        .into_iter()
+        .iter()
         .find(|r| r.alias == alias && r.pane_id == pane_id)
-        .map(|r| r.lane))
+        .map(|r| r.lane.clone()))
 }
 
 #[cfg(test)]
@@ -479,6 +507,43 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A lookup over an unchanged file parses nothing, a file rewritten by
+    /// [`reserve`] is read again on the next lookup, and a file that stops
+    /// parsing fails the lookup after it had answered from the cache. Fails
+    /// before the cache existed, when every lookup parsed the file.
+    #[test]
+    fn a_lookup_over_an_unchanged_file_does_not_parse_it_again() {
+        use crate::pipeline_snapshot::parsed::ALIASES;
+        let parsed = || ALIASES.with(|c| c.get());
+        let dir = tempdir();
+        let alias = reserve(dir.path(), "task-a · implement", "w1:p1", &HashSet::new()).unwrap();
+
+        assert_eq!(
+            lane_for(dir.path(), &alias, "w1:p1").unwrap().as_deref(),
+            Some("task-a · implement")
+        );
+        let first = parsed();
+        assert_eq!(first, 1);
+        assert!(
+            alias_for(dir.path(), "task-a · implement")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(parsed(), first, "the second lookup parsed the file");
+
+        reserve(dir.path(), "task-b · implement", "w1:p2", &HashSet::new()).unwrap();
+        assert!(
+            alias_for(dir.path(), "task-b · implement")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(parsed(), first + 1, "the rewrite was not read");
+
+        // A different length, so the size differs whatever the clock says.
+        std::fs::write(alias_store_path(dir.path()), "{ not json at all").unwrap();
+        assert!(lane_for(dir.path(), &alias, "w1:p1").is_err());
     }
 
     /// A name with no separator has no step to name an agent after, so it is

@@ -133,11 +133,15 @@ impl Channel {
     /// resolution fails the raw path is judged instead. Only this decision
     /// resolves symlinks; the folder lanes get on `PATH` is still the one
     /// `current_exe` names.
+    ///
+    /// The board asks on every frame, and a running process's binary does not
+    /// move, so the path is resolved on the first call and the answer kept.
     pub fn detect() -> Channel {
-        match std::env::current_exe() {
+        static DETECTED: OnceLock<Channel> = OnceLock::new();
+        *DETECTED.get_or_init(|| match std::env::current_exe() {
             Ok(exe) => Channel::of(&std::fs::canonicalize(&exe).unwrap_or(exe)),
             Err(_) => Channel::Other,
-        }
+        })
     }
 
     /// The same decision, against a path handed in. Split out so it is

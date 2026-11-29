@@ -13770,6 +13770,73 @@ mod tests {
         }
     }
 
+    /// A second reading over an unchanged project with live lanes parses no
+    /// `lanes.json` and resolves no worktree path again, and a rewritten
+    /// `lanes.json` or a task moved to another worktree is read again on the
+    /// very next one. Fails before the caches existed, when every row of every
+    /// reading parsed the file and resolved every task's path.
+    #[test]
+    fn a_second_reading_with_live_lanes_parses_and_resolves_nothing_again() {
+        use crate::pipeline_snapshot::parsed::{LANES, RESOLVED};
+        let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u32>>| {
+            counter.with(|c| c.get())
+        };
+        let (repo, _root_guard) = fixture("reading-reuses-lanes");
+        let pipelines = Pipelines::builtin();
+        let ids = ["one", "two", "three"];
+        let mut lanes = Vec::new();
+        let mut records = std::collections::HashMap::new();
+        for (n, id) in ids.iter().enumerate() {
+            add_to(&repo, id, &[], Some("implement"), Some(id));
+            let worktree = repo.root.join(format!("worktree-{id}"));
+            std::fs::create_dir_all(&worktree).unwrap();
+            let mut task = repo.task(id).unwrap();
+            task.front.worktree_path = Some(worktree);
+            task.save().unwrap();
+            lanes.push(lane_in(&repo, id, "implement", &format!("w2:p{n}")));
+            let name = format!("{id} · implement");
+            let record = crate::dispatch::LaneRecord::readopted(
+                &repo,
+                &name,
+                0,
+                &crate::usage::LedgerTotals::default(),
+            );
+            records.insert(name, record);
+        }
+        crate::dispatch::save_lane_records(&repo, &records).unwrap();
+        let mux = FocusMux::with(lanes.clone());
+        let tasks = repo.tasks().unwrap();
+        let reading = || {
+            focusable_ids(&repo, &pipelines, &tasks, ids.iter().copied(), &mux, &lanes);
+        };
+
+        reading();
+        let (parsed, resolved) = (count(&LANES), count(&RESOLVED));
+        assert!(parsed > 0, "the first reading never read lanes.json");
+        assert_eq!(resolved, 4, "the checkout and one worktree per task");
+        reading();
+        assert_eq!(count(&LANES), parsed, "lanes.json was parsed again");
+        assert_eq!(count(&RESOLVED), resolved, "a path was resolved again");
+
+        records.remove("one · implement");
+        crate::dispatch::save_lane_records(&repo, &records).unwrap();
+        reading();
+        assert_eq!(count(&LANES), parsed + 1, "the rewrite was not read");
+
+        let moved = repo.root.join("worktree-moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let mut task = repo.task("one").unwrap();
+        task.front.worktree_path = Some(moved);
+        task.save().unwrap();
+        let tasks = repo.tasks().unwrap();
+        focusable_ids(&repo, &pipelines, &tasks, ids.iter().copied(), &mux, &lanes);
+        assert_eq!(
+            count(&RESOLVED),
+            resolved + 1,
+            "the new path was not resolved"
+        );
+    }
+
     /// A listing that times out is drawn from the last one that answered, a
     /// failure of any other kind reads as no lanes and keeps that list for
     /// the next reading, and a first reading that times out has nothing to

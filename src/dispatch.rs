@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9546,7 +9547,14 @@ pub(crate) fn lane_counts(
 /// Shared by the pass and by the board's footer, because the two answering
 /// differently is the same bug twice: the board said `3/5` while the dispatcher
 /// had one lane in flight and four slots free.
+///
+/// Resolving a path is a round of system calls, and the board asks once per
+/// agent-step row on every reading. So each path is resolved once and the
+/// answer kept for as long as the process lives: a task whose `worktree_path`
+/// changes is a different key and resolves again. A path that does not resolve
+/// is not kept, since its checkout may be cut a moment later.
 pub fn our_checkouts(repo: &Repo, tasks: &[Task]) -> HashSet<PathBuf> {
+    static RESOLVED: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
     let mut out = HashSet::new();
     for path in std::iter::once(repo.root.clone())
         .chain(tasks.iter().filter_map(|t| t.front.worktree_path.clone()))
@@ -9555,7 +9563,17 @@ pub fn our_checkouts(repo: &Repo, tasks: &[Task]) -> HashSet<PathBuf> {
         // backend that resolves symlinks when it reports a lane's `cwd`
         // (herdr) hands back the same directory under a different name, and
         // [`owns_cwd`] checks against whichever this set happens to hold.
-        if let Ok(canon) = path.canonical() {
+        let known = crate::pipeline_snapshot::held(&RESOLVED)
+            .get(&path)
+            .cloned();
+        let canon = known.or_else(|| {
+            #[cfg(test)]
+            crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::RESOLVED);
+            let canon = path.canonical().ok()?;
+            crate::pipeline_snapshot::held(&RESOLVED).insert(path.clone(), canon.clone());
+            Some(canon)
+        });
+        if let Some(canon) = canon {
             out.insert(canon);
         }
         out.insert(path);
@@ -9938,11 +9956,40 @@ pub(crate) fn step_started(repo: &Repo, step: &Step, task: &Task) -> bool {
 /// which is right once, before a pass overwrites the file. Done by a board on
 /// every frame, it appended the same line once a second for as long as the
 /// board stayed open, about a pass that was not running.
+///
+/// A reading asks several times — once, again for each live lane, and again
+/// for each agent-step row — so the parsed records are kept per file and read
+/// again only when its [`Stamp`](crate::pipeline_snapshot::Stamp) changes. The
+/// dispatcher rewrites the file by renaming a new one into place, which changes
+/// the inode and the change time, so a rewrite always shows on the next call.
+/// A file that does not parse is kept as the empty map under its stamp too,
+/// and read again once it is repaired.
 pub(crate) fn peek_lane_records(repo: &Repo) -> HashMap<String, LaneRecord> {
-    std::fs::read_to_string(lanes_path(repo))
+    type Cached = (
+        crate::pipeline_snapshot::Stamp,
+        Arc<HashMap<String, LaneRecord>>,
+    );
+    static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
+    let path = lanes_path(repo);
+    let Some(stamp) = crate::pipeline_snapshot::stamp(&path) else {
+        return HashMap::new();
+    };
+    let mut cache = crate::pipeline_snapshot::held(&CACHE);
+    if let Some((seen, records)) = cache.get(&path)
+        && *seen == stamp
+    {
+        return records.as_ref().clone();
+    }
+    // Stamped before it is read, so a rewrite landing in between leaves the
+    // old stamp on the new text and the next call reads it again.
+    #[cfg(test)]
+    crate::pipeline_snapshot::parsed::bump(&crate::pipeline_snapshot::parsed::LANES);
+    let records: HashMap<String, LaneRecord> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cache.insert(path, (stamp, Arc::new(records.clone())));
+    records
 }
 
 /// The names of the lanes whose record says they are `kept`: over, with only
