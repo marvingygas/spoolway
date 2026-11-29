@@ -1391,6 +1391,7 @@ impl<M: Default + 'static> PerThreadMemo<M> {
 /// offset moved past it; the caller advances by the returned length, which
 /// ends at the last newline, so the next read starts that line over.
 fn new_whole_lines(path: &Path, offset: u64) -> Option<(String, u64)> {
+    note_transcript_open();
     let mut file = std::fs::File::open(path).ok()?;
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).ok()?;
     let mut raw = Vec::new();
@@ -2622,6 +2623,19 @@ thread_local! {
     /// How many times [`transcripts_matching`] has walked a store on this
     /// thread, for the test that holds a sweep to one walk per kind.
     static STORE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a sweep has opened a transcript to read it on this
+    /// thread, for the tests that hold a sweep over an unchanged store to none.
+    static TRANSCRIPT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one transcript open for [`TRANSCRIPT_OPENS`]; nothing outside tests.
+fn note_transcript_open() {
+    #[cfg(test)]
+    TRANSCRIPT_OPENS.with(|opens| opens.set(opens.get() + 1));
 }
 
 /// The shared walk under [`newest_matching`]: every
@@ -3941,11 +3955,27 @@ fn catch_up_settled_lane_at(
         banked_at,
         ledger,
         facts.get(session)?,
+        &mut crate::transcript_index::TranscriptIndex::default(),
+        "",
     )
+}
+
+/// Whether a bank call left the ledger holding all of `harvest`: it appended
+/// a line, or [`banked_delta`] finds nothing to add. A bank call returns
+/// `None` for both that and a failed append, and only the first may be
+/// remembered as settled — the second must be tried again.
+fn banked_or_nothing_to_bank(
+    banked: &Option<Entry>,
+    session: &str,
+    ledger: &[Entry],
+    harvest: &Harvest,
+) -> bool {
+    banked.is_some() || banked_delta(session, ledger, harvest).is_none()
 }
 
 /// Catch one settled lane session up to its transcript, given what the
 /// ledger already says about it.
+#[allow(clippy::too_many_arguments)]
 fn catch_up_with_facts(
     repo: &Repo,
     kind: &str,
@@ -3954,6 +3984,8 @@ fn catch_up_with_facts(
     banked_at: jiff::Timestamp,
     ledger: &[Entry],
     facts: &LaneFacts<'_>,
+    index: &mut crate::transcript_index::TranscriptIndex,
+    project: &str,
 ) -> Option<Entry> {
     // The gate: read the transcript only if it has moved since this session's
     // most recent banked line. `spoolway eval` sweeps on every invocation,
@@ -3982,12 +4014,25 @@ fn catch_up_with_facts(
         return None;
     }
 
+    // A transcript that moved after its last line but added no spend is
+    // otherwise read in full on every sweep: nothing is banked, so the gate
+    // above never advances. The stamp is the newest change of the root file
+    // and its subagents, taken before either is read.
+    let stamp = touched
+        .zip(std::fs::metadata(path).ok())
+        .and_then(|(at, meta)| crate::transcript_index::Stamp::new(meta.len(), at));
+    if let Some(stamp) = stamp
+        && index.settled(path, stamp, project)
+    {
+        return None;
+    }
+
     let harvest = if subagents_are_ours {
         harvest_lane_file(kind, session, path, &repo.config.models)?
     } else {
         harvest_file(kind, path, &repo.config.models)?
     };
-    bank_lane_at(
+    let banked = bank_lane_at(
         repo,
         kind,
         session,
@@ -3997,7 +4042,13 @@ fn catch_up_with_facts(
         Some(carry),
         ledger,
         &harvest,
-    )
+    );
+    if let Some(stamp) = stamp
+        && banked_or_nothing_to_bank(&banked, session, ledger, &harvest)
+    {
+        index.record_settled(path, stamp, project);
+    }
+    banked
 }
 
 /// Catch the settled lane sessions this ledger names up to their transcripts,
@@ -4082,6 +4133,8 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
         None => HashMap::new(),
     };
 
+    let mut index = crate::transcript_index::TranscriptIndex::load();
+    let project = ledger_path(repo).to_string_lossy().into_owned();
     let mut appended = Vec::new();
     for (kind_name, session) in lane_sessions {
         let path = match located.get(kind_name).and_then(|found| found.get(session)) {
@@ -4098,17 +4151,19 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
         let Some(fact) = facts.get(session) else {
             continue;
         };
+        index.mark_seen(&path);
         // Taken before the gate and the harvest read the file — see
         // [`bank_lane_at`] for why a stamp chosen after the read loses a
         // racing tail.
         let banked_at = jiff::Timestamp::now();
-        if let Some(entry) =
-            catch_up_with_facts(repo, kind_name, session, &path, banked_at, &ledger, fact)
-        {
+        if let Some(entry) = catch_up_with_facts(
+            repo, kind_name, session, &path, banked_at, &ledger, fact, &mut index, &project,
+        ) {
             appended.push(entry);
         }
     }
-    appended.extend(sweep_dirs(repo, &ledger, &live));
+    appended.extend(sweep_dirs(repo, &ledger, &live, &mut index, &project));
+    index.save();
     appended
 }
 
@@ -4157,7 +4212,13 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
 /// watched root even though the two populations do not overlap in the
 /// ordinary case. Banking it here would be banked a second time at teardown,
 /// against the snapshot `record_usage` already took.
-fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entry> {
+fn sweep_dirs(
+    repo: &Repo,
+    ledger: &[Entry],
+    live: &HashSet<String>,
+    index: &mut crate::transcript_index::TranscriptIndex,
+    project: &str,
+) -> Vec<Entry> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
@@ -4213,6 +4274,9 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
     }
 
     let mut appended = Vec::new();
+    // The walk below passes every transcript to `mark_seen`, so the index may
+    // forget the paths it no longer finds.
+    index.mark_walked();
     for adapter in watched_kinds() {
         let mut candidates = dir_candidates(&home, adapter);
         // Root transcripts first, subagents after — a stable sort, so the
@@ -4220,17 +4284,26 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
         // why a subagent needs its parent classified before it.
         candidates.sort_by_key(|(_, path)| parent_of_transcript(path).is_some());
         for (session, path) in candidates {
+            index.mark_seen(&path);
             if lane_sessions.contains(session.as_str()) || live.contains(&session) {
                 continue;
             }
 
-            // Taken before the gate and the harvest below read the file, and
+            // Taken before the index lookup, the gate and the harvest below read the file, and
             // for the same reason [`catch_up_with_facts`]'s caller does — see
             // [`bank_lane_at`]'s own paragraph on why a stamp chosen after
             // the read would make a future sweep's mtime gate skip a tail
             // that landed during this harvest.
             let banked_at = jiff::Timestamp::now();
             let known = dir_lines.get(session.as_str()).copied();
+            // Taken before anything below opens the file, so a line that lands
+            // during the read leaves a stamp the next sweep sees as changed.
+            let stamp = crate::transcript_index::Stamp::of(&path);
+            if let Some(stamp) = stamp
+                && index.settled(&path, stamp, project)
+            {
+                continue;
+            }
             if let Some((last_banked, _)) = known {
                 let moved = touched_at(&path).is_some_and(|at| {
                     jiff::Timestamp::try_from(at).is_ok_and(|at| at >= last_banked)
@@ -4249,7 +4322,7 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
                     continue;
                 };
-                if let Some(entry) = bank_dir_session(
+                let banked = bank_dir_session(
                     repo,
                     adapter.kind,
                     &session,
@@ -4257,9 +4330,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     banked_at,
                     ledger,
                     &harvest,
-                ) {
-                    appended.push(entry);
+                );
+                if let Some(stamp) = stamp
+                    && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                {
+                    index.record_settled(&path, stamp, project);
                 }
+                appended.extend(banked);
                 continue;
             }
 
@@ -4279,7 +4356,7 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     else {
                         continue;
                     };
-                    if let Some(entry) = bank_lane_at(
+                    let banked = bank_lane_at(
                         repo,
                         adapter.kind,
                         &session,
@@ -4289,9 +4366,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                         Some(carry),
                         ledger,
                         &harvest,
-                    ) {
-                        appended.push(entry);
+                    );
+                    if let Some(stamp) = stamp
+                        && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                    {
+                        index.record_settled(&path, stamp, project);
                     }
+                    appended.extend(banked);
                     continue;
                 }
                 if lane_sessions.contains(parent.as_str()) || live.contains(&parent) {
@@ -4299,8 +4380,19 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 }
             }
 
-            let Some(cwd) = transcript_cwd(&path) else {
-                continue;
+            // The directory a transcript ran in never changes, so the index
+            // answers it for as long as the file looks as it did when read.
+            let cwd = match stamp.and_then(|stamp| index.dir(&path, stamp)) {
+                Some(cwd) => cwd,
+                None => {
+                    let Some(cwd) = transcript_cwd(&path) else {
+                        continue;
+                    };
+                    if let Some(stamp) = stamp {
+                        index.record_dir(&path, stamp, &cwd);
+                    }
+                    cwd
+                }
             };
 
             // A task's own worktree wins over every other match: its spend
@@ -4328,7 +4420,7 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     command: None,
                     ..carry.clone()
                 };
-                if let Some(entry) = bank_lane_at(
+                let banked = bank_lane_at(
                     repo,
                     adapter.kind,
                     &session,
@@ -4338,7 +4430,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     Some(&carry),
                     ledger,
                     &harvest,
-                ) {
+                );
+                if let Some(stamp) = stamp
+                    && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                {
+                    index.record_settled(&path, stamp, project);
+                }
+                if let Some(entry) = banked {
                     hand_lines.insert(session.clone(), entry.clone());
                     appended.push(entry);
                 }
@@ -4365,7 +4463,7 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
             let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
                 continue;
             };
-            if let Some(entry) = bank_dir_session(
+            let banked = bank_dir_session(
                 repo,
                 adapter.kind,
                 &session,
@@ -4373,9 +4471,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 banked_at,
                 ledger,
                 &harvest,
-            ) {
-                appended.push(entry);
+            );
+            if let Some(stamp) = stamp
+                && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+            {
+                index.record_settled(&path, stamp, project);
             }
+            appended.extend(banked);
         }
     }
     appended
@@ -4588,6 +4690,7 @@ fn dir_candidates(home: &Path, adapter: &crate::agent::Adapter) -> Vec<(String, 
 /// transcript that can run to tens of megabytes is never touched — the same
 /// one-line cost [`last_record`] pays for a different question.
 fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+    note_transcript_open();
     let file = std::fs::File::open(path).ok()?;
     for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
         // A line that will not even read as UTF-8 is skipped like any other
@@ -4700,6 +4803,7 @@ pub fn session_span(kind: &str, session: &str) -> Option<(jiff::Timestamp, jiff:
 }
 
 fn session_span_at(path: &Path) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+    note_transcript_open();
     span_in_raw(&std::fs::read_to_string(path).ok()?)
 }
 
@@ -9743,6 +9847,122 @@ mod tests {
             .map(|e| e.tokens.output)
             .sum();
         assert_eq!(total, 42, "the un-gated write past the mtime is not seen");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A claude home of `projects` project folders holding `per_project`
+    /// transcripts each, and the transcript paths of the first folder, which
+    /// is the one that ran in `watched`. Every other folder ran somewhere
+    /// spoolway does not watch.
+    fn many_directory_sessions(
+        name: &str,
+        watched: &Path,
+        projects: usize,
+        per_project: usize,
+    ) -> (crate::scratch::ScratchRoot, Vec<PathBuf>) {
+        let home = crate::scratch::root(&format!("dir-sweep-{name}"));
+        let mut watched_paths = Vec::new();
+        for project in 0..projects {
+            let folder = home.join(format!(".claude/projects/-work-proj-{project:03}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let cwd = match project {
+                0 => watched.to_path_buf(),
+                _ => PathBuf::from(format!("/nowhere/proj-{project:03}")),
+            };
+            for n in 0..per_project {
+                let path = folder.join(format!("s{project:03}-{n:03}.jsonl"));
+                std::fs::write(&path, transcript_in(&cwd, &[("", 42)])).unwrap();
+                if project == 0 {
+                    watched_paths.push(path);
+                }
+            }
+        }
+        (home, watched_paths)
+    }
+
+    fn opens_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = TRANSCRIPT_OPENS.with(|opens| opens.get());
+        let out = f();
+        (out, TRANSCRIPT_OPENS.with(|opens| opens.get()) - before)
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched, the first load with no index opens each unwatched transcript
+    /// once, and the next load with nothing changed opens none. A watched
+    /// transcript that grew is read again and its new spend is banked, and one
+    /// that moved without new spend is read once and then left alone.
+    #[test]
+    fn an_unchanged_transcript_is_never_opened_again() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-store");
+        let (home, watched) = many_directory_sessions("index-store", &root, 200, 25);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep(&repo)))
+            })
+        };
+        let index_file = home.join(".local/state/spoolway/transcript-index");
+
+        // The watched folder is banked once, as a project that has swept before
+        // would have it; then the index goes, as it is on a first visit.
+        let (banked, _) = sweep_here();
+        assert_eq!(banked.len(), 25, "every watched transcript banked");
+        assert!(index_file.is_file(), "the sweep wrote the index");
+        std::fs::remove_file(&index_file).unwrap();
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 4975, "each unwatched transcript opened once");
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "nothing changed, so nothing is opened");
+
+        // A transcript that grows is read on the next load, and only it.
+        let grown = &watched[0];
+        std::fs::write(grown, transcript_in(&root, &[("", 42), ("", 7)])).unwrap();
+        let (appended, opens) = sweep_here();
+        assert_eq!(appended.len(), 1, "the new spend is banked");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0);
+
+        // One that moved with no new spend is read once, then left alone.
+        let touched = &watched[1];
+        crate::scratch::set_mtime(
+            touched,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+        );
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "a read that found nothing is remembered");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A corrupt index reads as empty, so eval banks and shows what it does
+    /// with none, and the sweep writes a good one back.
+    #[test]
+    fn a_corrupt_index_changes_nothing_but_the_work() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-corrupt");
+        let session = "0198e2c0-7777-4000-8000-00000000d007";
+        let home = claude_home_with("index-corrupt", session, &transcript_in(&root, &[("", 42)]));
+        let index_file = home.join(".local/state/spoolway/transcript-index");
+        std::fs::create_dir_all(index_file.parent().unwrap()).unwrap();
+        std::fs::write(&index_file, "{ not json").unwrap();
+
+        let appended =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        assert_eq!(appended.len(), 1, "banked as it is with no index");
+        assert_eq!(appended[0].tokens.output, 42);
+        let text = std::fs::read_to_string(&index_file).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
 
         std::fs::remove_dir_all(&home).ok();
     }

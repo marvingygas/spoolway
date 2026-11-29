@@ -105,6 +105,19 @@ A directory line carries no `task`, `step`, `pipeline`, `agent`, `outcome`, `run
 A session already banked as a lane is never banked again under `dir`. A transcript that has not
 changed since its last banked line is not read again.
 
+### The transcript index
+
+The sweep remembers what it learns about each transcript in `~/.local/state/spoolway/transcript-index`.
+For each transcript path it keeps the directory the session ran in, and the size and modification
+time the file had when it was last read. An unchanged transcript is not opened again, in any
+project and from any spoolway process. That includes a transcript outside every watched directory,
+which has no ledger line to mark it as read.
+
+A transcript counts as unchanged only while its size and modification time match the index. A
+transcript that grew, shrank or was replaced is read again from the start. The file is only a
+shortcut. If it is missing or damaged, spoolway reads the transcripts as it did before and writes
+a fresh one. Entries for transcripts that are no longer on disk are dropped.
+
 A subagent's transcript is banked as its own session line, under its own id. `spoolway eval`
 folds that line onto the session that ran it, so the directory table never shows a row for a
 subagent on its own. See [The directory table](eval.md#the-directory-table).
