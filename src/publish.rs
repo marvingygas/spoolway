@@ -35,13 +35,14 @@ const LEADING: [&str; 3] = ["person", "host", "project"];
 /// file reads like the ledger's own lines. Every other key follows, in the
 /// order the ledger first shows it, so a key spoolway adds later is a new
 /// column at the end rather than one that shifts the rest.
-const PREFERRED: [&str; 28] = [
+const PREFERRED: [&str; 29] = [
     "ts",
     "task",
     "plan",
     "step",
     "pipeline",
     "version",
+    "pipeline_version",
     "agent",
     "kind",
     "model",
@@ -95,7 +96,10 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
                 .to_string(),
         ));
     }
-    let home = home_dir().context("no home directory: $HOME is unset or empty")?;
+    let home = home_dir().context(
+        "no home directory: $HOME is unset or empty. Set HOME to your home directory and run \
+         `spoolway publish` again",
+    )?;
     let dir = expand_dir(&shared.dir, &home)?;
 
     let Some(origin) = origin(repo) else {
@@ -123,16 +127,19 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
              shared.person=<name>`, or `git config --global user.name <name>`"
         );
     }
+    // One publish per VM at a time: two would write the same `<file>.tmp` at
+    // once and could splice their bytes, and the slower rename would find the
+    // `.tmp` already gone. Taken before `host_name` as well, since a machine
+    // without `/etc/machine-id` makes its fallback id there, and two first
+    // publishes at once would each make a different one and leave the CSV
+    // under two folders.
+    let _lock = PublishLock::acquire(&home.join(".spoolway").join("publish.lock"))?;
     let host = host_name(&home);
 
     let path = dir
         .join(path_safe(&person)?)
         .join(&host)
         .join(format!("{}.csv", path_safe(&repo_name)?));
-
-    // One publish per VM at a time: two would write the same `<file>.tmp`,
-    // and the slower one's rename would find the file already gone.
-    let _lock = PublishLock::acquire(&home.join(".spoolway").join("publish.lock"))?;
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
@@ -208,12 +215,14 @@ pub fn remote_names(url: &str) -> (String, String) {
 /// `name` as one folder or file name: anything but letters, digits, `.`, `_`
 /// and `-` becomes `-`. A person's git name may hold a space or a slash, and
 /// the share it lands on may be Windows or a sync client that refuses either.
+/// A letter or digit in any script is kept, so a name such as `山田太郎` still
+/// names its folder.
 fn path_safe(name: &str) -> Result<String> {
     let safe: String = name
         .trim()
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
             } else {
                 '-'
@@ -224,8 +233,9 @@ fn path_safe(name: &str) -> Result<String> {
     // of replacements names nobody.
     if safe.trim_matches(['.', '-']).is_empty() {
         bail!(
-            "`{name}` cannot be used as a folder name in the shared folder. Pick one with \
-             letters or digits in it"
+            "`{name}` has no letter or digit to name a folder in the shared folder by. For a \
+             person, set another name with `spoolway config override --set \
+             shared.person=<name>`"
         );
     }
     Ok(safe)
@@ -233,12 +243,23 @@ fn path_safe(name: &str) -> Result<String> {
 
 /// `<hostname>-<id>`: this VM's folder under the person's.
 fn host_name(home: &Path) -> String {
-    let hostname = std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    // The kernel's own answer first: a minimal container or an Arch base has
+    // no `hostname` program, and bash does not export `$HOSTNAME`, so asking
+    // only those would leave the folder named `host-<id>`. macOS has no such
+    // file, and the program answers there.
+    let hostname = ["/proc/sys/kernel/hostname", "/etc/hostname"]
+        .iter()
+        .find_map(|file| std::fs::read_to_string(file).ok())
+        .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|name| !name.is_empty())
+        })
         .or_else(|| {
             std::env::var("HOSTNAME")
                 .ok()
@@ -292,12 +313,10 @@ fn machine_id(source: &Path, fallback: &Path) -> String {
     std::process::id().hash(&mut hasher);
     fallback.hash(&mut hasher);
     let made = format!("{:016x}\n", hasher.finish());
-    if let Some(parent) = fallback.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // Not kept is not fatal: the id is only as stable as the file, and the
-    // publish itself is still right.
-    let _ = std::fs::write(fallback, &made);
+    // Written whole or not at all, so a reader never takes an empty file for
+    // a missing one and makes a second id. Not kept is not fatal: the id is
+    // only as stable as the file, and the publish itself is still right.
+    let _ = crate::task::write_atomic(fallback, &made);
     short(&made)
 }
 
@@ -325,21 +344,24 @@ fn read_ledger(path: &Path) -> Result<Vec<Map<String, Value>>> {
 /// `<prefix>_<field>`.
 fn flatten(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
     match value {
-        Value::Object(map) => {
-            for (key, inner) in map {
-                let name = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}_{key}")
-                };
-                flatten(&name, inner, out);
-            }
-        }
+        Value::Object(map) => flatten_object(prefix, map, out),
         Value::Null => out.push((prefix.to_string(), String::new())),
         Value::String(text) => out.push((prefix.to_string(), text.clone())),
         // A list has no column of its own to spread over, so it keeps its JSON
         // spelling in one cell.
         other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// `map`'s fields spread over `out`, see [`flatten`].
+fn flatten_object(prefix: &str, map: &Map<String, Value>, out: &mut Vec<(String, String)>) {
+    for (key, inner) in map {
+        let name = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}_{key}")
+        };
+        flatten(&name, inner, out);
     }
 }
 
@@ -358,21 +380,24 @@ fn render(
         .iter()
         .map(|line| {
             let mut cells = Vec::new();
-            flatten("", &Value::Object(line.clone()), &mut cells);
+            flatten_object("", line, &mut cells);
             cells
         })
         .collect();
 
+    // A ledger a year old holds a hundred thousand lines, so a cell is found
+    // through a map for its row and not by searching the row's cells.
+    let mut known = std::collections::HashSet::new();
     let mut seen: Vec<&str> = Vec::new();
     for (name, _) in rows.iter().flatten() {
-        if !seen.contains(&name.as_str()) {
+        if known.insert(name.as_str()) {
             seen.push(name);
         }
     }
     let mut columns: Vec<&str> = PREFERRED
         .iter()
         .copied()
-        .filter(|c| seen.contains(c))
+        .filter(|c| known.contains(c))
         .collect();
     columns.extend(seen.iter().filter(|c| !PREFERRED.contains(c)));
 
@@ -385,15 +410,16 @@ fn render(
     out.push_str(&header.join(","));
     out.push('\n');
     for cells in &rows {
+        let by_name: std::collections::HashMap<&str, &str> = cells
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         let mut fields: Vec<String> = [person, host, project]
             .iter()
             .map(|text| csv_field(text).into_owned())
             .collect();
         for column in &columns {
-            let value = cells
-                .iter()
-                .find(|(name, _)| name == column)
-                .map_or("", |(_, value)| value.as_str());
+            let value = by_name.get(column).copied().unwrap_or("");
             fields.push(csv_field(value).into_owned());
         }
         out.push_str(&fields.join(","));
@@ -419,7 +445,15 @@ fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let written = std::fs::write(&tmp, csv).and_then(|()| std::fs::rename(&tmp, path));
+    // Synced before the rename: a power loss after the rename but before the
+    // data reached the disk would leave an empty CSV at `path`, and a sync
+    // client would spread it to the team.
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, csv.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("writing {}", path.display()));
@@ -486,6 +520,7 @@ mod tests {
     #[test]
     fn path_safe_refuses_names_that_climb_or_vanish() {
         assert_eq!(path_safe("Marvin Gygas").unwrap(), "Marvin-Gygas");
+        assert_eq!(path_safe("山田太郎").unwrap(), "山田太郎");
         assert!(path_safe("..").is_err());
         assert!(path_safe("///").is_err());
     }

@@ -89,7 +89,7 @@ These keys are refused:
 | Key | Refused when | Allowed |
 |---|---|---|
 | `issue_tracking.hook` | The value is not a bare filename | A bare filename in `.spoolway/hooks/`, or blank |
-| `shared.dir` | The value is not blank, not absolute and does not start with `~` | An absolute path, a path starting with `~`, or blank |
+| `shared.dir` | The value is not blank, not absolute and is neither `~` nor starts with `~/` | An absolute path, `~` or a path starting with `~/`, or blank |
 | `models.<glob>.input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, and the same rates under an `above_<N>k_tokens` tier | The value is negative, `inf` or `NaN` | A finite number of dollars per million tokens, 0 or more |
 | `unattended.max_cost_usd` | The value is negative, `inf` or `NaN` | A finite number of dollars, 0 or more |
 | `dispatch.lane_quiet`, `dispatch.lane_child_ceiling` | The value is `0`, `0s` or any other zero duration | A duration above zero, such as `15m` or `1h` |

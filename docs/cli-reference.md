@@ -53,7 +53,7 @@ override`, `doctor`, `jobs list` and `sync`.
 say so instead of printing prose: `pipeline check`, `pipeline override`, `prompt contract`,
 `prompt list`, `prompt override`, `config show`, `config get`, `config contract`,
 `config override`, `config source`, `template contract`, `hook contract`, `override contract`,
-`group list`, `sync`, `queue add`, `queue show`, `prompt show` and `whats-new`.
+`group list`, `sync`, `queue add`, `queue show`, `prompt show`, `publish` and `whats-new`.
 
 ## Your work
 

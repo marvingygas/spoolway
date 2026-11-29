@@ -188,6 +188,17 @@ fn publishes_one_csv_per_vm_and_repo() {
     assert_eq!(beside.len(), 1, "{beside:?}");
 }
 
+/// `--json` has no meaning for `publish`, so it is refused rather than
+/// answered with text a script cannot parse.
+#[test]
+fn json_is_refused() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    let out = project.spoolway(&["--json", "publish"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no JSON form"), "{err}");
+}
+
 /// A second publish replaces the file rather than adding to it.
 #[test]
 fn a_second_publish_rewrites_the_same_file() {

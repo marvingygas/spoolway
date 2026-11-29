@@ -334,7 +334,7 @@ so `tokens` becomes `tokens_input`, `tokens_output`, `tokens_cache_read`, `token
 and `command_exit`. A line that lacks a key leaves its cell empty, so lane lines, command step lines
 and directory lines share one header. A directory line's `dir` path is kept as it is.
 
-The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `agent`, `kind`, `model`,
+The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `pipeline_version`, `agent`, `kind`, `model`,
 `session`, `round`, `run`, `outcome`, `commit`, `dir`, `turns`, `ctx_peak`, `wall_s`, the token
 columns and `cost_usd` come first when the ledger has them. Any other key follows, in the order the
 ledger first shows it.

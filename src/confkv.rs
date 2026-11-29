@@ -902,9 +902,12 @@ pub fn check_typed(key: &str, input: &str) -> Result<()> {
     // here as well, so the mistake is caught when it is typed.
     if key == "shared.dir" {
         let dir = input.trim();
-        if !dir.is_empty() && !dir.starts_with('~') && !std::path::Path::new(dir).is_absolute() {
+        // `~` and `~/...` only: `~alice/share` would need a home lookup that
+        // `spoolway publish` does not make, and it would refuse the value.
+        let home_relative = dir == "~" || dir.starts_with("~/");
+        if !dir.is_empty() && !home_relative && !std::path::Path::new(dir).is_absolute() {
             bail!(
-                "`{key}` must be an absolute path or start with ~, got `{input}`; write the \
+                "`{key}` must be an absolute path or start with ~/, got `{input}`; write the \
                  whole path, for example `spoolway config set {key} ~/Sync/team-spoolway`"
             );
         }
@@ -1793,10 +1796,13 @@ mod tests {
         for ok in ["", "/mnt/team", "~", "~/Sync/team"] {
             check_typed("shared.dir", ok).unwrap();
         }
-        let err = check_typed("shared.dir", "team/share")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("absolute path or start with ~"), "{err}");
+        for bad in ["team/share", "~nobody/share"] {
+            let err = check_typed("shared.dir", bad).unwrap_err().to_string();
+            assert!(
+                err.contains("absolute path or start with ~"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// A list of scalars is one editable field, whichever key it sits under —
