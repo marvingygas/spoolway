@@ -4226,6 +4226,9 @@ struct Memory {
     /// announced as news the moment the board opens.
     adopted: bool,
     jobs_next: Option<crate::jobs::ActiveJobsMemo>,
+    /// The lane list the multiplexer last gave, kept for a reading whose
+    /// listing times out — see [`board_lanes`].
+    lanes: Vec<crate::mux::Lane>,
 }
 
 impl Memory {
@@ -4237,7 +4240,30 @@ impl Memory {
             recent: VecDeque::new(),
             adopted: false,
             jobs_next: None,
+            lanes: Vec::new(),
         }
+    }
+}
+
+/// How long a reading waits for the multiplexer's lane list. A normal answer
+/// takes milliseconds, so two seconds is far past healthy and short enough
+/// that a hung herdr costs a reading little more than that.
+const LANES_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The lane list a reading draws from. A listing that answers is kept; one
+/// that times out is replaced by the last one that answered, so the board
+/// keeps showing the last known lane states instead of freezing on herdr.
+/// Any other failure reads as no lanes, as it always has, and leaves the kept
+/// list alone. A first reading that times out has no earlier list to reuse,
+/// so it reads as no lanes too. The next reading asks again either way.
+fn board_lanes(mux: &dyn crate::mux::Mux, memory: &mut Memory) -> Vec<crate::mux::Lane> {
+    match mux.list_lanes_within(LANES_LIMIT) {
+        Ok(lanes) => {
+            memory.lanes = lanes.clone();
+            lanes
+        }
+        Err(e) if e.is::<crate::mux::ListTimedOut>() => memory.lanes.clone(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -4266,7 +4292,7 @@ fn build(
     let tasks = crate::task::skip_archived_ids(tasks, &mut load_problems, &repo.archive_dir());
     let graph = Graph::build(&tasks, &repo.archive_dir());
     let mux = crate::mux::backend(repo)?;
-    let lanes = mux.list_lanes().unwrap_or_default();
+    let lanes = board_lanes(&*mux, memory);
 
     // The ticker sees the queue move: a stage that changed, or a task that
     // left the queue finished. A task entering the queue is already a new row
@@ -13608,6 +13634,9 @@ mod tests {
         refuse: Option<&'static str>,
         focused: std::sync::Mutex<Vec<String>>,
         listed: std::sync::atomic::AtomicUsize,
+        /// While set, the bounded listing the board uses gives up as a slow
+        /// herdr does.
+        slow: std::sync::atomic::AtomicBool,
     }
 
     impl FocusMux {
@@ -13640,6 +13669,12 @@ mod tests {
             self.listed
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.lanes.clone())
+        }
+        fn list_lanes_within(&self, limit: std::time::Duration) -> Result<Vec<crate::mux::Lane>> {
+            if self.slow.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::mux::ListTimedOut(format!("no answer in {limit:?}")).into());
+            }
+            self.list_lanes()
         }
         fn can_focus_pane(&self) -> bool {
             self.can
@@ -13728,6 +13763,31 @@ mod tests {
             pane_id: pane.to_string(),
             ..lane(&format!("{id} · {step}"), &repo.root)
         }
+    }
+
+    /// A listing that times out is drawn from the last one that answered, a
+    /// failure of any other kind reads as no lanes and keeps that list for
+    /// the next reading, and a first reading that times out has nothing to
+    /// reuse. Fails without `board_lanes`, which a timed-out listing then
+    /// reads as no lanes at all.
+    #[test]
+    fn a_slow_lane_listing_is_drawn_from_the_last_answer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (repo, _root_guard) = fixture("board-lanes-slow");
+        let mux = FocusMux::with(vec![lane_in(&repo, "one", "implement", "w2:p1")]);
+        let mut memory = Memory::new();
+
+        mux.slow.store(true, Relaxed);
+        assert!(board_lanes(&mux, &mut memory).is_empty());
+
+        mux.slow.store(false, Relaxed);
+        let fresh = board_lanes(&mux, &mut memory);
+        assert_eq!(fresh.len(), 1);
+
+        mux.slow.store(true, Relaxed);
+        let reused = board_lanes(&mux, &mut memory);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].pane_id, "w2:p1");
     }
 
     /// A running agent row whose lane is live has a pane to focus, and it is

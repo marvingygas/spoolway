@@ -260,6 +260,16 @@ pub trait Mux: Sync {
 
     fn list_lanes(&self) -> Result<Vec<Lane>>;
 
+    /// [`Mux::list_lanes`] for a caller that cannot wait on the multiplexer
+    /// for ever, as the board cannot: a reading that hangs freezes the tab
+    /// drawn from it. A backend whose listing can hang gives up after `limit`
+    /// and fails with [`ListTimedOut`], so the caller can tell a slow answer
+    /// from a failed one. The default is the plain listing, for a backend
+    /// that answers from memory.
+    fn list_lanes_within(&self, _limit: Duration) -> Result<Vec<Lane>> {
+        self.list_lanes()
+    }
+
     /// Does the multiplexer still know the workspace and tab recorded against
     /// a task?
     ///
@@ -912,6 +922,20 @@ impl std::fmt::Display for PaneBusy {
 
 impl std::error::Error for PaneBusy {}
 
+/// What [`Mux::list_lanes_within`] fails with when the multiplexer had not
+/// answered by the limit. Its own type so the board can reuse the last lane
+/// list for a slow herdr, and keep reading a failed listing as no lanes.
+#[derive(Debug)]
+pub struct ListTimedOut(pub String);
+
+impl std::fmt::Display for ListTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ListTimedOut {}
+
 /// The herdr backend. Shells out to the `herdr` CLI, which speaks to its server
 /// over a socket and answers in JSON.
 #[derive(Debug)]
@@ -1051,6 +1075,81 @@ impl Herdr {
             );
         }
         self.call_ignoring_result(&["pane", "run", pane, text])
+    }
+
+    /// The lanes in one `agent list` answer: the panes that hold a named
+    /// agent, under the names spoolway knows them by.
+    fn lanes_of(&self, list: AgentList) -> Result<Vec<Lane>> {
+        let mut lanes = Vec::new();
+        for raw in list.agents {
+            // A pane with no agent in it is not a lane, and an unnamed
+            // session is someone else's — a human's own pi or claude
+            // window in the same multiplexer. Never count it, never
+            // prompt it, and above all never close its pane.
+            let (Some(kind), Some(wire)) = (raw.agent, raw.name) else {
+                continue;
+            };
+            // An unreadable records file fails the listing: carrying on would
+            // report every lane under its herdr name, as a lane nobody knows.
+            let alias_lane = crate::lane_alias::lane_for(&self.project_home, &wire, &raw.pane_id)?;
+            let name = resolve_lane_name(&wire, alias_lane.as_deref());
+
+            lanes.push(Lane {
+                name,
+                kind,
+                status: raw.agent_status,
+                pane_id: raw.pane_id,
+                tab_id: raw.tab_id,
+                workspace_id: raw.workspace_id,
+                cwd: raw.cwd,
+                launch_pending: raw.launch_pending,
+                interactive_ready: raw.interactive_ready,
+            });
+        }
+        Ok(lanes)
+    }
+
+    /// `agent list` run as `program`, stopped with its whole group once
+    /// `limit` has passed. [`Herdr::call`] waits for ever, which is right for
+    /// the dispatcher's own calls and wrong for the board's: a herdr that
+    /// hangs would hold every reading, and the dispatch tab with it. `program`
+    /// is a parameter so a test can put a stand-in in its place without
+    /// touching the process-wide `PATH`.
+    fn list_lanes_via(&self, program: &str, limit: Duration) -> Result<Vec<Lane>> {
+        let args = ["agent", "list"];
+        match bounded(
+            program,
+            &self.cwd,
+            &args,
+            &[],
+            limit,
+            &GitCapture {
+                stdout: true,
+                stderr: true,
+                at_deadline: &|_| {},
+            },
+        ) {
+            GitWithin::NotRun => bail!("could not run `{program} agent list`"),
+            GitWithin::TimedOut => Err(ListTimedOut(format!(
+                "`{program} agent list` gave no answer within {}s and was stopped; \
+                 the board shows the last lane list it had until herdr answers",
+                limit.as_secs_f32()
+            ))
+            .into()),
+            GitWithin::Finished {
+                success: false,
+                stderr,
+                status,
+                ..
+            } => bail!(
+                "`{program} agent list` failed ({status}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            ),
+            GitWithin::Finished { stdout, .. } => {
+                let list: AgentList = parse_envelope(&args, &String::from_utf8_lossy(&stdout))?;
+                self.lanes_of(list)
+            }
+        }
     }
 
     fn call_ignoring_result(&self, args: &[&str]) -> Result<()> {
@@ -2108,34 +2207,11 @@ impl Mux for Herdr {
 
     fn list_lanes(&self) -> Result<Vec<Lane>> {
         let list: AgentList = self.call(&["agent", "list"])?;
+        self.lanes_of(list)
+    }
 
-        let mut lanes = Vec::new();
-        for raw in list.agents {
-            // A pane with no agent in it is not a lane, and an unnamed
-            // session is someone else's — a human's own pi or claude
-            // window in the same multiplexer. Never count it, never
-            // prompt it, and above all never close its pane.
-            let (Some(kind), Some(wire)) = (raw.agent, raw.name) else {
-                continue;
-            };
-            // An unreadable records file fails the listing: carrying on would
-            // report every lane under its herdr name, as a lane nobody knows.
-            let alias_lane = crate::lane_alias::lane_for(&self.project_home, &wire, &raw.pane_id)?;
-            let name = resolve_lane_name(&wire, alias_lane.as_deref());
-
-            lanes.push(Lane {
-                name,
-                kind,
-                status: raw.agent_status,
-                pane_id: raw.pane_id,
-                tab_id: raw.tab_id,
-                workspace_id: raw.workspace_id,
-                cwd: raw.cwd,
-                launch_pending: raw.launch_pending,
-                interactive_ready: raw.interactive_ready,
-            });
-        }
-        Ok(lanes)
+    fn list_lanes_within(&self, limit: Duration) -> Result<Vec<Lane>> {
+        self.list_lanes_via("herdr", limit)
     }
 
     /// Asked of herdr's own listings rather than tried-and-caught: a call
@@ -4982,6 +5058,72 @@ mod tests {
         let lane = run_key("pr-review", "add-health-endpoint");
         let wire = to_agent_name(&lane);
         assert_eq!(resolve_lane_name(&wire, None), lane);
+    }
+
+    /// Writes `body` as an executable `herdr` stand-in in `dir`.
+    fn herdr_stand_in(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("herdr");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A herdr that never answers costs the board's listing its limit and
+    /// nothing more, fails with [`ListTimedOut`] so the board can reuse its
+    /// last list, and leaves no process behind. Without the bound, `run`
+    /// waits out the stand-in's 60 seconds.
+    #[test]
+    fn a_herdr_that_never_answers_is_stopped_at_the_limit() {
+        let root = crate::scratch::root("mux-list-lanes-hang");
+        let _ = std::fs::remove_dir_all(&root);
+        let pidfile = root.join("pid");
+        let herdr = herdr_stand_in(
+            &root,
+            &format!("echo $$ > '{}'\nexec sleep 60", pidfile.display()),
+        );
+        let started = Instant::now();
+        let err = Herdr::new(&root, &root, &root)
+            .list_lanes_via(herdr.to_str().unwrap(), Duration::from_millis(500))
+            .unwrap_err();
+
+        assert!(err.is::<ListTimedOut>(), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only asks whether the pid exists.
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the stand-in is still running"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A herdr that answers at once gives the lanes `list_lanes` would.
+    #[test]
+    fn a_herdr_that_answers_at_once_lists_its_lanes() {
+        let root = crate::scratch::root("mux-list-lanes-fast");
+        let _ = std::fs::remove_dir_all(&root);
+        let herdr = herdr_stand_in(
+            &root,
+            r#"echo '{"result":{"agents":[{"name":"t-a1","agent":"claude","pane_id":"w1:p1","agent_status":"idle"},{"pane_id":"w1:p2"}]}}'"#,
+        );
+        let lanes = Herdr::new(&root, &root, &root)
+            .list_lanes_via(herdr.to_str().unwrap(), Duration::from_secs(2))
+            .unwrap();
+
+        assert_eq!(lanes.len(), 1, "a pane with no agent is not a lane");
+        assert_eq!(lanes[0].pane_id, "w1:p1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The `code` a stalled submission is told apart by has to come from the
