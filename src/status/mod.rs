@@ -13637,6 +13637,8 @@ mod tests {
         /// While set, the bounded listing the board uses gives up as a slow
         /// herdr does.
         slow: std::sync::atomic::AtomicBool,
+        /// While set, the bounded listing fails with an ordinary error.
+        broken: std::sync::atomic::AtomicBool,
     }
 
     impl FocusMux {
@@ -13671,6 +13673,9 @@ mod tests {
             Ok(self.lanes.clone())
         }
         fn list_lanes_within(&self, limit: std::time::Duration) -> Result<Vec<crate::mux::Lane>> {
+            if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("herdr agent list failed");
+            }
             if self.slow.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(crate::mux::ListTimedOut(format!("no answer in {limit:?}")).into());
             }
@@ -13788,6 +13793,14 @@ mod tests {
         let reused = board_lanes(&mux, &mut memory);
         assert_eq!(reused.len(), 1);
         assert_eq!(reused[0].pane_id, "w2:p1");
+
+        mux.slow.store(false, Relaxed);
+        mux.broken.store(true, Relaxed);
+        assert!(board_lanes(&mux, &mut memory).is_empty());
+
+        mux.slow.store(true, Relaxed);
+        mux.broken.store(false, Relaxed);
+        assert_eq!(board_lanes(&mux, &mut memory).len(), 1);
     }
 
     /// A running agent row whose lane is live has a pane to focus, and it is

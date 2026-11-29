@@ -265,7 +265,8 @@ pub trait Mux: Sync {
     /// drawn from it. A backend whose listing can hang gives up after `limit`
     /// and fails with [`ListTimedOut`], so the caller can tell a slow answer
     /// from a failed one. The default is the plain listing, for a backend
-    /// that answers from memory.
+    /// that reads its lanes from local files and cannot hang on another
+    /// process.
     fn list_lanes_within(&self, _limit: Duration) -> Result<Vec<Lane>> {
         self.list_lanes()
     }
@@ -5083,13 +5084,15 @@ mod tests {
         let root = crate::scratch::root("mux-list-lanes-hang");
         let _ = std::fs::remove_dir_all(&root);
         let pidfile = root.join("pid");
+        // The limit leaves a loaded test run time to start the stand-in, so
+        // its pid is written before the stop and not racing it.
         let herdr = herdr_stand_in(
             &root,
             &format!("echo $$ > '{}'\nexec sleep 60", pidfile.display()),
         );
         let started = Instant::now();
         let err = Herdr::new(&root, &root, &root)
-            .list_lanes_via(herdr.to_str().unwrap(), Duration::from_millis(500))
+            .list_lanes_via(herdr.to_str().unwrap(), Duration::from_secs(2))
             .unwrap_err();
 
         assert!(err.is::<ListTimedOut>(), "{err:#}");
