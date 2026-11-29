@@ -674,8 +674,18 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
         &["pull", "-q", "--rebase", "--autostash", "origin", branch],
     )?;
     if !pulled.success {
-        // Fails harmlessly when no rebase is under way.
+        // The abort fails when no rebase is under way, which is no harm, so
+        // what it said does not matter: whether a rebase is left does.
         let _ = git_in(shared, &["rebase", "--abort"]);
+        if rebase_left(shared) {
+            bail!(
+                "pulling `origin` {branch} into {} failed: {}. The clone is still in the middle \
+                 of a rebase. Run `git -C {} rebase --abort`, then run `spoolway publish` again",
+                shared.display(),
+                pulled.stderr,
+                shared.display()
+            );
+        }
         bail!(
             "pulling `origin` {branch} into {} failed, and the clone was put back as it was: {}. \
              Resolve it with `git -C {} pull --rebase origin {branch}`, then run `spoolway \
@@ -685,7 +695,33 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
             shared.display()
         );
     }
+    // `--autostash` that cannot put the person's change back leaves the file
+    // unmerged and the change in the stash, yet the pull exits 0. Pushing now
+    // would report success on a clone every later publish fails in, since git
+    // refuses to commit with unmerged files.
+    let unmerged = git_in(shared, &["diff", "--name-only", "--diff-filter=U"])?;
+    if !unmerged.stdout.is_empty() {
+        let files = unmerged.stdout.lines().collect::<Vec<_>>().join(", ");
+        bail!(
+            "a change left in {} conflicts with what `origin` sent, so {files} holds conflict \
+             markers and the change is in the stash. Nothing was pushed. Run `git -C {} checkout \
+             HEAD -- {files}` to drop the markers, then `git -C {} stash pop` to bring the change \
+             back and settle it, then run `spoolway publish` again",
+            shared.display(),
+            shared.display(),
+            shared.display()
+        );
+    }
     Ok(())
+}
+
+/// Whether a rebase is still under way in `shared`. A git that cannot answer
+/// counts as yes, so the message never claims a clean clone it did not see.
+fn rebase_left(shared: &Path) -> bool {
+    ["rebase-merge", "rebase-apply"].iter().any(|name| {
+        git_in(shared, &["rev-parse", "--git-path", name])
+            .map_or(true, |run| !run.success || shared.join(run.stdout).exists())
+    })
 }
 
 /// Push `branch` to `origin`. The outer error is git failing to start or to
@@ -738,8 +774,8 @@ mod tests {
             .collect()
     }
 
-    /// The three remote spellings of one repo fold to one name, and a name
-    /// with no host keeps its path.
+    /// A `user:password@` in a URL is dropped from text, and an scp-style
+    /// address is kept as it is.
     #[test]
     fn a_token_in_a_url_is_dropped_and_a_scp_address_kept() {
         assert_eq!(
@@ -754,6 +790,8 @@ mod tests {
         );
     }
 
+    /// The three remote spellings of one repo fold to one name, and a name
+    /// with no host keeps its path.
     #[test]
     fn remotes_fold_to_one_name() {
         let want = (

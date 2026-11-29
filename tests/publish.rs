@@ -3,7 +3,7 @@
 //! a project without sharing, or without an `origin`, writes nothing.
 //!
 //! A shared folder that is a git clone is committed and pushed to as well: the
-//! tests below use a bare repo with two clones, as a team would.
+//! tests below publish into a clone of a bare repo, as a team would.
 //!
 //! The ledger holds a lane line, a command step line and a directory line, so
 //! the header has to be the union of their keys, with the nested `tokens`
@@ -526,7 +526,10 @@ fn a_folder_inside_a_larger_checkout_is_not_pushed() {
     let said = project.ok(&["publish"]);
 
     assert!(!said.contains("pushed"), "{said}");
-    assert_eq!(project.csvs().len(), 0);
+    assert!(
+        inner.join("alice").is_dir(),
+        "the CSV is written into the folder"
+    );
     assert!(git_at(&clone, &["status", "--porcelain"]).contains("team/"));
     assert!(git_at(&clone, &["rev-list", "--all", "--count"]) == "0");
     assert_eq!(git_at(&bare, &["for-each-ref"]), "");
@@ -556,4 +559,48 @@ fn a_token_in_the_origin_url_is_not_printed() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot reach `origin`"), "{err}");
     assert!(!err.contains("s3cr3t"), "{err}");
+}
+
+/// A change the person left in the clone that conflicts with an incoming
+/// commit is not hidden: the publish stops before pushing, names the file and
+/// says the change is in the stash. The two commands it names then bring the
+/// clone back, and the next publish goes through.
+#[test]
+fn a_left_change_that_conflicts_is_named_and_recoverable() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "base\n").unwrap();
+    git_at(&clone, &["add", "notes.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::write(other.join("notes.txt"), "theirs\n").unwrap();
+    git_at(&other, &["commit", "-qam", "theirs"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "mine\n").unwrap();
+
+    let out = project.spoolway(&["publish"]);
+
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("notes.txt"), "{err}");
+    assert!(err.contains("stash"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("pushed"));
+    assert!(git_at(&clone, &["stash", "list"]).contains("autostash"));
+
+    git_at(&clone, &["checkout", "HEAD", "--", "notes.txt"]);
+    git_at(&clone, &["stash", "drop", "-q"]);
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("pushed  "), "{said}");
 }

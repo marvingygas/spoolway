@@ -1011,7 +1011,9 @@ commits this VM's file, pulls with rebase and pushes `origin`. A `dir` that is o
 some other checkout is written to and nothing more, so a home directory kept in git is never pushed.
 
 Only that one file is staged and committed, so other files changed in the clone are never
-committed. A change the person had staged is left unstaged after a publish, with its content kept.
+committed. A change the person had staged is left unstaged after a publish, with its content kept. A change
+that conflicts with a commit pulled in is left in the stash. The publish stops before pushing and
+the error names the file and the commands that bring the change back.
 A push that fails is pulled and pushed once more. A second failure makes `spoolway publish` exit
 with an error that holds git's message. A pull that stops on a conflict is aborted, so the clone is
 left as it was, and the error says so. Each git call is stopped after 60 seconds and never asks for
