@@ -699,13 +699,25 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
     // unmerged and the change in the stash, yet the pull exits 0. Pushing now
     // would report success on a clone every later publish fails in, since git
     // refuses to commit with unmerged files.
-    let unmerged = git_in(shared, &["diff", "--name-only", "--diff-filter=U"])?;
-    if !unmerged.stdout.is_empty() {
-        let files = unmerged.stdout.lines().collect::<Vec<_>>().join(", ");
+    // `-z` gives each name as it is, where the default quotes a name such as
+    // `ä.txt` in a form the printed command could not use.
+    let unmerged = git_in(shared, &["diff", "--name-only", "-z", "--diff-filter=U"])?;
+    let names = unmerged
+        .stdout
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
+        let files = names.join(", ");
+        let args = names
+            .iter()
+            .map(|name| crate::platform::quote(name))
+            .collect::<Vec<_>>()
+            .join(" ");
         bail!(
             "a change left in {} conflicts with what `origin` sent, so {files} holds conflict \
              markers and the change is in the stash. Nothing was pushed. Run `git -C {} checkout \
-             HEAD -- {files}` to drop the markers, then `git -C {} stash pop` to bring the change \
+             HEAD -- {args}` to drop the markers, then `git -C {} stash pop` to bring the change \
              back and settle it, then run `spoolway publish` again",
             shared.display(),
             shared.display(),

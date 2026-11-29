@@ -561,10 +561,11 @@ fn a_token_in_the_origin_url_is_not_printed() {
     assert!(!err.contains("s3cr3t"), "{err}");
 }
 
-/// A change the person left in the clone that conflicts with an incoming
-/// commit is not hidden: the publish stops before pushing, names the file and
-/// says the change is in the stash. The two commands it names then bring the
-/// clone back, and the next publish goes through.
+/// Changes the person left in the clone that conflict with incoming commits
+/// are not hidden: the publish stops before pushing, names each file and says
+/// the changes are in the stash. Dropping the markers with the checkout it
+/// names, and dropping the stash, bring the clone back, and the next publish
+/// goes through.
 #[test]
 fn a_left_change_that_conflicts_is_named_and_recoverable() {
     let project = Project::new(Some("git@github.com:acme/webshop.git"));
@@ -572,7 +573,8 @@ fn a_left_change_that_conflicts_is_named_and_recoverable() {
     let (bare, clone) = shared_clone(&project, "mine");
     publish_into(&project, &clone);
     fs::write(clone.join("notes.txt"), "base\n").unwrap();
-    git_at(&clone, &["add", "notes.txt"]);
+    fs::write(clone.join("ä b.txt"), "base\n").unwrap();
+    git_at(&clone, &["add", "notes.txt", "ä b.txt"]);
     git_at(&clone, &["commit", "-q", "-m", "notes"]);
     git_at(&clone, &["push", "-q", "origin", "main"]);
     let other = project.base.join("theirs");
@@ -586,20 +588,30 @@ fn a_left_change_that_conflicts_is_named_and_recoverable() {
         ],
     );
     fs::write(other.join("notes.txt"), "theirs\n").unwrap();
+    fs::write(other.join("ä b.txt"), "theirs\n").unwrap();
     git_at(&other, &["commit", "-qam", "theirs"]);
     git_at(&other, &["push", "-q", "origin", "main"]);
     fs::write(clone.join("notes.txt"), "mine\n").unwrap();
+    fs::write(clone.join("ä b.txt"), "mine\n").unwrap();
 
     let out = project.spoolway(&["publish"]);
 
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("notes.txt"), "{err}");
+    assert!(err.contains("ä b.txt"), "{err}");
     assert!(err.contains("stash"), "{err}");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("pushed"));
     assert!(git_at(&clone, &["stash", "list"]).contains("autostash"));
 
-    git_at(&clone, &["checkout", "HEAD", "--", "notes.txt"]);
+    let checkout = err
+        .split("Run `")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no checkout command in {err}"));
+    let ran = Command::new("sh").args(["-c", checkout]).output().unwrap();
+    assert!(ran.status.success(), "{checkout}: {ran:?}");
+    assert!(git_at(&clone, &["diff", "--name-only", "--diff-filter=U"]).is_empty());
     git_at(&clone, &["stash", "drop", "-q"]);
     let said = project.ok(&["publish"]);
     assert!(said.contains("pushed  "), "{said}");
