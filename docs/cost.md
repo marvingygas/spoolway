@@ -120,6 +120,15 @@ time the file had when it was last read. An unchanged transcript is not opened a
 outside every watched directory is opened once on the machine, by whichever project reads it
 first. One inside a watched directory is opened once by each project that watches it.
 
+The index also keeps the skills and the time span that `spoolway eval` shows for a session. A new
+`spoolway eval` process reads these from the index, so it opens no transcript that is unchanged
+since the last read. A skill read stored by a build that finds skills differently is read again.
+A transcript that cannot be read is not stored.
+
+When spoolway looks for the transcript of a session id, it checks the index first. If the index
+holds a file for that id, spoolway uses it without walking the transcript store. If that file has
+moved, spoolway walks the store.
+
 A transcript counts as unchanged only while its size and modification time match the index. A
 transcript that grew is read again. One that shrank or was replaced is read from the start.
 
