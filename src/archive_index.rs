@@ -412,7 +412,15 @@ fn read_current(archive: &Path) -> Option<Vec<Entry>> {
     if !is_current_at(archive) {
         return None;
     }
-    parse_lines(&std::fs::read_to_string(index_at(archive)).ok()?)
+    let raw = std::fs::read_to_string(index_at(archive)).ok()?;
+    // A light write can reach the disk as an empty file after a power loss,
+    // with the stamped time already matching the folder. An index that was
+    // written holds a line per archived task, so empty means damaged; the
+    // rebuild of an archive that really is empty is cheap.
+    if raw.is_empty() {
+        return None;
+    }
+    parse_lines(&raw)
 }
 
 /// The current index, or the entries rebuilt from the files. A rebuild of an
@@ -489,7 +497,9 @@ fn write_all(archive: &Path, _guard: &Guard, entries: &[Entry]) -> Result<()> {
         out.push_str(&serde_json::to_string(entry)?);
         out.push('\n');
     }
-    task::write_atomic(&index_at(archive), out)?;
+    // A light write: a power loss can leave the index empty or short, and
+    // `read_current` treats both as not current, so the cost is a rebuild.
+    task::write_atomic_light(&index_at(archive), out)?;
     stamp(archive);
     Ok(())
 }
@@ -649,6 +659,46 @@ mod tests {
                 .unwrap()
                 .contains("torn")
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// An index cut short by a crash reads as not current: cut mid-line it
+    /// fails to parse, and cut to nothing it is empty, with its time still
+    /// matching the folder. Either way the next read rebuilds it.
+    #[test]
+    fn a_truncated_index_is_rebuilt_on_the_next_read() {
+        for keep in [0, 20] {
+            let (repo, base) = repo_in("aidx-truncated");
+            archive_file(&repo, "a", "");
+            archive_file(&repo, "b", "");
+            let whole = parsed(&repo);
+            read(&repo);
+            let raw = std::fs::read_to_string(index_path(&repo)).unwrap();
+            std::fs::write(index_path(&repo), &raw[..keep]).unwrap();
+            stamp(&repo.archive_dir());
+            assert!(is_current(&repo), "truncation must be the only fault");
+
+            let entries = read(&repo);
+
+            assert_eq!(entries, whole, "keeping {keep} bytes");
+            assert_eq!(std::fs::read_to_string(index_path(&repo)).unwrap(), raw);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    /// Writing the index syncs nothing, and a full `write_atomic` syncs the
+    /// file and then its folder.
+    #[test]
+    fn the_index_write_does_not_sync_but_write_atomic_does() {
+        let (repo, base) = repo_in("aidx-syncs");
+        archive_file(&repo, "a", "");
+        task::SYNCS.with(|c| c.set(0));
+
+        write_all(&repo.archive_dir(), &lock(&repo).unwrap(), &[]).unwrap();
+        assert_eq!(task::SYNCS.with(std::cell::Cell::get), 0);
+
+        task::write_atomic(&repo.archive_dir().join("other"), "x").unwrap();
+        assert_eq!(task::SYNCS.with(std::cell::Cell::get), 2);
         std::fs::remove_dir_all(&base).ok();
     }
 

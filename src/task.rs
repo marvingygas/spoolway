@@ -1784,6 +1784,29 @@ fn fenced(lines: &[&str]) -> (Vec<bool>, bool) {
 /// queue. A rename is atomic against a crash without either sync; it is not
 /// atomic against the power going out mid-write.
 pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    write_replacing(path, contents.as_ref(), true)
+}
+
+/// [`write_atomic`] without the two syncs: the file still lands whole or not
+/// at all against a crash of this process, but a power loss can leave it
+/// empty or short.
+///
+/// Only for a file that can be rebuilt from other files and whose reader
+/// treats a damaged copy as not current. A sync asks the drive for a full
+/// flush, which on macOS often takes tens of milliseconds, and a rebuildable
+/// file gains nothing from paying it.
+pub fn write_atomic_light(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    write_replacing(path, contents.as_ref(), false)
+}
+
+// The count of `sync_all` calls this thread's writes have made, so a test
+// can tell a full write from a light one.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn write_replacing(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1806,10 +1829,14 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
         // never there.
         let mut file =
             std::fs::File::create(&tmp).with_context(|| format!("writing {}", path.display()))?;
-        std::io::Write::write_all(&mut file, contents.as_ref())
+        std::io::Write::write_all(&mut file, contents)
             .with_context(|| format!("writing {}", path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("writing {}", path.display()))?;
+        if sync {
+            #[cfg(test)]
+            SYNCS.with(|c| c.set(c.get() + 1));
+            file.sync_all()
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
@@ -1818,7 +1845,9 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     // directory be opened as a file, and a failure here does not mean the
     // rename did not land.
     #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
+    if sync && let Ok(dir) = std::fs::File::open(parent) {
+        #[cfg(test)]
+        SYNCS.with(|c| c.set(c.get() + 1));
         let _ = dir.sync_all();
     }
     Ok(())
