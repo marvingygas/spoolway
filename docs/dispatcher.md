@@ -1815,6 +1815,10 @@ live off the lane list every redraw: the row draws `● prompt` with the pane na
 nothing is sent to it. The task's own stage does not move. Answer the prompt and the row reads
 `running` again on the next redraw.
 
+The board waits at most two seconds for herdr's answer. When herdr is slower, the board stops that
+call and draws the lane states from the last answer it got. The next redraw asks again. A board
+that has no earlier answer draws no lane states. The dispatcher's own herdr calls have no such limit.
+
 A lane whose last reminder is unanswered is silent. The board and `spoolway queue list` read
 this from the lane's record in `lanes.json` and draw `● silent`.
 The task's own stage does not move. A usage limit clears by itself, and the row
