@@ -4289,7 +4289,7 @@ fn sweep_dirs(
                 continue;
             }
 
-            // Taken before the index lookup, the gate and the harvest below read the file, and
+            // Taken before the gate and the harvest below read the file, and
             // for the same reason [`catch_up_with_facts`]'s caller does — see
             // [`bank_lane_at`]'s own paragraph on why a stamp chosen after
             // the read would make a future sweep's mtime gate skip a tail
