@@ -4390,8 +4390,9 @@ fn build(
         .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
         .collect();
 
-    // The footer's count of each hold, off the very holds the rows' NEXT
-    // was read from above.
+    // The footer's count of each hold, off the very holds a running board's
+    // NEXT was read from above. A stopped board's queued rows name no hold,
+    // since the dispatcher is what they wait on.
     let held = holds
         .into_iter()
         .map(|(cap, groups)| (cap, groups.len()))
@@ -8532,8 +8533,9 @@ mod tests {
         runs.start(&key, "sleep 60", &repo.root, &Default::default())
             .unwrap();
         let hook = board_next(&repo, &pipelines, None, "other");
-        assert!(hook.starts_with("`started` hook running"), "{hook}");
+        // Stopped before the assertion, so a failure leaves no `sleep` behind.
         runs.stop(&key);
+        assert!(hook.starts_with("`started` hook running"), "{hook}");
     }
 
     /// A task the gate has ranked behind another group is not held by the
