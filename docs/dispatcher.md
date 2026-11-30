@@ -291,9 +291,10 @@ dispatcher has started a lane or a command step, the tab covers the board with a
 A tab keeps its view until spoolway quits. Coming back to any tab shows its search, filters,
 sort, cursor, section, and the eval tab's totals or per-task view as they were left. The tab
 still reads its rows again on every visit, so a change made from the command line shows. A
-cursor past the end of a list that came back shorter moves to its last row. A search that
-narrows a list keeps its `search:` row drawn, so a row it hides is accounted for. Ticked rows
-and gates are not kept. Nothing of this is saved to disk.
+cursor past the end of a list that came back shorter moves to its last row. The queue tab's
+cursor follows its group, so it stays on that group when another group above it leaves the list.
+A search that narrows a list keeps its `search:` row drawn, so a row it hides is accounted for.
+Ticked rows and gates are not kept. Nothing of this is saved to disk.
 
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
@@ -1145,7 +1146,8 @@ The options menu is titled with the key. It offers `delete override` when the la
 
 While the `search:` row is open the key line reads `[enter] search   [esc] cancel`. What is
 typed narrows the list to the keys whose dotted name or shown value holds it, so `not set` finds
-exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. A search that
+exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. After `enter`, the `search:` row stays at
+the top of the list while the search narrows it. A search that
 leaves no key leaves nothing for `enter` or `o` to open, so the key line drops
 `[enter] set value` and `[o] options` until a key matches again. A list taller than
 the screen keeps the cursor's row in view, and its last row says how many keys are out of sight,
@@ -1225,6 +1227,7 @@ number of steps it is set on. Only the pipelines in the repo's `.spoolway/` are 
 ```
 
 `↑` and `↓` move the cursor, and `f` opens a `search:` row that narrows the list by field name.
+After `enter`, the `search:` row stays at the top of the list while the search narrows it.
 A search that leaves no field drops `[enter] select` and `[o] options` from the key line until a
 field matches again, since neither has a field to act on.
 `w` opens the overrides folder.
@@ -1350,7 +1353,8 @@ layer already holds a copy of reads `overridden`.
 ```
 
 `↑` and `↓` move the cursor. `f` opens a `search:` row that narrows the list to the prompts whose
-name holds what is typed, and `overridden` finds the prompts the layer holds. A search that leaves
+name holds what is typed, and `overridden` finds the prompts the layer holds. After `enter`, the
+`search:` row stays at the top of the list while the search narrows it. A search that leaves
 no prompt drops `[enter] override` from the key line until a prompt matches again.
 
 A prompt override replaces the whole `PROMPT.md`, so the tab has no field for it and starts no
