@@ -438,34 +438,18 @@ pub(crate) fn run(repo: &Repo, pipelines: &Pipelines, cwd: &Path) -> Result<()> 
     let _term = crate::platform::TermGuard::screen();
     let mut stdin = RawStdin;
     let mut stdout = std::io::stdout();
-    host(
-        repo,
-        pipelines,
-        cwd,
-        crate::retain::sweep_once,
-        &mut stdin,
-        &mut stdout,
-    )
+    host(repo, pipelines, cwd, &mut stdin, &mut stdout)
 }
 
 /// The tab loop, apart from the terminal it runs on so a test can drive it
 /// over a scripted input.
-///
-/// `sweep` is the retention sweep, which bare `spoolway` runs here instead of
-/// ahead of the screen: it can delete up to two thousand files, and the first
-/// frame must not wait for them. It runs on a thread that is not joined.
-/// Quitting mid-sweep ends it with the process, which is safe because it
-/// deletes one file at a time and leaves the rest for the next start.
 fn host(
     repo: &Repo,
     pipelines: &Pipelines,
     cwd: &Path,
-    sweep: fn(&Repo),
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
-    let sweeping = repo.clone();
-    std::thread::spawn(move || sweep(&sweeping));
     // Built once and kept across visits, so the board's RECENT ticker and
     // its cursor survive a trip to another tab and back — and so does the
     // dispatcher the tab started, which keeps running while another tab is
@@ -685,7 +669,6 @@ fn drive_coloured_from_start(repo: &Repo, input: &str) -> Vec<String> {
         repo,
         &Pipelines::builtin_with_plain_descriptions(),
         &repo.root,
-        |_| {},
         &mut input,
         &mut out,
     )
@@ -2102,8 +2085,8 @@ mod tests {
     }
 
     /// Set by [`FlagOnWrite`] when the first byte is written to the screen,
-    /// read by [`the_first_frame_is_drawn_while_the_sweep_is_still_running`]. Statics, because `host` takes
-    /// the sweep as a plain `fn`.
+    /// read by [`the_first_frame_is_drawn_while_the_sweep_is_still_running`].
+    /// Statics, because the background sweep takes a plain `fn`.
     static FRAME_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static SWEEP_REPORT: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>> =
         std::sync::Mutex::new(None);
@@ -2124,11 +2107,11 @@ mod tests {
         }
     }
 
-    // The sweep `host` starts must not hold the first frame back. This one
-    // blocks until the screen has written something, so the frame can only
-    // appear if `host` does not wait for it; run inline, as it was ahead of
-    // the screen, the host would never draw and the sweep would time out
-    // reporting no frame.
+    // The sweep `main` starts in the background must not hold the first frame
+    // back. This one blocks until the screen has written something, so the
+    // frame can only appear if `host` does not wait for it; run inline, as it
+    // was ahead of the screen, the host would never draw and the sweep would
+    // time out reporting no frame.
     #[test]
     fn the_first_frame_is_drawn_while_the_sweep_is_still_running() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-sweep-order");
@@ -2150,11 +2133,11 @@ mod tests {
         }
         let mut input = std::io::Cursor::new(Vec::new());
         let mut out = FlagOnWrite(Vec::new());
+        let _sweep = crate::retain::Background::start_with(&repo, sweep);
         host(
             &repo,
             &Pipelines::builtin_with_plain_descriptions(),
             &repo.root,
-            sweep,
             &mut input,
             &mut out,
         )
@@ -2199,7 +2182,6 @@ mod tests {
             repo,
             &Pipelines::builtin(),
             &repo.root,
-            |_| {},
             &mut input,
             &mut out,
         )

@@ -423,11 +423,18 @@ fn run() -> Result<()> {
             // at all must not put it back.
             //
             // Bare `spoolway` is the one command that does not wait for it
-            // here: the screen starts the sweep itself on a thread, so a large
-            // backlog never holds the first frame back. See `screen::shell::run`.
-            if !lenient && !matches!(command, Command::Screen) {
+            // here: its sweep runs on a thread, so a large backlog never
+            // holds the first frame back. The thread is waited for when
+            // this arm ends, on every way out of it, so the sweep still
+            // finishes on every start — see `retain::Background`.
+            let _sweep = if lenient {
+                None
+            } else if matches!(command, Command::Screen) {
+                Some(retain::Background::start(&repo))
+            } else {
                 retain::sweep_once(&repo);
-            }
+                None
+            };
 
             // The graph that *routes* the queue is the project's, read from
             // `repo.setup_source()` — `repo.root`, and never the checkout's,

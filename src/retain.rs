@@ -114,13 +114,47 @@ const SECS_PER_DAY: u64 = 86_400;
 /// Sweep every byproduct directory in `repo`'s home, at most once per
 /// process.
 ///
-/// Called from every command's own startup, and from the screen's own thread
-/// for bare `spoolway`, rather than wired to one in particular — the `Once`
+/// Called from every command's own startup, and from [`Background`] for bare
+/// `spoolway`, rather than wired to one in particular — the `Once`
 /// gate is what makes that safe: a `spoolway queue list` right after a
 /// `spoolway report` in the same process sweeps nothing twice.
 pub fn sweep_once(repo: &Repo) {
     static DONE: Once = Once::new();
     DONE.call_once(|| sweep_now(repo));
+}
+
+/// The sweep on a thread of its own, for bare `spoolway`, whose first frame
+/// must not wait for up to [`SWEEP_LIMIT`] deletions.
+///
+/// Dropping it waits for the sweep to finish. `main` holds it across the whole
+/// command, so the sweep still runs to the end on every start: a start that
+/// refuses because a dispatcher is running, one whose pipelines do not load
+/// and one the person quits mid-sweep all wait here, after the screen is
+/// gone, rather than leaving the sweep cut short. A cut would be unsafe, not
+/// merely late: `sweep_archive` deletes archived tasks first and the plan
+/// pages and mockup folders they named afterwards, and a quit in between
+/// leaves those with no task to name them, so no later start deletes them.
+pub struct Background(Option<std::thread::JoinHandle<()>>);
+
+impl Background {
+    /// Start [`sweep_once`] for `repo`.
+    pub fn start(repo: &Repo) -> Background {
+        Self::start_with(repo, sweep_once)
+    }
+
+    /// Start `sweep` instead, so a test can hold the sweep back.
+    pub(crate) fn start_with(repo: &Repo, sweep: fn(&Repo)) -> Background {
+        let repo = repo.clone();
+        Background(std::thread::Builder::new().spawn(move || sweep(&repo)).ok())
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// `days` as a [`Duration`], or `None` for `0`, which both retention keys
