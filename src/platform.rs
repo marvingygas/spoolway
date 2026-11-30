@@ -564,6 +564,23 @@ mod signal_guard_tests {
 }
 
 #[cfg(test)]
+mod screen_thread_tests {
+    use super::{SCREEN_THREAD, on_screen_thread};
+
+    /// Only the thread that entered the alternate screen counts as holding
+    /// it, so a panic on a background thread leaves the screen drawn.
+    #[test]
+    fn only_the_entering_thread_holds_the_screen() {
+        *SCREEN_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        let here = on_screen_thread();
+        let elsewhere = std::thread::spawn(on_screen_thread).join().unwrap();
+        *SCREEN_THREAD.lock().unwrap() = None;
+        assert!(here);
+        assert!(!elsewhere);
+    }
+}
+
+#[cfg(test)]
 mod term_guard_tests {
     //! `hide_cursor`/`show_cursor` and the bytes a real [`super::TermGuard`]
     //! writes on take and drop go straight to the real stdout — there is no
@@ -787,9 +804,28 @@ const RESTORE_WHEEL_AND_LEAVE_ALT_SCREEN: &str = "\x1b[?1007h\x1b[?1049l";
 static ALT_SCREEN_ENTERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// The thread that entered the alternate screen, which is the one drawing on
+/// it. [`install_panic_hook`]'s hook leaves the screen only for a panic on
+/// this thread: a panic on any other (the retention sweep, the git name
+/// read, a board reading) does not end the process, so the board keeps
+/// drawing, and a hook that left the alternate screen then would have it
+/// paint frames over the shell's own screen.
+static SCREEN_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+/// Whether the calling thread is the one that entered the alternate screen.
+fn on_screen_thread() -> bool {
+    SCREEN_THREAD
+        .lock()
+        .map(|thread| *thread == Some(std::thread::current().id()))
+        .unwrap_or(false)
+}
+
 fn enter_alt_screen() {
     print!("{ENTER_ALT_SCREEN_AND_STOP_WHEEL}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Ok(mut thread) = SCREEN_THREAD.lock() {
+        *thread = Some(std::thread::current().id());
+    }
     ALT_SCREEN_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -800,7 +836,7 @@ fn leave_alt_screen() {
     }
 }
 
-/// Make sure a panic while a real `screen` guard is live leaves the
+/// Make sure a panic on the thread holding a real `screen` guard leaves the
 /// alternate screen before the panic message prints — otherwise the message
 /// lands on the screen a herdr pane still keeps as scrollback, and is gone
 /// the moment the process exits and the shell's own screen comes back.
@@ -818,7 +854,9 @@ fn install_panic_hook() {
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            leave_alt_screen();
+            if on_screen_thread() {
+                leave_alt_screen();
+            }
             previous(info);
         }));
     });

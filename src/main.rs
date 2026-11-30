@@ -425,16 +425,15 @@ fn run() -> Result<()> {
             // Bare `spoolway` is the one command that does not wait for it
             // here: its sweep runs on a thread, so a large backlog never
             // holds the first frame back. The thread is waited for when
-            // this arm ends, on every way out of it, so the sweep still
-            // finishes on every start — see `retain::Background`.
-            let _sweep = if lenient {
-                None
-            } else if matches!(command, Command::Screen) {
-                Some(retain::Background::start(&repo))
-            } else {
-                retain::sweep_once(&repo);
-                None
-            };
+            // this arm ends, on every way out of it bar a second `ctrl-c`,
+            // which kills the process on purpose — see
+            // `retain::Background`.
+            let _sweep = retain::sweep_for_start(
+                &repo,
+                lenient,
+                matches!(command, Command::Screen),
+                retain::sweep_once,
+            );
 
             // The graph that *routes* the queue is the project's, read from
             // `repo.setup_source()` — `repo.root`, and never the checkout's,

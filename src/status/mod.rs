@@ -662,14 +662,21 @@ impl Board {
     /// the idle redraw adds the name on a later frame. Under test the answer
     /// is awaited, so a frame built there never depends on thread timing.
     fn greeting_name(&mut self, repo: &Repo) -> Option<String> {
+        self.greeting_name_waiting(repo, cfg!(test))
+    }
+
+    /// [`Board::greeting_name`], with whether to wait for git's answer chosen
+    /// by the caller, so a test can run the path the screen takes.
+    fn greeting_name_waiting(&mut self, repo: &Repo, wait: bool) -> Option<String> {
         if self.name.is_none() {
             let rx = self
                 .name_rx
                 .get_or_insert_with(|| ask_name(repo, git_first_name));
-            #[cfg(test)]
-            let answer = rx.recv().ok();
-            #[cfg(not(test))]
-            let answer = rx.try_recv().ok();
+            let answer = if wait {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
             if let Some(answer) = answer {
                 self.name = Some(answer);
                 self.name_rx = None;
@@ -20274,6 +20281,23 @@ mod tests {
         }
         let frame = full_frame(&repo, "cart-empty-state", 19);
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
+    }
+
+    /// The screen's own path through the greeting: a first call returns at
+    /// once with no name while the read is still outstanding, and a later
+    /// call returns the name once it has landed.
+    #[test]
+    fn the_greeting_name_does_not_wait_for_git() {
+        let (repo, _root_guard) = fixture("board-name-nowait");
+        let mut board = Board::for_test();
+        let (answer, rx) = mpsc::channel();
+        board.name_rx = Some(rx);
+        assert_eq!(board.greeting_name_waiting(&repo, false), None);
+        answer.send(Some("Ada".to_string())).unwrap();
+        assert_eq!(
+            board.greeting_name_waiting(&repo, false).as_deref(),
+            Some("Ada")
+        );
     }
 
     /// The git name is asked of git on a thread of its own, never on the one

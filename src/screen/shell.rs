@@ -2084,20 +2084,16 @@ mod tests {
         assert!(last.contains("─ [groups]"), "{last}");
     }
 
-    /// Set by [`FlagOnWrite`] when the first byte is written to the screen,
-    /// read by [`the_first_frame_is_drawn_while_the_sweep_is_still_running`].
-    /// Statics, because the background sweep takes a plain `fn`.
-    static FRAME_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static SWEEP_REPORT: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>> =
-        std::sync::Mutex::new(None);
+    /// A screen buffer that tells the sweep, on its first write, that a frame
+    /// has been drawn.
+    struct SignalOnWrite(Vec<u8>, Option<std::sync::mpsc::Sender<()>>);
 
-    /// A screen buffer that raises [`FRAME_DRAWN`] on its first write.
-    struct FlagOnWrite(Vec<u8>);
-
-    impl Write for FlagOnWrite {
+    impl Write for SignalOnWrite {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if !buf.is_empty() {
-                FRAME_DRAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !buf.is_empty()
+                && let Some(drawn) = self.1.take()
+            {
+                let _ = drawn.send(());
             }
             self.0.write(buf)
         }
@@ -2107,33 +2103,21 @@ mod tests {
         }
     }
 
-    // The sweep `main` starts in the background must not hold the first frame
-    // back. This one blocks until the screen has written something, so the
-    // frame can only appear if `host` does not wait for it; run inline, as it
-    // was ahead of the screen, the host would never draw and the sweep would
-    // time out reporting no frame.
+    // The sweep a bare start runs in the background must not hold the first
+    // frame back. This one blocks until the screen has written something and
+    // reports whether it did. Run inline ahead of `host`, it gives up at its
+    // ten-second deadline with no frame drawn, then `host` draws, and the
+    // assertion fails.
     #[test]
     fn the_first_frame_is_drawn_while_the_sweep_is_still_running() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-sweep-order");
-        let (tx, rx) = std::sync::mpsc::channel();
-        *SWEEP_REPORT.lock().unwrap() = Some(tx);
-        FRAME_DRAWN.store(false, std::sync::atomic::Ordering::SeqCst);
-        fn sweep(_: &Repo) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !FRAME_DRAWN.load(std::sync::atomic::Ordering::SeqCst) {
-                if Instant::now() > deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let seen = FRAME_DRAWN.load(std::sync::atomic::Ordering::SeqCst);
-            if let Some(tx) = SWEEP_REPORT.lock().unwrap().take() {
-                let _ = tx.send(seen);
-            }
-        }
+        let (drawn, frame_drawn) = std::sync::mpsc::channel();
+        let (report, saw_frame) = std::sync::mpsc::channel();
+        let _sweep = crate::retain::sweep_for_start(&repo, false, true, move |_| {
+            let _ = report.send(frame_drawn.recv_timeout(Duration::from_secs(10)).is_ok());
+        });
         let mut input = std::io::Cursor::new(Vec::new());
-        let mut out = FlagOnWrite(Vec::new());
-        let _sweep = crate::retain::Background::start_with(&repo, sweep);
+        let mut out = SignalOnWrite(Vec::new(), Some(drawn));
         host(
             &repo,
             &Pipelines::builtin_with_plain_descriptions(),
@@ -2143,7 +2127,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rx.recv_timeout(Duration::from_secs(15)).unwrap(),
+            saw_frame.recv_timeout(Duration::from_secs(15)).unwrap(),
             "the sweep ran with no frame drawn yet"
         );
     }
