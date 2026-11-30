@@ -6794,9 +6794,7 @@ impl RoutinesView {
         let mut nav = RoutineNav::new();
         nav.folder_cursor = self.folder_cursor;
         let tasks = highlighted_routine_folder(routines, &nav).map(|folder| folder.tasks.len());
-        nav.task_cursor = self
-            .task_cursor
-            .min(tasks.unwrap_or(0).saturating_sub(1));
+        nav.task_cursor = self.task_cursor.min(tasks.unwrap_or(0).saturating_sub(1));
         nav.focus = match tasks {
             Some(_) => self.focus,
             None => Focus::Groups,
@@ -7573,14 +7571,7 @@ fn run_screen_on(
                     // A batch's checks and writes can take seconds, and
                     // nothing else draws meanwhile.
                     let mode = crate::screen::spool::under_spool(writer, out, input, || {
-                        begin_submission(
-                            repo,
-                            pipelines,
-                            &base,
-                            &mut groups,
-                            state,
-                            Tracking::Ask,
-                        )
+                        begin_submission(repo, pipelines, &base, &mut groups, state, Tracking::Ask)
                     });
                     state.mode = mode;
                     known_reading = known_reading.max(reader.started_count());

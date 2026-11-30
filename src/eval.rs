@@ -13652,11 +13652,7 @@ mod screen_tests {
 
     /// Runs the hosted screen against `repo` on `view`, loading through
     /// [`load_now`], and hands back how it ended and everything it drew.
-    fn run_on(
-        repo: &Repo,
-        view: &mut View,
-        input: &str,
-    ) -> (crate::screen::shell::Leave, String) {
+    fn run_on(repo: &Repo, view: &mut View, input: &str) -> (crate::screen::shell::Leave, String) {
         let mut out = Vec::new();
         let leave = run_screen_on(
             repo,

@@ -288,6 +288,13 @@ turns while that count is above zero. On `enter`, until the child's first pass i
 dispatcher has started a lane or a command step, the tab covers the board with a keyless `starting dispatcher` popup. See
 [`spoolway`](cli-reference.md#spoolway).
 
+A tab keeps its view until spoolway quits. Coming back to any tab shows its search, filters,
+sort, cursor, section, and the eval tab's totals or per-task view as they were left. The tab
+still reads its rows again on every visit, so a change made from the command line shows. A
+cursor past the end of a list that came back shorter moves to its last row. A search that
+narrows a list keeps its `search:` row drawn, so a row it hides is accounted for. Ticked rows
+and gates are not kept. Nothing of this is saved to disk.
+
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
 or command step is running, `enter` opens the stop popup instead:
@@ -1070,9 +1077,10 @@ checked-in file to override. Its strip numbers `DISPATCH`, `QUEUE`, `ROUTINES` a
 to `4`, and `4` opens eval.
 
 The tab has four sections, named in its list box's title. The open one is bracketed. The tab
-always opens on config. `→` moves the brackets one section right, wrapping from active back to
-config, and `←` moves them one section left, wrapping from config to active. They move the
-section only while the section is at rest. They do nothing inside a search row or a popup.
+opens on config the first time, and on the section it was left on after that. `→` moves the
+brackets one section right, wrapping from active back to config, and `←` moves them one section
+left, wrapping from config to active. They move the section only while the section is at rest.
+They do nothing inside a search row or a popup.
 
 ```
 ╭─ [config]   pipeline   prompts   active (2) ─────────────────────────────────╮

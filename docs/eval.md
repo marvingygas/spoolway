@@ -87,8 +87,10 @@ names the view `[t]` switches to.
 
 On the directory table the same view is named `per session`, as in `by dir · per session`.
 
-The view survives a move between sections, `[r]`, a change of `by` and the filter panel. Every
-new visit to the eval tab opens on totals. The trials table has no `[t]`.
+The view survives a move between sections, `[r]`, a change of `by` and the filter panel. It also
+survives a visit to another tab: the eval tab keeps its view until spoolway quits, with its
+section, sort, filters and cursor, and reads its rows again when it opens. The first visit opens
+on totals. The trials table has no `[t]`.
 
 After the grouping and the view, the top border's right side names the scope only for
 `--project` and `--all`, then lists the filters in force. The trials table has no grouping, so
