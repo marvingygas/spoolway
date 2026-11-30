@@ -1163,6 +1163,9 @@ for what the rows hold. Only the ledger is read, so no transcript or message tex
 
 Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
 
+Each publish, a failed one too, updates `shared-publish.json` in the project home. See
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
 ## When something needs you
 
 ### `spoolway lane [<lane>]`
@@ -2452,6 +2455,14 @@ A `FAIL` row labelled ``task template of pipeline `<name>` `` names a pipeline w
 
 ```
   note  2 project home(s) under ~/.spoolway/ record a checkout that is gone; delete a folder to remove it: /home/you/.spoolway/scratch-1a2b, /home/you/.spoolway/demo-3c4d
+```
+
+With `[shared]` on, a note names a failed publish with its cause, the last good publish and the
+fix. A project with no `origin` gets a note that says how to add one or turn sharing off. A
+publish record that cannot be read gets a note too.
+
+```
+  note  shared publish failed at 14:02: /mnt/team/spoolway is not there. Last good publish 13:02. Mount the shared folder, or set [shared] dir in ~/.spoolway/webshop-1a2b/overrides/config.toml, then run `spoolway publish`.
 ```
 
 A note names every key in `config.toml` that this spoolway does not know. See

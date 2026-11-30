@@ -1027,9 +1027,10 @@ A running dispatcher publishes on a timer. It publishes once when it starts, the
 next interval. Each publish, from the timer or from `spoolway publish`, updates a small record in
 the project home, `shared-publish.json`. It holds the time of the last good publish, and the time,
 cause and fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
-note while the last publish failed, with the cause, the last good publish and what to do. A record that cannot be read is named in a note too, and the next publish replaces it. It also
-prints a note for a project with no `origin` while sharing is on, because that project cannot be
-named and so is not published.
+note while the last publish failed, with the cause, the last good publish and what to do. A record
+that cannot be read is named in a note too, and the next publish replaces it. Doctor also prints a
+note for a project with no `origin` while sharing is on, because that project cannot be named and
+so is not published.
 
 A value that cannot be read, such as `publish_every = "soon"` or `enabled = "maybe"`, is refused
 like any other key. So is a relative `dir`, because one tracked line would then name a different
