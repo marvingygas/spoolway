@@ -5661,7 +5661,8 @@ impl ScreenState {
         ScreenState::from_view(View::from_args(args))
     }
 
-    /// A visit that opens the way `view` says, with nothing loaded yet.
+    /// The screen state a visit opens on, the way `view` says. The rows,
+    /// kept or yet to load, live beside it in [`run_screen_on`].
     fn from_view(view: View) -> ScreenState {
         let View {
             table,
