@@ -928,6 +928,10 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
     result
 }
 
+/// How every fix [`failure_of`] gives ends. The eval tab swaps it for the
+/// key that publishes there — see [`tab_lines`].
+const RUN_AGAIN: &str = "then run `spoolway publish`.";
+
 /// The cause and the fix for a failed publish.
 ///
 /// An unwritable folder has one fix, which is to mount it or name another.
@@ -946,7 +950,7 @@ fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
         return (
             cause,
             format!(
-                "Mount the shared folder, or set [shared] dir in {}, then run `spoolway publish`.",
+                "Mount the shared folder, or set [shared] dir in {}, {RUN_AGAIN}",
                 overrides_config(repo, true)
             ),
         );
@@ -957,7 +961,7 @@ fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
         .join(" ");
     (
         cause.trim_end_matches('.').to_string(),
-        "Fix that, then run `spoolway publish`.".to_string(),
+        format!("Fix that, {RUN_AGAIN}"),
     )
 }
 
@@ -981,21 +985,62 @@ pub fn notes(repo: &Repo) -> Vec<String> {
         Ok(record) => record,
         Err(err) => return vec![format!("shared: {err}.")],
     };
-    let Some(failure) = record.failure else {
+    let Some(failure) = &record.failure else {
         return Vec::new();
     };
-    let at =
-        |raw: &str| crate::clock::format_local(raw, "%H:%M").unwrap_or_else(|| raw.to_string());
-    let good = match &record.last_good {
-        Some(good) => format!("Last good publish {}.", at(good)),
-        None => "No publish has worked yet.".to_string(),
-    };
     vec![format!(
-        "shared publish failed at {}: {}. {good} {}",
-        at(&failure.at),
+        "shared publish failed at {}: {}. {} {}",
+        clock_time(&failure.at),
         failure.cause,
+        last_good(&record),
         failure.fix
     )]
+}
+
+/// The lines the eval tab draws about the last publish, between its table
+/// and its key line: none while sharing is off or the last publish worked,
+/// and two while it failed. The first gives the cause and the last good
+/// publish, the second the fix, which ends on `[p]` there, the key that
+/// publishes on that tab. A record that cannot be read is one line naming
+/// it, as doctor names it.
+pub fn tab_lines(repo: &Repo) -> Vec<String> {
+    if !sharing_on(repo) {
+        return Vec::new();
+    }
+    let record = match Record::read(repo) {
+        Ok(record) => record,
+        Err(err) => return vec![format!("{err}.")],
+    };
+    let Some(failure) = &record.failure else {
+        return Vec::new();
+    };
+    let fix = match failure.fix.strip_suffix(RUN_AGAIN) {
+        Some(head) => format!("{head}then press [p]."),
+        None => failure.fix.clone(),
+    };
+    vec![
+        format!(
+            "publish failed {}: {}. {}",
+            clock_time(&failure.at),
+            failure.cause,
+            last_good(&record)
+        ),
+        fix,
+    ]
+}
+
+/// A record's RFC 3339 time as the local `HH:MM` the notes give, or as it
+/// was written when it does not parse.
+fn clock_time(raw: &str) -> String {
+    crate::clock::format_local(raw, "%H:%M").unwrap_or_else(|| raw.to_string())
+}
+
+/// The sentence on when a publish last worked.
+fn last_good(record: &Record) -> String {
+    match &record.last_good {
+        Some(good) => format!("Last good publish {}.", clock_time(good)),
+        None => "No publish has worked yet.".to_string(),
+    }
 }
 
 /// `spoolway publish`.
@@ -1224,5 +1269,55 @@ mod tests {
             err.contains("not an absolute path") && err.contains("~"),
             "{err}"
         );
+    }
+
+    /// The eval tab's lines: none with sharing off or nothing failed, and
+    /// after a failure the cause with the last good publish, then the fix
+    /// ending on `[p]` instead of `spoolway publish`. A good publish clears
+    /// them, as it clears the failure from the record.
+    #[test]
+    fn the_tab_lines_name_the_failure_and_end_the_fix_on_p() {
+        let (mut repo, _root_guard) = crate::commands::testutil::fixture("publish-tab-lines");
+        let missing = repo.root.join("no-such-mount").join("team");
+        let failure = |repo: &Repo| {
+            let (cause, fix) = failure_of(repo, &anyhow::Error::msg(NotWritable(missing.clone())));
+            Some(Failure {
+                at: "2026-11-30T14:02:00Z".to_string(),
+                cause,
+                fix,
+            })
+        };
+        Record {
+            last_good: Some("2026-11-30T13:02:00Z".to_string()),
+            failure: failure(&repo),
+        }
+        .write(&repo);
+        assert_eq!(tab_lines(&repo), Vec::<String>::new(), "sharing is off");
+
+        repo.config.shared.dir = missing.display().to_string();
+        let at = |raw: &str| crate::clock::format_local(raw, "%H:%M").unwrap();
+        let lines = tab_lines(&repo);
+        assert_eq!(
+            lines[0],
+            format!(
+                "publish failed {}: {} is not there. Last good publish {}.",
+                at("2026-11-30T14:02:00Z"),
+                missing.display(),
+                at("2026-11-30T13:02:00Z")
+            )
+        );
+        assert!(
+            lines[1].starts_with("Mount the shared folder, or set [shared] dir in ")
+                && lines[1].ends_with("overrides/config.toml, then press [p]."),
+            "{lines:?}"
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+
+        Record {
+            last_good: Some("2026-11-30T15:00:00Z".to_string()),
+            failure: None,
+        }
+        .write(&repo);
+        assert_eq!(tab_lines(&repo), Vec::<String>::new(), "a good publish");
     }
 }
