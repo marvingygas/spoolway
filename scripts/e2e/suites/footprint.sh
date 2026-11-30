@@ -54,9 +54,13 @@ FLAT_TOLERANCE_PCT=10  # small history vs. 5,000 transcripts and a 40 MB ledger
 EVAL_SETTLE_S=5        # UI back under its Eval budget this long after leaving Eval
 # The Eval tab keeps the rows of its last load until `[r]` or an applied
 # filter, so the next visit draws them at once with no ledger read. Those rows
-# stay resident after leaving the tab, about 1.6 KB per ledger line, so the UI's
-# Eval budget is its own plus this much per megabyte of ledger read.
-EVAL_KEPT_PER_LEDGER_MB=4
+# stay resident after leaving the tab: 1,634 bytes per ledger line, measured on
+# this suite's ledger and rounded up below. The Eval budget is what the UI held
+# just before Eval opened, plus this much per ledger line, plus EVAL_SLACK_MB.
+# That leaves about 16 MB above what the kept rows measured, under the ~30 MB a
+# load arena left resident (`src/memory.rs`), so that failure still fails here.
+EVAL_KEPT_B_PER_LINE=1700
+EVAL_SLACK_MB=10
 
 LANES=5
 TRANSCRIPTS=5000
@@ -80,7 +84,6 @@ export SPOOLWAY_SKIP_VERSION_CHECK=1
 
 UI_LIMIT_MB=$((UI_BASE_MB + UI_PER_LANE_MB * LANES))
 DISPATCH_LIMIT_MB=$((DISPATCH_BASE_MB + DISPATCH_PER_LANE_MB * LANES))
-EVAL_LIMIT_MB=$((UI_LIMIT_MB + EVAL_KEPT_PER_LEDGER_MB * LEDGER_MB))
 
 new_forge "$LIVE/forge"
 install_agents "$LIVE/bin" "$LIVE/ctl" "" "" "" "$FORGE"
@@ -351,10 +354,15 @@ measure large
 # Eval reads the ledger and the sessions on a background thread, so it may go
 # over budget while it does. It keeps the rows it loaded after it is left, and
 # only those: whatever else the load used has to go back to the system within a
-# few seconds of leaving, so the UI ends under its Eval budget. The screen of the
-# large history is still open, on the queue tab; `5` opens Eval.
+# few seconds of leaving. The budget is therefore measured from this run: what
+# the UI holds now, before Eval opens, plus the rows the ledger's lines keep.
+# The screen of the large history is still open, on the queue tab; `5` opens
+# Eval.
 eval_back_mb=""
 eval_stuck=""
+eval_before_kb=$(now_kb "$E2E_SCREEN_PID")
+ledger_lines=$(wc -l < "$SPOOLWAY_PROJECT_HOME/usage.jsonl")
+EVAL_LIMIT_MB=$(mb $((${eval_before_kb:-0} + ledger_lines * EVAL_KEPT_B_PER_LINE / 1024 + EVAL_SLACK_MB * 1024)))
 screen_press 5   # eval
 # Left only once the load is over, which is not what is measured: a load left
 # early holds its memory until it ends, and on a slow runner that is after the
@@ -476,7 +484,7 @@ else
 Read $LIVE/window.large for the dispatcher. This check has no number to raise."
 fi
 
-eval_what="UI back under $EVAL_LIMIT_MB MB within $EVAL_SETTLE_S s of leaving Eval"
+eval_what="UI back under $EVAL_LIMIT_MB MB within $EVAL_SETTLE_S s of leaving Eval ($(mb "${eval_before_kb:-0}") MB before Eval + $EVAL_KEPT_B_PER_LINE B × $ledger_lines ledger lines + $EVAL_SLACK_MB MB)"
 if [ "$settled" -eq 1 ]; then
   ok "$eval_what"
 else
@@ -488,8 +496,11 @@ else
   hint eval-settle "The Eval tab never opened, did not finish loading, or did not give its
 memory back. Large reads should happen on a background thread whose memory
 is returned to the system when the load ends; only the rows the tab keeps for
-its next visit may stay. If those rows grew, EVAL_KEPT_PER_LEDGER_MB is the
-number to raise, in its own PR. A longer EVAL_SETTLE_S only hides the leak."
+its next visit may stay. About 30 MB above the kept rows is a load arena
+left resident: read src/memory.rs. If the kept rows grew per line,
+EVAL_KEPT_B_PER_LINE is the number to raise, in its own PR. EVAL_SLACK_MB is
+not: raised past about 20 it hides the arena. A longer EVAL_SETTLE_S only
+hides the leak."
 fi
 
 if [ "${#HINTS[@]}" -gt 0 ]; then
