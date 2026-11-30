@@ -115,9 +115,9 @@ const SECS_PER_DAY: u64 = 86_400;
 /// process.
 ///
 /// Called from every command's own startup, and from the screen's own thread
-/// for bare `spoolway`, rather than wired to one in particular — the `Once` gate is what makes that safe: a `spoolway queue
-/// list` right after a `spoolway report` in the same process sweeps nothing
-/// twice.
+/// for bare `spoolway`, rather than wired to one in particular — the `Once`
+/// gate is what makes that safe: a `spoolway queue list` right after a
+/// `spoolway report` in the same process sweeps nothing twice.
 pub fn sweep_once(repo: &Repo) {
     static DONE: Once = Once::new();
     DONE.call_once(|| sweep_now(repo));
