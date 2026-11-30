@@ -314,7 +314,8 @@ enum View {
     Notice(Notice),
 }
 
-/// The active section while the tab is open. Built fresh on every visit.
+/// The active section while the tab is open. Built fresh on every visit, then
+/// opened on the cursor the tab kept from the last one — see [`super::View`].
 pub(super) struct ActiveSection {
     files: Vec<FileRow>,
     /// Why no key is marked ignored, when `override list`'s own read of the
@@ -322,7 +323,7 @@ pub(super) struct ActiveSection {
     pub(super) stale: Option<String>,
     view: View,
     /// Which of [`ActiveSection::rows`] the cursor is on.
-    cursor: usize,
+    pub(super) cursor: usize,
     selected: BTreeSet<Item>,
     /// Whether `edit` opened an editor on a file since the layer was last
     /// read: the save happens in the editor's own pane or window, so the

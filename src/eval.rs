@@ -3944,8 +3944,9 @@ struct Filters {
     trial_sort: Option<Sort>,
     /// Which figures the lanes and directory tables draw, flipped by `t` —
     /// kept here for the same reason the sorts are, so it rides along with
-    /// `←`/`→`, `r`, a change of `by` and the filter panel. Never saved: every
-    /// visit opens on totals.
+    /// `←`/`→`, `r`, a change of `by` and the filter panel. Never saved to
+    /// disk: bare `spoolway` keeps it between visits to the eval tab, in the
+    /// tab's [`View`], until it quits.
     figures: Figures,
 }
 
@@ -5354,7 +5355,7 @@ fn filter_fields(table: TableKind) -> &'static [FilterField] {
 /// moment `f` opened the panel, since nothing in [`Mode::Filter`] lets the
 /// arrows change the table while it is up: there they change a row's value.
 /// `esc` drops this untouched; `enter` turns it back into the real `Filters`
-/// and reloads — see `run_screen_with`'s own handling of [`Mode::Filter`].
+/// and reloads — see `run_screen_on`'s own handling of [`Mode::Filter`].
 #[derive(Debug, Clone)]
 struct Draft {
     field: usize,
@@ -5544,7 +5545,7 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
 }
 
 /// Hands freed memory back to the system when dropped — see the use in
-/// [`run_screen_with`] for why its place among the locals matters.
+/// [`run_screen_on`] for why its place among the locals matters.
 struct TrimOnDrop;
 
 impl Drop for TrimOnDrop {
@@ -5555,6 +5556,40 @@ impl Drop for TrimOnDrop {
 
 /// The hint under an error notice.
 const NOTICE_KEYS: &str = "[any key] continue";
+
+/// How bare `spoolway`'s eval tab was left: the table on screen, the
+/// cursor, and the filters, which carry each table's sort and the totals or
+/// per-task figures. The shell keeps one for as long as it runs and hands it
+/// back on the next visit, so the tab opens the way it was left.
+///
+/// Plain values only. The loaded rows, the built table and a load still in
+/// flight stay on the visit's own [`ScreenState`], so leaving the tab still
+/// frees the table's memory and stops its load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct View {
+    table: TableKind,
+    cursor: usize,
+    filters: Filters,
+}
+
+impl View {
+    /// What a first visit opens on: the lanes table, the top row, and
+    /// `args` as filters.
+    fn from_args(args: &EvalArgs) -> View {
+        View {
+            table: TableKind::Lanes,
+            cursor: 0,
+            filters: Filters::from_args(args),
+        }
+    }
+}
+
+impl Default for View {
+    /// What bare `spoolway`'s eval tab opens on before it has been left once.
+    fn default() -> View {
+        View::from_args(&bare_args())
+    }
+}
 
 struct ScreenState {
     table: TableKind,
@@ -5583,15 +5618,45 @@ struct TableCache {
 }
 
 impl ScreenState {
+    #[cfg(test)]
     fn new(args: &EvalArgs) -> ScreenState {
-        let filters = Filters::from_args(args);
+        ScreenState::from_view(View::from_args(args))
+    }
+
+    /// A visit that opens the way `view` says, with nothing loaded yet.
+    fn from_view(view: View) -> ScreenState {
+        let View {
+            table,
+            cursor,
+            filters,
+        } = view;
         ScreenState {
-            table: TableKind::Lanes,
-            cursor: 0,
+            table,
+            cursor,
             scope_label: filters.scope.label(),
             filters,
             mode: Mode::Browsing,
             built: RefCell::new(None),
+        }
+    }
+
+    /// The view to keep when the tab is left now. Left while a load runs,
+    /// that load's filters are the ones kept, and its reset cursor with
+    /// them: they are what the person last asked for, and the next visit
+    /// loads them again.
+    fn view(&self) -> View {
+        let (filters, cursor) = match &self.mode {
+            Mode::Loading {
+                filters,
+                reset_cursor,
+                ..
+            } => (filters, if *reset_cursor { 0 } else { self.cursor }),
+            _ => (&self.filters, self.cursor),
+        };
+        View {
+            table: self.table,
+            cursor,
+            filters: filters.clone(),
         }
     }
 
@@ -5723,7 +5788,7 @@ impl ScreenState {
     ///
     /// A failure with a table already on screen becomes the same notice
     /// every other failure here is; one on the visit's first load has no
-    /// table to sit over, and lands in `failed` for [`run_screen_with`] to
+    /// table to sit over, and lands in `failed` for [`run_screen_on`] to
     /// hold on the tab.
     fn settle(&mut self, loaded: &mut Option<Loaded>, failed: &mut Option<String>) -> bool {
         let Mode::Loading { pending, .. } = &mut self.mode else {
@@ -5777,14 +5842,19 @@ impl ScreenState {
 /// Nothing below the strip differs. `spoolway eval` itself never opens
 /// this any more — it prints, same as every other flag — so this tab is
 /// the one place left that reaches it at all.
+///
+/// Opens on `view` and leaves in it the view the tab was left in, so the
+/// shell can hand it back on the next visit. The rows are loaded again
+/// every visit.
 pub(crate) fn tab(
     repo: &Repo,
     pipelines: &Pipelines,
+    view: &mut View,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    run_screen(repo, pipelines, &bare_args(), writer, input, out)
+    run_screen(repo, pipelines, view, writer, input, out)
 }
 
 /// Every flag at its bare default — what bare `spoolway`'s eval tab opens
@@ -5813,24 +5883,40 @@ fn bare_args() -> EvalArgs {
 }
 
 /// The screen's own loop, loading on a thread of its own — see
-/// [`run_screen_with`].
+/// [`run_screen_on`].
 fn run_screen(
     repo: &Repo,
     pipelines: &Pipelines,
-    args: &EvalArgs,
+    view: &mut View,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    run_screen_with(
+    run_screen_on(
         repo,
         pipelines,
-        args,
+        view,
         |filters| load_in_background(repo, filters),
         writer,
         input,
         out,
     )
+}
+
+/// [`run_screen_on`] opening on `args` as filters, for the tests that
+/// drive the screen from a set of flags.
+#[cfg(test)]
+fn run_screen_with(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    args: &EvalArgs,
+    start: impl FnMut(&Filters) -> Pending,
+    writer: &mut crate::screen::frame_writer::FrameWriter,
+    input: &mut impl PollableRead,
+    out: &mut (impl std::io::Write + Send),
+) -> Result<crate::screen::shell::Leave> {
+    let mut view = View::from_args(args);
+    run_screen_on(repo, pipelines, &mut view, start, writer, input, out)
 }
 
 /// The screen's own loop. Ends in [`Leave::Quit`] on `q` or when the input
@@ -5849,11 +5935,15 @@ fn run_screen(
 /// frame, so a held key draws one frame for the burst rather than one each;
 /// see the loop for what ends a burst early.
 ///
+/// Opens on `view` and leaves in it the view the screen ended in, however
+/// it ended but for an error, so bare `spoolway` can open its eval tab the
+/// way it was left.
+///
 /// [`Leave::Quit`]: crate::screen::shell::Leave::Quit
-fn run_screen_with(
+fn run_screen_on(
     repo: &Repo,
     pipelines: &Pipelines,
-    args: &EvalArgs,
+    view: &mut View,
     mut start: impl FnMut(&Filters) -> Pending,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
@@ -5866,7 +5956,7 @@ fn run_screen_with(
     // freed before this trims, on every way out of the function. Leaving the
     // tab is when the table's memory should go back.
     let _trim_on_leave = TrimOnDrop;
-    let mut state = ScreenState::new(args);
+    let mut state = ScreenState::from_view(view.clone());
     let mut loaded: Option<Loaded> = None;
     // The reason the visit's first load failed, once it has. Hosted, the tab
     // still has a strip and other tabs to open, so the reason is held on it
@@ -5929,6 +6019,7 @@ fn run_screen_with(
             }
         };
         if let Some(message) = failed {
+            *view = state.view();
             return Ok(match crate::screen::shell::leave_on(key) {
                 Some(leave) => leave,
                 None if crate::screen::shell::hosted().is_some() => {
@@ -5954,6 +6045,7 @@ fn run_screen_with(
                 if matches!(state.mode, Mode::Browsing | Mode::Loading { .. })
                     && let Some(leave) = crate::screen::shell::leave_on(key)
                 {
+                    *view = state.view();
                     return Ok(leave);
                 }
                 if key == Key::Char('q') {
@@ -6192,6 +6284,7 @@ fn run_screen_with(
             }
         }
     }
+    *view = state.view();
     Ok(Leave::Quit)
 }
 

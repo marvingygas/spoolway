@@ -6707,6 +6707,104 @@ fn opening_title(groups: &[Group]) -> &'static str {
     }
 }
 
+/// How bare `spoolway`'s queue tab was left: the search, whether done
+/// groups are shown, which pane has the focus, and both cursors. The shell
+/// keeps one for as long as it runs and hands it back on the next visit, so
+/// the tab opens the way it was left.
+///
+/// Only those values. The groups are read again on every visit and the
+/// reader is started for that visit alone. Ticked groups and gates are not
+/// kept: either would act on the next `enter` against rows read after it was
+/// set. A cursor past the end of rows that shrank meanwhile is pulled back
+/// onto the last one by [`clamp_cursors`] as the visit opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueueView {
+    focus: Focus,
+    hide_scope: HideScope,
+    filter: String,
+    group_cursor: usize,
+    task_cursor: usize,
+}
+
+impl Default for QueueView {
+    /// What a fresh [`ScreenState`] opens on.
+    fn default() -> QueueView {
+        QueueView::of(&ScreenState::new())
+    }
+}
+
+impl QueueView {
+    /// How `state` is left now.
+    fn of(state: &ScreenState) -> QueueView {
+        QueueView {
+            focus: state.focus,
+            hide_scope: state.hide_scope,
+            filter: state.filter.clone(),
+            group_cursor: state.group_cursor,
+            task_cursor: state.task_cursor,
+        }
+    }
+
+    /// Open `state` the way this was left.
+    fn apply(&self, state: &mut ScreenState) {
+        state.focus = self.focus;
+        state.hide_scope = self.hide_scope;
+        state.filter = self.filter.clone();
+        state.group_cursor = self.group_cursor;
+        state.task_cursor = self.task_cursor;
+    }
+}
+
+/// How bare `spoolway`'s routines tab was left: which pane has the focus and
+/// both cursors, kept the way [`QueueView`] is and for the same time. Ticked
+/// folders are not kept, for the reason ticked groups are not. A cursor past
+/// the end of a shorter list is pulled back onto its last row as the visit
+/// opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutinesView {
+    focus: Focus,
+    folder_cursor: usize,
+    task_cursor: usize,
+}
+
+impl Default for RoutinesView {
+    /// What a fresh [`RoutineNav`] opens on.
+    fn default() -> RoutinesView {
+        RoutinesView::of(&RoutineNav::new())
+    }
+}
+
+impl RoutinesView {
+    fn of(nav: &RoutineNav) -> RoutinesView {
+        RoutinesView {
+            focus: nav.focus,
+            folder_cursor: nav.folder_cursor,
+            task_cursor: nav.task_cursor,
+        }
+    }
+
+    /// A [`RoutineNav`] opening the way this was left, over `routines` as
+    /// this visit read them. The list's cursor is pulled back onto its last
+    /// row by [`reload_jobs`], which counts the job rows under the routines
+    /// too; the tasks cursor is pulled back here, onto the last task of the
+    /// routine it now sits on. Focus on the tasks pane goes back to the list
+    /// when the cursor no longer sits on a routine, as `←`/`→` never leave
+    /// it on a job row, which has no tasks to show.
+    fn nav(&self, routines: &[RoutineFolder]) -> RoutineNav {
+        let mut nav = RoutineNav::new();
+        nav.folder_cursor = self.folder_cursor;
+        let tasks = highlighted_routine_folder(routines, &nav).map(|folder| folder.tasks.len());
+        nav.task_cursor = self
+            .task_cursor
+            .min(tasks.unwrap_or(0).saturating_sub(1));
+        nav.focus = match tasks {
+            Some(_) => self.focus,
+            None => Focus::Groups,
+        };
+        nav
+    }
+}
+
 /// Bare `spoolway`'s queue tab: the same screen `spoolway queue` used to open
 /// on its own, over the terminal the shell around it already holds — so no
 /// guard and no `ctrl-c` handler of its own. Answers the [`Leave`] that ended
@@ -6717,11 +6815,15 @@ fn opening_title(groups: &[Group]) -> &'static str {
 /// is held on the tab as its [`Mode::Outcome`] instead, closed like any
 /// other.
 ///
+/// Opens on `view`, how the last visit left the tab, over groups read
+/// afresh, and leaves in it how this visit left the tab.
+///
 /// [`Leave`]: crate::screen::shell::Leave
 pub(crate) fn queue_tab(
     repo: &Repo,
     pipelines: &Pipelines,
     cwd: &std::path::Path,
+    view: &mut QueueView,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
@@ -6735,6 +6837,10 @@ pub(crate) fn queue_tab(
     } = super::pending::list_rows(repo)?;
     let routines = super::routines::list_routines(repo)?;
     let mut state = ScreenState::new();
+    view.apply(&mut state);
+    // The search, the done groups and the focus decide which rows are
+    // shown, so the cursors are pulled onto the rows they leave only now.
+    clamp_cursors(&groups, &mut state);
     let dir = repo.pending_dir();
     if let Some(msg) = opening_message(&dir, &skipped, &groups) {
         state
@@ -6750,16 +6856,17 @@ pub(crate) fn queue_tab(
         plans: plans_error,
     });
     state.mode = state.after_popup(Mode::Browsing);
-    let exit = run_screen_from(
+    let exit = run_screen_on(
         repo,
         pipelines,
         cwd,
         (groups, routines),
-        state,
+        &mut state,
         writer,
         input,
         out,
     )?;
+    *view = QueueView::of(&state);
     Ok(match exit {
         ScreenExit::Quit => Leave::Quit,
         ScreenExit::Leave(leave) => leave,
@@ -6773,9 +6880,9 @@ pub(crate) fn queue_tab(
 /// The routine folders are read here, once per visit — and again only
 /// after delete removes one, see [`after_routine_delete`] — so a routine
 /// saved with save as routine on the queue tab is listed the moment its
-/// digit opens this one. Each visit also starts on a fresh [`RoutineNav`],
-/// with nothing ticked and both cursors at the top, the same as the queue
-/// tab starts each visit fresh.
+/// digit opens this one. Each visit opens its [`RoutineNav`] the way `view`
+/// says the last one was left, with nothing ticked, the same as the queue
+/// tab opens on its [`QueueView`], and leaves in `view` how this one was.
 ///
 /// The pending groups are not read: nothing on this tab draws or queues
 /// them, and the screen's own poll fills them in anyway — see
@@ -6786,6 +6893,7 @@ pub(crate) fn routines_tab(
     repo: &Repo,
     pipelines: &Pipelines,
     cwd: &std::path::Path,
+    view: &mut RoutinesView,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
@@ -6794,17 +6902,22 @@ pub(crate) fn routines_tab(
 
     let routines = super::routines::list_routines(repo)?;
     let mut state = ScreenState::new();
-    state.mode = Mode::Routines(RoutineNav::new());
-    let exit = run_screen_from(
+    state.mode = Mode::Routines(view.nav(&routines));
+    let exit = run_screen_on(
         repo,
         pipelines,
         cwd,
         (Vec::new(), routines),
-        state,
+        &mut state,
         writer,
         input,
         out,
     )?;
+    // The tab is left only from the routines pane itself, so this is how it
+    // was left. Quit from under a popup keeps what the last visit left.
+    if let Mode::Routines(nav) = &state.mode {
+        *view = RoutinesView::of(nav);
+    }
     Ok(match exit {
         ScreenExit::Quit => Leave::Quit,
         ScreenExit::Leave(leave) => leave,
@@ -6837,13 +6950,9 @@ fn run_screen(
     )
 }
 
-/// [`run_screen`], opening on `state` rather than a fresh one — the queue
-/// tab's opening message is the one caller that needs another. `lists` is the
-/// pending groups and the routine folders, paired so this stays inside the
-/// argument count the rest of this module keeps to. `writer` pushed the
-/// count past that anyway — every argument here is a distinct piece of the
-/// screen's own state, so bundling further would only hide that, the same
-/// reasoning `status::mod`'s own `too_many_arguments` allow gives.
+/// [`run_screen_on`] over a `state` it owns, for the tests that open the
+/// screen on a state of their own and have no use for it once it ends.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_screen_from(
     repo: &Repo,
@@ -6851,6 +6960,30 @@ fn run_screen_from(
     cwd: &std::path::Path,
     lists: (Vec<Group>, Vec<RoutineFolder>),
     mut state: ScreenState,
+    writer: &mut crate::screen::frame_writer::FrameWriter,
+    input: &mut impl PollableRead,
+    out: &mut (impl std::io::Write + Send),
+) -> Result<ScreenExit> {
+    run_screen_on(repo, pipelines, cwd, lists, &mut state, writer, input, out)
+}
+
+/// [`run_screen`], opening on `state` rather than a fresh one, and leaving
+/// it with the caller once the screen ends: the queue tab opens on its
+/// opening message and its [`QueueView`], the routines tab on its
+/// [`RoutinesView`], and both read how the screen was left from `state`
+/// afterwards. `lists` is the pending groups and the routine folders, paired
+/// so this stays inside the argument count the rest of this module keeps
+/// to. `writer` pushed the count past that anyway — every argument here is a
+/// distinct piece of the screen's own state, so bundling further would only
+/// hide that, the same reasoning `status::mod`'s own `too_many_arguments`
+/// allow gives.
+#[allow(clippy::too_many_arguments)]
+fn run_screen_on(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    cwd: &std::path::Path,
+    lists: (Vec<Group>, Vec<RoutineFolder>),
+    state: &mut ScreenState,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
@@ -6898,22 +7031,22 @@ fn run_screen_from(
         // eventually name the branch `enter` would read right now, just
         // from whatever the reader last landed rather than a read of its
         // own.
-        refresh_from_reader(&reader, &mut known_reading, &mut groups, &mut state);
-        reload_jobs(repo, &routines, &mut state);
-        settle_queued(&mut state);
+        refresh_from_reader(&reader, &mut known_reading, &mut groups, state);
+        reload_jobs(repo, &routines, state);
+        settle_queued(state);
         let panes = Panes {
             repo,
             routines: &routines,
             routines_dir: &routines_dir,
             pipelines,
         };
-        draw(&groups, &panes, &state, writer, out);
+        draw(&groups, &panes, state, writer, out);
         let Some(key) = wait_for_key(
             &reader,
             &mut known_reading,
             &mut groups,
             &panes,
-            &mut state,
+            state,
             writer,
             input,
             out,
@@ -6952,10 +7085,10 @@ fn run_screen_from(
         // pipeline search, and `Mode::EditPipeline`'s, `Mode::EditLandsIn`'s
         // and `Mode::EditDependsOn`'s search.
         match &state.mode {
-            Mode::Filter => handle_filter_key(&groups, &mut state, key),
+            Mode::Filter => handle_filter_key(&groups, state, key),
             Mode::Gate { cursor, dependents } => {
                 let (cursor, dependents) = (*cursor, *dependents);
-                handle_gate_key(&groups, pipelines, &mut state, (cursor, dependents), key);
+                handle_gate_key(&groups, pipelines, state, (cursor, dependents), key);
             }
             Mode::Trial(trial) => match key {
                 // The first screen's own `enter`: advance to the second
@@ -7026,8 +7159,8 @@ fn run_screen_from(
                     // Under the loading spool, as the `enter` that opened
                     // the gate was: this runs the same checks and writes.
                     state.mode = crate::screen::spool::under_spool(writer, out, input, || {
-                        let mode = resume(&at, &then, Tracking::Off, &mut groups, &mut state);
-                        read_jobs_for(repo, &mode, &mut state);
+                        let mode = resume(&at, &then, Tracking::Off, &mut groups, state);
+                        read_jobs_for(repo, &mode, state);
                         mode
                     });
                     // `resume` may have just landed a submission straight
@@ -7062,10 +7195,10 @@ fn run_screen_from(
                         base: &base,
                         routines: &routines,
                     };
-                    draw_bare(&groups, &panes, &state, writer, out);
+                    draw_bare(&groups, &panes, state, writer, out);
                     state.mode = crate::screen::spool::under_spool(writer, out, input, || {
-                        let mode = resume(&at, &then, tracking, &mut groups, &mut state);
-                        read_jobs_for(repo, &mode, &mut state);
+                        let mode = resume(&at, &then, tracking, &mut groups, state);
+                        read_jobs_for(repo, &mode, state);
                         mode
                     });
                     known_reading = known_reading.max(reader.started_count());
@@ -7150,7 +7283,7 @@ fn run_screen_from(
                             &nav,
                             Tracking::Ask,
                         );
-                        read_jobs_for(repo, &mode, &mut state);
+                        read_jobs_for(repo, &mode, state);
                         mode
                     });
                 }
@@ -7165,7 +7298,7 @@ fn run_screen_from(
                 Key::Char('o') => {
                     let nav = nav.clone();
                     let menu = crate::screen::spool::under_spool(writer, out, input, || {
-                        read_jobs_for(repo, &Mode::Routines(nav.clone()), &mut state);
+                        read_jobs_for(repo, &Mode::Routines(nav.clone()), state);
                         routine_options(repo, pipelines, &routines, &state.jobs, &nav)
                     });
                     if let Some(menu) = menu {
@@ -7210,7 +7343,7 @@ fn run_screen_from(
                                         }
                                         Err(text) => job_not_changed(&nav, text),
                                     };
-                                    read_jobs_for(repo, &mode, &mut state);
+                                    read_jobs_for(repo, &mode, state);
                                     mode
                                 });
                         }
@@ -7244,7 +7377,7 @@ fn run_screen_from(
                 state.mode = match walk.saves_on(key) {
                     true => crate::screen::spool::under_spool(writer, out, input, || {
                         let mode = after(walk.key(repo, pipelines, key));
-                        read_jobs_for(repo, &mode, &mut state);
+                        read_jobs_for(repo, &mode, state);
                         mode
                     }),
                     false => after(walk.key(repo, pipelines, key)),
@@ -7265,7 +7398,7 @@ fn run_screen_from(
                     state.mode = crate::screen::spool::under_spool(writer, out, input, || {
                         let result = delete_routine(repo, &target);
                         let mode = after_routine_delete(repo, &mut routines, nav, result);
-                        read_jobs_for(repo, &mode, &mut state);
+                        read_jobs_for(repo, &mode, state);
                         mode
                     });
                 }
@@ -7281,7 +7414,7 @@ fn run_screen_from(
                     // are read again before anything draws.
                     state.mode = crate::screen::spool::under_spool(writer, out, input, || {
                         let outcome = delete_pending(repo, &target, &set);
-                        after_pending_delete(repo, &mut groups, &mut state, outcome)
+                        after_pending_delete(repo, &mut groups, state, outcome)
                     });
                     // `groups` was just read again with the deleted files
                     // gone; a reading already in flight could still carry
@@ -7299,7 +7432,7 @@ fn run_screen_from(
                     // Under the loading spool, as a pending delete is.
                     state.mode = crate::screen::spool::under_spool(writer, out, input, || {
                         let outcome = delete_plan(repo, &page);
-                        after_plan_delete(repo, &mut groups, &mut state, &page, outcome)
+                        after_plan_delete(repo, &mut groups, state, &page, outcome)
                     });
                     // A reading already in flight could still carry the
                     // removed page back, as after a pending delete.
@@ -7335,7 +7468,7 @@ fn run_screen_from(
                     // inside the picker reads nothing.
                     crate::screen::picker::Picked::Chosen(name) => {
                         let mode = crate::screen::spool::under_spool(writer, out, input, || {
-                            set_pipeline(repo, pipelines, &mut groups, &mut state, &menu, &name)
+                            set_pipeline(repo, pipelines, &mut groups, state, &menu, &name)
                         });
                         // `set_pipeline` may have read `groups` again or
                         // patched them; a reading already in flight could
@@ -7361,7 +7494,7 @@ fn run_screen_from(
                     // Under the loading spool, as `set_pipeline` is.
                     crate::screen::picker::Picked::Chosen(branch) => {
                         let mode = crate::screen::spool::under_spool(writer, out, input, || {
-                            set_lands_in(repo, &mut groups, &mut state, &menu, &branch)
+                            set_lands_in(repo, &mut groups, state, &menu, &branch)
                         });
                         // As after `set_pipeline`: a reading already in
                         // flight could still carry the old `base:` back.
@@ -7385,7 +7518,7 @@ fn run_screen_from(
                     // Under the loading spool, as `set_pipeline` is.
                     crate::screen::picker::Picked::Chosen(target) => {
                         let mode = crate::screen::spool::under_spool(writer, out, input, || {
-                            set_depends_on(repo, &mut groups, &mut state, &menu, target.as_ref())
+                            set_depends_on(repo, &mut groups, state, &menu, target.as_ref())
                         });
                         // As after `set_pipeline`: a reading already in
                         // flight could still carry the old fields back.
@@ -7412,8 +7545,8 @@ fn run_screen_from(
                         // spool is down again before a picker draws, so it
                         // never covers the picker's own waiting row.
                         state.mode = crate::screen::spool::under_spool(writer, out, input, || {
-                            let mode = picked.run(&groups, &routines, &state, &menu, item);
-                            read_jobs_for(repo, &mode, &mut state);
+                            let mode = picked.run(&groups, &routines, state, &menu, item);
+                            read_jobs_for(repo, &mode, state);
                             mode
                         });
                     }
@@ -7445,14 +7578,14 @@ fn run_screen_from(
                             pipelines,
                             &base,
                             &mut groups,
-                            &mut state,
+                            state,
                             Tracking::Ask,
                         )
                     });
                     state.mode = mode;
                     known_reading = known_reading.max(reader.started_count());
                 }
-                _ => handle_browse_key(&groups, &mut state, key),
+                _ => handle_browse_key(&groups, state, key),
             },
         }
     }
@@ -7679,7 +7812,7 @@ fn adopt_groups(fresh: Vec<Group>, groups: &mut Vec<Group>, state: &mut ScreenSt
 /// again — the same tolerance `commands::dispatch`'s own pass loop gives a
 /// queue read that comes back unreadable mid-run.
 ///
-/// No production caller any more — [`run_screen_from`]'s loop reads
+/// No production caller any more — [`run_screen_on`]'s loop reads
 /// through [`QueueReader`] and `refresh_from_reader` instead, so a key
 /// never waits on this itself — but kept, test-only, as the plain
 /// synchronous read it always was: its own test below is what checks the
@@ -7711,7 +7844,7 @@ struct QueueSnapshot {
     plans_error: Option<String>,
 }
 
-/// The read [`run_screen_from`]'s loop used to run on the key thread itself
+/// The read [`run_screen_on`]'s loop used to run on the key thread itself
 /// — `crate::repo::branch_at` for `state.board_branch`, every key, and
 /// `super::pending::list_rows` once a second while idle — kept
 /// off that thread by a thread of its own: [`crate::status`]'s own generic
@@ -7850,7 +7983,7 @@ fn build_queue_snapshot(
 
 /// Ask [`QueueReader`] for one more reading, and adopt it into `groups` and
 /// `state.board_branch` only if it landed on a generation above `known` —
-/// the ratchet [`run_screen_from`]'s loop keeps across every call, bumped
+/// the ratchet [`run_screen_on`]'s loop keeps across every call, bumped
 /// here to whatever is adopted and bumped separately, by
 /// [`QueueReader::started_count`], the moment a key edits `groups` directly
 /// (`finish_submit`'s own `groups.retain`, once a submission lands) — see
@@ -8449,7 +8582,7 @@ fn activate_refusal(repo: &Repo, job: &crate::jobs::Job) -> Option<String> {
 /// menu.
 ///
 /// `enter` is the one key that needs the repo — it needs the repo and the
-/// pipelines to submit — so `run_screen_from` reads it first, and nothing
+/// pipelines to submit — so `run_screen_on` reads it first, and nothing
 /// this reads can leave the screen or reach outside it. `o` only opens the
 /// menu; what an item picked off it needs is handed to it then, by
 /// [`Picked`]. `q` reaches this function like any other unrecognised
@@ -20692,6 +20825,7 @@ mod tests {
             &repo,
             &Pipelines::builtin(),
             &repo.root,
+            &mut QueueView::default(),
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,

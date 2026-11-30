@@ -27,7 +27,9 @@ enum View {
     Failed(Notice),
 }
 
-/// The prompts section while the tab is open. Built fresh on every visit.
+/// The prompts section while the tab is open. Built fresh on every visit, then
+/// opened on the cursor and search the tab kept from the last one — see
+/// [`super::View`].
 pub(super) struct PromptsSection {
     /// Every prompt the checkout's `.spoolway/prompts/` holds, sorted.
     names: Vec<String>,
@@ -38,9 +40,9 @@ pub(super) struct PromptsSection {
     pub(super) stale: Option<String>,
     view: View,
     /// Which prompt the cursor is on, among the ones the search leaves.
-    cursor: usize,
+    pub(super) cursor: usize,
     /// The search query, kept after `enter` leaves the search row.
-    filter: String,
+    pub(super) filter: String,
 }
 
 /// The column `overridden` starts at, counted from the prompt's name: the

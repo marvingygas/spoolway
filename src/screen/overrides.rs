@@ -165,7 +165,58 @@ enum Mode {
     Delete(active::Deletion),
 }
 
-/// Everything the tab holds while it is open. Built fresh on every visit.
+/// How the overrides tab was left: the section on screen, and the search
+/// and the cursor of each section that has them. The shell keeps one for as
+/// long as it runs and hands it back on the next visit, so the tab opens the
+/// way it was left.
+///
+/// Plain values only, never the [`State`] they came from: the branch
+/// picker's fetch lives in the active section's own view, and keeping that
+/// would keep the fetch running past the visit. The config, the pipelines
+/// and the layer are read again on every visit, and a cursor past the end of
+/// a list that shrank meanwhile is pulled back onto its last row by
+/// [`State::reload`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct View {
+    section: Section,
+    filter: String,
+    cursor: usize,
+    pipeline: (String, usize),
+    prompts: (String, usize),
+    active: usize,
+}
+
+impl Default for View {
+    /// What a first visit opens on: config, with no search and every cursor
+    /// at the top.
+    fn default() -> View {
+        View {
+            section: Section::Config,
+            filter: String::new(),
+            cursor: 0,
+            pipeline: (String::new(), 0),
+            prompts: (String::new(), 0),
+            active: 0,
+        }
+    }
+}
+
+impl View {
+    /// How `state` is left now.
+    fn of(state: &State) -> View {
+        View {
+            section: state.section,
+            filter: state.filter.clone(),
+            cursor: state.cursor,
+            pipeline: (state.pipeline.filter.clone(), state.pipeline.cursor),
+            prompts: (state.prompts.filter.clone(), state.prompts.cursor),
+            active: state.layer.cursor,
+        }
+    }
+}
+
+/// Everything the tab holds while it is open. Built fresh on every visit,
+/// then opened on the [`View`] the last visit left.
 struct State {
     section: Section,
     mode: Mode,
@@ -192,12 +243,19 @@ struct State {
 }
 
 impl State {
+    #[cfg(test)]
     fn new(repo: &Repo) -> State {
+        State::open(repo, &View::default())
+    }
+
+    /// The tab as it opens on a visit, read from `repo` and opened the way
+    /// `view` says the last visit left it.
+    fn open(repo: &Repo, view: &View) -> State {
         let mut state = State {
-            section: Section::Config,
+            section: view.section,
             mode: Mode::Browsing,
-            filter: String::new(),
-            cursor: 0,
+            filter: view.filter.clone(),
+            cursor: view.cursor,
             settings: Vec::new(),
             active: 0,
             stale: None,
@@ -205,6 +263,11 @@ impl State {
             prompts: prompts::PromptsSection::new(),
             layer: active::ActiveSection::new(),
         };
+        (state.pipeline.filter, state.pipeline.cursor) = view.pipeline.clone();
+        (state.prompts.filter, state.prompts.cursor) = view.prompts.clone();
+        state.layer.cursor = view.active;
+        // Clamps every cursor onto the rows read now, after the kept ones
+        // are in place.
         state.reload(repo);
         state
     }
@@ -463,15 +526,18 @@ fn layer_key_count(overrides: &std::path::Path) -> usize {
 }
 
 /// Bare `spoolway`'s overrides tab, over the terminal the shell already
-/// holds. Answers the [`Leave`] that ended it. Every visit opens on config,
-/// with the config, the pipelines and the layer read again.
+/// holds. Answers the [`Leave`] that ended it. Every visit opens on `view`,
+/// the section, searches and cursors the last visit left, with the config,
+/// the pipelines and the layer read again, and leaves in `view` how this
+/// visit left the tab.
 pub(crate) fn tab(
     repo: &Repo,
+    view: &mut View,
     writer: &mut super::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<Leave> {
-    let mut state = State::new(repo);
+    let mut state = State::open(repo, view);
     loop {
         writer.write_frame(&frame(&state), super::pane_size(), out);
         // Drawn again on every idle slice, not only after a key: a pane
@@ -497,6 +563,7 @@ pub(crate) fn tab(
         if state.at_rest()
             && let Some(leave) = shell::leave_on(key)
         {
+            *view = View::of(&state);
             return Ok(leave);
         }
         // A write, a delete or a hand-off goes under the loading spool, so
@@ -1151,6 +1218,7 @@ mod tests {
         let mut out = Vec::new();
         let leave = tab(
             &repo,
+            &mut View::default(),
             &mut super::super::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -1449,6 +1517,7 @@ mod tests {
         let mut input = std::io::Cursor::new(b"\r7\r".to_vec());
         tab(
             &repo,
+            &mut View::default(),
             &mut super::super::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -1724,6 +1793,7 @@ mod tests {
         let mut out = Vec::new();
         let leave = tab(
             &repo,
+            &mut View::default(),
             &mut super::super::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -1928,6 +1998,7 @@ mod tests {
         let mut out = Vec::new();
         tab(
             &repo,
+            &mut View::default(),
             &mut super::super::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,

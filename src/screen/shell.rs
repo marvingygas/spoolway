@@ -457,6 +457,14 @@ fn host(
     // once above.
     let mut board = crate::status::Board::hosted();
     let mut dispatch = DispatchTab::default();
+    // How each other tab was last left: its search, filters, sort, cursor
+    // and section, kept until the screen quits so a visit opens the way the
+    // last one ended. Only view values: each tab still reads its rows again
+    // on every visit, and starts and stops its own readers inside the visit.
+    let mut queue = crate::commands::QueueView::default();
+    let mut routines = crate::commands::RoutinesView::default();
+    let mut overrides = super::overrides::View::default();
+    let mut eval = crate::eval::View::default();
     let mut tab = Tab::Dispatch;
     let tabs = tabs_for(repo);
     // Read once, when the screen opens, as `repo`'s config was: the row names
@@ -492,19 +500,33 @@ fn host(
                     input,
                     out,
                 ),
-                Tab::Queue => {
-                    crate::commands::queue_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Queue => crate::commands::queue_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut queue,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Its routine folders are read again on every visit, so a
                 // routine saved with save as routine on the queue tab is
                 // already listed.
-                Tab::Routines => {
-                    crate::commands::routines_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Routines => crate::commands::routines_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut routines,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Read again on every visit, so a key set from the CLI while
                 // another tab was open is already listed with its value.
-                Tab::Overrides => super::overrides::tab(repo, &mut writer, input, out),
-                Tab::Eval => crate::eval::tab(repo, pipelines, &mut writer, input, out),
+                Tab::Overrides => {
+                    super::overrides::tab(repo, &mut overrides, &mut writer, input, out)
+                }
+                Tab::Eval => crate::eval::tab(repo, pipelines, &mut eval, &mut writer, input, out),
             })?
         };
         // A caught `ctrl-c` ends every tab's own wait with `None` — see
