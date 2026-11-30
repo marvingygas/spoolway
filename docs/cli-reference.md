@@ -156,7 +156,7 @@ The work that can show it is:
 | Dispatch | `enter` and the stop answers, `u`, and the board's `o`, `r` and `k` with every answer in their menus and confirms |
 | Queue and routines | `enter`, the issue question's `enter`, every item in the options menu, every save in a picker, the second stage of a trial, save as routine, every delete confirm, the routines tab's `o`, and the new-job save |
 | Overrides | `w`, saving a set value, delete, copying a prompt, saving a pipeline value, and every action in the layer menu: edit, promote, delete and set |
-| Eval | Opening the tab, `r`, the filter panel's `enter`, and `e` |
+| Eval | The first opening of the tab, a return to a read still running, `r`, the filter panel's `enter`, and `e` |
 | Any tab | A switch to another tab |
 
 Moving the cursor, `esc`, `f`, typing in a field, filter or search, and moves inside a picker

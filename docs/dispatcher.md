@@ -289,9 +289,11 @@ dispatcher has started a lane or a command step, the tab covers the board with a
 [`spoolway`](cli-reference.md#spoolway).
 
 A tab keeps its view until spoolway quits. Coming back to any tab shows its search, filters,
-sort, cursor, section, and the eval tab's totals or per-task view as they were left. The tab
-still reads its rows again on every visit, so a change made from the command line shows. A
-cursor past the end of a list that came back shorter moves to its last row. The queue tab's
+sort, cursor, section, and the eval tab's totals or per-task view as they were left. Every
+tab but eval reads its rows again on every visit, so a change made from the command line shows.
+The eval tab keeps the rows of its last read until `r` or the filter panel, as
+[Comparing pipelines](eval.md) describes. A cursor past the end of a list that came back
+shorter moves to its last row. The queue tab's
 cursor follows its group, so it stays on that group when another group above it leaves the list.
 A search that narrows a list keeps its `search:` row drawn, so a row it hides is accounted for.
 Ticked rows and gates are not kept. Nothing of this is saved to disk.
