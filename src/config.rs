@@ -471,7 +471,8 @@ pub struct SharedConfig {
     pub dir: String,
 
     /// How often a running dispatcher publishes, spelled the way
-    /// `housekeeping.calibrate_window` is, through [`human_duration`].
+    /// `housekeeping.calibrate_window` is, through [`human_duration`]. Read
+    /// through [`SharedConfig::interval`], which never goes under a minute.
     #[serde(with = "human_duration")]
     pub publish_every: Duration,
 
@@ -483,6 +484,18 @@ pub struct SharedConfig {
     /// config switches sharing on for everyone, and this is how one person
     /// opts out from their own overrides.
     pub enabled: bool,
+}
+
+impl SharedConfig {
+    /// The shortest time between two publishes. A `publish_every` of `0s`
+    /// parses, and would publish after every pass: a commit and a push to the
+    /// team's git host every few seconds. Anything under this is read as this.
+    pub const MIN_PUBLISH_EVERY: Duration = Duration::from_secs(60);
+
+    /// `publish_every`, raised to [`SharedConfig::MIN_PUBLISH_EVERY`].
+    pub fn interval(&self) -> Duration {
+        self.publish_every.max(Self::MIN_PUBLISH_EVERY)
+    }
 }
 
 impl Default for SharedConfig {

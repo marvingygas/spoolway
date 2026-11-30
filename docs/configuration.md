@@ -984,7 +984,7 @@ publish_every = "1h"
 | Key | Default | Meaning |
 |---|---|---|
 | `dir` | blank | The shared folder, absolute or `~`-relative. Blank means nothing is published. |
-| `publish_every` | `1h` | How often a running dispatcher publishes. It reads the same spellings as `housekeeping.calibrate_window`. |
+| `publish_every` | `1h` | How often a running dispatcher publishes. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
 | `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
 | `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
 
@@ -1027,7 +1027,7 @@ A running dispatcher publishes on a timer. It publishes once when it starts, the
 next interval. Each publish, from the timer or from `spoolway publish`, updates a small record in
 the project home, `shared-publish.json`. It holds the time of the last good publish, and the time,
 cause and fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
-note while the last publish failed, with the cause, the last good publish and what to do. It also
+note while the last publish failed, with the cause, the last good publish and what to do. A record that cannot be read is named in a note too, and the next publish replaces it. It also
 prints a note for a project with no `origin` while sharing is on, because that project cannot be
 named and so is not published.
 

@@ -528,8 +528,8 @@ impl Drop for LedgerLock {
 
 /// A short-lived advisory lock that lets one publish per VM run at a time.
 ///
-/// `spoolway publish` by hand, and later the dispatcher's timer, can start
-/// while another publish is still writing the same CSV. Both would write the
+/// `spoolway publish` by hand and the dispatcher's timer can start while
+/// another publish is still writing the same CSV. Both would write the
 /// same `<file>.tmp` and the loser's rename would find it gone. The second
 /// publish waits here instead, and by the time it holds the lock the first
 /// has renamed its file into place, so the second writes a fresh copy over it.
@@ -552,7 +552,13 @@ impl PublishLock {
 
     pub fn acquire(path: &Path) -> Result<PublishLock> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "cannot make {}. Check that this VM can write its own home, then run \
+                     `spoolway publish` again",
+                    parent.display()
+                )
+            })?;
         }
         let pid = std::process::id();
         let contents = format!("{pid}\n{}\n", started_at(pid).unwrap_or_default());
@@ -580,7 +586,15 @@ impl PublishLock {
                         let _ = std::fs::remove_file(path);
                     }
                 },
-                Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "writing {}. Check that this VM can write its own home, then run \
+                             `spoolway publish` again",
+                            path.display()
+                        )
+                    });
+                }
             }
         }
     }

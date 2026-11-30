@@ -196,6 +196,9 @@ one hour by default. With sharing off, the dispatcher never publishes.
 The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
 pass. A publish that is still running when the next interval comes is not joined by a second one.
 
+When the dispatcher stops, it waits up to 30 seconds for a publish that is still running, so the
+last publish of a run is not cut off. A publish that has not finished by then is left behind.
+
 A failed publish does not stop or slow the dispatcher. The dispatcher tries again at the next
 interval, and not on every pass, so an unreachable folder is asked once per interval. Each publish
 writes `shared-publish.json` in the project home with the last good publish and the last failure.

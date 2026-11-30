@@ -736,3 +736,81 @@ fn doctor_says_a_project_without_origin_is_not_published() {
     project.ok(&["config", "set", "shared.enabled", "false"]);
     assert!(!doctor(&project).contains("not published"));
 }
+
+/// A record that cannot be parsed is named in doctor, not read as a publish
+/// that went well, and a good publish writes a fresh one.
+#[test]
+fn doctor_names_a_record_it_cannot_read() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+    let home = fs::read_dir(project.base.join("home/.spoolway"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join("shared-publish.json").exists())
+        .expect("a publish wrote the record");
+    fs::write(home.join("shared-publish.json"), "{ not json").unwrap();
+
+    let said = doctor(&project);
+    assert!(
+        said.contains("shared-publish.json cannot be read"),
+        "{said}"
+    );
+    assert!(said.contains("Delete it"), "{said}");
+
+    project.ok(&["publish"]);
+    assert!(!doctor(&project).contains("cannot be read"));
+}
+
+/// A share that refuses the file, though its folders exist, gets the same
+/// note and the same fix as one that is not mounted.
+#[cfg(unix)]
+#[test]
+fn a_share_that_refuses_the_file_names_the_folder_and_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+    let folder = project.csvs()[0].parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    // A superuser writes through any mode, so there is nothing to refuse.
+    let refused = fs::write(folder.join("probe"), "").is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!(
+            "{} cannot be written to",
+            project.shared.display()
+        )),
+        "{note}"
+    );
+    assert!(
+        note.contains("Mount the shared folder, or set [shared] dir in"),
+        "{note}"
+    );
+}

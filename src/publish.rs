@@ -99,21 +99,30 @@ pub enum Outcome {
     },
 }
 
-/// Publish this project's ledger, or say why sharing is off.
-pub fn publish(repo: &Repo) -> Result<Outcome> {
+/// Why this project publishes nothing, or `None` when sharing is on.
+///
+/// The one place that decides it: [`publish_recorded`], the dispatcher's timer
+/// and doctor all ask here, so a rule added for one cannot be missed by the
+/// others.
+fn off_reason(repo: &Repo) -> Option<String> {
     let shared = &repo.config.shared;
     if !shared.enabled {
-        return Ok(Outcome::Off(
-            "`enabled = false` under [shared] stops this VM publishing".to_string(),
-        ));
+        return Some("`enabled = false` under [shared] stops this VM publishing".to_string());
     }
     if shared.dir.trim().is_empty() {
-        return Ok(Outcome::Off(
+        return Some(
             "[shared] `dir` is not set. Name the shared folder with \
              `spoolway config set shared.dir <folder>`"
                 .to_string(),
-        ));
+        );
     }
+    None
+}
+
+/// Publish this project's ledger. The caller has checked [`off_reason`] and
+/// holds the VM's publish lock.
+fn publish(repo: &Repo) -> Result<Outcome> {
+    let shared = &repo.config.shared;
     let home = home_dir().context(
         "no home directory: $HOME is unset or empty. Set HOME to your home directory and run \
          `spoolway publish` again",
@@ -140,13 +149,10 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
              shared.person=<name>`, or `git config --global user.name <name>`"
         );
     }
-    // One publish per VM at a time: two would write the same `<file>.tmp` at
-    // once and could splice their bytes, and the slower rename would find the
-    // `.tmp` already gone. Taken before `host_name` as well, since a machine
-    // without `/etc/machine-id` makes its fallback id there, and two first
-    // publishes at once would each make a different one and leave the CSV
-    // under two folders.
-    let _lock = PublishLock::acquire(&home.join(".spoolway").join("publish.lock"))?;
+    // `host_name` is inside the publish lock taken by `publish_recorded`: a
+    // machine without `/etc/machine-id` makes its fallback id there, and two
+    // first publishes at once would each make a different one and leave the
+    // CSV under two folders.
     let host = host_name(&home);
 
     let path = dir
@@ -368,7 +374,15 @@ fn read_ledger(path: &Path) -> Result<Vec<Map<String, Value>>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "reading {}. Check that this VM can read it, then run `spoolway publish` \
+                     again",
+                    path.display()
+                )
+            });
+        }
     };
     Ok(text
         .lines()
@@ -467,9 +481,10 @@ fn render(
     (out, rows.len())
 }
 
-/// The shared folder could not be made or written into. A type of its own, so
-/// that [`failure_of`] can tell this failure, which has one known fix, from a
-/// git failure, whose own message says what to do.
+/// The shared folder could not be made, or refused the file: a folder that is
+/// not mounted, a read-only share, or a folder this VM may not write. A type
+/// of its own, so that [`failure_of`] can tell this failure, which has one
+/// known fix, from the others, whose own messages say what to do.
 #[derive(Debug)]
 struct NotWritable(PathBuf);
 
@@ -488,7 +503,9 @@ impl std::fmt::Display for NotWritable {
 /// `<path>.tmp`, then rename it over `path`.
 ///
 /// `shared` is named in the error, since it is the thing a person has to fix
-/// when the folder is not mounted or not writable.
+/// when the folder is not mounted or not writable. A failure to make the folder
+/// and a failure to write into it, such as a share mounted read-only, both
+/// carry [`NotWritable`] for that reason.
 fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
     let parent = path.parent().context("the CSV path has no folder")?;
     std::fs::create_dir_all(parent).with_context(|| NotWritable(shared.to_path_buf()))?;
@@ -506,7 +523,9 @@ fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
         .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("writing {}", path.display()));
+        return Err(err)
+            .with_context(|| format!("writing {}", path.display()))
+            .context(NotWritable(shared.to_path_buf()));
     }
     Ok(())
 }
@@ -830,13 +849,24 @@ pub struct Record {
 }
 
 impl Record {
-    /// The record in `repo`'s home. A missing or unreadable file is an empty
-    /// record: it only ever feeds a note, and a note must not fail a command.
-    pub fn read(repo: &Repo) -> Record {
-        std::fs::read_to_string(repo.home().join(RECORD_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    /// The record in `repo`'s home. A file that is not there is an empty
+    /// record, as before the first publish. One that is there and cannot be
+    /// read is an error that names it, so a doctor that had nothing to show
+    /// does not look like a publish that went well.
+    pub fn read(repo: &Repo) -> Result<Record> {
+        let path = repo.home().join(RECORD_FILE);
+        let unreadable = |why: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "{} cannot be read ({why}), so the last publish is not known. Delete it, and \
+                 the next publish writes a new one",
+                path.display()
+            )
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|err| unreadable(&err)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
+            Err(err) => Err(unreadable(&err)),
+        }
     }
 
     fn write(&self, repo: &Repo) {
@@ -855,10 +885,30 @@ impl Record {
 /// A good publish clears the last failure, so a record cannot go on naming a
 /// problem that has since been fixed. A sharing-off answer leaves the record
 /// as it is: nothing was tried.
+///
+/// The record is read and written under the same one-per-VM lock as the
+/// publish. Without that, the timer's publish and one run from a shell could
+/// each read the record, and the one that finished first would have its
+/// result written over by the other's older answer.
 pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
+    if let Some(why) = off_reason(repo) {
+        return Ok(Outcome::Off(why));
+    }
     let now = crate::clock::rfc3339(jiff::Timestamp::now());
-    let result = publish(repo);
-    let mut record = Record::read(repo);
+    // One publish per VM at a time: two would write the same `<file>.tmp` at
+    // once and could splice their bytes, and the slower rename would find the
+    // `.tmp` already gone. Without a home directory there is nothing to lock
+    // under, and `publish` says so itself.
+    let (_lock, result) = match home_dir()
+        .map(|home| PublishLock::acquire(&home.join(".spoolway").join("publish.lock")))
+        .transpose()
+    {
+        Ok(lock) => (lock, publish(repo)),
+        Err(err) => (None, Err(err)),
+    };
+    // A record that cannot be read is replaced by this publish's own: the
+    // note about it comes from `notes`, which reads it before any publish.
+    let mut record = Record::read(repo).unwrap_or_default();
     match &result {
         Ok(Outcome::Off(_)) => return result,
         Ok(Outcome::Wrote { .. }) => {
@@ -880,9 +930,11 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
 
 /// The cause and the fix for a failed publish.
 ///
-/// An unwritable folder has one fix, which is to mount it or name another. Any
-/// other failure already carries its own advice in its message, so the cause
-/// is that message whole, on one line, and the fix points back at it.
+/// An unwritable folder has one fix, which is to mount it or name another.
+/// Every other failure is raised with its own advice in its message: git's
+/// refusals, an unreadable ledger, a home that cannot hold the publish lock.
+/// So the cause is that message whole, on one line, and the fix points back
+/// at it.
 fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
     if let Some(NotWritable(dir)) = err.downcast_ref::<NotWritable>() {
         // A folder that is missing is the usual case, an unmounted share, and
@@ -911,7 +963,7 @@ fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
 
 /// Whether this project is set to publish: sharing is on and names a folder.
 pub fn sharing_on(repo: &Repo) -> bool {
-    repo.config.shared.enabled && !repo.config.shared.dir.trim().is_empty()
+    off_reason(repo).is_none()
 }
 
 /// The notes `spoolway doctor` prints about sharing: a project with no
@@ -925,7 +977,10 @@ pub fn notes(repo: &Repo) -> Vec<String> {
         // it is said once, in its own words.
         return vec![format!("shared: {}.", no_origin_message(repo, true))];
     }
-    let record = Record::read(repo);
+    let record = match Record::read(repo) {
+        Ok(record) => record,
+        Err(err) => return vec![format!("shared: {err}.")],
+    };
     let Some(failure) = record.failure else {
         return Vec::new();
     };
