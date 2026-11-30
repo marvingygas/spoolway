@@ -519,10 +519,15 @@ impl Board {
     /// tab blank for a full reading, `herdr` call included. The fresh
     /// reading signals when it lands, and the tab redraws from it then — see
     /// [`Board::landed_signal`]. Until it does, the rows can be up to one
-    /// reading old. A last reading that failed — the queue directory
-    /// unreadable for an instant — is an error here, so the caller leaves
-    /// the last frame on screen exactly as it always has. Every other frame
-    /// comes from [`Board::hosted_frame_from_memory`].
+    /// reading old. A failed reading — the queue directory unreadable for
+    /// an instant — leaves the one before it standing, and re-entry draws
+    /// that one too. The failure may be from minutes before the tab was
+    /// left, and refusing to draw over it would hold the screen until the
+    /// next reading lands, the very wait this skips. Only a failed reading
+    /// on the board's very first entry is an error, since it has nothing
+    /// before it but an empty board; the caller then leaves the last frame
+    /// on screen exactly as it always has. Every other frame comes from
+    /// [`Board::hosted_frame_from_memory`].
     pub(crate) fn hosted_frame(
         &mut self,
         repo: &Repo,
@@ -536,10 +541,12 @@ impl Board {
         // would only read the same files again.
         let started_here = self.reader.is_none();
         let reader = self.reader(repo, pipelines);
-        if !started_here {
+        let snapshot = if started_here {
+            reader.last_reading()?
+        } else {
             reader.wake();
-        }
-        let snapshot = reader.last_reading()?;
+            reader.latest()
+        };
         Ok(self.paint_from(
             repo,
             pipelines,
@@ -4754,8 +4761,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
     }
 
     /// [`Reader::latest`], or an error when the last reading to finish
-    /// failed and left an older one standing — so [`Board::hosted_frame`]
-    /// can leave its last frame on screen, as a failed frame always did.
+    /// failed and left an older one standing — so the board's very first
+    /// [`Board::hosted_frame`], whose seed reading has nothing before it but
+    /// an empty default, can leave the last frame on screen, as a failed
+    /// frame always did.
     pub(crate) fn last_reading(&self) -> Result<Arc<T>> {
         let (state, _) = &*self.readings;
         let ok = state.lock().map(|state| state.last_ok).unwrap_or(false);
@@ -8110,6 +8119,48 @@ mod tests {
             frame.contains("late-task"),
             "the fresh reading should replace the last one:\n{frame}"
         );
+    }
+
+    /// Re-entering the dispatch tab after a failed reading still draws at
+    /// once, from the good reading the failure left standing — see
+    /// [`Board::hosted_frame`]. A frame refused over that failure would
+    /// leave the screen on the tab just left until a later reading landed.
+    #[test]
+    fn hosted_frame_after_a_failed_reading_draws_the_one_before_it() {
+        let (repo, _root_guard) = fixture("reader-hosted-frame-after-a-failure");
+        let pipelines = Pipelines::builtin();
+        add(&repo, "login", &[], None);
+
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (read_repo, read_pipelines) = (repo.clone(), pipelines.clone());
+        let mut memory = Memory::new();
+        let mut calls = 0;
+        let mut board = Board::for_test();
+        // The seed reads, the next reading fails, and every one after it
+        // waits for the test's word, so the re-entry below finds the
+        // failure still the last reading to finish.
+        board.reader = Some(Reader::start(move || {
+            calls += 1;
+            match calls {
+                1 => build_now(&read_repo, &read_pipelines, &mut memory),
+                2 => None,
+                _ => {
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    None
+                }
+            }
+        }));
+        let reader = board.reader.as_ref().unwrap();
+        assert!(reader.wake_and_wait().is_err(), "the second reading fails");
+
+        let frame = board
+            .hosted_frame(&repo, &pipelines, false, None, true)
+            .expect("re-entry should draw the reading the failure left");
+        assert!(
+            frame.contains("login"),
+            "standing reading missing:\n{frame}"
+        );
+        let _ = go_tx.send(());
     }
 
     /// Leaving the queue or routines tab drops its reader while a reading
