@@ -849,6 +849,10 @@ works "they leave one id folder, one CSV, and no .tmp or lock behind" \
   bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/* | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
 works "the rewritten CSV is whole" \
   bash -c '[ "$(wc -l < "$1")" -eq 3 ] && ! grep -q "half a row" "$1"' _ "$PUB_CSV"
+# The same lock covers the record `spoolway doctor` reads, so four publishes
+# at once must leave it whole: a last good time and no failure.
+works "the publish record is whole after four at once, with a good time and no failure" \
+  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("last_good") and not r.get("failure")' "$PUB_HOME/shared-publish.json"
 
 # ---------------- a home deleted by hand refuses, naming both files
 # `binding-record`'s own Goal names three ways the checkout's stamp and its
