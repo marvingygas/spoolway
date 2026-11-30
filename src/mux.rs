@@ -1131,7 +1131,8 @@ impl Herdr {
     }
 
     /// Run herdr's `agent start`, telling its `agent_pane_busy` refusal apart
-    /// from every other way it can fail.
+    /// from every other way it can fail, and reading its `agent_not_ready`
+    /// answer as a lane that started.
     ///
     /// Like [`Herdr::call_watching_for_stall`], this bypasses `repo::run` to
     /// read herdr's own JSON error envelope off stderr, rather than the
@@ -1141,6 +1142,16 @@ impl Herdr {
     /// carrying no envelope at all, comes back exactly as fatal as
     /// [`Herdr::call_ignoring_result`] would have left it, with the same
     /// message `run` itself would have formatted.
+    ///
+    /// `agent_not_ready` is herdr's answer when the agent is up but `blocked`
+    /// during startup, as Claude is on its trust dialog: herdr exits 1 yet
+    /// keeps the agent listed. That is a lane waiting on a person, not a
+    /// failed launch, so it is `Ok` here. Failing it would close the pane
+    /// holding the dialog and spend one of the task's launch attempts on a
+    /// lane that is fine. The dispatcher reads the lane's status next and
+    /// types nothing into a blocked one — see `boot_prompt`. A lane that was
+    /// not blocked after all is prompted as usual, and a prompt that fails
+    /// tears it down there.
     ///
     /// `tick` is [`spawn_and_wait`]'s own — `agent start` is bounded at two
     /// minutes by herdr, not by spoolway, and this is what keeps a dispatch
@@ -1156,6 +1167,9 @@ impl Herdr {
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_not_ready_envelope(&stderr) {
+            return Ok(());
+        }
         let err = anyhow!(
             "`herdr {}` failed ({}): {}",
             args.join(" "),
@@ -1713,10 +1727,23 @@ fn confirm_split(
 /// against a captured envelope directly rather than only through a live
 /// herdr process.
 fn is_pane_busy_envelope(stderr: &str) -> bool {
+    envelope_code(stderr).as_deref() == Some("agent_pane_busy")
+}
+
+/// Whether a herdr error envelope on stderr names the `agent_not_ready` code:
+/// the agent started and is `blocked` during startup — see
+/// [`Herdr::start_agent`].
+fn is_not_ready_envelope(stderr: &str) -> bool {
+    envelope_code(stderr).as_deref() == Some("agent_not_ready")
+}
+
+/// The `error.code` of a herdr error envelope, or `None` when stderr holds
+/// no decodable envelope.
+fn envelope_code(stderr: &str) -> Option<String> {
     serde_json::from_str::<Envelope<serde_json::Value>>(stderr)
         .ok()
         .and_then(|envelope| envelope.error)
-        .is_some_and(|error| error.code.as_deref() == Some("agent_pane_busy"))
+        .and_then(|error| error.code)
 }
 
 /// Which pane [`Herdr::split_pane`] should split, and along which side.
@@ -4120,6 +4147,21 @@ mod tests {
     fn agent_pane_busy_is_read_off_a_real_error_envelope() {
         let stderr = r#"{"error":{"code":"agent_pane_busy","message":"agent target pane wV:p6 is not an available shell"}}"#;
         assert!(is_pane_busy_envelope(stderr));
+    }
+
+    /// The envelope herdr answers `agent start` with while Claude's trust
+    /// dialog is up, as recorded against herdr 0.9.5. It must read as a
+    /// started lane, and no other code may: `agent_pane_busy` stays its own
+    /// retry and `agent_start_failed` stays fatal.
+    #[test]
+    fn agent_not_ready_is_read_off_a_real_error_envelope() {
+        let stderr = r#"{"error":{"code":"agent_not_ready","message":"agent probe-a is blocked during startup and is not ready for prompts"},"id":"cli:agent:start"}"#;
+        assert!(is_not_ready_envelope(stderr));
+        assert!(!is_pane_busy_envelope(stderr));
+        assert!(!is_not_ready_envelope(
+            r#"{"error":{"code":"agent_start_failed","message":"no such agent binary"}}"#
+        ));
+        assert!(!is_not_ready_envelope("not json at all"));
     }
 
     /// Every other code herdr can answer stays exactly as fatal as it is
