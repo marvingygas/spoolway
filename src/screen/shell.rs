@@ -476,9 +476,9 @@ fn host(
         let leave = {
             let _hosting = Hosting::open_in(tab, tabs, setup.clone());
             // The tab being left's last frame, for the loading spool to turn
-            // over while the next one reads its rows, runs git or waits on a
-            // reading before its first frame. Nothing on the very first
-            // entry, when nothing is on screen yet.
+            // over while the next one reads its rows, runs git or takes the
+            // board's first reading before its first frame. Nothing on the
+            // very first entry, when nothing is on screen yet.
             let left = writer.last().cloned();
             writer.forget();
             super::spool::until_drawn(left, &mut *out, input, |out, input| match tab {
