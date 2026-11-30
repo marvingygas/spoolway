@@ -5120,11 +5120,10 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
 /// rows themselves, split out so a test can play the very same rows through
 /// today's frozen write and through [`crate::screen::frame_writer`] and
 /// require the same picture, without duplicating everything this builds.
-///
 fn draw(
     pipelines: &Pipelines,
     loaded: Option<&Loaded>,
-    state: &mut ScreenState,
+    state: &ScreenState,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     out: &mut impl std::io::Write,
 ) {
@@ -5487,6 +5486,18 @@ impl Drop for Pending {
     }
 }
 
+/// Signals a load's wake when dropped — see [`load_in_background`], which
+/// drops it after the result's sender.
+struct SignalOnDrop(Option<std::sync::Arc<crate::screen::Wake>>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.0 {
+            wake.notify();
+        }
+    }
+}
+
 /// Run [`load`] on a thread of its own and hand back where its result will
 /// land. `load` sweeps the ledger and reads every session's transcript,
 /// which on a large transcript tree takes long enough that a screen waiting
@@ -5504,6 +5515,11 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
     // cannot start a thread: that reason reaches the person as a failed
     // load instead of tearing the whole shell down.
     if let Err(err) = std::thread::Builder::new().spawn(move || {
+        // Declared before `tx` so it drops after it, on a normal end and on
+        // a panic in `load` alike: the loop is woken only once the result,
+        // or the disconnect a panic leaves, is there to find.
+        let _signal = SignalOnDrop(landed);
+        let tx = tx;
         let result = load(&repo, &filters, &|| {
             cancel.load(std::sync::atomic::Ordering::Relaxed)
         });
@@ -5518,10 +5534,6 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
         if let Err(unsent) = tx.send(result) {
             drop(unsent);
             crate::memory::trim();
-        }
-        // After the send, so the loop woken by it finds the result.
-        if let Some(landed) = landed {
-            landed.notify();
         }
     }) {
         let _ = failed.send(Err(
@@ -5871,7 +5883,7 @@ fn run_screen_with(
         state.turn_spool();
         match &failed {
             Some(message) => crate::screen::shell::message_frame(message, writer, out),
-            None => draw(pipelines, loaded.as_ref(), &mut state, writer, out),
+            None => draw(pipelines, loaded.as_ref(), &state, writer, out),
         }
         // Not a bare `read_key`: inside bare `spoolway` a `ctrl-c` has to end
         // this wait too, and a blocking read never sees one — see
@@ -5905,7 +5917,7 @@ fn run_screen_with(
                                 Some(message) => {
                                     crate::screen::shell::message_frame(message, writer, out)
                                 }
-                                None => draw(pipelines, loaded.as_ref(), &mut state, writer, out),
+                                None => draw(pipelines, loaded.as_ref(), &state, writer, out),
                             }
                         }
                         wake.set(state.wake_in());
@@ -10108,26 +10120,37 @@ mod screen_tests {
         }
     }
 
-    /// A result that lands just after the spool first showed is taken onto
-    /// the screen at once: the spool has no hold to wait out, so it goes the
-    /// moment the load ends.
+    /// A result that lands just after the spool was drawn is taken onto the
+    /// screen at once: the spool has no hold to wait out, so it goes the
+    /// moment the load ends. Played in the loop's own order over a table the
+    /// spool fits: turn, draw, then the result lands.
     #[test]
     fn a_result_landing_just_after_the_spool_shows_lands_at_once() {
-        use crate::screen::spool::DELAY;
+        use crate::screen::spool::{DELAY, fits};
         use std::time::{Duration, Instant};
 
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-no-hold");
         let pipelines = Pipelines::builtin();
+        let table = load_to_end(&repo, &no_filters()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Ok(loaded(Vec::new()))).unwrap();
         let mut state = ScreenState::new(&no_args());
-        let started = DELAY + Duration::from_millis(20);
         state.mode = Mode::Loading {
             pending: Pending::new(rx),
             filters: no_filters(),
             reset_cursor: false,
-            since: Instant::now() - started,
-            spool: crate::screen::spool::frame_at(started),
+            since: Instant::now() - (DELAY + Duration::from_millis(20)),
+            spool: None,
         };
+        assert!(state.turn_spool(), "the clock is past the delay");
+        assert!(fits(&eval_frame_rows(&pipelines, Some(&table), &state)));
+        draw(
+            &pipelines,
+            Some(&table),
+            &state,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut Vec::new(),
+        );
+        tx.send(Ok(loaded(Vec::new()))).unwrap();
         let (mut loaded, mut failed) = (None, None);
         assert!(state.settle_clamped(&mut loaded, &mut failed, &pipelines));
         assert!(loaded.is_some(), "taken the moment it landed");
@@ -10236,6 +10259,7 @@ mod screen_tests {
     /// sent, which is what ends the loop's wait for a key the moment a load
     /// lands. Without the signal the loop sees the result only at the next
     /// tick of the spool's clock, up to 300 ms after a quick load ends.
+    #[cfg(unix)]
     #[test]
     fn load_in_background_signals_once_its_result_is_sent() {
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-signal");
@@ -10247,8 +10271,23 @@ mod screen_tests {
         assert!(pending.try_recv().is_ok(), "signalled before the send");
     }
 
+    /// The signal is sent when the guard drops, which is what makes a load
+    /// that panics wake the loop too: unwinding drops it like a normal end.
+    #[cfg(unix)]
+    #[test]
+    fn the_signal_guard_signals_when_dropped() {
+        let wake = std::sync::Arc::new(crate::screen::Wake::new().unwrap());
+        let guard = SignalOnDrop(Some(wake.clone()));
+        let quiet = crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::ZERO);
+        assert_eq!(quiet, vec![false], "nothing signalled while it lives");
+        drop(guard);
+        let ready = crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::ZERO);
+        assert_eq!(ready, vec![true]);
+    }
+
     /// While a load runs, the loop's wait for a key is handed that load's
     /// signal, so it ends when the load lands rather than on the clock.
+    #[cfg(unix)]
     #[test]
     fn the_wait_for_a_key_is_handed_the_loads_signal() {
         struct Probe {
