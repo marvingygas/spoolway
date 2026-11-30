@@ -56,8 +56,8 @@ Claude Code asks "Is this a project you created or one you trust?" the first tim
 a repository. A lane that meets this dialog is waiting on a person.
 
 spoolway has no screen reader of its own. It takes the lane's state from herdr, and herdr reports
-a Claude lane on this dialog as `blocked`. The board then shows the lane as `● prompt`, and the
-dispatcher leaves it alone. spoolway installs no herdr rule for this.
+a Claude lane on this dialog as `blocked`, and spoolway reads that as a blocked lane. spoolway
+installs no herdr rule for this.
 
 herdr recognises the dialog through the rules of its Claude agent manifest. Keep that manifest
 current with `herdr server update-agent-manifests`. A herdr that never refreshed its rules may not
