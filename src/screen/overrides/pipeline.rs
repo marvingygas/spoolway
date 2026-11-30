@@ -832,8 +832,12 @@ impl PipelineSection {
     /// many steps the layer already sets it on.
     fn field_lines(&self, rows: Option<usize>, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
+        // A search left in place keeps its row without the cursor, as the
+        // picking list's does.
         if matches!(self.view, View::Search) {
             lines.push(format!("search: {}▏", self.filter));
+        } else if !self.filter.is_empty() {
+            lines.push(format!("search: {}", self.filter));
         }
         lines.push(String::new());
         let fields = self.fields();

@@ -9992,6 +9992,20 @@ fn group_line_index(cursor: usize, boundaries: &[usize]) -> usize {
     cursor + boundaries.iter().filter(|&&b| cursor >= b).count()
 }
 
+/// The groups pane's search row: `search: `, whatever has been typed and a
+/// cursor after it while [`Mode::Filter`] is open, and the query alone while
+/// it narrows the list with the row closed. A search kept from an earlier
+/// visit to the tab narrows the list the moment it opens, and the row is
+/// what says why a group a person expected is not there. `None` with no
+/// search.
+fn search_row(state: &ScreenState) -> Option<String> {
+    match (&state.mode, state.filter.is_empty()) {
+        (Mode::Filter, _) => Some(format!("search: {}▏", state.filter)),
+        (_, true) => None,
+        (_, false) => Some(format!("search: {}", state.filter)),
+    }
+}
+
 /// The left pane's rows: one per distinct `group:` across the pending
 /// tasks and one per plan page no task names, its checkbox, and whether
 /// the archive already holds it — or, once `h` has hidden every one of
@@ -10014,11 +10028,11 @@ fn group_line_index(cursor: usize, boundaries: &[usize]) -> usize {
 /// directly and every separator lives only in these lines, not in that
 /// slice.
 ///
-/// While [`Mode::Filter`] is open, the query itself is the pane's first
-/// line — `search: `, whatever has been typed, and a cursor after it — ahead
-/// of every row below. `group_cursor` still addresses `shown` alone, never
-/// this line, the same way it never addresses the separator; [`draw`] is
-/// what shifts the row `window()` centres on to account for it.
+/// While a search narrows the list, the query itself is the pane's first
+/// line — see [`search_row`] — ahead of every row below. `group_cursor`
+/// still addresses `shown` alone, never this line, the same way it never
+/// addresses the separator; [`draw`] is what shifts the row `window()`
+/// centres on to account for it.
 ///
 /// Comes back with the line each group's row sits on as well — see
 /// [`Items`] — so neither that `search:` row nor a separator is ever counted
@@ -10030,9 +10044,7 @@ fn groups_pane_lines(
     width: usize,
 ) -> (Vec<String>, Vec<usize>) {
     let mut lines = Vec::new();
-    if matches!(state.mode, Mode::Filter) {
-        lines.push(format!("search: {}▏", state.filter));
-    }
+    lines.extend(search_row(state));
 
     if shown.is_empty() {
         let reachable_count = groups.iter().filter(|group| reachable(group)).count();
@@ -11281,11 +11293,11 @@ fn pending_frame(
     // `group_cursor` addresses `shown`, not `left`'s own lines — the two
     // disagree by one row past every separator [`groups_pane_lines`] draws
     // between two states (never present while filtering — see
-    // `boundary_for`), and by one more while `Mode::Filter` is open and the
-    // query itself occupies the pane's first line. `group_line_index` is the
-    // same shift `groups_pane_lines` made when it inserted those separators;
-    // the filter's own row is added on top of that.
-    let query_row = usize::from(matches!(state.mode, Mode::Filter));
+    // `boundary_for`), and by one more while the query itself occupies the
+    // pane's first line — see `search_row`. `group_line_index` is the same
+    // shift `groups_pane_lines` made when it inserted those separators; the
+    // filter's own row is added on top of that.
+    let query_row = usize::from(search_row(state).is_some());
     let group_line = query_row + group_line_index(state.group_cursor, &boundary_for(&shown, state));
     let titles = pane_titles("groups", "tasks", state.focus);
     two_pane_frame(

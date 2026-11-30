@@ -899,12 +899,17 @@ fn list(state: &State, rows: Option<usize>, width: usize) -> Vec<String> {
 }
 
 /// [`list`]'s lines below the note on a stale config: the search row while
-/// a query is typed, a blank row, then every key under its table, the last
+/// a query is typed or narrows the list, a blank row, then every key under its table, the last
 /// row saying how many keys are out of sight.
 fn keys_list(state: &State, rows: Option<usize>, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
+    // A search left in place after `enter`, or kept from an earlier visit,
+    // keeps its row without the cursor: it is what says why a key a person
+    // expected is not listed.
     if matches!(state.mode, Mode::Search) {
         lines.push(format!("search: {}▏", state.filter));
+    } else if !state.filter.is_empty() {
+        lines.push(format!("search: {}", state.filter));
     }
     lines.push(String::new());
 
@@ -1431,7 +1436,8 @@ mod tests {
     }
 
     // `f` opens the search row, which narrows the list on key and value as
-    // it is typed; `enter` keeps the results and `esc` clears them.
+    // it is typed; `enter` keeps the results, and the row without its
+    // cursor, and `esc` clears them and the row.
     #[test]
     fn f_opens_the_search_row_and_esc_clears_it() {
         let (repo, _guard) = project("search");
@@ -1456,7 +1462,9 @@ mod tests {
         type_keys(&repo, &mut state, "\r");
         assert!(matches!(state.mode, Mode::Browsing));
         assert!(state.matches().len() < all, "enter keeps the results");
-        assert!(!lines(&state)[1].contains("search:"));
+        let kept = &lines(&state)[1];
+        assert!(kept.starts_with("│ search: not set "), "{kept}");
+        assert!(!kept.contains('▏'), "{kept}");
 
         type_keys(&repo, &mut state, "fzzz");
         assert!(
@@ -1466,6 +1474,7 @@ mod tests {
         );
         type_keys(&repo, &mut state, "\x1b");
         assert_eq!(state.matches().len(), all, "esc clears the search");
+        assert!(!lines(&state)[1].contains("search:"));
     }
 
     // A list taller than the screen keeps the cursor's row in view and

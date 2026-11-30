@@ -28,6 +28,12 @@
 //! inside its filters or its popups, keep its own meaning without this
 //! module knowing what any of them are.
 //!
+//! Each tab hands back how it was left as well: its search, filters, sort,
+//! cursor and section, kept here until the screen quits and handed to it on
+//! the next visit, so it opens the way it was left. Only those values are
+//! kept. The tab reads its rows again on every visit, and its readers live
+//! and end inside the visit.
+//!
 //! The screen opens with nothing to say about the project's setup. A note
 //! printed ahead of it would be wiped by the first frame before anybody could
 //! read it, so `main` silences every config, override and workspace note for
