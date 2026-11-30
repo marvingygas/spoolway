@@ -2253,7 +2253,7 @@ When a task reaches `done`:
 6. The `removing/<task>` file is deleted. The `conflicts` and `pull req` lines that the handover
    step printed are copied into a `## Handover` section of the task file. The task file moves to
    `archive/`. The task's run files and every codex session home made for it are deleted.
-7. One line for the task is appended to `archive/index.jsonl`.
+7. The task's line is added to `archive/index.jsonl`.
 
 ### A worktree that is off its branch
 
@@ -2370,8 +2370,9 @@ standard error and leaves the task queued. Run the command again once the worktr
 
 ### The archive index
 
-`archive/index.jsonl` holds one JSON line for each archived task. The `<id>.md` files in
-`archive/` stay as they are, and the index is a copy that spoolway can always rebuild from them.
+`archive/index.jsonl` holds one JSON line for each archived task. The last line is `{"end":N}`, where
+`N` is the number of task lines before it. The `<id>.md` files in `archive/` stay as they are, and
+the index is a copy that spoolway can always rebuild from them.
 
 | Field | Holds |
 |---|---|
@@ -2407,7 +2408,9 @@ folder's.
 Archiving a task adds its line to a screen's cache without reading any other archived file.
 
 The index is rebuilt from the `<id>.md` files when it is missing, when a line does not parse or
-has no `plan` field, or when the folder has changed since the index was written. A file that does not parse is left out.
+has no `plan` field, when the last line is not an `{"end":N}` line or `N` does not match the
+number of task lines, or when the folder has changed since the index was written. A power loss
+that cuts the index short therefore costs a rebuild and nothing else. A file that does not parse is left out.
 A rebuilt line uses the file's modification time as `archived_at` and the file's creation time as `created_ns`.
 
 The retention sweep removes the line of every archive file it deletes. It never deletes
