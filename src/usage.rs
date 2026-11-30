@@ -4209,7 +4209,9 @@ fn catch_up_with_facts(
 }
 
 /// Catch the settled lane sessions this ledger names up to their transcripts,
-/// and return what that appended.
+/// and answer the ledger the caller goes on to use: every line it holds, the
+/// ones this sweep appended included, so the caller does not parse the file a
+/// second time.
 ///
 /// Through [`catch_up_with_facts`], one line for the turns that landed in a
 /// lane's transcript after the dispatcher tore it down. A lane
@@ -4227,27 +4229,18 @@ fn catch_up_with_facts(
 /// This project's ledger only. A `--all` read spans projects, but writing to
 /// another project's ledger from a command run here is not something a read
 /// should ever do.
-#[cfg(test)]
-pub fn sweep(repo: &Repo) -> Vec<Entry> {
-    sweep_inner(repo, &mut StoreListing::default(), &|| false)
-        .map(|(appended, _)| appended)
-        .unwrap_or_default()
-}
-
-/// [`sweep`], over a store listing and answering the ledger the caller goes
-/// on to use: every line it holds, the ones this sweep appended included, so
-/// the caller does not parse the file a second time.
 ///
 /// `listing` is the walk of the store the load shares between this sweep and
-/// its session reads. `cancelled` is asked before the lock is taken and
-/// between sessions, never inside an append, so a sweep that is told to stop
-/// leaves the ledger as whole as a finished one and lets go of the lock after
-/// at most the session it is in.
+/// its session reads. `cancelled` is asked before the lock is taken, between
+/// sessions and before each store the directory pass walks, never inside an
+/// append, so a sweep that is told to stop leaves the ledger as whole as a
+/// finished one and lets go of the lock after at most the session or the store
+/// walk it is in.
 ///
 /// `None` when the caller has to read the ledger itself: the sweep was
 /// cancelled, ran in a lane, could not take the ledger lock, or could not read
 /// the ledger, and a read of its own reports why.
-pub fn sweep_shared(
+pub fn sweep(
     repo: &Repo,
     listing: &mut StoreListing,
     cancelled: &dyn Fn() -> bool,
@@ -4256,7 +4249,7 @@ pub fn sweep_shared(
 }
 
 /// The sweep itself, answering what it appended and the ledger as it stands
-/// after — see [`sweep_shared`].
+/// after — see [`sweep`].
 fn sweep_inner(
     repo: &Repo,
     listing: &mut StoreListing,
@@ -4358,6 +4351,12 @@ fn sweep_inner(
         ) {
             appended.push(entry);
         }
+    }
+    // A sweep told to stop during the lane loop stops here, before the
+    // directory pass reads the ledger again and walks a store under the lock,
+    // work whose result nobody will use.
+    if cancelled() {
+        return None;
     }
     appended.extend(sweep_dirs(
         repo, &ledger, &live, &mut index, &project, listing, cancelled,
@@ -4505,6 +4504,11 @@ fn sweep_dirs(
 
     let mut appended = Vec::new();
     for adapter in watched_kinds() {
+        // The walk of a store is the longest stretch this pass holds the
+        // ledger lock without a session to check between.
+        if cancelled() {
+            return appended;
+        }
         let mut candidates = dir_candidates(&home, adapter, listing);
         // Every transcript under this store is passed to `mark_seen` below, so
         // the index may forget the paths under it that it no longer finds.
@@ -5395,14 +5399,14 @@ pub fn read_session(
 ///
 /// The lock is only ever held for a map lookup or a map insert, never across
 /// the read itself: a superseded load is told to stop, but one already
-/// reading sessions finishes that read, so two loads can call this at once
-/// over the very same files. Holding the lock across
+/// reading sessions finishes all of its session reads, so two loads can call
+/// this at once over the very same files. Holding the lock across
 /// `session_read_from_path` would make a read of one file block every other
 /// thread's lookups and reads of other files, so a superseded load would slow
-/// the newer one down file by file. A transcript whose
-/// read is already in flight on another thread can still be read twice here
-/// as the price of that: both finish with the same answer, and the second to
-/// finish simply overwrites the cache entry the first one just wrote.
+/// the newer one down file by file. A transcript whose read is already in
+/// flight on another thread can still be read twice here as the price of
+/// that: both finish with the same answer, and the second to finish simply
+/// overwrites the cache entry the first one just wrote.
 fn cached_session_read_from_path(
     path: &Path,
     index: Option<&mut crate::transcript_index::TranscriptIndex>,
@@ -5744,9 +5748,14 @@ pub fn read_project(root: &Path) -> Vec<Entry> {
     let Ok(home) = crate::mux::project_home(root) else {
         return Vec::new();
     };
+    tag_project(read_at(&home.join(LEDGER_FILE)).unwrap_or_default(), root)
+}
+
+/// `entries`, a project's ledger as already read, with each line tagged with
+/// the project's name, as [`read_project`] and a load that has the ledger in
+/// hand both hand it on.
+pub fn tag_project(mut entries: Vec<Entry>, root: &Path) -> Vec<Entry> {
     let name = registry::name_of(root);
-    let path = home.join(LEDGER_FILE);
-    let mut entries = read_at(&path).unwrap_or_default();
     for entry in &mut entries {
         entry.project = name.clone();
     }
@@ -5795,6 +5804,14 @@ mod tests {
     use super::lane_env::{AMBIENT_ENV, out_of_lane};
     use super::*;
     use crate::platform::PathExt;
+
+    /// [`sweep`] with nothing to share and nothing to cancel, answering the
+    /// lines it appended rather than the ledger it leaves.
+    fn sweep_appended(repo: &Repo) -> Vec<Entry> {
+        sweep_inner(repo, &mut StoreListing::default(), &|| false)
+            .map(|(appended, _)| appended)
+            .unwrap_or_default()
+    }
 
     /// Test-only: [`last_turn`]'s size reading, taken off an already-located
     /// transcript rather than a session lookup.
@@ -8881,7 +8898,7 @@ mod tests {
         append(&repo, &banked).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one catch-up line");
         assert_eq!(appended[0].session, session);
         assert_eq!(appended[0].tokens.output, 500);
@@ -8889,7 +8906,8 @@ mod tests {
         assert_eq!(appended[0].pipeline, "impl_tdd");
         assert!(appended[0].is_lane());
 
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent");
 
         std::fs::remove_dir_all(&home).ok();
@@ -8953,7 +8971,7 @@ mod tests {
             let (appended, walks) = crate::platform::test_home::with_home(&home, || {
                 out_of_lane(|| {
                     let before = STORE_WALKS.with(|walks| walks.get());
-                    let appended = sweep(&repo);
+                    let appended = sweep_appended(&repo);
                     (appended, STORE_WALKS.with(|walks| walks.get()) - before)
                 })
             });
@@ -9011,7 +9029,7 @@ mod tests {
         let (ledger, parses, walks) = crate::platform::test_home::with_home(&home, || {
             out_of_lane(|| {
                 let (parses, walks) = (ledger_parses(), store_walks());
-                let ledger = sweep_shared(&repo, &mut StoreListing::default(), &|| false);
+                let ledger = sweep(&repo, &mut StoreListing::default(), &|| false);
                 (ledger, ledger_parses() - parses, store_walks() - walks)
             })
         });
@@ -9029,10 +9047,13 @@ mod tests {
     }
 
     /// A sweep told to stop between sessions lets go of the ledger lock, so
-    /// the load that replaced it takes the lock at once and sweeps, instead
-    /// of waiting out the lock's 3 seconds and skipping its sweep.
-    /// The old sweep is held mid-way, after its first session, until the new
-    /// one has asked for the lock.
+    /// the load that replaced it takes the lock and sweeps, instead of waiting
+    /// out the lock's 3 seconds and skipping its sweep.
+    ///
+    /// The old sweep is held after its first session, with the lock, until the
+    /// new one has had time to ask for it. It then banked that one session and
+    /// no more, which the new sweep shows by banking the other three: a sweep
+    /// that ignored the stop until its end would have banked all four itself.
     #[test]
     fn a_replaced_sweep_lets_go_of_the_ledger_lock_for_the_one_that_replaced_it() {
         let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -9040,48 +9061,86 @@ mod tests {
         let home = many_lane_sessions("sweep-replaced", &repo, 4, 1);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let (mid_tx, mid_rx) = std::sync::mpsc::channel();
-        let asked = std::sync::atomic::AtomicBool::new(false);
 
-        crate::platform::test_home::with_home(&home, || {
-            out_of_lane(|| {
-                std::thread::scope(|scope| {
-                    let old = scope.spawn(|| {
+        let (old, new, waited) = out_of_lane(|| {
+            std::thread::scope(|scope| {
+                // `with_home` swaps the home of the thread it runs on, so each
+                // sweep takes it up on its own thread.
+                let old = scope.spawn(|| {
+                    crate::platform::test_home::with_home(&home, || {
                         let checks = std::cell::Cell::new(0);
                         let cancelled = || {
                             checks.set(checks.get() + 1);
-                            // The third question is after the first session,
-                            // with the lock held: say so, then wait to be
-                            // replaced.
+                            // Asked before the lock, then at the top of each
+                            // session: the third time is the second session,
+                            // with the first banked and the lock held.
                             if checks.get() == 3 {
                                 mid_tx.send(()).unwrap();
-                                while !asked.load(std::sync::atomic::Ordering::SeqCst) {
+                                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                                     std::thread::sleep(std::time::Duration::from_millis(5));
                                 }
-                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
                             stop.load(std::sync::atomic::Ordering::SeqCst)
                         };
-                        sweep_shared(&repo, &mut StoreListing::default(), &cancelled)
-                    });
-
-                    mid_rx.recv().unwrap();
-                    let start = std::time::Instant::now();
-                    let new = scope.spawn(|| {
-                        asked.store(true, std::sync::atomic::Ordering::SeqCst);
-                        sweep_shared(&repo, &mut StoreListing::default(), &|| false)
-                    });
-                    let new = new.join().unwrap();
-                    let waited = start.elapsed();
-
-                    assert!(old.join().unwrap().is_none(), "the replaced sweep stops");
-                    assert!(new.is_some(), "the new sweep took the lock and ran");
-                    assert!(
-                        waited < std::time::Duration::from_secs(2),
-                        "the new sweep waited {waited:?}; the lock's own wait is 3 seconds"
-                    );
+                        sweep(&repo, &mut StoreListing::default(), &cancelled)
+                    })
                 });
+
+                mid_rx.recv().unwrap();
+                let start = std::time::Instant::now();
+                let new = scope.spawn(|| {
+                    crate::platform::test_home::with_home(&home, || {
+                        sweep_inner(&repo, &mut StoreListing::default(), &|| false)
+                    })
+                });
+                // Long enough for the new sweep to be waiting on the lock.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let new = new.join().unwrap();
+                (old.join().unwrap(), new, start.elapsed())
             })
         });
+
+        assert!(old.is_none(), "the replaced sweep stops");
+        let (appended, ledger) = new.expect("the new sweep took the lock and ran");
+        assert!(ledger.is_some());
+        assert_eq!(
+            appended.len(),
+            3,
+            "the replaced sweep banked its first session and no more"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "the new sweep waited {waited:?}; the lock's own wait is 3 seconds"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A sweep told to stop during its lane catch-up does not go on to walk the
+    /// stores for the directory pass, which it would do under the ledger lock
+    /// for a result nobody reads.
+    #[test]
+    fn a_sweep_stopped_after_its_lane_catch_up_walks_no_store_for_the_directory_pass() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, _, _root_guard) = fixture("sweep-stopped-before-dirs");
+        let home = many_lane_sessions("sweep-stopped-before-dirs", &repo, 1, 1);
+
+        let (swept, walks) = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| {
+                let checks = std::cell::Cell::new(0);
+                // Before the lock, at the one session, then after it.
+                let cancelled = || {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 3
+                };
+                let before = store_walks();
+                let swept = sweep(&repo, &mut StoreListing::default(), &cancelled);
+                (swept, store_walks() - before)
+            })
+        });
+
+        assert!(swept.is_none());
+        assert_eq!(walks, 1, "the lane catch-up's one walk, and no more");
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -9094,7 +9153,7 @@ mod tests {
         let before = read(&repo).unwrap().len();
 
         let swept = crate::platform::test_home::with_home(&home, || {
-            out_of_lane(|| sweep_shared(&repo, &mut StoreListing::default(), &|| true))
+            out_of_lane(|| sweep(&repo, &mut StoreListing::default(), &|| true))
         });
 
         assert!(swept.is_none());
@@ -9226,7 +9285,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a live lane is the dispatcher's to bank"
@@ -10341,7 +10400,7 @@ mod tests {
         let home = claude_home_with("match", session, &transcript_in(&root, &[("", 42)]));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -10372,7 +10431,7 @@ mod tests {
         let home = claude_home_with("no-match", session, &transcript_in(&elsewhere, &[("", 42)]));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(appended.is_empty(), "cwd never entered a watched root");
         assert!(read(&repo).unwrap().is_empty());
 
@@ -10393,7 +10452,7 @@ mod tests {
         let home = claude_home_with("no-cwd", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(appended.is_empty(), "no cwd to match against");
 
         std::fs::remove_dir_all(&home).ok();
@@ -10455,7 +10514,7 @@ mod tests {
         append(&repo, &lane).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a lane session must never gain a directory line"
@@ -10487,7 +10546,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a live lane with no ledger line yet must still be left for record_usage"
@@ -10507,12 +10566,14 @@ mod tests {
         let session = "0198e2c0-5555-4000-8000-00000000d005";
         let home = claude_home_with("delta", session, &transcript_in(&root, &[("", 42)]));
 
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].tokens.output, 42);
 
         // Nothing new: a second sweep appends nothing at all.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent with nothing new on disk");
 
         // Turns landed after the first sweep.
@@ -10521,7 +10582,8 @@ mod tests {
             .join(format!("{session}.jsonl"));
         std::fs::write(&path, transcript_in(&root, &[("", 42), ("", 17)])).unwrap();
 
-        let second = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let second =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(second.len(), 1, "only the delta");
         assert_eq!(second[0].tokens.output, 17);
 
@@ -10548,7 +10610,8 @@ mod tests {
         let session = "0198e2c0-6666-4000-8000-00000000d006";
         let home = claude_home_with("mtime-gate", session, &transcript_in(&root, &[("", 42)]));
 
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1);
 
         // The clock on disk sits before the line just banked, even though the
@@ -10562,7 +10625,8 @@ mod tests {
             std::time::SystemTime::now() - std::time::Duration::from_secs(120),
         );
 
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "the gate must not even parse the file");
         let total: u64 = read(&repo)
             .unwrap()
@@ -10622,7 +10686,7 @@ mod tests {
         let (home, _) = many_directory_sessions("index-first", &root, 200, 25);
 
         let (appended, opens) = crate::platform::test_home::with_home(&home, || {
-            opens_during(|| out_of_lane(|| sweep(&repo)))
+            opens_during(|| out_of_lane(|| sweep_appended(&repo)))
         });
         assert_eq!(appended.len(), 25, "the watched transcripts are banked");
         assert_eq!(opens, 5000, "one open for each of the 5,000 transcripts");
@@ -10642,7 +10706,7 @@ mod tests {
         let (home, watched) = many_directory_sessions("index-store", &root, 200, 25);
         let sweep_here = || {
             crate::platform::test_home::with_home(&home, || {
-                opens_during(|| out_of_lane(|| sweep(&repo)))
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
             })
         };
         let index_file = home.join(".local/state/spoolway/transcript-index");
@@ -10712,7 +10776,7 @@ mod tests {
                 (reads, session_reads_under(&home) - before)
             })
         };
-        crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
 
         let (first, opened) = load();
         assert_eq!(opened, 25, "each watched transcript is read once");
@@ -10749,7 +10813,7 @@ mod tests {
         std::fs::write(&index_file, "{ not json").unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "banked as it is with no index");
         assert_eq!(appended[0].tokens.output, 42);
         let text = std::fs::read_to_string(&index_file).unwrap();
@@ -10774,7 +10838,7 @@ mod tests {
         let home = claude_home_with("index-no-turns", session, &prompt_only);
         let sweep_here = || {
             crate::platform::test_home::with_home(&home, || {
-                opens_during(|| out_of_lane(|| sweep(&repo)))
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
             })
         };
 
@@ -10800,8 +10864,9 @@ mod tests {
             session,
             &transcript_in(&root, &[("", 42)]),
         );
-        let sweep_here =
-            || crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)))
+        };
 
         assert_eq!(sweep_here().len(), 1, "banked the first time");
         assert!(sweep_here().is_empty(), "and settled");
@@ -10828,7 +10893,7 @@ mod tests {
         let home = claude_home_with("index-waiting", session, &lines);
         let sweep_here = || {
             crate::platform::test_home::with_home(&home, || {
-                opens_during(|| out_of_lane(|| sweep(&repo)))
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
             })
         };
 
@@ -10883,7 +10948,7 @@ mod tests {
         let home = claude_home_with("index-anonymous-lane", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "banked on the task's step");
         assert_eq!(appended[0].task, "wt-task");
         assert_eq!(appended[0].tokens.output, 42);
@@ -10979,8 +11044,9 @@ mod tests {
         )
         .unwrap();
 
-        let appended =
-            crate::platform::test_home::with_home(&scratch_root, || out_of_lane(|| sweep(&repo)));
+        let appended = crate::platform::test_home::with_home(&scratch_root, || {
+            out_of_lane(|| sweep_appended(&repo))
+        });
         assert_eq!(appended.len(), 1);
         assert_eq!(appended[0].session, session, "the id after the underscore");
         assert_eq!(appended[0].tokens.output, 9);
@@ -11061,7 +11127,7 @@ mod tests {
         let home = claude_home_with("task-worktree", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         let banked = &appended[0];
         assert_eq!(banked.task, "wt-task");
@@ -11082,7 +11148,8 @@ mod tests {
 
         // Swept again: already carries a lane line, so it is never banked a
         // second time, as a lane line or as a directory line.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent across repeated sweeps");
         let count = read(&repo)
             .unwrap()
@@ -11146,7 +11213,7 @@ mod tests {
         let home = claude_home_with("task-worktree-mid-step", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         let banked = &appended[0];
         assert_eq!(banked.task, "wt-task2");
@@ -11207,7 +11274,7 @@ mod tests {
         let home = claude_home_with("task-worktree-paused", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         assert_eq!(appended[0].step, "review", "the step it was held from");
         assert_eq!(appended[0].run.as_deref(), Some("r4"));
@@ -11248,7 +11315,8 @@ mod tests {
             parent,
             &hand_session_record(&worktree, "2026-08-04T05:00:00.000Z", 3),
         );
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1, "the hand session alone");
         assert!(first[0].hand);
 
@@ -11264,7 +11332,8 @@ mod tests {
         )
         .unwrap();
 
-        let second = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let second =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(second.len(), 1, "the subagent, and nothing else");
         let banked = &second[0];
         assert_eq!(banked.session, subagent);
@@ -11274,7 +11343,8 @@ mod tests {
         assert_eq!(banked.tokens.output, 21);
         assert!(banked.hand && banked.is_lane() && banked.outcome.is_none());
 
-        let third = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let third =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(third.is_empty(), "idempotent across repeated sweeps");
 
         std::fs::remove_dir_all(&home).ok();
@@ -11327,7 +11397,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 2, "the parent and its subagent");
         assert!(appended.iter().all(|e| e.step == "implement" && e.hand));
 
@@ -11373,7 +11443,7 @@ mod tests {
         );
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -11386,7 +11456,8 @@ mod tests {
 
         // Swept again: already carries a directory line for this session, so
         // it is diffed rather than banked a second time.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent across repeated sweeps");
         let count = read(&repo)
             .unwrap()
@@ -11426,7 +11497,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -11451,7 +11522,7 @@ mod tests {
         let home = claude_home_with("dir-sweep-tiered", session, &tiered_transcript_in(&root));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
 
         assert_eq!(appended.len(), 1, "one directory line");
         assert!(!appended[0].is_lane());
@@ -11490,7 +11561,7 @@ mod tests {
         let home = claude_home_with("wt-sweep-tiered", session, &tiered_transcript_in(&worktree));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
 
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         assert_eq!(appended[0].task, "wt-tiered");
@@ -11541,7 +11612,7 @@ mod tests {
         std::fs::write(dir.join(format!("{subagent_id}.jsonl")), &lines).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a lane's own subagent is never banked as a hand session"

@@ -100,8 +100,7 @@ fn run_to(
 
     // Reading is also what catches the ledger up — see `usage::sweep`. The
     // ledger the sweep read, with what it appended, is the one read below.
-    let swept =
-        crate::usage::sweep_shared(repo, &mut crate::usage::StoreListing::default(), &|| false);
+    let swept = crate::usage::sweep(repo, &mut crate::usage::StoreListing::default(), &|| false);
 
     let (mut entries, scope) =
         crate::spend::collect_scoped(repo, args.project.as_deref(), args.all, swept)?;
@@ -4083,22 +4082,20 @@ struct Loaded {
 /// The next [`Loaded::generation`].
 static LOAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
-fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
-    load_until(repo, filters, &|| false)
-}
-
-/// [`load`], stopping early once `cancelled` answers `true`.
+/// Read the ledger and the transcripts and build what the eval tabs show,
+/// stopping early once `cancelled` answers `true`.
 ///
 /// One walk of each transcript store and one parse of the ledger serve the
 /// whole load: the sweep's lane catch-up, its directory pass and the session
 /// reads below share the listing, and the table is built from the ledger the
 /// sweep already read with the lines it appended. A load that is told to stop
-/// leaves the ledger lock at the next session boundary instead of holding it
-/// against the load that replaced it.
-fn load_until(repo: &Repo, filters: &Filters, cancelled: &dyn Fn() -> bool) -> Result<Loaded> {
+/// while it is still sweeping leaves the ledger lock after at most the session
+/// or the store walk it is in, instead of holding it against the load that
+/// replaced it. Once past its sweep it holds no lock and runs to the end, and
+/// its result is never read.
+fn load(repo: &Repo, filters: &Filters, cancelled: &dyn Fn() -> bool) -> Result<Loaded> {
     let mut listing = crate::usage::StoreListing::default();
-    let swept = crate::usage::sweep_shared(repo, &mut listing, cancelled);
+    let swept = crate::usage::sweep(repo, &mut listing, cancelled);
     if cancelled() {
         bail!("this load was replaced by a newer one and stopped early; its result is not used");
     }
@@ -5440,8 +5437,9 @@ enum Mode {
     ///
     /// The screen owns the only [`Pending`], so a load replaced by a newer
     /// one, or one still running when the person leaves the tab, is
-    /// cancelled when it is dropped: its thread stops at its next session
-    /// and its result is never read.
+    /// cancelled when it is dropped: one still sweeping stops at its next
+    /// session and lets go of the ledger lock, one past its sweep runs to the
+    /// end, and neither result is read.
     Loading {
         pending: Pending,
         filters: Filters,
@@ -5466,9 +5464,10 @@ enum Mode {
 /// [`load_in_background`].
 ///
 /// Dropping it cancels the load: a load the screen has replaced with a newer
-/// one, or one still running when the person leaves the tab, stops at its next
-/// session boundary and lets go of the ledger lock, instead of making the
-/// newer load wait it out.
+/// one, or one still running when the person leaves the tab, is told to stop.
+/// One still sweeping stops at its next session and lets go of the ledger
+/// lock, instead of making the newer load wait it out. One past its sweep
+/// holds no lock and runs to the end, and its result is never read.
 struct Pending {
     result: std::sync::mpsc::Receiver<Result<Loaded>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5509,7 +5508,7 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
     // cannot start a thread: that reason reaches the person as a failed
     // load instead of tearing the whole shell down.
     if let Err(err) = std::thread::Builder::new().spawn(move || {
-        let result = load_until(&repo, &filters, &|| {
+        let result = load(&repo, &filters, &|| {
             cancel.load(std::sync::atomic::Ordering::Relaxed)
         });
         // The load's transcript buffers are freed by now. Without this, glibc
@@ -5646,8 +5645,10 @@ impl ScreenState {
         reset_cursor: bool,
     ) {
         // The load being replaced, if one is running, is dropped first: that
-        // cancels it, so it has let go of the ledger lock by the time the new
-        // load's sweep asks for it.
+        // tells it to stop before the new load starts. It may still hold the
+        // ledger lock when the new load's sweep asks for it, and the sweep
+        // then waits in the lock's own wait until the old one reaches its next
+        // check and lets go.
         self.mode = Mode::Browsing;
         self.mode = Mode::Loading {
             pending: start(&filters),
@@ -9201,6 +9202,11 @@ mod screen_tests {
     use crate::commands::testutil::fixture;
     use crate::screen::corner::{BOTTOM_LEFT, TOP_LEFT, TOP_RIGHT};
 
+    /// [`load`] that is never told to stop.
+    fn load_to_end(repo: &Repo, filters: &Filters) -> Result<Loaded> {
+        load(repo, filters, &|| false)
+    }
+
     fn keys(s: &str) -> std::io::Cursor<Vec<u8>> {
         std::io::Cursor::new(s.as_bytes().to_vec())
     }
@@ -9325,7 +9331,7 @@ mod screen_tests {
         )
         .unwrap();
 
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         assert_eq!(loaded.entries.len(), 1, "the interactive line stayed out");
         assert!(loaded.entries.iter().all(Entry::is_lane));
         assert_eq!(
@@ -9345,7 +9351,7 @@ mod screen_tests {
     /// thread every key would race the load.
     fn load_now(repo: &Repo, filters: &Filters) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(load(repo, filters)).unwrap();
+        tx.send(load_to_end(repo, filters)).unwrap();
         Pending::new(rx)
     }
 
@@ -9630,7 +9636,7 @@ mod screen_tests {
     fn a_table_that_shrinks_leaves_the_cursor_on_its_new_last_row() {
         let (repo, _root_guard) = fixture_to_sort("screen-cursor-shrinks");
         let pipelines = Pipelines::builtin();
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         let mut state = ScreenState::new(&no_args());
         state.cursor = 2;
         state.clamp_cursor(&loaded, &pipelines);
@@ -9670,7 +9676,7 @@ mod screen_tests {
                 }
                 // The second load: the ledger now holds two of the three
                 // pipelines.
-                let mut shorter = load(&repo, filters).unwrap();
+                let mut shorter = load_to_end(&repo, filters).unwrap();
                 shorter.entries.retain(|e| e.pipeline != "alpha");
                 shorter.fallback = fallback_keys(&shorter.entries);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -9814,7 +9820,7 @@ mod screen_tests {
         let mut input = LandsWhileIdle {
             keys: keys("q"),
             senders: senders.clone(),
-            result: std::cell::RefCell::new(Some(load(&repo, &no_filters()))),
+            result: std::cell::RefCell::new(Some(load_to_end(&repo, &no_filters()))),
             after: std::time::Duration::from_millis(100),
         };
         let mut out = Vec::new();
@@ -9963,7 +9969,7 @@ mod screen_tests {
                 seen,
                 &[0, 1],
                 &senders,
-                Then::Land(Box::new(load(&repo, &no_filters()))),
+                Then::Land(Box::new(load_to_end(&repo, &no_filters()))),
             );
             run_screen_with(
                 &repo,
@@ -10069,7 +10075,7 @@ mod screen_tests {
             seen,
             &[0, 1],
             &senders,
-            Then::Land(Box::new(load(&repo, &no_filters()))),
+            Then::Land(Box::new(load_to_end(&repo, &no_filters()))),
         );
         run_screen_with(
             &repo,
@@ -10201,7 +10207,7 @@ mod screen_tests {
 
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-hold-drawn");
         let pipelines = Pipelines::builtin();
-        let table = load(&repo, &no_filters()).unwrap();
+        let table = load_to_end(&repo, &no_filters()).unwrap();
         // The loop's own order, half a flip past the delay so the clock is
         // on frame 0 and nowhere near its next turn: turn, draw over `under`,
         // then the result lands. Whether `settle` took it at once.
@@ -10260,7 +10266,7 @@ mod screen_tests {
         let (repo, _root_guard) = fixture_with_one_run("eval-paints-as-before");
         let pipelines = Pipelines::builtin();
         let state = ScreenState::new(&no_args());
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         let frame = eval_frame_rows(&pipelines, Some(&loaded), &state);
         // Wide enough that no row here reaches the pane's own edge.
         let pane_size = (250, 60);
@@ -10281,7 +10287,7 @@ mod screen_tests {
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-reload-error");
         let senders = Senders::default();
         let mut state = ScreenState::new(&no_args());
-        let mut loaded = Some(load(&repo, &no_filters()).unwrap());
+        let mut loaded = Some(load_to_end(&repo, &no_filters()).unwrap());
         let mut failed = None;
         state.start_loading(&mut |_| held(&senders), no_filters(), false);
         senders.borrow()[0]
@@ -10474,7 +10480,7 @@ mod screen_tests {
     fn load_resolves_the_models_of_its_lines() {
         let (repo, _root_guard) = fixture_with_one_run("load-resolves-models");
         bank_dir(&repo, "2026-09-01T09:00:00+00:00", "spoolway", "s1", 0.70);
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         assert!(loaded.models.resolved.contains_key("qwen"));
         assert!(loaded.models.resolved.contains_key("claude-opus-5"));
     }
@@ -11214,7 +11220,7 @@ mod screen_tests {
             let repo = Repo::discover(&project.detached).unwrap();
             assert_eq!(repo.source_in_use(), None, "it has a setup of its own");
             let filters = no_filters();
-            let loaded = load(&repo, &filters).unwrap();
+            let loaded = load_to_end(&repo, &filters).unwrap();
             let refused = export(
                 &repo,
                 &loaded,
@@ -11244,7 +11250,7 @@ mod screen_tests {
         bank_dir(&repo, "2026-09-01T09:00:00+00:00", "spoolway", "s1", 0.70);
         let project = crate::usage::registry::name_of(&repo.root);
         let mut filters = no_filters();
-        let loaded = load(&repo, &filters).unwrap();
+        let loaded = load_to_end(&repo, &filters).unwrap();
         let pipelines = Pipelines::builtin();
 
         let (path, rows) = export(&repo, &loaded, &filters, &pipelines, TableKind::Dirs).unwrap();
@@ -11856,7 +11862,7 @@ mod screen_tests {
             ..no_filters()
         };
         let loaded =
-            crate::platform::test_home::with_home(&root, || load(&repo, &filters).unwrap());
+            crate::platform::test_home::with_home(&root, || load_to_end(&repo, &filters).unwrap());
 
         assert_eq!(
             loaded
@@ -11993,7 +11999,7 @@ mod screen_tests {
         let elapsed = crate::platform::test_home::with_home(&root, || {
             out_of_lane(|| {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert!(!loaded.entries.is_empty());
                 start.elapsed()
             })
@@ -12047,7 +12053,7 @@ mod screen_tests {
             );
             let elapsed_small = crate::platform::test_home::with_home(&home_small, || {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo_small, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo_small, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), SMALL_N * 2);
                 start.elapsed()
             });
@@ -12061,7 +12067,7 @@ mod screen_tests {
             );
             let elapsed_large = crate::platform::test_home::with_home(&home_large, || {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo_large, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo_large, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), LARGE_N * 2);
                 start.elapsed()
             });
@@ -12124,7 +12130,7 @@ mod screen_tests {
         let (loaded, walks, parses) = crate::platform::test_home::with_home(&home, || {
             out_of_lane(|| {
                 let (walks, parses) = (crate::usage::store_walks(), crate::usage::ledger_parses());
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 (
                     loaded,
                     crate::usage::store_walks() - walks,
@@ -12157,7 +12163,7 @@ mod screen_tests {
     #[test]
     fn a_cancelled_load_returns_without_a_table() {
         let (repo, _guard) = fixture("eval-load-cancelled");
-        let Err(err) = load_until(&repo, &no_filters(), &|| true) else {
+        let Err(err) = load(&repo, &no_filters(), &|| true) else {
             panic!("a cancelled load returned a table");
         };
         assert!(err.to_string().contains("replaced by a newer one"), "{err}");
@@ -12199,12 +12205,12 @@ mod screen_tests {
         let (first, second, changed, deleted_gone) =
             crate::platform::test_home::with_home(&home, || {
                 let before = crate::usage::session_reads_under(&home);
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), N * 2);
                 let first = crate::usage::session_reads_under(&home) - before;
 
                 let before = crate::usage::session_reads_under(&home);
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), N * 2);
                 let second = crate::usage::session_reads_under(&home) - before;
 
@@ -12221,7 +12227,7 @@ mod screen_tests {
                 std::fs::remove_file(project.join("perf-0001.jsonl")).unwrap();
                 std::fs::remove_dir_all(project.join("perf-0001")).unwrap();
 
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 let changed = loaded
                     .skills_by_session
                     .get("perf-0000")
@@ -12631,7 +12637,7 @@ mod screen_tests {
         );
         bank_dir(&repo, "2026-09-01T10:00:00+00:00", "spoolway", "dear", 0.90);
         let mut filters = no_filters();
-        let loaded = load(&repo, &filters).unwrap();
+        let loaded = load_to_end(&repo, &filters).unwrap();
         let pipelines = Pipelines::builtin();
 
         filters.lane_sort = Some(Sort {

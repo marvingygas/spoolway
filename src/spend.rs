@@ -98,7 +98,7 @@ pub fn collect_scoped(
 
         let what = format!("project `{}`", registry::name_of(&root));
         let entries = match own {
-            Some(own) if root == repo.root => tagged(own, &root),
+            Some(own) if root == repo.root => crate::usage::tag_project(own, &root),
             _ => crate::usage::read_project(&root),
         };
         return Ok((entries, Scope { what }));
@@ -110,7 +110,7 @@ pub fn collect_scoped(
         let entries: Vec<crate::usage::Entry> = roots
             .iter()
             .flat_map(|r| match own.take_if(|_| *r == repo.root) {
-                Some(own) => tagged(own, r),
+                Some(own) => crate::usage::tag_project(own, r),
                 None => crate::usage::read_project(r),
             })
             .collect();
@@ -122,31 +122,16 @@ pub fn collect_scoped(
         ));
     }
 
-    let mut entries = match own {
+    let entries = match own {
         Some(own) => own,
         None => crate::usage::read(repo)?,
     };
+    let entries = crate::usage::tag_project(entries, &repo.root);
     let name = registry::name_of(&repo.root);
-    for entry in &mut entries {
-        entry.project = name.clone();
-    }
     Ok((
         entries,
         Scope {
             what: format!("project `{name}`"),
         },
     ))
-}
-
-/// `entries`, a project's ledger as already read, tagged with the project's
-/// name the way [`crate::usage::read_project`] tags the ones it reads.
-fn tagged(
-    mut entries: Vec<crate::usage::Entry>,
-    root: &std::path::Path,
-) -> Vec<crate::usage::Entry> {
-    let name = crate::usage::registry::name_of(root);
-    for entry in &mut entries {
-        entry.project = name.clone();
-    }
-    entries
 }
