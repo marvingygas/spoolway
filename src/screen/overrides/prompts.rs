@@ -221,9 +221,9 @@ impl PromptsSection {
     }
 
     /// The list box's lines, `width` columns each: the search row while a
-    /// query is typed or narrows the list, a blank row, then every prompt the search leaves with
-    /// `overridden` beside those the layer holds, cut to `rows` with the
-    /// cursor's row kept in view.
+    /// query is typed or narrows the list, a blank row, then every prompt
+    /// the search leaves with `overridden` beside those the layer holds, cut
+    /// to `rows` with the cursor's row kept in view.
     pub(super) fn lines(&self, rows: Option<usize>, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         // A search left in place keeps its row without the cursor, as the

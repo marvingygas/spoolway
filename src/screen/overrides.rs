@@ -899,8 +899,8 @@ fn list(state: &State, rows: Option<usize>, width: usize) -> Vec<String> {
 }
 
 /// [`list`]'s lines below the note on a stale config: the search row while
-/// a query is typed or narrows the list, a blank row, then every key under its table, the last
-/// row saying how many keys are out of sight.
+/// a query is typed or narrows the list, a blank row, then every key under
+/// its table, the last row saying how many keys are out of sight.
 fn keys_list(state: &State, rows: Option<usize>, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     // A search left in place after `enter`, or kept from an earlier visit,
