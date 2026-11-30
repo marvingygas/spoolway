@@ -44,6 +44,9 @@ the spool sits over an empty frame. On `[r]` or the filter panel, it sits over t
 already on screen, drawn dim. It goes by itself when the read finishes, and only a tab's digit
 and `[q]` work while it turns.
 
+Leaving the tab while a read is still catching up the ledger stops that read. The next read
+starts at once and does not wait for it.
+
 | Key | What it does |
 |---|---|
 | `[↑↓]` | Move the cursor |
