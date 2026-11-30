@@ -620,8 +620,10 @@ fn a_left_change_that_conflicts_is_named_and_recoverable() {
 
 /// What `spoolway doctor` printed, success or not: it exits non-zero when it
 /// finds a problem, and a note is not one, but the test reads both streams.
+/// `--no-live`: run from a herdr pane, as the gate is, doctor would otherwise
+/// open a real pane in that session and wait on it.
 fn doctor(project: &Project) -> String {
-    let out = project.spoolway(&["doctor"]);
+    let out = project.spoolway(&["doctor", "--no-live"]);
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

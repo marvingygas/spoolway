@@ -95,7 +95,7 @@ fn unknown_keys_load_are_named_and_survive_set_and_sync() {
     std::fs::write(project.config_path(), &config).expect("write config");
 
     // Loads, and says what it passed over.
-    let doctor = project.run_allowing_failure(&["doctor"]);
+    let doctor = project.run_allowing_failure(&["doctor", "--no-live"]);
     let said = format!("{}{}", text(&doctor.stdout), text(&doctor.stderr));
     for name in ["dispatch.lane_quite", "unatended"] {
         assert!(said.contains(name), "doctor did not name {name}: {said}");
