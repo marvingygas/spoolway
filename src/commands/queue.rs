@@ -6414,6 +6414,10 @@ pub(crate) struct ScreenState {
     /// key just handled — see [`read_jobs_for`] — so the next
     /// [`reload_jobs`] draws from it rather than read the stores again.
     jobs_read: bool,
+    /// The group the cursor sat on as [`run_screen_on`] returned, for
+    /// [`QueueView`] to open the next visit on. Set only then: the groups
+    /// that would name it end with that call.
+    left_on: Option<CursorGroup>,
 }
 
 /// Both job stores merged, or why they would not load. A store that will not
@@ -6454,6 +6458,7 @@ impl ScreenState {
             named: None,
             jobs: Ok(Vec::new()),
             jobs_read: false,
+            left_on: None,
         }
     }
 
@@ -6708,15 +6713,21 @@ fn opening_title(groups: &[Group]) -> &'static str {
 }
 
 /// How bare `spoolway`'s queue tab was left: the search, whether done
-/// groups are shown, which pane has the focus, and both cursors. The shell
-/// keeps one for as long as it runs and hands it back on the next visit, so
-/// the tab opens the way it was left.
+/// groups are shown, which pane has the focus, both cursors and the group
+/// the cursor sat on. The shell keeps one for as long as it runs and hands it
+/// back on the next visit, so the tab opens the way it was left.
 ///
 /// Only those values. The groups are read again on every visit and the
 /// reader is started for that visit alone. Ticked groups and gates are not
 /// kept: either would act on the next `enter` against rows read after it was
-/// set. A cursor past the end of rows that shrank meanwhile is pulled back
-/// onto the last one by [`clamp_cursors`] as the visit opens.
+/// set.
+///
+/// The cursor goes back onto the group it was left on, found by its
+/// [`GroupKey`] the way [`adopt_groups`] follows it across a reread: a group
+/// queued from the dispatch tab meanwhile leaves the list, and every group
+/// under it moves up a row. Only when that group is gone does the cursor
+/// keep its row, pulled back onto the last one by [`clamp_cursors`] when the
+/// list shrank past it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueueView {
     focus: Focus,
@@ -6724,6 +6735,7 @@ pub(crate) struct QueueView {
     filter: String,
     group_cursor: usize,
     task_cursor: usize,
+    group: Option<CursorGroup>,
 }
 
 impl Default for QueueView {
@@ -6742,16 +6754,29 @@ impl QueueView {
             filter: state.filter.clone(),
             group_cursor: state.group_cursor,
             task_cursor: state.task_cursor,
+            group: state.left_on.clone(),
         }
     }
 
-    /// Open `state` the way this was left.
-    fn apply(&self, state: &mut ScreenState) {
+    /// Open `state` the way this was left, over `groups` as this visit read
+    /// them.
+    fn apply(&self, groups: &[Group], state: &mut ScreenState) {
         state.focus = self.focus;
         state.hide_scope = self.hide_scope;
         state.filter = self.filter.clone();
         state.group_cursor = self.group_cursor;
         state.task_cursor = self.task_cursor;
+        // The search, the done groups and the focus decide which rows are
+        // shown, so the cursor is moved onto its group, and pulled onto the
+        // rows they leave, only now.
+        if let Some(index) = self
+            .group
+            .as_ref()
+            .and_then(|group| shown_position(groups, state, group))
+        {
+            state.group_cursor = index;
+        }
+        clamp_cursors(groups, state);
     }
 }
 
@@ -6835,10 +6860,7 @@ pub(crate) fn queue_tab(
     } = super::pending::list_rows(repo)?;
     let routines = super::routines::list_routines(repo)?;
     let mut state = ScreenState::new();
-    view.apply(&mut state);
-    // The search, the done groups and the focus decide which rows are
-    // shown, so the cursors are pulled onto the rows they leave only now.
-    clamp_cursors(&groups, &mut state);
+    view.apply(&groups, &mut state);
     let dir = repo.pending_dir();
     if let Some(msg) = opening_message(&dir, &skipped, &groups) {
         state
@@ -7019,7 +7041,7 @@ fn run_screen_on(
     // second time — see `refresh_from_reader`.
     let mut known_reading = 0;
 
-    loop {
+    let exit = loop {
         // Ask the reader for one more reading rather than reading again on
         // this thread — see [`QueueReader`]. Every key reaches here once it
         // has been handled, so this is also what wakes the reader for the
@@ -7055,7 +7077,7 @@ fn run_screen_on(
             // each — nothing typed here can ever be a command a shell prompt
             // would misread, and `TermGuard`'s own drop drains whatever is
             // left of stdin and restores the mode and the cursor.
-            break;
+            break ScreenExit::Quit;
         };
 
         // Inside bare `spoolway`, a tab's digit and `q` belong to the shell on
@@ -7069,7 +7091,7 @@ fn run_screen_on(
         if matches!(state.mode, Mode::Browsing | Mode::Routines(_))
             && let Some(leave) = crate::screen::shell::leave_on(key)
         {
-            return Ok(ScreenExit::Leave(leave));
+            break ScreenExit::Leave(leave);
         }
 
         // No mode reads a quit key of its own any more — `ctrl-c` is the one
@@ -7579,8 +7601,9 @@ fn run_screen_on(
                 _ => handle_browse_key(&groups, state, key),
             },
         }
-    }
-    Ok(ScreenExit::Quit)
+    };
+    state.left_on = cursor_group(&groups, state);
+    Ok(exit)
 }
 
 /// What a submit resumed off the tool gate or the issue question runs
@@ -7775,24 +7798,40 @@ fn read_jobs_for(repo: &Repo, mode: &Mode, state: &mut ScreenState) {
 /// [`QueueReader`] last read on a thread of its own — the cursor-preserving
 /// swap itself does not care which.
 fn adopt_groups(fresh: Vec<Group>, groups: &mut Vec<Group>, state: &mut ScreenState) {
-    let cursor = shown(groups, state)
-        .get(state.group_cursor)
-        .map(|group| (group_key(group), group.page.is_some()));
+    let cursor = cursor_group(groups, state);
     *groups = fresh;
-    if let Some((key, was_plan)) = cursor {
-        let shown = shown(groups, state);
-        let cut_from = |group: &&Group| {
-            was_plan && group.tasks.iter().any(|t| t.plan.as_deref() == Some(&key))
-        };
-        if let Some(index) = shown
-            .iter()
-            .position(|group| group_key(group) == key)
-            .or_else(|| shown.iter().position(cut_from))
-        {
-            state.group_cursor = index;
-        }
+    if let Some(index) = cursor
+        .as_ref()
+        .and_then(|cursor| shown_position(groups, state, cursor))
+    {
+        state.group_cursor = index;
     }
     clamp_cursors(groups, state);
+}
+
+/// The group the cursor sits on, by its [`GroupKey`], and whether it is a
+/// plan row, which [`shown_position`] also finds by the group cut from it.
+type CursorGroup = (GroupKey, bool);
+
+/// The group `state`'s cursor sits on among `groups`, if any is shown.
+fn cursor_group(groups: &[Group], state: &ScreenState) -> Option<CursorGroup> {
+    shown(groups, state)
+        .get(state.group_cursor)
+        .map(|group| (group_key(group), group.page.is_some()))
+}
+
+/// The row `cursor`'s group now sits on among the groups `state` shows, or,
+/// for a plan row whose tasks were cut since, the row of the group whose
+/// tasks name its page in `plan:`. `None` when neither is shown.
+fn shown_position(groups: &[Group], state: &ScreenState, cursor: &CursorGroup) -> Option<usize> {
+    let (key, was_plan) = cursor;
+    let shown = shown(groups, state);
+    let cut_from =
+        |group: &&Group| *was_plan && group.tasks.iter().any(|t| t.plan.as_deref() == Some(key));
+    shown
+        .iter()
+        .position(|group| group_key(group) == *key)
+        .or_else(|| shown.iter().position(cut_from))
 }
 
 /// Re-read the pending directory into `groups`, on this thread — see
@@ -20876,6 +20915,45 @@ mod tests {
         assert_eq!(leave, Leave::Open(Tab::Dispatch));
         assert_eq!((view.group_cursor, view.task_cursor), (1, 0));
         assert_eq!(view.focus, Focus::Tasks);
+    }
+
+    /// A group that leaves the list above the cursor while the tab is away,
+    /// as one queued from the dispatch tab does, moves the kept cursor up a
+    /// row with the group it was left on, not onto the group now in its row.
+    #[test]
+    fn a_kept_queue_cursor_stays_on_its_group_when_one_above_it_goes() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture("queue-tab-kept-group");
+        let mut files = std::collections::BTreeMap::new();
+        for name in ["a", "b", "c", "d"] {
+            let doc = task_text(name, &format!("group: {name}\n"), BODY);
+            files.insert(name.to_string(), write_pending(&repo, name, &doc));
+        }
+        let order: Vec<String> = listed(&repo).into_iter().map(|g| g.name).collect();
+        let _hosting = Hosting::open(Tab::Queue);
+        let mut view = QueueView {
+            group_cursor: 2,
+            ..QueueView::default()
+        };
+        let visit = |view: &mut QueueView| {
+            queue_tab(
+                &repo,
+                &Pipelines::builtin(),
+                &repo.root,
+                view,
+                &mut crate::screen::frame_writer::FrameWriter::new(),
+                &mut keys("1"),
+                &mut Vec::new(),
+            )
+            .unwrap()
+        };
+        assert_eq!(visit(&mut view), Leave::Open(Tab::Dispatch));
+        assert_eq!(view.group, Some((order[2].clone(), false)));
+
+        std::fs::remove_file(&files[&order[0]]).unwrap();
+        assert_eq!(visit(&mut view), Leave::Open(Tab::Dispatch));
+        assert_eq!(view.group_cursor, 1);
+        assert_eq!(view.group, Some((order[2].clone(), false)));
     }
 
     /// A routines view kept from a longer list opens on the last routine and
