@@ -491,6 +491,14 @@ pub(crate) struct LaneRecord {
     /// for their routine, whose name is still the numbered id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     task: String,
+    /// The folder Claude was going to ask a person to trust when this lane
+    /// started, absolute — see [`crate::claude_trust`]. The board names it on
+    /// the lane's `● prompt` row. Read once at launch rather than on every
+    /// redraw, since `~/.claude.json` is large and rewritten often. Cleared
+    /// the first time the lane is seen past `Blocked`: the dialog is answered
+    /// by then, and a later prompt is some other question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted: Option<PathBuf>,
 }
 
 impl LaneRecord {
@@ -543,6 +551,12 @@ impl LaneRecord {
         self.kept
     }
 
+    /// The folder this lane's launch found untrusted, while the lane has not
+    /// yet been seen past its trust dialog. See the field's own doc.
+    pub(crate) fn untrusted(&self) -> Option<&Path> {
+        self.untrusted.as_deref()
+    }
+
     /// When this lane started, in milliseconds: what the board's `focus` on a
     /// stopped row orders a task's open panes by. [`lanes_to_close`] orders by
     /// whole seconds, but two steps of a fast task can start within one, and
@@ -589,6 +603,7 @@ impl LaneRecord {
             opening: Vec::new(),
             verdict: None,
             task: String::new(),
+            untrusted: None,
         }
     }
 
@@ -2424,6 +2439,18 @@ impl<'a> Dispatcher<'a> {
                     });
                     if running && tasks[index].launch_landed() {
                         self.persist(&mut tasks[index])?;
+                    }
+                    // A lane seen past `Blocked` has answered the dialog it
+                    // launched on, so the folder its launch found untrusted
+                    // is no longer what the board names on a later prompt.
+                    if let Some(lane) = lane
+                        && lane.status != LaneStatus::Blocked
+                        && self
+                            .lanes
+                            .get_mut(&lane.name)
+                            .is_some_and(|record| record.untrusted.take().is_some())
+                    {
+                        self.save_lanes("after a lane passed its trust dialog");
                     }
                     match lane {
                         // A busy lane is working. There is nothing to *decide*
@@ -5481,6 +5508,7 @@ impl<'a> Dispatcher<'a> {
                             opening: started.opening,
                             verdict: None,
                             task: task.id().to_string(),
+                            untrusted: pending[i].boot.untrusted.clone(),
                         },
                     );
                     // Written now, not left for the end of the pass: the unsent
@@ -8179,6 +8207,9 @@ struct Boot {
     /// launch below is not a fresh prompt to bank — see `bank_launch`'s own
     /// call in `finish_launch_bookkeeping`.
     parked_with_session: bool,
+    /// The folder Claude will ask to trust, for a claude lane whose worktree
+    /// it has no Yes for — see [`LaneRecord::untrusted`].
+    untrusted: Option<PathBuf>,
 }
 
 impl Boot {
@@ -9019,6 +9050,13 @@ fn prepare_boot(
     // the same directory it already reads and writes, not a guess at one —
     // see `crate::repo::git_dir`.
     let git_dir = crate::repo::git_dir(&worktree)?;
+    // Read once, before the lane starts, and only for claude, whose trust
+    // dialog is the one this names. The lane starts either way: the person
+    // answers the dialog in its pane, and Claude saves the Yes itself.
+    let untrusted = match profile.kind.as_str() {
+        "claude" => crate::claude_trust::untrusted_folder(&worktree),
+        _ => None,
+    };
     // The worktree's own git directory, which codex's sandbox keeps read-only
     // even inside the grant above — see `crate::repo::worktree_git_dir`.
     let worktree_git_dir = crate::repo::worktree_git_dir(&worktree)?;
@@ -9267,6 +9305,7 @@ fn prepare_boot(
         restarting,
         parked,
         parked_with_session: previous.is_some(),
+        untrusted,
     })
 }
 
@@ -32837,6 +32876,88 @@ mod tests {
         assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
         assert_eq!(mux.read(name, 0).unwrap(), briefing);
         assert!(load_lane_records(&repo)[name].opening.is_empty());
+    }
+
+    /// A claude lane started in a folder `~/.claude.json` has no Yes for
+    /// keeps that folder on its record for the board, without the file being
+    /// touched, and drops it once the lane is seen past the dialog.
+    #[test]
+    fn a_claude_lane_in_an_untrusted_folder_records_it_until_answered() {
+        let (mut repo, _root_guard) = fixture("trust-recorded");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        let written = r#"{"projects": {}}"#;
+        std::fs::write(&config, written).unwrap();
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), "implement");
+        let worktree = reload(&path).front.worktree_path.unwrap();
+        assert_eq!(
+            load_lane_records(&repo)[name].untrusted(),
+            Some(worktree.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(load_lane_records(&repo)[name].untrusted().is_some());
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(load_lane_records(&repo)[name].untrusted(), None);
+    }
+
+    /// A lane whose repo `~/.claude.json` trusts records nothing, and neither
+    /// does one when the file cannot be read.
+    #[test]
+    fn a_claude_lane_in_a_trusted_or_unreadable_setup_records_nothing() {
+        let (mut repo, _root_guard) = fixture("trust-trusted");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        // Every lane in these fixtures works in this one shared checkout.
+        let root = Path::new("/tmp/spoolway-fake-worktree")
+            .canonicalize()
+            .unwrap();
+        let trusted = serde_json::json!({
+            "projects": { root.to_string_lossy(): { "hasTrustDialogAccepted": true } }
+        });
+        std::fs::write(&config, trusted.to_string()).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
+
+        let (mut repo, _root_guard) = fixture("trust-unreadable");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        std::fs::write(&config, r#"{"projects": {"#).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
     }
 
     /// A refusal while sending a held message must not fail the pass: the

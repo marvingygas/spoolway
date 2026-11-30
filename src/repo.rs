@@ -5677,7 +5677,7 @@ pub fn refuse_nested_setup(top: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_toplevel(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     let out = run(dir, "git", &["rev-parse", "--show-toplevel"])?;
     // The same spelling rule as `main_checkout`: git's answer, in the form
     // `canonicalize` would give, so paths derived from either compare equal.
