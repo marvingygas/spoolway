@@ -5459,6 +5459,11 @@ enum Mode {
 struct Pending {
     result: std::sync::mpsc::Receiver<Result<Loaded>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Signalled by the load's thread right after it sends, so the loop's
+    /// wait for a key ends the moment the result lands instead of at the
+    /// next tick of the spool's clock. `None` for a load a test answers by
+    /// hand, and where no signal can be made; the clock then bounds the wait.
+    wake: Option<std::sync::Arc<crate::screen::Wake>>,
 }
 
 impl Pending {
@@ -5466,6 +5471,7 @@ impl Pending {
         Pending {
             result,
             cancel: Default::default(),
+            wake: None,
         }
     }
 
@@ -5490,8 +5496,10 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
     let failed = tx.clone();
     let repo = repo.clone();
     let filters = filters.clone();
-    let pending = Pending::new(rx);
+    let mut pending = Pending::new(rx);
+    pending.wake = crate::screen::Wake::new().map(std::sync::Arc::new);
     let cancel = pending.cancel.clone();
+    let landed = pending.wake.clone();
     // The fallible builder, not `thread::spawn`, which panics when the OS
     // cannot start a thread: that reason reaches the person as a failed
     // load instead of tearing the whole shell down.
@@ -5510,6 +5518,10 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
         if let Err(unsent) = tx.send(result) {
             drop(unsent);
             crate::memory::trim();
+        }
+        // After the send, so the loop woken by it finds the result.
+        if let Some(landed) = landed {
+            landed.notify();
         }
     }) {
         let _ = failed.send(Err(
@@ -5649,8 +5661,7 @@ impl ScreenState {
 
     /// Move the spool on to the frame of the mark the load's clock says
     /// shows now. `true` when that moved it, and the frame needs drawing
-    /// again. Whether the spool is then drawn is up to the pane's size, and
-    /// is recorded apart by [`ScreenState::spool_drawn`].
+    /// again.
     fn turn_spool(&mut self) -> bool {
         let Mode::Loading {
             since,
@@ -5874,12 +5885,18 @@ fn run_screen_with(
         // A `Cell`, because the wait asks `next` how long to sleep while
         // `idle` holds `state` mutably; `idle` leaves the answer here for it.
         let wake = std::cell::Cell::new(state.wake_in());
+        // The load in flight's signal, so a result landing ends the wait at
+        // once. Taken per frame: a key can start a new load, with its own.
+        let landed = match &state.mode {
+            Mode::Loading { pending, .. } => pending.wake.clone(),
+            _ => None,
+        };
         let mut key = match held_back.take() {
             Some(key) => key,
             None => {
                 let Some(key) = crate::screen::shell::wait_key_woken(
                     input,
-                    None,
+                    landed.as_deref(),
                     || wake.get(),
                     || {
                         let settled = state.settle_clamped(&mut loaded, &mut failed, pipelines);
@@ -10213,6 +10230,71 @@ mod screen_tests {
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
         assert_eq!(landed.entries[0].task, "a");
+    }
+
+    /// The load's thread signals the wake it carries once its result is
+    /// sent, which is what ends the loop's wait for a key the moment a load
+    /// lands. Without the signal the loop sees the result only at the next
+    /// tick of the spool's clock, up to 300 ms after a quick load ends.
+    #[test]
+    fn load_in_background_signals_once_its_result_is_sent() {
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-signal");
+        let pending = load_in_background(&repo, &no_filters());
+        let wake = pending.wake.clone().expect("a wake on this platform");
+        let ready =
+            crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::from_secs(30));
+        assert_eq!(ready, vec![true], "the load never signalled");
+        assert!(pending.try_recv().is_ok(), "signalled before the send");
+    }
+
+    /// While a load runs, the loop's wait for a key is handed that load's
+    /// signal, so it ends when the load lands rather than on the clock.
+    #[test]
+    fn the_wait_for_a_key_is_handed_the_loads_signal() {
+        struct Probe {
+            keys: std::io::Cursor<Vec<u8>>,
+            signalled: std::cell::RefCell<Vec<bool>>,
+        }
+        impl std::io::Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.keys.read(buf)
+            }
+        }
+        impl PollableRead for Probe {
+            fn byte_pending(&self, _: std::time::Duration) -> bool {
+                true
+            }
+            fn wait_pending(
+                &self,
+                _: std::time::Duration,
+                wake: Option<&crate::screen::Wake>,
+            ) -> bool {
+                self.signalled.borrow_mut().push(wake.is_some());
+                true
+            }
+        }
+
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-handed");
+        let senders = Senders::default();
+        let mut input = Probe {
+            keys: keys("q"),
+            signalled: Default::default(),
+        };
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |_| {
+                let mut pending = held(&senders);
+                pending.wake = crate::screen::Wake::new().map(std::sync::Arc::new);
+                pending
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(*input.signalled.borrow(), vec![true]);
     }
 
     /// A cursor move re-clips the table already built; a new load, a filter,
