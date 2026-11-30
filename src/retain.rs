@@ -114,8 +114,8 @@ const SECS_PER_DAY: u64 = 86_400;
 /// Sweep every byproduct directory in `repo`'s home, at most once per
 /// process.
 ///
-/// Called from every command's own startup rather than wired to one in
-/// particular — the `Once` gate is what makes that safe: a `spoolway queue
+/// Called from every command's own startup, and from the screen's own thread
+/// for bare `spoolway`, rather than wired to one in particular — the `Once` gate is what makes that safe: a `spoolway queue
 /// list` right after a `spoolway report` in the same process sweeps nothing
 /// twice.
 pub fn sweep_once(repo: &Repo) {

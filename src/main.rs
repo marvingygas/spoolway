@@ -421,7 +421,11 @@ fn run() -> Result<()> {
             // person's own project is even readable is the thing this comment
             // already rules out for every command above; reaching this arm
             // at all must not put it back.
-            if !lenient {
+            //
+            // Bare `spoolway` is the one command that does not wait for it
+            // here: the screen starts the sweep itself on a thread, so a large
+            // backlog never holds the first frame back. See `screen::shell::run`.
+            if !lenient && !matches!(command, Command::Screen) {
                 retain::sweep_once(&repo);
             }
 

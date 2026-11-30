@@ -438,18 +438,34 @@ pub(crate) fn run(repo: &Repo, pipelines: &Pipelines, cwd: &Path) -> Result<()> 
     let _term = crate::platform::TermGuard::screen();
     let mut stdin = RawStdin;
     let mut stdout = std::io::stdout();
-    host(repo, pipelines, cwd, &mut stdin, &mut stdout)
+    host(
+        repo,
+        pipelines,
+        cwd,
+        crate::retain::sweep_once,
+        &mut stdin,
+        &mut stdout,
+    )
 }
 
 /// The tab loop, apart from the terminal it runs on so a test can drive it
 /// over a scripted input.
+///
+/// `sweep` is the retention sweep, which bare `spoolway` runs here instead of
+/// ahead of the screen: it can delete up to two thousand files, and the first
+/// frame must not wait for them. It runs on a thread that is not joined.
+/// Quitting mid-sweep ends it with the process, which is safe because it
+/// deletes one file at a time and leaves the rest for the next start.
 fn host(
     repo: &Repo,
     pipelines: &Pipelines,
     cwd: &Path,
+    sweep: fn(&Repo),
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
+    let sweeping = repo.clone();
+    std::thread::spawn(move || sweep(&sweeping));
     // Built once and kept across visits, so the board's RECENT ticker and
     // its cursor survive a trip to another tab and back — and so does the
     // dispatcher the tab started, which keeps running while another tab is
@@ -669,6 +685,7 @@ fn drive_coloured_from_start(repo: &Repo, input: &str) -> Vec<String> {
         repo,
         &Pipelines::builtin_with_plain_descriptions(),
         &repo.root,
+        |_| {},
         &mut input,
         &mut out,
     )
@@ -2084,6 +2101,70 @@ mod tests {
         assert!(last.contains("─ [groups]"), "{last}");
     }
 
+    /// Set by [`FlagOnWrite`] when the first byte is written to the screen,
+    /// read by [`the_first_frame_is_drawn_while_the_sweep_is_still_running`]. Statics, because `host` takes
+    /// the sweep as a plain `fn`.
+    static FRAME_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SWEEP_REPORT: std::sync::Mutex<Option<std::sync::mpsc::Sender<bool>>> =
+        std::sync::Mutex::new(None);
+
+    /// A screen buffer that raises [`FRAME_DRAWN`] on its first write.
+    struct FlagOnWrite(Vec<u8>);
+
+    impl Write for FlagOnWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty() {
+                FRAME_DRAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The sweep `host` starts must not hold the first frame back. This one
+    // blocks until the screen has written something, so the frame can only
+    // appear if `host` does not wait for it; run inline, as it was ahead of
+    // the screen, the host would never draw and the sweep would time out
+    // reporting no frame.
+    #[test]
+    fn the_first_frame_is_drawn_while_the_sweep_is_still_running() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-sweep-order");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *SWEEP_REPORT.lock().unwrap() = Some(tx);
+        FRAME_DRAWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        fn sweep(_: &Repo) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !FRAME_DRAWN.load(std::sync::atomic::Ordering::SeqCst) {
+                if Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let seen = FRAME_DRAWN.load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = SWEEP_REPORT.lock().unwrap().take() {
+                let _ = tx.send(seen);
+            }
+        }
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut out = FlagOnWrite(Vec::new());
+        host(
+            &repo,
+            &Pipelines::builtin_with_plain_descriptions(),
+            &repo.root,
+            sweep,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(15)).unwrap(),
+            "the sweep ran with no frame drawn yet"
+        );
+    }
+
     // A home-mode project draws four tabs and still opens on dispatch, the
     // first of them.
     #[test]
@@ -2118,6 +2199,7 @@ mod tests {
             repo,
             &Pipelines::builtin(),
             &repo.root,
+            |_| {},
             &mut input,
             &mut out,
         )

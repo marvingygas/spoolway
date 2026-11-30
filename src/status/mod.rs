@@ -430,10 +430,14 @@ pub struct Board {
     /// it.
     reader: Option<Reader<Snapshot>>,
     /// The first word of git's `user.name`, for the empty board's greeting —
-    /// `None` until the first frame reads it, then `Some(None)` when git had
-    /// no name to give. Read once per board and kept, so a changed name
-    /// shows the next time the board opens. See [`git_first_name`].
+    /// `None` until git has answered, then `Some(None)` when it had no name
+    /// to give. Asked once per board and kept, so a changed name shows the
+    /// next time the board opens. See [`Board::greeting_name`].
     name: Option<Option<String>>,
+    /// Where the thread asking git for [`Board::name`] sends its answer.
+    /// `None` until the first frame starts that thread, and again once the
+    /// answer has been taken.
+    name_rx: Option<mpsc::Receiver<Option<String>>>,
     /// The tips the dispatch tab's last row deals from, shuffled when the
     /// board opens. Kept here rather than made per frame, so the tip on
     /// screen and its 30-second clock carry from one redraw to the next —
@@ -457,6 +461,7 @@ impl Board {
             current: None,
             reader: None,
             name: None,
+            name_rx: None,
             tips: crate::tips::Deck::for_board(),
             #[cfg(test)]
             memory: Memory::new(),
@@ -651,11 +656,26 @@ impl Board {
         self.tips.current(Instant::now())
     }
 
-    /// [`Board::name`], read off git on the first call and kept after.
+    /// [`Board::name`], asked of git on a thread the first call starts and
+    /// kept once it answers. Until then this is `None`, so the first frame
+    /// draws the greeting without a name rather than waiting on a process;
+    /// the idle redraw adds the name on a later frame. Under test the answer
+    /// is awaited, so a frame built there never depends on thread timing.
     fn greeting_name(&mut self, repo: &Repo) -> Option<String> {
-        self.name
-            .get_or_insert_with(|| git_first_name(repo))
-            .clone()
+        if self.name.is_none() {
+            let rx = self
+                .name_rx
+                .get_or_insert_with(|| ask_name(repo, git_first_name));
+            #[cfg(test)]
+            let answer = rx.recv().ok();
+            #[cfg(not(test))]
+            let answer = rx.try_recv().ok();
+            if let Some(answer) = answer {
+                self.name = Some(answer);
+                self.name_rx = None;
+            }
+        }
+        self.name.clone().flatten()
     }
 
     /// One frame, built whole before anything is written so a slow read never
@@ -5237,6 +5257,18 @@ fn paint_empty(
     }
     frame.push_str(&format!("{keys}\n"));
     clamp_rows(&frame, height)
+}
+
+/// Run `read` on its own thread and hand back the receiver its answer comes
+/// on. A function of its own, with `read` passed in, so a test can see which
+/// thread the read ran on without starting git.
+fn ask_name(repo: &Repo, read: fn(&Repo) -> Option<String>) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    let repo = repo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read(&repo));
+    });
+    rx
 }
 
 /// The first word of git's `user.name` in `repo`, for an empty board's
@@ -20242,6 +20274,19 @@ mod tests {
         }
         let frame = full_frame(&repo, "cart-empty-state", 19);
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
+    }
+
+    /// The git name is asked of git on a thread of its own, never on the one
+    /// drawing the board.
+    #[test]
+    fn the_greeting_name_is_read_off_the_drawing_thread() {
+        let (repo, _root_guard) = fixture("board-name-thread");
+        let here = format!("{:?}", std::thread::current().id());
+        let rx = ask_name(&repo, |_| {
+            Some(format!("{:?}", std::thread::current().id()))
+        });
+        let there = rx.recv().unwrap().unwrap();
+        assert_ne!(there, here);
     }
 
     /// The whole table fits, so nothing scrolls, no marker is drawn, and
