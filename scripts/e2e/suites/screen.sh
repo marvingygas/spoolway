@@ -206,6 +206,32 @@ has "space ticks the group" "> [x] cart" "$LAST"
 has "and the key line names enter once something is selected" \
   "[space] select   [enter] queue   [o] options   [f] search" "$LAST"
 
+# Back on the dispatch tab after another one, the board draws the reading it
+# last had at once and does not wait for a new one. `herdr` here is a wrapper
+# that holds every `agent list` for 2.5 seconds before the double answers it,
+# so a reading takes that long. The keys are `2`, then `1` after the first
+# reading has landed and the entry's own has begun, then one second of quiet
+# that ends well inside the slow reading. A board that waited for a fresh
+# reading on entry would still be waiting when the keys ran out, and the last
+# frame it drew would be the queue tab's. Leaving the queue tab with a reading
+# in flight must not hold the screen either, or `1` would draw nothing.
+SLOWBIN="$LIVE/herdr-bin-slow"
+SLOWSTATE="$LIVE/herdr-stub-slow"
+mkdir -p "$SLOWBIN" "$SLOWSTATE"
+install -m 755 "$HERE/../herdr-stub.sh" "$SLOWBIN/herdr-double"
+cat >"$SLOWBIN/herdr" <<WRAP
+#!/usr/bin/env bash
+case "\$*" in *"agent list"*) sleep 2.5 ;; esac
+exec "$SLOWBIN/herdr-double" "\$@"
+WRAP
+chmod +x "$SLOWBIN/herdr"
+BACK="$LIVE/back.txt"
+works "2 then 1 ends when its keys run out, over a slow reading"   script -qec "stty cols 100; { sleep 4; printf 2; sleep 0.3; printf 1; sleep 1; } | env PATH='$SLOWBIN':\$PATH HERDR_STUB_STATE='$SLOWSTATE' SPOOLWAY_TEST_BACKEND=1 '$SPOOLWAY'" "$BACK"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$BACK" |
+  sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
+has "1 draws the dispatch tab again before the new reading lands" "dispatcher stopped" "$LAST"
+lacks "and not the queue tab it left" "─ [groups] ─" "$LAST"
+
 # The arrows no longer switch tabs: both of them, in either order, leave the
 # screen on the dispatch tab it opened on.
 ARROWS="$LIVE/arrows.txt"

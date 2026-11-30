@@ -521,9 +521,9 @@ impl Board {
     /// [`Board::landed_signal`]. Until it does, the rows can be up to one
     /// reading old. A failed reading — the queue directory unreadable for
     /// an instant — leaves the one before it standing, and re-entry draws
-    /// that one too. The failure may be from minutes before the tab was
-    /// left, and refusing to draw over it would hold the screen until the
-    /// next reading lands, the very wait this skips. Only a failed reading
+    /// that one too. The failure happened before the tab was left,
+    /// possibly minutes ago, and refusing to draw over it would hold the
+    /// screen until the next reading lands, the very wait this skips. Only a failed reading
     /// on the board's very first entry is an error, since it has nothing
     /// before it but an empty board; the caller then leaves the last frame
     /// on screen exactly as it always has. Every other frame comes from
