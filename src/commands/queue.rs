@@ -7725,8 +7725,8 @@ type QueueReader = crate::status::Reader<QueueSnapshot>;
 /// [`QueueReader::start`], seeded with `initial` — already read by the
 /// caller, on its own thread, before the tab decided its opening message —
 /// so this never pays for a second read of the same files right away.
-/// Unlike the dispatch tab's own reader, nothing here ever blocks waiting
-/// for a reading to land: the queue tab's very first frame is already read
+/// Like the dispatch tab after its first entry, nothing here ever waits for
+/// a reading to land: the queue tab's very first frame is already read
 /// before this is even started, so there is no "first frame" case that
 /// needs one.
 fn start_queue_reader(repo: Repo, cwd: std::path::PathBuf, initial: QueueSnapshot) -> QueueReader {
