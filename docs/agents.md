@@ -52,16 +52,16 @@ where its transcripts are read from.
 
 ### A Claude lane on the trust dialog
 
-Claude Code asks "Is this a project you created or one you trust?" the first time it opens in
-a repository. A lane that meets this dialog is waiting on a person.
+Claude Code asks "Is this a project you created or one you trust?" when it opens in a folder it
+has not been told to trust. A lane that meets this dialog is waiting on a person.
 
-spoolway has no screen reader of its own. It takes the lane's state from herdr, and herdr reports
-a Claude lane on this dialog as `blocked`, and spoolway reads that as a blocked lane. spoolway
+spoolway has no screen reader of its own. It takes the lane's state from herdr. herdr reports a
+Claude lane on this dialog as `blocked`, and spoolway reads that as a blocked lane. spoolway
 installs no herdr rule for this.
 
 herdr recognises the dialog through the rules of its Claude agent manifest. Keep that manifest
-current with `herdr server update-agent-manifests`. A herdr that never refreshed its rules may not
-know a newer dialog wording, and then the lane is not reported as `blocked`.
+current with `herdr server update-agent-manifests`. A herdr with outdated rules may not know a
+newer dialog wording. Then it does not report the lane as `blocked`.
 
 ### Telling an interrupted turn from a finished one
 
