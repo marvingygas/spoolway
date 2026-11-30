@@ -515,8 +515,8 @@ fn write_all(archive: &Path, _guard: &Guard, entries: &[Entry]) -> Result<()> {
 }
 
 /// Bring the index up to date before a task is renamed into `archive/`, so
-/// that [`record`] has a current index to append to. The guard must be held
-/// from here until the append, so no other process's change lands between.
+/// that [`record`] has a current index to add to. The guard must be held
+/// from here until that rewrite, so no other process's change lands between.
 pub fn ensure_current(repo: &Repo, guard: &Guard) {
     let _ = read_locked(&repo.archive_dir(), guard, true);
 }
@@ -525,10 +525,10 @@ pub fn ensure_current(repo: &Repo, guard: &Guard) {
 ///
 /// The index is rewritten whole, so its trailer keeps counting the lines
 /// before it; the guard keeps two archivers from rewriting at once.
-/// [`ensure_current`] must have run before
-/// the rename: if the index was already stale then, the folder's change is
-/// not this task's alone, so the index is left stale for the next read to
-/// rebuild rather than stamped as current with lines missing.
+/// [`ensure_current`] must have run before the rename: if the index was
+/// already stale then, the folder's change is not this task's alone, so the
+/// index is left stale for the next read to rebuild rather than stamped as
+/// current with lines missing.
 pub fn record(
     repo: &Repo,
     guard: &Guard,
@@ -583,7 +583,6 @@ pub fn forget_missing(repo: &Repo, guard: &Guard, was_current: bool) {
 mod tests {
     use super::*;
     use crate::scratch::{root, set_mtime};
-    use std::io::Write;
     use std::time::Duration;
 
     fn repo_in(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
@@ -650,12 +649,15 @@ mod tests {
         let (repo, base) = repo_in("aidx-torn");
         archive_file(&repo, "a", "");
         read(&repo);
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(index_path(&repo))
-            .unwrap();
-        file.write_all(b"{\"id\":\"torn\",\"gro").unwrap();
-        drop(file);
+        // The torn line goes in front of the trailer, and the trailer's
+        // count is raised to include it, so the torn line is the only fault.
+        let raw = std::fs::read_to_string(index_path(&repo)).unwrap();
+        let entries_text = raw.strip_suffix(&trailer(1)).unwrap();
+        std::fs::write(
+            index_path(&repo),
+            format!("{entries_text}{{\"id\":\"torn\",\"gro\n{}", trailer(2)),
+        )
+        .unwrap();
         stamp(&repo.archive_dir());
         assert!(is_current(&repo), "the torn line must be the only fault");
 
@@ -773,8 +775,8 @@ mod tests {
     }
 
     #[test]
-    fn archiving_appends_exactly_one_line() {
-        let (repo, base) = repo_in("aidx-append");
+    fn archiving_adds_exactly_one_line_before_the_count_line() {
+        let (repo, base) = repo_in("aidx-add");
         archive_file(&repo, "a", "");
         read(&repo);
         let guard = lock(&repo).unwrap();
