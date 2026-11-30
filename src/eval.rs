@@ -5570,6 +5570,12 @@ pub(crate) struct View {
     table: TableKind,
     cursor: usize,
     filters: Filters,
+    /// The view the tab last showed rows on, when it was left while a load
+    /// for `filters` still ran: those filters have not loaded yet, and may
+    /// never. A first load that fails on them falls back to this, so the
+    /// visit after it opens on a table rather than the same failure. `None`
+    /// when `filters` are the ones on screen.
+    fallback: Option<Box<View>>,
 }
 
 impl View {
@@ -5580,6 +5586,7 @@ impl View {
             table: TableKind::Lanes,
             cursor: 0,
             filters: Filters::from_args(args),
+            fallback: None,
         }
     }
 }
@@ -5602,6 +5609,10 @@ struct ScreenState {
     /// The table last built, kept so a frame that changes only the cursor
     /// clips rows already built — see [`ScreenState::table_lines`].
     built: RefCell<Option<TableCache>>,
+    /// The opening view's [`View::fallback`], until a load lands. Taken back
+    /// onto the screen by [`ScreenState::settle`] when the visit's first load
+    /// fails, so the view the tab leaves is that one, not the failing one.
+    fallback: Option<View>,
 }
 
 /// A built table, and the inputs it was built from.
@@ -5629,6 +5640,7 @@ impl ScreenState {
             table,
             cursor,
             filters,
+            fallback,
         } = view;
         ScreenState {
             table,
@@ -5637,26 +5649,42 @@ impl ScreenState {
             filters,
             mode: Mode::Browsing,
             built: RefCell::new(None),
+            fallback: fallback.map(|view| *view),
         }
     }
 
     /// The view to keep when the tab is left now. Left while a load runs,
     /// that load's filters are the ones kept, and its reset cursor with
     /// them: they are what the person last asked for, and the next visit
-    /// loads them again.
+    /// loads them again. The view on screen under the load goes with them
+    /// as their [`View::fallback`], or, before any load of this visit has
+    /// landed, the fallback this visit opened with.
     fn view(&self) -> View {
-        let (filters, cursor) = match &self.mode {
+        match &self.mode {
             Mode::Loading {
                 filters,
                 reset_cursor,
                 ..
-            } => (filters, if *reset_cursor { 0 } else { self.cursor }),
-            _ => (&self.filters, self.cursor),
-        };
+            } => View {
+                table: self.table,
+                cursor: if *reset_cursor { 0 } else { self.cursor },
+                filters: filters.clone(),
+                fallback: Some(Box::new(
+                    self.fallback.clone().unwrap_or_else(|| self.shown()),
+                )),
+            },
+            _ => self.shown(),
+        }
+    }
+
+    /// The view on screen: the table, the cursor and the filters its rows
+    /// were loaded through.
+    fn shown(&self) -> View {
         View {
             table: self.table,
-            cursor,
-            filters: filters.clone(),
+            cursor: self.cursor,
+            filters: self.filters.clone(),
+            fallback: None,
         }
     }
 
@@ -5823,8 +5851,26 @@ impl ScreenState {
                 if reset_cursor {
                     self.cursor = 0;
                 }
+                self.fallback = None;
             }
-            Err(err) if loaded.is_none() => *failed = Some(format!("spoolway eval: {err:#}")),
+            Err(err) if loaded.is_none() => {
+                *failed = Some(format!("spoolway eval: {err:#}"));
+                // Kept as they are, the filters that failed would be the
+                // view this visit leaves, and every later visit would fail
+                // on them the same way until spoolway quits. Only the
+                // message is drawn from here on, so nothing on screen moves.
+                if let Some(View {
+                    table,
+                    cursor,
+                    filters,
+                    ..
+                }) = self.fallback.take()
+                {
+                    self.table = table;
+                    self.cursor = cursor;
+                    self.filters = filters;
+                }
+            }
             Err(err) => {
                 self.mode = Mode::Notice {
                     title: "eval",
@@ -13715,11 +13761,13 @@ mod screen_tests {
 
     /// Left while a load runs, the tab keeps the filters that load was
     /// started with, not the ones on screen under it, and the top row when
-    /// that load would have put the cursor there.
+    /// that load would have put the cursor there. The view on screen under
+    /// it is kept beside them, to fall back to if they fail to load.
     #[test]
     fn left_while_loading_it_keeps_the_filters_the_load_was_for() {
         let mut state = ScreenState::new(&no_args());
         state.cursor = 2;
+        let on_screen = state.view();
         let mut asked = state.filters.clone();
         asked.figures = asked.figures.other();
         // Never answered, so the load is still running when the tab is left.
@@ -13731,6 +13779,69 @@ mod screen_tests {
         assert_eq!(view.filters, asked);
         assert_eq!(view.cursor, 0);
         assert_eq!(view.table, TableKind::Lanes);
+        assert_eq!(view.fallback, Some(Box::new(on_screen)));
+    }
+
+    /// Filters kept from a visit left mid-load that then fail to load leave
+    /// the view the last load landed on, so the visit after the failure
+    /// opens on a table instead of failing the same way again.
+    #[test]
+    fn a_failed_first_load_on_kept_filters_leaves_the_last_view_that_loaded() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-failed");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut view = View::default();
+        // The first load lands at once; the one the filter panel's `enter`
+        // starts is never answered, so `2` leaves while it still runs.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut never = Some(rx);
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            &repo,
+            &Pipelines::builtin(),
+            &mut view,
+            |filters| match never.take() {
+                Some(rx) if filters.pipeline.is_some() => Pending::new(rx),
+                Some(rx) => {
+                    never = Some(rx);
+                    load_now(&repo, filters)
+                }
+                None => unreachable!("only two loads are started"),
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys(&format!("f{DOWN}{RIGHT}\r2")),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        assert_ne!(view.filters, View::default().filters);
+
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            &repo,
+            &Pipelines::builtin(),
+            &mut view,
+            |_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Err(anyhow::anyhow!("that window ends before it starts")))
+                    .unwrap();
+                Pending::new(rx)
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys("2"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let drawn = String::from_utf8(out).unwrap();
+        assert!(
+            drawn.contains("that window ends before it starts"),
+            "{drawn}"
+        );
+        assert_eq!(view, View::default());
+
+        let (_, drawn) = run_on(&repo, &mut view, "");
+        assert!(!drawn.contains("spoolway eval:"), "{drawn}");
     }
 
     /// `spoolway eval` prints the totals columns closed by `total`, and
