@@ -2689,6 +2689,93 @@ mod tests {
         assert_eq!(frames.last().unwrap(), moved);
     }
 
+    /// Two pending groups, `alpha` and `beta`, one task each.
+    fn fixture_with_two_groups(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
+        let (repo, root_guard) = crate::status::testutil::fixture(name);
+        for group in ["alpha", "beta"] {
+            std::fs::write(
+                repo.pending_dir().join(format!("{group}-1.md")),
+                format!(
+                    "---\nid: {group}-1\ntitle: {group}-1\npipeline: default\ngroup: {group}\n\
+                     ---\nbody\n"
+                ),
+            )
+            .unwrap();
+        }
+        (repo, root_guard)
+    }
+
+    // A search left on the queue tab is still there on the way back: the
+    // list is as narrow as it was, and the search row says why.
+    #[test]
+    fn the_queue_tab_keeps_its_search_across_a_visit_to_another_tab() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-search");
+        let left = drive_host(&repo, "fbeta\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("> [ ] beta"), "{left}");
+        assert!(!left.contains("alpha"), "{left}");
+
+        let frames = drive_host(&repo, "fbeta\r32");
+        let back = frames.last().unwrap();
+        assert!(back.contains("[2] QUEUE"), "{back}");
+        assert!(back.contains("search: beta "), "{back}");
+        assert!(back.contains("> [ ] beta"), "{back}");
+        assert!(!back.contains("alpha"), "{back}");
+    }
+
+    // The queue tab's cursor and its focus are where they were left: on the
+    // second group, in the tasks pane.
+    #[test]
+    fn the_queue_tab_keeps_its_cursor_and_focus_across_a_visit() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-cursor");
+        let left = drive_host(&repo, "\x1b[B\x1b[C");
+        let left = left.last().unwrap().clone();
+        let frames = drive_host(&repo, "\x1b[B\x1b[C52");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The routines tab's cursor is where it was left, on the second routine.
+    #[test]
+    fn the_routines_tab_keeps_its_cursor_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-routines");
+        for name in ["daily", "nightly"] {
+            let task = repo.routines_dir().join(name).join(format!("{name}.md"));
+            std::fs::create_dir_all(task.parent().unwrap()).unwrap();
+            std::fs::write(
+                &task,
+                format!("---\nid: {name}\ngroup: {name}\npipeline: default\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let left = drive_host(&repo, "3\x1b[B");
+        let left = left.last().unwrap().clone();
+        assert!(left.contains("> [ ] nightly"), "{left}");
+        let frames = drive_host(&repo, "3\x1b[B23");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The overrides tab opens on the section it was left on, with that
+    // section's search still narrowing its list and drawn above it.
+    #[test]
+    fn the_overrides_tab_keeps_its_section_and_search_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-overrides");
+        let left = drive_host(&repo, "4fdispatch\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("search: dispatch "), "{left}");
+        let frames = drive_host(&repo, "4fdispatch\r24");
+        assert_eq!(frames.last().unwrap(), left);
+
+        let left = drive_host(&repo, "4\x1b[C");
+        let left = left.last().unwrap();
+        let frames = drive_host(&repo, "4\x1b[C24");
+        let back = frames.last().unwrap();
+        assert!(
+            back.contains("─ config   [pipeline]   prompts   active (0) ─"),
+            "{back}"
+        );
+        assert_eq!(back, left);
+    }
+
     #[test]
     fn q_ends_the_screen() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-q");
