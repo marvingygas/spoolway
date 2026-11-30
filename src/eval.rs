@@ -5454,9 +5454,10 @@ enum Mode {
 ///
 /// Dropping it cancels the load: a load the screen has replaced with a newer
 /// one, or one still running when spoolway quits, is told to stop. Leaving
-/// the tab does not drop it — see [`Kept`]. One still sweeping stops at its next session and lets go of the ledger
-/// lock, instead of making the newer load wait it out. One past its sweep
-/// holds no lock and runs to the end, and its result is never read.
+/// the tab does not drop it — see [`Kept`]. One still sweeping stops at its
+/// next session and lets go of the ledger lock, instead of making the newer
+/// load wait it out. One past its sweep holds no lock and runs to the end,
+/// and its result is never read.
 struct Pending {
     result: std::sync::mpsc::Receiver<Result<Loaded>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5962,10 +5963,9 @@ fn run_screen_with(
 /// Every load goes through `start` and lands through [`Mode::Loading`], the
 /// first one included, so the frame is drawn on the keypress that opened
 /// the tab rather than once the ledger has been read. A visit that opens
-/// with rows kept starts none. Apart from
-/// [`run_screen`] so a test can hand in a load that answers at once, or one
-/// it answers itself: a scripted input always has a key pending, and would
-/// otherwise race the thread.
+/// with rows kept starts none. Apart from [`run_screen`] so a test can hand
+/// in a load that answers at once, or one it answers itself: a scripted
+/// input always has a key pending, and would otherwise race the thread.
 ///
 /// While browsing, keys waiting when one is read are applied before the next
 /// frame, so a held key draws one frame for the burst rather than one each;
