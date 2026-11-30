@@ -49,7 +49,7 @@ const THRESHOLD: libc::c_int = 128 * 1024;
 /// up to 64 MB free at its top. [`trim`] does not shrink the top of an arena
 /// other than the main one, so on glibc 2.39 about 30 MB stayed resident
 /// after every load that landed that way: `footprint`'s check that the UI is
-/// back under budget after leaving Eval failed in about half its runs on CI.
+/// back under its Eval budget after leaving Eval failed in about half its runs on CI.
 /// Setting either value also turns the raising off.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn fix_thresholds() {

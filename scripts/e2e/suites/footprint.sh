@@ -51,7 +51,12 @@ UI_BASE_MB=30          UI_PER_LANE_MB=2
 DISPATCH_BASE_MB=20    DISPATCH_PER_LANE_MB=1
 IDLE_GIT_SPAWNS=0      IDLE_HERDR_CALLS=1
 FLAT_TOLERANCE_PCT=10  # small history vs. 5,000 transcripts and a 40 MB ledger
-EVAL_SETTLE_S=5        # UI back under budget this long after leaving Eval
+EVAL_SETTLE_S=5        # UI back under its Eval budget this long after leaving Eval
+# The Eval tab keeps the rows of its last load until `[r]` or an applied
+# filter, so the next visit draws them at once with no ledger read. Those rows
+# stay resident after leaving the tab, about 1.6 KB per ledger line, so the UI's
+# Eval budget is its own plus this much per megabyte of ledger read.
+EVAL_KEPT_PER_LEDGER_MB=4
 
 LANES=5
 TRANSCRIPTS=5000
@@ -75,6 +80,7 @@ export SPOOLWAY_SKIP_VERSION_CHECK=1
 
 UI_LIMIT_MB=$((UI_BASE_MB + UI_PER_LANE_MB * LANES))
 DISPATCH_LIMIT_MB=$((DISPATCH_BASE_MB + DISPATCH_PER_LANE_MB * LANES))
+EVAL_LIMIT_MB=$((UI_LIMIT_MB + EVAL_KEPT_PER_LEDGER_MB * LEDGER_MB))
 
 new_forge "$LIVE/forge"
 install_agents "$LIVE/bin" "$LIVE/ctl" "" "" "" "$FORGE"
@@ -343,8 +349,9 @@ measure large
 
 # ------------------------------------------------------------ the Eval tab
 # Eval reads the ledger and the sessions on a background thread, so it may go
-# over budget while it does. What it may not do is stay there: freed memory has
-# to go back to the system within a few seconds of leaving. The screen of the
+# over budget while it does. It keeps the rows it loaded after it is left, and
+# only those: whatever else the load used has to go back to the system within a
+# few seconds of leaving, so the UI ends under its Eval budget. The screen of the
 # large history is still open, on the queue tab; `5` opens Eval.
 eval_back_mb=""
 eval_stuck=""
@@ -382,7 +389,7 @@ if [ -z "$eval_stuck" ]; then
   for ((i = 0; i <= EVAL_SETTLE_S * 10; i++)); do
     kb=$(now_kb "$E2E_SCREEN_PID")
     eval_back_mb=$(mb "${kb:-0}")
-    if [ "${kb:-0}" -le $((UI_LIMIT_MB * 1024)) ]; then settled=1; break; fi
+    if [ "${kb:-0}" -le $((EVAL_LIMIT_MB * 1024)) ]; then settled=1; break; fi
     sleep 0.1
   done
 fi
@@ -469,7 +476,7 @@ else
 Read $LIVE/window.large for the dispatcher. This check has no number to raise."
 fi
 
-eval_what="UI back under $UI_LIMIT_MB MB within $EVAL_SETTLE_S s of leaving Eval"
+eval_what="UI back under $EVAL_LIMIT_MB MB within $EVAL_SETTLE_S s of leaving Eval"
 if [ "$settled" -eq 1 ]; then
   ok "$eval_what"
 else
@@ -480,8 +487,9 @@ else
   fi
   hint eval-settle "The Eval tab never opened, did not finish loading, or did not give its
 memory back. Large reads should happen on a background thread whose memory
-is returned to the system when the load ends. This check has no number to
-raise except EVAL_SETTLE_S, and a longer wait only hides the leak."
+is returned to the system when the load ends; only the rows the tab keeps for
+its next visit may stay. If those rows grew, EVAL_KEPT_PER_LEDGER_MB is the
+number to raise, in its own PR. A longer EVAL_SETTLE_S only hides the leak."
 fi
 
 if [ "${#HINTS[@]}" -gt 0 ]; then
