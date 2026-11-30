@@ -67,8 +67,9 @@ messages once the person has answered the dialog and the lane is at its prompt. 
 is sent](dispatcher.md#what-a-lane-is-sent). If the person picks No and Claude exits, the lane is
 gone and is launched again like any lane that is gone.
 
-Before a Claude lane starts, spoolway reads `~/.claude.json` the way Claude does, to see whether
-the lane's folder is trusted. It writes nothing there. When the folder is not trusted, the board
+Before a Claude lane starts, spoolway reads Claude's config file, `~/.claude.json`, to see whether
+the lane's folder is trusted. When `CLAUDE_CONFIG_DIR` is set, it reads `.claude.json` in that
+folder instead. It writes nothing there. When the folder is not trusted, the board
 names it on the lane's prompt row, as described under [`prompt`](dispatcher.md#states).
 Claude saves the Yes for the lane's repo, so the next lane in that repo starts without asking. The
 folders a lane is granted with `--add-dir` are not checked, because Claude does not ask about
