@@ -616,6 +616,19 @@ awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' 
   sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
 has "the second visit to the eval tab draws it" "$(lit '[5] EVAL')" "$EVAL_KEEP"
 has "and opens it on per task, as it was left" " · per task " "$LAST"
+# It keeps its rows too: the second visit draws the rows the first one loaded
+# and reads nothing. Its first frame, the one after the queue tab's last, is
+# already a table under the full key line, where a visit that loads opens on
+# an empty frame keyed `[q] quit` alone. No frame of it dims the strip under
+# the loading spool.
+EVAL_BACK="$LIVE/eval-back.raw"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" }
+     { plain = $0; gsub(/\033\[[0-9;]*m/, "", plain) }
+     back { print > OUT; if (!first) { print plain > FIRST; first = 1 } }
+     index(plain, "─ [groups]") { back = 1; first = 0; close(OUT); printf "" > OUT; close(FIRST); printf "" > FIRST }' \
+  OUT="$EVAL_BACK" FIRST="$LAST" "$EVAL_KEEP"
+has "coming back to the eval tab draws its rows at once" "[r] refresh" "$LAST"
+lacks "with no spool turned over them" "$(dimmed '[5] EVAL')" "$EVAL_BACK"
 
 # `3` from the dispatch tab, where the screen opens, reaches the routines tab,
 # between queue and overrides, listing the one routine under `.spoolway/routines/`.

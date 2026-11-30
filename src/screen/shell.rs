@@ -31,8 +31,10 @@
 //! Each tab hands back how it was left as well: its search, filters, sort,
 //! cursor and section, kept here until the screen quits and handed to it on
 //! the next visit, so it opens the way it was left. Only those values are
-//! kept. The tab reads its rows again on every visit, and its readers live
-//! and end inside the visit.
+//! kept, but for the eval tab's. Every other tab reads its rows again on
+//! every visit, and its readers live and end inside the visit. The eval tab
+//! keeps its rows and a load still running too, and reads the ledger again
+//! only on `r` or its filter panel — see [`crate::eval::Kept`].
 //!
 //! The screen opens with nothing to say about the project's setup. A note
 //! printed ahead of it would be wiped by the first frame before anybody could
@@ -465,12 +467,13 @@ fn host(
     let mut dispatch = DispatchTab::default();
     // How each other tab was last left: its search, filters, sort, cursor
     // and section, kept until the screen quits so a visit opens the way the
-    // last one ended. Only view values: each tab still reads its rows again
-    // on every visit, and starts and stops its own readers inside the visit.
+    // last one ended. Only view values, but for eval's: each other tab still
+    // reads its rows again on every visit, and starts and stops its own
+    // readers inside the visit. Eval keeps its rows and a load in flight.
     let mut queue = crate::commands::QueueView::default();
     let mut routines = crate::commands::RoutinesView::default();
     let mut overrides = super::overrides::View::default();
-    let mut eval = crate::eval::View::default();
+    let mut eval = crate::eval::Kept::default();
     let mut tab = Tab::Dispatch;
     let tabs = tabs_for(repo);
     // Read once, when the screen opens, as `repo`'s config was: the row names

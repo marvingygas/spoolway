@@ -5133,8 +5133,8 @@ fn draw(
 }
 
 /// The eval tab's own frame, as the rows [`draw`] paints — `loaded` is
-/// `None` only on a visit whose first load has not landed yet, when the
-/// frame is drawn empty under the loading spool.
+/// `None` only until a load has landed, when the frame is drawn empty under
+/// the loading spool.
 fn eval_frame_rows(
     pipelines: &Pipelines,
     loaded: Option<&Loaded>,
@@ -5426,10 +5426,11 @@ enum Mode {
     /// moment it lands, so the spool goes as soon as the load ends.
     ///
     /// The screen owns the only [`Pending`], so a load replaced by a newer
-    /// one, or one still running when the person leaves the tab, is
-    /// cancelled when it is dropped: one still sweeping stops at its next
-    /// session and lets go of the ledger lock, one past its sweep runs to the
-    /// end, and neither result is read.
+    /// one, or one still running when spoolway quits, is cancelled when it
+    /// is dropped: one still sweeping stops at its next session and lets go
+    /// of the ledger lock, one past its sweep runs to the end, and neither
+    /// result is read. Leaving the tab hands this mode to [`Kept`] whole,
+    /// so the load runs on and the next visit picks it up.
     Loading {
         pending: Pending,
         filters: Filters,
@@ -5452,8 +5453,8 @@ enum Mode {
 /// [`load_in_background`].
 ///
 /// Dropping it cancels the load: a load the screen has replaced with a newer
-/// one, or one still running when the person leaves the tab, is told to stop.
-/// One still sweeping stops at its next session and lets go of the ledger
+/// one, or one still running when spoolway quits, is told to stop. Leaving
+/// the tab does not drop it — see [`Kept`]. One still sweeping stops at its next session and lets go of the ledger
 /// lock, instead of making the newer load wait it out. One past its sweep
 /// holds no lock and runs to the end, and its result is never read.
 struct Pending {
@@ -5528,10 +5529,9 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
         // keeps them resident for the rest of the session.
         crate::memory::trim();
         // A send into a dropped receiver is the screen having moved on — a
-        // newer load, or the person leaving the tab — and nothing to report.
-        // The table it hands back is freed here, after the trim above and
-        // after the screen's own trim on leaving, so trim once more or a
-        // tab left mid-load keeps the whole table resident.
+        // newer load, or spoolway quitting — and nothing to report. The
+        // table it hands back is freed here, after the trim above, so trim
+        // once more or a replaced load keeps the whole table resident.
         if let Err(unsent) = tx.send(result) {
             drop(unsent);
             crate::memory::trim();
@@ -5558,25 +5558,13 @@ impl Drop for TrimOnDrop {
 const NOTICE_KEYS: &str = "[any key] continue";
 
 /// How bare `spoolway`'s eval tab was left: the table on screen, the
-/// cursor, and the filters, which carry each table's sort and the totals or
-/// per-task figures. The shell keeps one for as long as it runs and hands it
-/// back on the next visit, so the tab opens the way it was left.
-///
-/// Plain values only. The loaded rows, the built table and a load still in
-/// flight stay on the visit's own [`ScreenState`], so leaving the tab still
-/// frees the table's memory and stops its load.
+/// cursor, and the filters its rows were loaded through, which carry each
+/// table's sort and the totals or per-task figures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct View {
     table: TableKind,
     cursor: usize,
     filters: Filters,
-    /// When the tab was left while a load for `filters` still ran, the view
-    /// under that load: the one on screen, or the fallback the visit opened
-    /// with while none of its loads had landed. Those filters have not
-    /// loaded yet, and may never. A first load that fails on them falls back
-    /// to this, so the visit after it does not fail on them again. `None`
-    /// when `filters` are the ones on screen.
-    fallback: Option<Box<View>>,
 }
 
 impl View {
@@ -5587,7 +5575,6 @@ impl View {
             table: TableKind::Lanes,
             cursor: 0,
             filters: Filters::from_args(args),
-            fallback: None,
         }
     }
 }
@@ -5596,6 +5583,48 @@ impl Default for View {
     /// What bare `spoolway`'s eval tab opens on before it has been left once.
     fn default() -> View {
         View::from_args(&bare_args())
+    }
+}
+
+/// What bare `spoolway`'s eval tab keeps from one visit to the next: its
+/// [`View`], the rows of the last load that landed, and a load left running.
+/// The shell keeps one for as long as it runs and hands it back on the next
+/// visit, so the tab opens the way it was left and draws its rows at once.
+///
+/// The ledger is read again only on `r` or an applied filter panel. A visit
+/// with no rows kept, the first one included, loads as soon as it opens.
+#[derive(Default)]
+pub(crate) struct Kept {
+    view: View,
+    /// The rows on screen when the tab was left, loaded through
+    /// `view.filters`. `None` until a load has landed.
+    loaded: Option<Loaded>,
+    /// The [`Mode::Loading`] the tab was left in, still running. Kept rather
+    /// than dropped, which would stop it, so a load that lands while another
+    /// tab is open is the one the next visit draws, and a load still running
+    /// then goes on under the spool as if the tab had never been left.
+    loading: Option<Mode>,
+}
+
+impl Kept {
+    /// A visit's state with nothing loaded yet, opening on `view`.
+    #[cfg(test)]
+    fn on(view: View) -> Kept {
+        Kept {
+            view,
+            ..Kept::default()
+        }
+    }
+
+    /// Take back what the visit ending now leaves: the view on screen, its
+    /// rows, and the load in flight if there is one.
+    fn keep(&mut self, state: &mut ScreenState, loaded: Option<Loaded>) {
+        self.view = state.view();
+        self.loaded = loaded;
+        self.loading = match std::mem::replace(&mut state.mode, Mode::Browsing) {
+            loading @ Mode::Loading { .. } => Some(loading),
+            _ => None,
+        };
     }
 }
 
@@ -5610,10 +5639,6 @@ struct ScreenState {
     /// The table last built, kept so a frame that changes only the cursor
     /// clips rows already built — see [`ScreenState::table_lines`].
     built: RefCell<Option<TableCache>>,
-    /// The opening view's [`View::fallback`], until a load lands. Taken back
-    /// onto the screen by [`ScreenState::settle`] when the visit's first load
-    /// fails, so the view the tab leaves is that one, not the failing one.
-    fallback: Option<View>,
 }
 
 /// A built table, and the inputs it was built from.
@@ -5641,7 +5666,6 @@ impl ScreenState {
             table,
             cursor,
             filters,
-            fallback,
         } = view;
         ScreenState {
             table,
@@ -5650,42 +5674,18 @@ impl ScreenState {
             filters,
             mode: Mode::Browsing,
             built: RefCell::new(None),
-            fallback: fallback.map(|view| *view),
-        }
-    }
-
-    /// The view to keep when the tab is left now. Left while a load runs,
-    /// that load's filters are the ones kept, and its reset cursor with
-    /// them: they are what the person last asked for, and the next visit
-    /// loads them again. The view on screen under the load goes with them
-    /// as their [`View::fallback`], or, before any load of this visit has
-    /// landed, the fallback this visit opened with.
-    fn view(&self) -> View {
-        match &self.mode {
-            Mode::Loading {
-                filters,
-                reset_cursor,
-                ..
-            } => View {
-                table: self.table,
-                cursor: if *reset_cursor { 0 } else { self.cursor },
-                filters: filters.clone(),
-                fallback: Some(Box::new(
-                    self.fallback.clone().unwrap_or_else(|| self.shown()),
-                )),
-            },
-            _ => self.shown(),
         }
     }
 
     /// The view on screen: the table, the cursor and the filters its rows
-    /// were loaded through.
-    fn shown(&self) -> View {
+    /// were loaded through. Left while a load runs, it is still the view
+    /// under that load: the load is kept with it — see [`Kept::loading`] —
+    /// and puts its own filters on screen only when it lands.
+    fn view(&self) -> View {
         View {
             table: self.table,
             cursor: self.cursor,
             filters: self.filters.clone(),
-            fallback: None,
         }
     }
 
@@ -5852,25 +5852,13 @@ impl ScreenState {
                 if reset_cursor {
                     self.cursor = 0;
                 }
-                self.fallback = None;
             }
+            // Only a load with no rows on screen yet fails here: `r` and the
+            // filter panel read keys only over a table. Its filters are the
+            // ones the visit opened on, so the next visit, having no rows
+            // kept, loads them again.
             Err(err) if loaded.is_none() => {
                 *failed = Some(format!("spoolway eval: {err:#}"));
-                // Kept as they are, the filters that failed would be the
-                // view this visit leaves, and every later visit would fail
-                // on them the same way until spoolway quits. Only the
-                // message is drawn from here on, so nothing on screen moves.
-                if let Some(View {
-                    table,
-                    cursor,
-                    filters,
-                    ..
-                }) = self.fallback.take()
-                {
-                    self.table = table;
-                    self.cursor = cursor;
-                    self.filters = filters;
-                }
             }
             Err(err) => {
                 self.mode = Mode::Notice {
@@ -5890,18 +5878,18 @@ impl ScreenState {
 /// this any more — it prints, same as every other flag — so this tab is
 /// the one place left that reaches it at all.
 ///
-/// Opens on `view` and leaves in it the view the tab was left in, so the
-/// shell can hand it back on the next visit. The rows are loaded again
-/// every visit.
+/// Opens on what `kept` holds and leaves in it what the tab was left with,
+/// so the shell can hand it back on the next visit. A visit with rows kept
+/// draws them at once and reads nothing until `r` or the filter panel.
 pub(crate) fn tab(
     repo: &Repo,
     pipelines: &Pipelines,
-    view: &mut View,
+    kept: &mut Kept,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    run_screen(repo, pipelines, view, writer, input, out)
+    run_screen(repo, pipelines, kept, writer, input, out)
 }
 
 /// Every flag at its bare default — what bare `spoolway`'s eval tab opens
@@ -5934,7 +5922,7 @@ fn bare_args() -> EvalArgs {
 fn run_screen(
     repo: &Repo,
     pipelines: &Pipelines,
-    view: &mut View,
+    kept: &mut Kept,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
@@ -5942,7 +5930,7 @@ fn run_screen(
     run_screen_on(
         repo,
         pipelines,
-        view,
+        kept,
         |filters| load_in_background(repo, filters),
         writer,
         input,
@@ -5962,8 +5950,8 @@ fn run_screen_with(
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    let mut view = View::from_args(args);
-    run_screen_on(repo, pipelines, &mut view, start, writer, input, out)
+    let mut kept = Kept::on(View::from_args(args));
+    run_screen_on(repo, pipelines, &mut kept, start, writer, input, out)
 }
 
 /// The screen's own loop. Ends in [`Leave::Quit`] on `q` or when the input
@@ -5973,7 +5961,8 @@ fn run_screen_with(
 ///
 /// Every load goes through `start` and lands through [`Mode::Loading`], the
 /// first one included, so the frame is drawn on the keypress that opened
-/// the tab rather than once the ledger has been read. Apart from
+/// the tab rather than once the ledger has been read. A visit that opens
+/// with rows kept starts none. Apart from
 /// [`run_screen`] so a test can hand in a load that answers at once, or one
 /// it answers itself: a scripted input always has a key pending, and would
 /// otherwise race the thread.
@@ -5982,15 +5971,15 @@ fn run_screen_with(
 /// frame, so a held key draws one frame for the burst rather than one each;
 /// see the loop for what ends a burst early.
 ///
-/// Opens on `view` and leaves in it the view the screen ended in, however
-/// it ended but for an error, so bare `spoolway` can open its eval tab the
-/// way it was left.
+/// Opens on what `kept` holds and leaves in it the view, the rows and the
+/// load in flight the screen ended with, however it ended, so bare
+/// `spoolway` can open its eval tab the way it was left.
 ///
 /// [`Leave::Quit`]: crate::screen::shell::Leave::Quit
 fn run_screen_on(
     repo: &Repo,
     pipelines: &Pipelines,
-    view: &mut View,
+    kept: &mut Kept,
     mut start: impl FnMut(&Filters) -> Pending,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
@@ -5998,18 +5987,27 @@ fn run_screen_on(
 ) -> Result<crate::screen::shell::Leave> {
     use crate::screen::shell::Leave;
 
-    // The first local, on purpose: locals drop in reverse order, so `loaded`
-    // and `state` (whose `built` cache holds every rendered row) are both
-    // freed before this trims, on every way out of the function. Leaving the
-    // tab is when the table's memory should go back.
+    // The first local, on purpose: locals drop in reverse order, so `state`
+    // (whose `built` cache holds every rendered row) is freed before this
+    // trims, on every way out of the function. The loaded rows themselves
+    // go back to `kept`, and stay.
     let _trim_on_leave = TrimOnDrop;
-    let mut state = ScreenState::from_view(view.clone());
-    let mut loaded: Option<Loaded> = None;
+    let mut state = ScreenState::from_view(kept.view.clone());
+    let mut loaded = kept.loaded.take();
     // The reason the visit's first load failed, once it has. Hosted, the tab
     // still has a strip and other tabs to open, so the reason is held on it
     // rather than printed on the way out.
     let mut failed: Option<String> = None;
-    state.start_loading(&mut start, state.filters.clone(), false);
+    // A load left running picks up where it was, and one that landed while
+    // the tab was away is taken by the first `settle` below. With neither,
+    // the rows kept are drawn as they are, and only a visit with none loads.
+    match kept.loading.take() {
+        Some(loading) => state.mode = loading,
+        None if loaded.is_none() => {
+            state.start_loading(&mut start, state.filters.clone(), false);
+        }
+        None => {}
+    }
 
     // The `q` a burst stopped on, kept for the next pass round the loop: the
     // frame the keys before it made is drawn first, and it quits after.
@@ -6066,7 +6064,7 @@ fn run_screen_on(
             }
         };
         if let Some(message) = failed {
-            *view = state.view();
+            kept.keep(&mut state, loaded);
             return Ok(match crate::screen::shell::leave_on(key) {
                 Some(leave) => leave,
                 None if crate::screen::shell::hosted().is_some() => {
@@ -6092,7 +6090,7 @@ fn run_screen_on(
                 if matches!(state.mode, Mode::Browsing | Mode::Loading { .. })
                     && let Some(leave) = crate::screen::shell::leave_on(key)
                 {
-                    *view = state.view();
+                    kept.keep(&mut state, loaded);
                     return Ok(leave);
                 }
                 if key == Key::Char('q') {
@@ -6331,7 +6329,7 @@ fn run_screen_on(
             }
         }
     }
-    *view = state.view();
+    kept.keep(&mut state, loaded);
     Ok(Leave::Quit)
 }
 
@@ -9631,6 +9629,12 @@ mod screen_tests {
     /// was actually on screen when the input ran out.
     fn last_frame(text: &str) -> &str {
         text.rsplit("\x1b[?2026h\x1b[H").next().unwrap_or(text)
+    }
+
+    /// The first frame in `text`: the one a visit opens on, before any key
+    /// or landing load could change it.
+    fn first_frame(text: &str) -> &str {
+        text.split("\x1b[?2026h\x1b[H").nth(1).unwrap_or(text)
     }
 
     /// Whether `frame` draws the eval tab's top border with `table`'s
@@ -13697,15 +13701,28 @@ mod screen_tests {
         assert!(header_of(last).contains("      ▼USD"), "{last}");
     }
 
-    /// Runs the hosted screen against `repo` on `view`, loading through
+    /// Runs the hosted screen against `repo` on `kept`, loading through
     /// [`load_now`], and hands back how it ended and everything it drew.
-    fn run_on(repo: &Repo, view: &mut View, input: &str) -> (crate::screen::shell::Leave, String) {
+    fn run_on(repo: &Repo, kept: &mut Kept, input: &str) -> (crate::screen::shell::Leave, String) {
+        run_counting(repo, kept, input, &std::cell::Cell::new(0))
+    }
+
+    /// [`run_on`], adding every load the visit starts to `loads`.
+    fn run_counting(
+        repo: &Repo,
+        kept: &mut Kept,
+        input: &str,
+        loads: &std::cell::Cell<usize>,
+    ) -> (crate::screen::shell::Leave, String) {
         let mut out = Vec::new();
         let leave = run_screen_on(
             repo,
             &Pipelines::builtin(),
-            view,
-            |filters| load_now(repo, filters),
+            kept,
+            |filters| {
+                loads.set(loads.get() + 1);
+                load_now(repo, filters)
+            },
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys(input),
             &mut out,
@@ -13722,14 +13739,14 @@ mod screen_tests {
         use crate::screen::shell::{Hosting, Leave, Tab};
         let (repo, _root_guard) = fixture_to_sort("screen-keep-view");
         let _hosting = Hosting::open(Tab::Eval);
-        let mut view = View::default();
+        let mut kept = Kept::default();
         // `f`, `↓` onto the pipeline row, `→` onto its first pipeline and
         // `enter` to apply; `t` for per task; `d`, sixteen rows down onto
         // `USD/TASK` and `enter`; `2` leaves for the queue tab.
         let to_usd_task = DOWN.repeat(16);
         let (leave, drawn) = run_on(
             &repo,
-            &mut view,
+            &mut kept,
             &format!("f{DOWN}{RIGHT}\rtd{to_usd_task}\r2"),
         );
         assert_eq!(leave, Leave::Open(Tab::Queue));
@@ -13738,7 +13755,7 @@ mod screen_tests {
         assert!(header_of(&left).contains("▼USD/TASK"), "{left}");
         assert_eq!(row_order(&left).len(), 1, "one pipeline left: {left}");
 
-        let (leave, drawn) = run_on(&repo, &mut view, "");
+        let (leave, drawn) = run_on(&repo, &mut kept, "");
         assert_eq!(leave, Leave::Quit, "the input ran out on the tab");
         assert_eq!(last_frame(&drawn), left);
     }
@@ -13748,83 +13765,59 @@ mod screen_tests {
     #[test]
     fn a_kept_cursor_past_the_last_row_lands_on_it() {
         let (repo, _root_guard) = fixture_to_sort("screen-keep-cursor");
-        let mut held = View::default();
+        let mut held = Kept::default();
         let (_, held_down) = run_on(&repo, &mut held, &DOWN.repeat(20));
-        assert!(held.cursor < 20, "{held:?}");
-        let mut kept = View {
+        assert!(held.view.cursor < 20, "{:?}", held.view);
+        let mut kept = Kept::on(View {
             cursor: 99,
             ..View::default()
-        };
+        });
         let (_, drawn) = run_on(&repo, &mut kept, "");
-        assert_eq!(kept.cursor, held.cursor);
+        assert_eq!(kept.view.cursor, held.view.cursor);
         assert_eq!(last_frame(&drawn), last_frame(&held_down));
     }
 
-    /// Left while a load runs, the tab keeps the filters that load was
-    /// started with, not the ones on screen under it, and the top row when
-    /// that load would have put the cursor there. The view on screen under
-    /// it is kept beside them, to fall back to if they fail to load.
+    /// After the first visit's load, a later visit draws the rows it left
+    /// on its very first frame and starts no load: the ledger is not read
+    /// and no spool can turn. `r` on that visit reads it again as ever.
     #[test]
-    fn left_while_loading_it_keeps_the_filters_the_load_was_for() {
-        let mut state = ScreenState::new(&no_args());
-        state.cursor = 2;
-        let on_screen = state.view();
-        let mut asked = state.filters.clone();
-        asked.figures = asked.figures.other();
-        // Never answered, so the load is still running when the tab is left.
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let mut rx = Some(rx);
-        let mut start = |_: &Filters| Pending::new(rx.take().unwrap());
-        state.start_loading(&mut start, asked.clone(), true);
-        let view = state.view();
-        assert_eq!(view.filters, asked);
-        assert_eq!(view.cursor, 0);
-        assert_eq!(view.table, TableKind::Lanes);
-        assert_eq!(view.fallback, Some(Box::new(on_screen)));
+    fn a_later_visit_draws_the_last_rows_and_loads_only_on_r() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-rows");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        let loads = std::cell::Cell::new(0);
+        let (leave, drawn) = run_counting(&repo, &mut kept, "2", &loads);
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        assert_eq!(loads.get(), 1, "the first visit loads");
+        let left = last_frame(&drawn).to_string();
+
+        let (leave, drawn) = run_counting(&repo, &mut kept, "2", &loads);
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        assert_eq!(loads.get(), 1, "the second visit reads nothing");
+        assert_eq!(first_frame(&drawn), left);
+
+        let (_, drawn) = run_counting(&repo, &mut kept, "r", &loads);
+        assert_eq!(loads.get(), 2, "`r` reads the ledger again");
+        assert_eq!(last_frame(&drawn), left);
     }
 
-    /// Filters kept from a visit left mid-load that then fail to load leave
-    /// the view the last load landed on, so the visit after the failure
-    /// opens on a table instead of failing the same way again.
+    /// A first load that fails keeps no rows, so the next visit loads again
+    /// the way the first one did.
     #[test]
-    fn a_failed_first_load_on_kept_filters_leaves_the_last_view_that_loaded() {
+    fn a_visit_after_a_failed_first_load_loads_again() {
         use crate::screen::shell::{Hosting, Leave, Tab};
         let (repo, _root_guard) = fixture_to_sort("screen-keep-failed");
         let _hosting = Hosting::open(Tab::Eval);
-        let mut view = View::default();
-        // The first load lands at once; the one the filter panel's `enter`
-        // starts is never answered, so `2` leaves while it still runs.
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let mut never = Some(rx);
+        let mut kept = Kept::default();
         let mut out = Vec::new();
         let leave = run_screen_on(
             &repo,
             &Pipelines::builtin(),
-            &mut view,
-            |filters| match never.take() {
-                Some(rx) if filters.pipeline.is_some() => Pending::new(rx),
-                Some(rx) => {
-                    never = Some(rx);
-                    load_now(&repo, filters)
-                }
-                None => unreachable!("only two loads are started"),
-            },
-            &mut crate::screen::frame_writer::FrameWriter::new(),
-            &mut keys(&format!("f{DOWN}{RIGHT}\r2")),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(leave, Leave::Open(Tab::Queue));
-        assert_ne!(view.filters, View::default().filters);
-
-        let mut out = Vec::new();
-        let leave = run_screen_on(
-            &repo,
-            &Pipelines::builtin(),
-            &mut view,
+            &mut kept,
             |_| {
                 let (tx, rx) = std::sync::mpsc::channel();
-                tx.send(Err(anyhow::anyhow!("that window ends before it starts")))
+                tx.send(Err(anyhow::anyhow!("the ledger is locked")))
                     .unwrap();
                 Pending::new(rx)
             },
@@ -13835,14 +13828,66 @@ mod screen_tests {
         .unwrap();
         assert_eq!(leave, Leave::Open(Tab::Queue));
         let drawn = String::from_utf8(out).unwrap();
-        assert!(
-            drawn.contains("that window ends before it starts"),
-            "{drawn}"
-        );
-        assert_eq!(view, View::default());
+        assert!(drawn.contains("the ledger is locked"), "{drawn}");
+        assert!(kept.loaded.is_none() && kept.loading.is_none());
 
-        let (_, drawn) = run_on(&repo, &mut view, "");
+        let loads = std::cell::Cell::new(0);
+        let (_, drawn) = run_counting(&repo, &mut kept, "", &loads);
+        assert_eq!(loads.get(), 1);
         assert!(!drawn.contains("spoolway eval:"), "{drawn}");
+    }
+
+    /// Left while a load runs, the tab keeps that load running, with the
+    /// view and the rows on screen under it. When it lands while another
+    /// tab is open, the next visit draws its rows, on its filters and its
+    /// reset cursor, and starts no load of its own.
+    #[test]
+    fn a_load_left_running_lands_on_the_next_visit() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-landing");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        // The first load lands at once; the one the filter panel's `enter`
+        // starts is answered only once the tab has been left.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut later = Some(rx);
+        let mut asked = None;
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            &repo,
+            &Pipelines::builtin(),
+            &mut kept,
+            |filters| match filters.pipeline {
+                Some(_) => {
+                    asked = Some(filters.clone());
+                    Pending::new(later.take().unwrap())
+                }
+                None => load_now(&repo, filters),
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys(&format!("{DOWN}f{DOWN}{RIGHT}\r2")),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let asked = asked.expect("the filter panel started a load");
+        assert!(matches!(kept.loading, Some(Mode::Loading { .. })));
+        assert_eq!(kept.view.filters, View::default().filters);
+        assert_eq!(kept.view.cursor, 1, "the view under the load");
+        let before = kept.loaded.as_ref().map(|l| l.generation);
+        assert!(before.is_some(), "the first load's rows are kept");
+
+        let fresh = load_to_end(&repo, &asked).unwrap();
+        let generation = fresh.generation;
+        tx.send(Ok(fresh)).unwrap();
+        let loads = std::cell::Cell::new(0);
+        let (_, drawn) = run_counting(&repo, &mut kept, "", &loads);
+        assert_eq!(loads.get(), 0);
+        assert!(kept.loading.is_none());
+        assert_eq!(kept.loaded.as_ref().map(|l| l.generation), Some(generation));
+        assert_eq!(kept.view.filters, asked);
+        assert_eq!(kept.view.cursor, 0);
+        assert_eq!(row_order(last_frame(&drawn)).len(), 1, "{drawn}");
     }
 
     /// `spoolway eval` prints the totals columns closed by `total`, and

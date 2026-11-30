@@ -35,17 +35,21 @@ cycles through them, lanes to directories to trials and back, and `←` cycles t
 A table with no rows shows the single line `no data.`, whatever left it empty. The directory
 table shows it under both `by dir` and `by session`.
 
-Opening the tab, pressing `[r]`, or applying the filter panel turns the loading spool over the
-tab while spoolway rereads the ledger. It reads a session's transcript again only if the
+The eval tab reads the ledger the first time you open it after spoolway starts. After that it
+reads the ledger again only when you press `[r]` or apply the filter panel. Coming back to the
+tab draws the rows from the last read at once, so they show the ledger as it was then. Press
+`[r]` for current figures.
+
+A read turns the loading spool over the tab. It reads a session's transcript again only if the
 transcript's size or modification time changed since the last read. The same read prices every
 model once from the price table. The screen keeps those prices until the next read, so a price
-table refreshed meanwhile shows after `[r]`. On first opening the tab,
-the spool sits over an empty frame. On `[r]` or the filter panel, it sits over the table
-already on screen, drawn dim. It goes by itself when the read finishes, and only a tab's digit
-and `[q]` work while it turns.
+table refreshed meanwhile shows after `[r]`. On the first read, the spool sits over an empty
+frame. On `[r]` or the filter panel, it sits over the table already on screen, drawn dim. It
+goes by itself when the read finishes, and only a tab's digit and `[q]` work while it turns.
 
-Leaving the tab while a read is still catching up the ledger stops that read. The next read
-starts at once and does not wait for it.
+Leaving the tab while a read runs does not stop it. When it finishes while another tab is open,
+the next visit draws its rows. When it is still running, the next visit shows the spool until it
+finishes.
 
 | Key | What it does |
 |---|---|
@@ -89,9 +93,9 @@ On the directory table the same view is named `per session`, as in `by dir · pe
 
 The view survives a move between sections, `[r]`, a change of `by` and the filter panel. It also
 survives a visit to another tab: the eval tab keeps its view until spoolway quits, with its
-section, sort, filters and cursor, and reads its rows again when it opens. The first visit opens
-on totals. When the rows cannot be read with the kept filters, the tab shows the failure, and
-the next visit opens on the last view that loaded. The trials table has no `[t]`.
+section, sort, filters and cursor, and the rows of its last read. The first visit opens on
+totals. When the first read fails, the tab shows the failure, and the next visit reads again.
+The trials table has no `[t]`.
 
 After the grouping and the view, the top border's right side names the scope only for
 `--project` and `--all`, then lists the filters in force. The trials table has no grouping, so
