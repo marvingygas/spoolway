@@ -663,6 +663,12 @@ fn a_failed_publish_is_a_doctor_note_until_a_good_one() {
         "{note}"
     );
     assert!(note.contains("then run `spoolway publish`."), "{note}");
+    // The scratch home is `$HOME`, so the overrides file is named from `~`.
+    assert!(
+        note.contains("set [shared] dir in ~/.spoolway/")
+            && note.contains("/overrides/config.toml"),
+        "{note}"
+    );
 
     project.ok(&[
         "config",
@@ -722,6 +728,10 @@ fn doctor_says_a_project_without_origin_is_not_published() {
         "{said}"
     );
     assert!(said.contains("`git remote add origin <url>`"), "{said}");
+    assert!(
+        said.contains("`enabled = false` under [shared] in ~/.spoolway/"),
+        "{said}"
+    );
 
     project.ok(&["config", "set", "shared.enabled", "false"]);
     assert!(!doctor(&project).contains("not published"));

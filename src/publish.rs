@@ -121,7 +121,7 @@ pub fn publish(repo: &Repo) -> Result<Outcome> {
     let dir = expand_dir(&shared.dir, &home)?;
 
     let Some(origin) = origin(repo) else {
-        bail!("{}", no_origin_message(repo));
+        bail!("{}", no_origin_message(repo, false));
     };
     let (project, repo_name) = remote_names(&origin);
 
@@ -188,13 +188,25 @@ fn expand_dir(raw: &str, home: &Path) -> Result<PathBuf> {
 
 /// Why a project with no `origin` is not published, and what to do about it.
 /// `spoolway publish` fails with it and `spoolway doctor` prints it.
-fn no_origin_message(repo: &Repo) -> String {
+///
+/// `short` names the overrides file the way doctor's notes do, from `~`, and
+/// the command's error spells it out in full so it can be pasted as it is.
+fn no_origin_message(repo: &Repo, short: bool) -> String {
     format!(
         "this project is not published, because it has no git origin to name it by. \
          Add one with `git remote add origin <url>`, or set `enabled = false` under \
          [shared] in {}",
-        repo.overrides_dir().join("config.toml").display()
+        overrides_config(repo, short)
     )
+}
+
+/// The project's overrides `config.toml`, from `~` when `short`.
+fn overrides_config(repo: &Repo, short: bool) -> String {
+    let path = repo.overrides_dir().join("config.toml");
+    match short {
+        true => crate::repo::shorten_home(&path),
+        false => path.display().to_string(),
+    }
 }
 
 /// The project's `origin` URL, or `None` without one.
@@ -873,11 +885,17 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
 /// is that message whole, on one line, and the fix points back at it.
 fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
     if let Some(NotWritable(dir)) = err.downcast_ref::<NotWritable>() {
+        // A folder that is missing is the usual case, an unmounted share, and
+        // reads as such. One that is there but refuses a write is another.
+        let cause = match dir.exists() {
+            false => format!("{} is not there", dir.display()),
+            true => format!("{} cannot be written to", dir.display()),
+        };
         return (
-            format!("{} is not there or cannot be written", dir.display()),
+            cause,
             format!(
                 "Mount the shared folder, or set [shared] dir in {}, then run `spoolway publish`.",
-                repo.overrides_dir().join("config.toml").display()
+                overrides_config(repo, true)
             ),
         );
     }
@@ -905,7 +923,7 @@ pub fn notes(repo: &Repo) -> Vec<String> {
     if origin(repo).is_none() {
         // The failure of a publish with no origin is this same problem, so
         // it is said once, in its own words.
-        return vec![format!("shared: {}.", no_origin_message(repo))];
+        return vec![format!("shared: {}.", no_origin_message(repo, true))];
     }
     let record = Record::read(repo);
     let Some(failure) = record.failure else {
