@@ -458,7 +458,8 @@ pub(crate) struct LaneRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_grace_since: Option<i64>,
     /// The opening messages not yet typed into the pane, in order. Empty for
-    /// every lane but one whose step lists `skills:`.
+    /// every lane but one whose step lists `skills:`, or one that came up
+    /// `Blocked` — see `boot_prompt` — whose whole opening waits here.
     ///
     /// Each skill is a message, and each message is a whole turn: a `/name`
     /// typed while the turn before it runs is queued input that never expands
@@ -8371,6 +8372,26 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
     // one typed while it runs is queued input that never expands as a slash
     // command, so the rest wait on the lane record for a later pass to find
     // the lane settled — see [`LaneRecord::opening`].
+    //
+    // Nothing is typed at all into a lane that came up `Blocked`. Claude's
+    // trust dialog is one such: its cursor starts on "No", so the Enter that
+    // submits a message answers the dialog for the person, closing Claude or
+    // dropping the project's permissions. The first message is kept with the
+    // rest on the lane record instead, and the settled-lane arm of the
+    // dispatcher types it once the person has answered and the lane is at
+    // its prompt. The lane is not torn down for waiting, either: that is not
+    // a failed prompt.
+    if lane_is_blocked(mux, &boot.name) {
+        return Ok(Started {
+            name: boot.name.clone(),
+            session: boot.session.clone(),
+            model: boot.model.clone(),
+            head: boot.head.clone(),
+            note: boot.note.clone(),
+            persisted,
+            opening: boot.prompts.clone(),
+        });
+    }
     if let Err(err) = mux.prompt(&boot.name, &boot.prompts[0]) {
         let _ = mux.stop_lane(&boot.name, &boot.pane_id);
         // The one boot failure that can happen after its own stage move
@@ -8387,6 +8408,18 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
         note: boot.note.clone(),
         persisted,
         opening: boot.prompts[1..].to_vec(),
+    })
+}
+
+/// Whether the multiplexer reports the lane `name` as `Blocked` right now.
+/// A multiplexer that cannot list its lanes answers `false`: the prompt then
+/// goes as it always has, and a failure to deliver it is handled by
+/// [`boot_prompt`]'s own take-back.
+fn lane_is_blocked(mux: &dyn Mux, name: &str) -> bool {
+    mux.list_lanes().is_ok_and(|lanes| {
+        lanes
+            .iter()
+            .any(|lane| lane.name == name && lane.status == LaneStatus::Blocked)
     })
 }
 
@@ -10102,6 +10135,11 @@ mod tests {
         /// a freshly started session never begins its turn — the lane is up,
         /// and `Mux::prompt` still comes back an error.
         refuse_prompt: bool,
+        /// Whether a lane stands `Blocked` the moment it starts, as one does
+        /// on Claude's trust dialog.
+        blocks_on_start: bool,
+        /// The lanes `start_lane` has started under `blocks_on_start`.
+        started_blocked: Mutex<Vec<String>>,
         /// Make `agent start` refuse for this one lane's name alone, the
         /// other candidates a pass claims alongside it none the wiser — for
         /// a test that wants to see a boot failure recorded on its own lane
@@ -10244,6 +10282,8 @@ mod tests {
                 refuse_start_pane_busy: false,
                 refuse_start_mid_turn: false,
                 refuse_prompt: false,
+                blocks_on_start: false,
+                started_blocked: Mutex::new(Vec::new()),
                 refuse_start_named: None,
                 refuse_prompt_named: None,
                 refuse_split_beside: false,
@@ -10445,6 +10485,12 @@ mod tests {
             self.refuse_prompt = true;
             self
         }
+        /// A backend whose lanes stand `Blocked` the moment they start, as a
+        /// Claude lane does on its trust dialog.
+        fn blocking_on_start(mut self) -> FakeMux {
+            self.blocks_on_start = true;
+            self
+        }
         /// A backend whose `agent start` refuses for `name` alone — every
         /// other lane a pass boots alongside it starts normally.
         fn refusing_to_start_named(mut self, name: &str) -> FakeMux {
@@ -10584,7 +10630,11 @@ mod tests {
             if self.list_fails {
                 anyhow::bail!("the fake multiplexer is gone");
             }
-            Ok(self.lanes.clone())
+            let mut lanes = self.lanes.clone();
+            for name in self.started_blocked.lock().unwrap().iter() {
+                lanes.push(lane_at(Path::new("/"), name, LaneStatus::Blocked));
+            }
+            Ok(lanes)
         }
         /// Answers `Some(true)` for a lane a test has marked with
         /// `with_busy_child`, the same sturdier-than-the-screen signal a
@@ -10916,6 +10966,12 @@ mod tests {
                     "herdr agent start {} --pane {}: agent target pane {} is not an available shell",
                     spec.name, spec.pane_id, spec.pane_id
                 )));
+            }
+            if self.blocks_on_start {
+                self.started_blocked
+                    .lock()
+                    .unwrap()
+                    .push(spec.name.to_string());
             }
             Ok(())
         }
@@ -16292,10 +16348,14 @@ mod tests {
         mux.take_asked();
 
         // The lane has gone: the lane list alone shows it, and that pass
-        // looks.
+        // looks. It also relaunches the lane, and the launch reads the list
+        // once more to see whether the new lane came up blocked.
         let gone = FakeMux::new(vec![]);
         let (_, memory) = pass_remembering(&repo, &gone, memory);
-        assert_eq!(gone.take_asked(), ["list_lanes", "tabs_for_sweep"]);
+        assert_eq!(
+            gone.take_asked(),
+            ["list_lanes", "tabs_for_sweep", "list_lanes"]
+        );
 
         // A lane has started.
         let (_, memory) = pass_remembering(&repo, &mux, memory);
@@ -32726,6 +32786,76 @@ mod tests {
         run_pass_with(&repo, &mux, &pipelines);
         assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
         assert_eq!(reload(&path).stage(), "implement");
+    }
+
+    /// A lane that comes up on a dialog is not typed at: the Enter of the
+    /// opening prompt would answer the dialog for the person. The whole
+    /// opening waits on the lane record, the lane stays up, and it is sent
+    /// once the lane settles.
+    #[test]
+    fn a_lane_blocked_at_launch_is_held_its_opening_until_it_settles() {
+        let (repo, _root_guard) = fixture("prompt-held-blocked");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+        assert!(mux.did("stop").is_empty(), "{:?}", mux.calls());
+        assert_eq!(reload(&path).stage(), "implement");
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
+
+        // Still on the dialog: still nothing typed.
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
+        assert_eq!(mux.read(name, 0).unwrap(), briefing);
+        assert!(load_lane_records(&repo)[name].opening.is_empty());
+    }
+
+    /// Every message of the opening stays in order behind a held first one.
+    #[test]
+    fn a_held_opening_keeps_its_skills_in_order() {
+        let (repo, _root_guard) = fixture("prompt-held-skills");
+        let path = add_task(&repo, "demo", "queued");
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .get_mut("default")
+            .unwrap()
+            .steps
+            .iter_mut()
+            .find(|s| s.id == "implement")
+            .unwrap()
+            .skills = vec!["code-review".to_string()];
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            ["/code-review".to_string(), briefing.clone()]
+        );
+        for expected in ["/code-review".to_string(), briefing] {
+            let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert_eq!(mux.read(name, 0).unwrap(), expected);
+        }
     }
 
     /// The unsent opening messages live only on the lane record, so they must
