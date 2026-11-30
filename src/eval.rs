@@ -5570,10 +5570,11 @@ pub(crate) struct View {
     table: TableKind,
     cursor: usize,
     filters: Filters,
-    /// The view the tab last showed rows on, when it was left while a load
-    /// for `filters` still ran: those filters have not loaded yet, and may
-    /// never. A first load that fails on them falls back to this, so the
-    /// visit after it opens on a table rather than the same failure. `None`
+    /// When the tab was left while a load for `filters` still ran, the view
+    /// under that load: the one on screen, or the fallback the visit opened
+    /// with while none of its loads had landed. Those filters have not
+    /// loaded yet, and may never. A first load that fails on them falls back
+    /// to this, so the visit after it does not fail on them again. `None`
     /// when `filters` are the ones on screen.
     fallback: Option<Box<View>>,
 }
