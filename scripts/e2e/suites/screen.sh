@@ -606,6 +606,17 @@ has "and the eval tab, 5 from overrides" "$(lit '[5] EVAL')" "$ALL_TABS"
 lacks "with no JOBS label left on the strip" "JOBS" "$ALL_TABS.plain"
 has "and the eval tab" "╭─ [eval]   directories   trials " "$ALL_TABS.plain"
 
+# A tab keeps its view until spoolway quits: the eval tab is left on per task
+# and visited again, and the second visit opens on per task, not on totals.
+# Its load runs on a thread, so each key waits for the frame before it.
+EVAL_KEEP="$LIVE/eval-keep.txt"
+works "leaving the eval tab on per task and coming back ends when its keys run out" \
+  script -qec "stty cols 100 rows 30; { sleep 1.5; printf 5; sleep 2; printf t; sleep 1; printf 2; sleep 1; printf 5; sleep 3; } | '$SPOOLWAY'" "$EVAL_KEEP"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$EVAL_KEEP" |
+  sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
+has "the second visit to the eval tab draws it" "$(lit '[5] EVAL')" "$EVAL_KEEP"
+has "and opens it on per task, as it was left" " · per task " "$LAST"
+
 # `3` from the dispatch tab, where the screen opens, reaches the routines tab,
 # between queue and overrides, listing the one routine under `.spoolway/routines/`.
 # Written last, so no check above runs with a routine in the checkout.
