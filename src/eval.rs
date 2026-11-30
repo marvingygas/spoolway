@@ -5121,8 +5121,6 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
 /// today's frozen write and through [`crate::screen::frame_writer`] and
 /// require the same picture, without duplicating everything this builds.
 ///
-/// A frame that carried the loading spool is recorded on `state` as shown,
-/// which starts its hold — see [`ScreenState::spool_drawn`].
 fn draw(
     pipelines: &Pipelines,
     loaded: Option<&Loaded>,
@@ -5132,11 +5130,6 @@ fn draw(
 ) {
     let rows = eval_frame_rows(pipelines, loaded, state);
     writer.write_frame(&rows, crate::screen::pane_size(), out);
-    // Laying the spool keeps the frame's size, so the rows fit it exactly
-    // when it was laid over them.
-    if spool::fits(&rows) {
-        state.spool_drawn();
-    }
 }
 
 /// The eval tab's own frame, as the rows [`draw`] paints — `loaded` is
@@ -5429,11 +5422,8 @@ enum Mode {
     /// The loop draws the spool itself, on the clock every other wait keeps
     /// — see [`ScreenState::turn_spool`]. `since` is when the load started,
     /// `spool` the frame of the mark the clock is on, `None` until
-    /// [`spool::DELAY`] has passed, and `shown` how far into the load a
-    /// frame first carried it: still `None` in a pane too small for the
-    /// spool, which draws none, so no hold keeps a result back there.
-    /// `landed` holds a result that arrived while a shown spool still has to
-    /// stay up out to [`spool::HOLD`], so it never flickers on and off.
+    /// [`spool::DELAY`] has passed. A result is taken onto the screen the
+    /// moment it lands, so the spool goes as soon as the load ends.
     ///
     /// The screen owns the only [`Pending`], so a load replaced by a newer
     /// one, or one still running when the person leaves the tab, is
@@ -5446,8 +5436,6 @@ enum Mode {
         reset_cursor: bool,
         since: std::time::Instant,
         spool: Option<usize>,
-        shown: Option<std::time::Duration>,
-        landed: Option<Box<Result<Loaded>>>,
     },
     /// The sort popup `a` (ascending) or `d` (descending) opens: `default
     /// order`, then every column the table on screen draws — `columns`, as
@@ -5656,8 +5644,6 @@ impl ScreenState {
             reset_cursor,
             since: std::time::Instant::now(),
             spool: None,
-            shown: None,
-            landed: None,
         };
     }
 
@@ -5682,27 +5668,9 @@ impl ScreenState {
         true
     }
 
-    /// Record that a frame carrying the spool was just written, if one has
-    /// not been before, so a result landing from here on waits out the
-    /// spool's hold. Not done in [`ScreenState::turn_spool`]: a pane too
-    /// small for the spool draws the tab without it, and a result held back
-    /// for a spool nobody saw would only be late.
-    fn spool_drawn(&mut self) {
-        if let Mode::Loading {
-            since,
-            spool: Some(_),
-            shown,
-            ..
-        } = &mut self.mode
-        {
-            shown.get_or_insert(since.elapsed());
-        }
-    }
-
     /// How long the loop may wait for a key before the frame on screen is
-    /// due to change: the spool's next flip, or the end of its hold over a
-    /// result that already landed, while loading. Otherwise the shell's own
-    /// once-a-second tick, as every tab waits.
+    /// due to change: the spool's next flip while loading. Otherwise the
+    /// shell's own once-a-second tick, as every tab waits.
     ///
     /// No wait at all while the clock is already past the frame
     /// [`ScreenState::turn_spool`] last turned to. That reads the clock
@@ -5713,8 +5681,6 @@ impl ScreenState {
         let Mode::Loading {
             since,
             spool: turned,
-            shown,
-            landed,
             ..
         } = &self.mode
         else {
@@ -5724,60 +5690,39 @@ impl ScreenState {
         if spool::frame_at(elapsed) != *turned {
             return std::time::Duration::ZERO;
         }
-        let flip = spool::until_change(elapsed);
-        match (landed, shown) {
-            (Some(_), Some(shown)) => flip.min(spool::hold_left(*shown, elapsed)),
-            _ => flip,
-        }
+        spool::until_change(elapsed)
     }
 
     /// Pick up the load in flight, if it has landed. `true` once a landed
-    /// result is taken onto the screen, which needs drawing again. A result
-    /// landing while a shown spool's hold still runs is kept in `landed`, and
-    /// this answers `false` until the hold is over.
+    /// result is taken onto the screen, which needs drawing again. It is
+    /// taken the moment it lands, with the spool still turning or not, so
+    /// the spool never outlasts the load.
     ///
     /// A failure with a table already on screen becomes the same notice
     /// every other failure here is; one on the visit's first load has no
     /// table to sit over, and lands in `failed` for [`run_screen_with`] to
     /// hold on the tab.
     fn settle(&mut self, loaded: &mut Option<Loaded>, failed: &mut Option<String>) -> bool {
-        let Mode::Loading {
-            pending,
-            since,
-            shown,
-            landed,
-            ..
-        } = &mut self.mode
-        else {
+        let Mode::Loading { pending, .. } = &mut self.mode else {
             return false;
         };
-        if landed.is_none() {
-            *landed = Some(Box::new(match pending.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-                // The thread ended without sending: `load` panicked.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("the load stopped before it finished"))
-                }
-            }));
-        }
-        // A spool that has shown stays up out to its hold, so a load landing
-        // just after it appeared does not flicker it on and straight off.
-        if let Some(shown) = shown
-            && !spool::hold_left(*shown, since.elapsed()).is_zero()
-        {
-            return false;
-        }
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The thread ended without sending: `load` panicked.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("the load stopped before it finished"))
+            }
+        };
         let Mode::Loading {
             filters,
             reset_cursor,
-            landed: Some(result),
             ..
         } = std::mem::replace(&mut self.mode, Mode::Browsing)
         else {
-            unreachable!("matched as loading, with its result landed, above");
+            unreachable!("matched as loading above");
         };
-        match *result {
+        match result {
             Ok(fresh) => {
                 let replaced = loaded.replace(fresh).is_some();
                 // The table this one replaces was freed just now, after the
@@ -9811,7 +9756,7 @@ mod screen_tests {
     }
 
     /// Standalone, a result landing 100 ms into the load, inside the
-    /// spool's 200 ms delay, draws the table on the idle slice it landed
+    /// spool's delay, draws the table on the idle slice it landed
     /// in, with no key pressed and no spool ever drawn.
     #[test]
     fn a_result_landing_within_the_delay_draws_the_table_and_no_spool() {
@@ -10146,115 +10091,30 @@ mod screen_tests {
         }
     }
 
-    /// A result that lands while the spool has been up for less than its
-    /// hold is kept back until the hold runs out, and the loop is woken for
-    /// that moment; past the hold it lands at once.
+    /// A result that lands just after the spool first showed is taken onto
+    /// the screen at once: the spool has no hold to wait out, so it goes the
+    /// moment the load ends.
     #[test]
-    fn a_result_landing_just_after_the_spool_shows_waits_out_its_hold() {
-        use crate::screen::spool::HOLD;
+    fn a_result_landing_just_after_the_spool_shows_lands_at_once() {
+        use crate::screen::spool::DELAY;
         use std::time::{Duration, Instant};
 
         let pipelines = Pipelines::builtin();
-        let loading = |shown_ago: Duration| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(Ok(loaded(Vec::new()))).unwrap();
-            let mut state = ScreenState::new(&no_args());
-            let started = Duration::from_millis(1000);
-            state.mode = Mode::Loading {
-                pending: Pending::new(rx),
-                filters: no_filters(),
-                reset_cursor: false,
-                since: Instant::now() - started,
-                spool: crate::screen::spool::frame_at(started),
-                shown: Some(started - shown_ago),
-                landed: None,
-            };
-            state
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(loaded(Vec::new()))).unwrap();
+        let mut state = ScreenState::new(&no_args());
+        let started = DELAY + Duration::from_millis(20);
+        state.mode = Mode::Loading {
+            pending: Pending::new(rx),
+            filters: no_filters(),
+            reset_cursor: false,
+            since: Instant::now() - started,
+            spool: crate::screen::spool::frame_at(started),
         };
-
-        let mut state = loading(Duration::from_millis(50));
         let (mut loaded, mut failed) = (None, None);
-        assert!(!state.settle_clamped(&mut loaded, &mut failed, &pipelines));
-        assert!(loaded.is_none(), "held back while the spool is up");
-        assert!(matches!(
-            state.mode,
-            Mode::Loading {
-                landed: Some(_),
-                ..
-            }
-        ));
-        let wake = state.wake_in();
-        assert!(
-            wake <= HOLD - Duration::from_millis(50),
-            "woken when the hold runs out: {wake:?}"
-        );
-
-        let mut state = loading(HOLD);
         assert!(state.settle_clamped(&mut loaded, &mut failed, &pipelines));
-        assert!(loaded.is_some(), "the hold had run out");
+        assert!(loaded.is_some(), "taken the moment it landed");
         assert!(matches!(state.mode, Mode::Browsing));
-    }
-
-    /// A result is held back only behind a spool a frame actually carried.
-    /// A pane too small for the spool draws the tab without it, so a result
-    /// landing past the delay there is taken onto the screen at once: there
-    /// is no spool up whose hold could keep it back. Over a table the spool
-    /// fits, the same result waits out the hold.
-    #[test]
-    fn a_result_is_held_only_behind_a_spool_that_was_drawn() {
-        use crate::screen::spool::{DELAY, FLIP, fits};
-        use std::time::{Duration, Instant};
-
-        let (repo, _root_guard) = fixture_with_one_run("screen-loading-hold-drawn");
-        let pipelines = Pipelines::builtin();
-        let table = load_to_end(&repo, &no_filters()).unwrap();
-        // The loop's own order, half a flip past the delay so the clock is
-        // on frame 0 and nowhere near its next turn: turn, draw over `under`,
-        // then the result lands. Whether `settle` took it at once.
-        let settles_at_once = |under: Option<&Loaded>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut state = ScreenState::new(&no_args());
-            state.mode = Mode::Loading {
-                pending: Pending::new(rx),
-                filters: no_filters(),
-                reset_cursor: false,
-                since: Instant::now() - (DELAY + FLIP / 2),
-                spool: None,
-                shown: None,
-                landed: None,
-            };
-            assert!(state.turn_spool(), "the clock is past the delay");
-            draw(
-                &pipelines,
-                under,
-                &mut state,
-                &mut crate::screen::frame_writer::FrameWriter::new(),
-                &mut Vec::new(),
-            );
-            assert!(
-                state.wake_in() > Duration::ZERO,
-                "the frame the clock is on counts as turned, drawn or not"
-            );
-            tx.send(Ok(loaded(Vec::new()))).unwrap();
-            let (mut loaded, mut failed) = (None, None);
-            let settled = state.settle_clamped(&mut loaded, &mut failed, &pipelines);
-            assert_eq!(settled, loaded.is_some());
-            settled
-        };
-
-        // A first load's frame has no table yet: too short for the patch.
-        let state = ScreenState::new(&no_args());
-        assert!(!fits(&eval_frame_rows(&pipelines, None, &state)));
-        assert!(
-            settles_at_once(None),
-            "no spool was drawn, so nothing holds the result back"
-        );
-
-        assert!(fits(&eval_frame_rows(&pipelines, Some(&table), &state)));
-        assert!(
-            !settles_at_once(Some(&table)),
-            "the spool was drawn over the table, so its hold keeps the result back"
-        );
     }
 
     /// The acceptance criterion this task exists for: the eval tab's own
@@ -10935,8 +10795,6 @@ mod screen_tests {
                     reset_cursor: false,
                     since: std::time::Instant::now(),
                     spool: Some(0),
-                    shown: None,
-                    landed: None,
                 },
             ];
             for mode in &modes {

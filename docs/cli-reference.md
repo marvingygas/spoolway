@@ -148,7 +148,7 @@ strip, the tab's frame and its key line, so the popup is the only bright thing o
 whole strip is dim, including the open tab's label. The dim stops at the popup's border. When the popup closes, the tab draws in its own colours again.
 
 The loading spool shows that the screen is busy. It is the spoolway mark alone, six columns by
-three rows, in bright white, with no box and no text. It shows when work has been running for 200 ms.
+three rows, in bright white, with no box and no text. It shows when work has been running for 300 ms.
 The work that can show it is:
 
 | Tab | Keys |
@@ -164,8 +164,8 @@ never show it. A picker that lists branches first, such as edit lands in, draws 
 spool has gone. On a tab switch, the spool stays over the tab being left until the next tab
 draws its first frame. It sits on a blank patch eight columns by five rows in the middle of the
 tab, and the rest of the tab is drawn dim behind it. It switches between the mark's two frames
-every 250 ms. Once it shows, it stays up for at least 250 ms, even when the work ends sooner.
-Work that ends within 200 ms draws nothing. A pane too small for the patch draws no spool.
+every 250 ms. It goes the moment the work ends.
+Work that ends within 300 ms draws nothing. A pane too small for the patch draws no spool.
 
 When a spool has shown, every key typed while the work ran is thrown away when the work ends, so
 a second `enter` does not land on the screen that follows. When it never showed, typed keys are

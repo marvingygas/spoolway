@@ -483,7 +483,7 @@ lacks "never that one is running" "dispatcher is running" "$LAST"
 lacks "with no key row, since it closes itself" "[enter] confirm" "$LAST"
 works "the task was queued" test -e "$SPOOLWAY_PROJECT_HOME/queue/billing-export.md"
 
-# A submission that takes longer than 200 ms turns a bright white spool over
+# A submission that takes longer than 300 ms turns a bright white spool over
 # the dimmed tab, between the frame that picked the group and the queued popup.
 # A `git` in front of the real one sleeps on every call but the branch lookup
 # once the `slow` file exists, which stretches the submission past a second. The file
@@ -515,7 +515,7 @@ rm -f "$SPOOLWAY_PROJECT_HOME/pending/slow-spool.md"
 
 # Switching tabs turns the same spool over the tab being left until the next tab
 # draws its first frame. Opening the queue tab runs git, so with the slow `git`
-# above the switch from the dispatch tab takes over 200 ms. The spool is bright
+# above the switch from the dispatch tab takes over 300 ms. The spool is bright
 # white and is read only after the first frame, the dispatch tab's own, since the
 # board's lockup spells the mark too. The next tab's frame must come after the
 # last spool frame, and the key typed meanwhile is dropped, so `3` never lands.

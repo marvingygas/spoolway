@@ -580,7 +580,7 @@ panels are drawn this way, and so is the pause panel on a command step.
 `u` writes the same reload request as `spoolway dispatch reload` and waits for the dispatcher's
 answer. See [Reloading](#reloading). The loading spool turns over the dimmed board while the
 reload is asked, the same as for every other key that does work. It shows only once the wait
-passes 200 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
+passes 300 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
 the spool shows are thrown away. A dispatcher in the middle of a pass answers only once that pass
 ends, so the spool can turn for some seconds.
 
