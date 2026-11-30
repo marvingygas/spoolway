@@ -230,9 +230,14 @@ The opening is one message naming the task file's path. A step that lists `skill
 one message per skill, in the order listed, and then that message. The first message is typed
 when the lane starts. The unsent ones are saved with the lane in `lanes.json`.
 
+A lane that is `blocked` when it starts is sent nothing, and it is not stopped. This is the case
+for a Claude lane on its [trust dialog](agents.md#a-claude-lane-on-the-trust-dialog). Every
+message stays in `lanes.json` until the person has answered and the lane is at its prompt.
+
 A later pass types the next message when the lane's turn has ended. It types nothing into a
 lane that is working or waiting on a permission prompt. A step with several skills therefore
-takes one pass per skill to open.
+takes one pass per skill to open. If herdr refuses a message, the pass shows a problem line,
+keeps the message and tries again on the next pass.
 
 ## The spoolway a lane runs
 
