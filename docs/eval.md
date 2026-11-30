@@ -77,7 +77,7 @@ and that frame is drawn before the next key is read.
 When [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team) is set, the key line
 gains `[p] publish` before `[q] quit`. `[p]` publishes this VM's CSV at once, the same publish
 `spoolway publish` runs. The publish runs in the background, so the other keys keep working
-while it does.
+while it does. Quitting while it runs waits up to 30 seconds for it to finish, and says so.
 
 ```
 [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   [r] refresh   [p] publish   [q] quit

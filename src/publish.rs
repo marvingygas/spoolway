@@ -28,9 +28,16 @@
 //! project home: when the last publish worked, and what went wrong in the last
 //! one that did not. `spoolway publish` writes the same record, and
 //! `spoolway doctor` reads it through [`notes`].
+//!
+//! The timer and the eval tab's `[p]` both publish on a thread of their own,
+//! so a slow share stops neither. Both start it through [`spawn`], which
+//! keeps every such thread where the process can wait for it before it
+//! exits — see [`wait_all`].
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -1049,6 +1056,105 @@ fn last_good(record: &Record) -> String {
     }
 }
 
+/// How long a process waits at its exit for a publish still running on a
+/// thread of its own. A publish that has not finished by then is stalled on
+/// the share, and holding a person's Ctrl-C longer would not unstick it.
+pub const EXIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Every publish [`spawn`] started in this process that may still run, by
+/// the flag each clears as it ends.
+static STARTED: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());
+
+/// A publish running on a thread of its own — see [`spawn`].
+pub struct Background(Arc<AtomicBool>);
+
+impl Background {
+    /// Whether the publish is still running.
+    pub fn running(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Wait for the publish to end, for up to `limit`. `true` once it has.
+    pub fn wait(&self, limit: Duration) -> bool {
+        wait_until(&self.0, Instant::now() + limit)
+    }
+}
+
+/// Wait until `running` is cleared or `deadline` passes. `true` when it was
+/// cleared.
+fn wait_until(running: &AtomicBool, deadline: Instant) -> bool {
+    while running.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Run `publish` on a thread of its own.
+///
+/// A process that ended under a publish would leave no record, a `.tmp` file
+/// in the team's folder, or a commit made but not pushed. So the thread is
+/// never left behind for good: the caller can wait for it through the
+/// [`Background`] it gets, and every one is listed for [`wait_all`], which a
+/// process calls before it exits. The error is the operating system refusing
+/// a thread, and nothing ran.
+pub fn spawn(publish: impl FnOnce() + Send + 'static) -> std::io::Result<Background> {
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = running.clone();
+    std::thread::Builder::new()
+        .name("shared-publish".to_string())
+        .spawn(move || {
+            // Cleared by a guard, so a publish that panics does not leave
+            // anything waiting on it for ever.
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done(flag);
+            publish();
+        })?;
+    let mut started = STARTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Ended ones go, so a long session's list holds only what may still run.
+    started.retain(|flag| flag.load(Ordering::Acquire));
+    started.push(running.clone());
+    Ok(Background(running))
+}
+
+/// Wait for every publish [`spawn`] started in this process to end, for up
+/// to `limit` in all. `true` when none is left running.
+pub fn wait_all(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let started: Vec<Arc<AtomicBool>> = STARTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    started.iter().all(|running| wait_until(running, deadline))
+}
+
+/// [`wait_all`] for up to [`EXIT_WAIT`], saying so on stderr first when a
+/// publish is still running, so the pause after the screen closes does not
+/// look like a hang.
+pub fn wait_at_exit() {
+    let running = STARTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|flag| flag.load(Ordering::Acquire));
+    if running {
+        eprintln!(
+            "waiting up to {}s for the publish to finish",
+            EXIT_WAIT.as_secs()
+        );
+        wait_all(EXIT_WAIT);
+    }
+}
+
 /// `spoolway publish`.
 pub fn run(repo: &Repo) -> Result<()> {
     match publish_recorded(repo)? {
@@ -1325,5 +1431,36 @@ mod tests {
         }
         .write(&repo);
         assert_eq!(tab_lines(&repo), Vec::<String>::new(), "a good publish");
+    }
+
+    /// A publish started through `spawn` is waited for by `wait_all`, the
+    /// wait a process makes before it exits. Fails without the list `spawn`
+    /// keeps: `wait_all` returned at once and the publish had not finished.
+    #[test]
+    fn wait_all_waits_for_a_spawned_publish() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let done = finished.clone();
+        spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            done.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        wait_all(Duration::from_secs(10));
+        assert!(finished.load(Ordering::SeqCst), "the exit did not wait");
+    }
+
+    /// A publish that never ends holds `wait_all` no longer than its limit.
+    #[test]
+    fn wait_all_does_not_wait_for_ever() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let running = spawn(move || {
+            let _ = held.recv();
+        })
+        .unwrap();
+        let waited = Instant::now();
+        assert!(!wait_all(Duration::from_millis(100)));
+        assert!(waited.elapsed() < Duration::from_secs(5));
+        drop(release);
+        assert!(running.wait(Duration::from_secs(10)), "released, it ended");
     }
 }

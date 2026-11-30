@@ -532,7 +532,15 @@ fn run() -> Result<()> {
                 // dispatch, queue, jobs and eval tabs. Off a terminal no
                 // command at all never gets this far — `cli::parse` prints
                 // the grouped help instead.
-                Command::Screen => screen::shell::run(&repo, routing(&graph)?, &cwd),
+                // A `[p]` publish from the eval tab may still be running
+                // once the screen closes. Ending the process under it would
+                // leave no record and a half-written file in the team's
+                // folder, so it is waited for here.
+                Command::Screen => {
+                    let ran = screen::shell::run(&repo, routing(&graph)?, &cwd);
+                    crate::publish::wait_at_exit();
+                    ran
+                }
                 Command::Queue(QueueCommand::List) => {
                     let files = routing_for_rows(&repo, &graph)?;
                     commands::queue_list(&repo, &files, cli.json)

@@ -5290,7 +5290,8 @@ fn eval_frame_rows_at(
     rows_out.extend(frame);
     rows_out.extend(notes);
     rows_out.extend(keys);
-    // The spool dims the strip, the table and the key line itself. A pane
+    // The spool dims the strip, the table, the publish failure and the key
+    // line itself. A pane
     // too small for its patch draws the tab as it is, as every other wait
     // draws no spool there.
     if let Mode::Loading {
@@ -5518,23 +5519,31 @@ type PublishPending = std::sync::mpsc::Receiver<Result<()>>;
 /// mount or across the network to a git host can take seconds, and on the
 /// draw loop it would freeze the screen for all of them.
 fn publish_in_background(repo: &Repo) -> PublishPending {
+    let repo = repo.clone();
+    publish_on_thread(move || {
+        // Its outcome is in the record, failure included.
+        let _ = crate::publish::publish_recorded(&repo);
+    })
+}
+
+/// [`publish_in_background`] for any `publish`, apart so a test can run one
+/// that does not touch a share.
+///
+/// The thread comes from [`crate::publish::spawn`], as the dispatcher's
+/// timer's does, so leaving the tab or quitting does not cut the publish
+/// off: bare `spoolway` waits for it before the process exits. A thread the
+/// operating system refuses becomes a line on the tab instead of a panic
+/// that ends the shell.
+fn publish_on_thread(publish: impl FnOnce() + Send + 'static) -> PublishPending {
     let (tx, rx) = std::sync::mpsc::channel();
     let failed = tx.clone();
-    let repo = repo.clone();
-    // The fallible builder, as the load's: a thread the OS refuses becomes a
-    // line on the tab instead of a panic that ends the shell.
-    if let Err(err) = std::thread::Builder::new()
-        .name("shared-publish".to_string())
-        .spawn(move || {
-            // Its outcome is in the record, failure included. A send into a
-            // dropped receiver is the person having left the tab.
-            let _ = crate::publish::publish_recorded(&repo);
-            let _ = tx.send(Ok(()));
-        })
-    {
-        let _ = failed.send(Err(
-            anyhow::Error::new(err).context("could not start the publish")
-        ));
+    let spawned = crate::publish::spawn(move || {
+        publish();
+        // A send into a dropped receiver is the person having left the tab.
+        let _ = tx.send(Ok(()));
+    });
+    if let Err(err) = spawned {
+        let _ = failed.send(Err(err.into()));
     }
     rx
 }
@@ -5589,8 +5598,9 @@ impl Sharing {
     /// `spoolway publish` in a shell write the same record. Without this a
     /// failure the timer met while the tab was open stayed off it, and a
     /// good publish left a fixed failure on screen, until the tab was left
-    /// and opened again. Called on the screen's wake tick, so it costs one
-    /// look at the file's metadata a second, and a read only on a change.
+    /// and opened again. Called on every pass and on the screen's wake tick,
+    /// so it costs a look at the file's metadata about once a second while
+    /// idle, and a read only on a change.
     fn watch(&mut self, repo: &Repo) -> bool {
         if !self.on || record_stamp(repo) == self.seen {
             return false;
@@ -5618,15 +5628,26 @@ impl Sharing {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             // The thread ended without sending: the publish panicked, so the
-            // record may not say so.
+            // record may not say how it went.
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("the publish stopped before it finished"))
+                self.running = None;
+                self.lines = vec![
+                    "publish stopped before it finished, so how it went may not be recorded. \
+                     Press [p] to publish again."
+                        .to_string(),
+                ];
+                return true;
             }
         };
         self.running = None;
         match result {
             Ok(()) => self.reread(repo),
-            Err(err) => self.lines = vec![format!("{err:#}.")],
+            Err(err) => {
+                self.lines = vec![format!(
+                    "publish could not start: {err:#}. Nothing was published. Press [p] to try \
+                     again."
+                )]
+            }
         }
         true
     }
@@ -9474,8 +9495,8 @@ mod screen_tests {
         rx
     }
 
-    /// A publish for a screen that never starts one: its sharing is off, so
-    /// `p` is not read.
+    /// A publish that never lands: its sender is gone, so a `p` pressed with
+    /// sharing on reads as a publish that stopped.
     fn no_publish() -> PublishPending {
         std::sync::mpsc::channel().1
     }
@@ -11112,7 +11133,7 @@ mod screen_tests {
     /// Writes `record` as the project's publish record, as a publish would.
     fn write_publish_record(repo: &Repo, record: &crate::publish::Record) {
         std::fs::write(
-            repo.home().join("shared-publish.json"),
+            crate::publish::record_path(repo),
             serde_json::to_string(record).unwrap(),
         )
         .unwrap();
@@ -11223,6 +11244,75 @@ mod screen_tests {
         write_publish_record(&repo, &failed);
         assert!(sharing.watch(&repo), "a failed publish was written");
         assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+    }
+
+    /// A `[p]` publish runs on a thread the process waits for at its exit,
+    /// so quitting the tab under it does not cut it off. Fails when the
+    /// thread is not started through `crate::publish::spawn`: `wait_all`
+    /// knows nothing of it and returns before it finishes.
+    #[test]
+    fn the_exit_waits_for_a_p_publish_still_running() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let pending = publish_on_thread(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(pending);
+        crate::publish::wait_all(std::time::Duration::from_secs(10));
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the exit did not wait for the publish"
+        );
+    }
+
+    /// A publish that ends without a word, as one that panicked does, and
+    /// one whose thread never started, each leave one line that says what
+    /// happened and to press `[p]`, and `[p]` is offered again.
+    #[test]
+    fn a_publish_that_stops_or_never_starts_says_so_and_offers_p_again() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-stopped");
+        let run = |publish: &dyn Fn() -> PublishPending| {
+            let mut input = keys("p");
+            let mut out = Vec::new();
+            run_screen_with(
+                &repo,
+                &Pipelines::builtin(),
+                &no_args(),
+                |filters| load_now(&repo, filters),
+                publish,
+                &mut crate::screen::frame_writer::FrameWriter::new(),
+                &mut input,
+                &mut out,
+            )
+            .unwrap();
+            last_plain_lines(&String::from_utf8(out).unwrap())
+        };
+
+        let stopped = run(&no_publish);
+        let line = stopped.iter().position(|l| l.contains("publish stopped"));
+        let line = line.unwrap_or_else(|| panic!("{stopped:#?}"));
+        assert_eq!(
+            stopped[line],
+            "   publish stopped before it finished, so how it went may not be recorded. \
+             Press [p] to publish again."
+        );
+        assert!(stopped[line + 1].contains("[p] publish"), "{stopped:#?}");
+
+        let refused = run(&|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Err(std::io::Error::other("no threads left").into()))
+                .unwrap();
+            rx
+        });
+        let line = refused.iter().position(|l| l.contains("could not start"));
+        let line = line.unwrap_or_else(|| panic!("{refused:#?}"));
+        assert_eq!(
+            refused[line],
+            "   publish could not start: no threads left. Nothing was published. Press [p] to \
+             try again."
+        );
+        assert!(refused[line + 1].contains("[p] publish"), "{refused:#?}");
     }
 
     /// While the last publish failed, its two lines sit between the table and

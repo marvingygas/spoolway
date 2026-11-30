@@ -748,13 +748,14 @@ impl PassMemory {
 /// [`PublishTimer::EXIT_WAIT`]. A run whose queue is empty on its first pass
 /// would otherwise end the process under the first publish, leaving no
 /// record, a `.tmp` file in the team's folder and the run's numbers
-/// unpublished.
+/// unpublished. The thread comes from [`crate::publish::spawn`], which the
+/// eval tab's `[p]` starts its publish through too.
 pub struct PublishTimer {
     /// When the last try started; `None` before the first.
     tried_at: Option<Instant>,
-    /// Set while a try is still running, so a hung publish is not joined by a
-    /// second one that would wait on its lock.
-    running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The last try, so a hung publish is not joined by a second one that
+    /// would wait on its lock.
+    running: Option<crate::publish::Background>,
     /// How long dropping the timer waits for a running publish.
     exit_wait: Duration,
 }
@@ -771,21 +772,15 @@ impl Default for PublishTimer {
 
 impl Drop for PublishTimer {
     fn drop(&mut self) {
-        let Some(running) = &self.running else {
-            return;
-        };
-        let deadline = Instant::now() + self.exit_wait;
-        while running.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        if let Some(running) = &self.running {
+            running.wait(self.exit_wait);
         }
     }
 }
 
 impl PublishTimer {
     /// How long the dispatcher waits at its exit for a publish still running.
-    /// A publish that has not finished by then is stalled on the share, and
-    /// holding a person's Ctrl-C longer would not unstick it.
-    const EXIT_WAIT: Duration = Duration::from_secs(30);
+    const EXIT_WAIT: Duration = crate::publish::EXIT_WAIT;
 
     /// Start `publish` on its own thread when one is due, and say whether it
     /// did. The first try comes with the first tick, so a freshly started
@@ -799,7 +794,6 @@ impl PublishTimer {
         now: Instant,
         publish: impl FnOnce(Repo) + Send + 'static,
     ) -> bool {
-        use std::sync::atomic::Ordering;
         if !crate::publish::sharing_on(repo) {
             self.tried_at = None;
             return false;
@@ -807,7 +801,7 @@ impl PublishTimer {
         if self
             .running
             .as_ref()
-            .is_some_and(|running| running.load(Ordering::Acquire))
+            .is_some_and(crate::publish::Background::running)
         {
             return false;
         }
@@ -818,28 +812,18 @@ impl PublishTimer {
             return false;
         }
         self.tried_at = Some(now);
-        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.running = Some(running.clone());
         let repo = repo.clone();
-        let spawned = std::thread::Builder::new()
-            .name("shared-publish".to_string())
-            .spawn(move || {
-                // Cleared by a guard, so a publish that panics does not
-                // leave the timer waiting on it for ever.
-                struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for Done {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _done = Done(running);
-                publish(repo);
-            });
-        if spawned.is_err() {
+        match crate::publish::spawn(move || publish(repo)) {
+            Ok(running) => {
+                self.running = Some(running);
+                true
+            }
             // No thread to publish on: the next interval tries again.
-            self.running = None;
+            Err(_) => {
+                self.running = None;
+                false
+            }
         }
-        spawned.is_ok()
     }
 }
 
@@ -35004,7 +34988,7 @@ exit 0"#,
         while timer
             .running
             .as_ref()
-            .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire))
+            .is_some_and(crate::publish::Background::running)
         {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
