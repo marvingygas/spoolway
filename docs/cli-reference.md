@@ -1097,6 +1097,7 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 | `[f]` | Open the filter panel |
 | `[e]` | Export the table on screen, in the view drawn, to `.spoolway/evals/eval-by-<by>-<view>-<date>-<time>.csv` |
 | `[r]` | Refresh |
+| `[p]` | Publish this VM's CSV now, only while `[shared]` is set. See [Publishing from the tab](eval.md#publishing-from-the-tab) |
 | `[q]` | Quit |
 
 | Flag | Default | What it does |
