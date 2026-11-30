@@ -8077,8 +8077,7 @@ mod tests {
         // The seed reading stands for the tab's first entry, which reads
         // before it draws.
         board.reader = Some(Reader::start(move || {
-            if !std::mem::take(&mut seed) && go_rx.recv_timeout(Duration::from_secs(10)).is_err()
-            {
+            if !std::mem::take(&mut seed) && go_rx.recv_timeout(Duration::from_secs(10)).is_err() {
                 return None;
             }
             build_now(&read_repo, &read_pipelines, &mut memory)

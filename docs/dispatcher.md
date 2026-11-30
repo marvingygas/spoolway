@@ -288,6 +288,11 @@ turns while that count is above zero. On `enter`, until the child's first pass i
 dispatcher has started a lane or a command step, the tab covers the board with a keyless `starting dispatcher` popup. See
 [`spoolway`](cli-reference.md#spoolway).
 
+The dispatch tab opens on its last reading and refreshes. The first time it opens, it reads the
+queue before it draws. Each time you come back to it, it draws the reading it last took at once
+and starts a fresh one, which replaces the rows when it lands. Until then the rows can be up to
+one reading old. Leaving the queue or routines tab does not wait for a reading still running.
+
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
 or command step is running, `enter` opens the stop popup instead:
