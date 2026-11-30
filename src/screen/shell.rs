@@ -2612,6 +2612,18 @@ mod tests {
         let mut task = repo.task("wire").unwrap();
         task.set_stage("implement", None);
         task.save().unwrap();
+        // Entering the tab draws the last reading without waiting for a
+        // fresh one, so the move is on screen only once a reading after it
+        // has landed — the reading the idle tab redraws for.
+        board.wake_reader();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !board.reading_landed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            board.reading_landed(),
+            "a reading after the move should land"
+        );
 
         draw_idle_board(
             &repo,
