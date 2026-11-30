@@ -825,7 +825,11 @@ mod tests {
 
         assert!(!repo.archive_dir().join("old.md").exists());
         let raw = std::fs::read_to_string(repo.archive_dir().join("index.jsonl")).unwrap();
-        assert_eq!(raw.lines().collect::<Vec<_>>(), [kept_line.as_str()]);
+        assert_eq!(
+            raw.lines().collect::<Vec<_>>(),
+            [kept_line.as_str(), "{\"end\":1}"],
+            "the kept line and the count line that closes the index"
+        );
         assert!(crate::archive_index::is_current(&repo));
         std::fs::remove_dir_all(&base).ok();
     }

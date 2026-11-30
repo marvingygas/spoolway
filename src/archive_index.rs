@@ -24,14 +24,15 @@
 //! a hand edit, a file dropped in, an older install that archived without
 //! writing a line — moves the folder's time away from the index's, and the
 //! next [`read`] rebuilds. A line that does not parse (a write torn by a
-//! crash) forces a rebuild for the same reason.
+//! crash) forces a rebuild for the same reason. So does an index that does
+//! not end with its count line, since the index is written without a sync
+//! and a power loss can leave it short, even cut cleanly between two lines.
 //!
 //! The board, the queue tab, `queue add` and eval read the archive through
 //! [`read`] and [`read_at`]; none of them lists or parses the folder while
 //! the index is current. A reader that needs more of one task than the index
 //! holds opens that task's `<id>.md` by name.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -356,19 +357,34 @@ fn stamp(archive: &Path) {
     }
 }
 
-/// Parse every line, or `None` if any non-blank line does not parse or lacks
-/// the `plan` key. The key is always written, even as `null`, so its absence
-/// means the line predates the field; reading such an index as it stands
-/// would report every finished plan as having no tasks.
+/// The line [`write_all`] ends the index with, saying how many entry lines
+/// precede it. A file cut short by a power loss can end exactly on a line
+/// boundary, where every remaining line still parses; only a count written
+/// last can tell that the cut lost lines.
+fn trailer(entries: usize) -> String {
+    format!("{{\"end\":{entries}}}\n")
+}
+
+/// Parse every entry line, or `None` if the index is damaged: a non-blank
+/// line does not parse or lacks the `plan` key, the last line is not the
+/// [`trailer`], or the trailer's count differs from the entries before it.
+/// The `plan` key is always written, even as `null`, so its absence means the
+/// line predates the field; reading such an index as it stands would report
+/// every finished plan as having no tasks. An index with no trailer predates
+/// it, or was cut before reaching it, and is rebuilt the same way.
 fn parse_lines(raw: &str) -> Option<Vec<Entry>> {
-    raw.lines()
-        .filter(|line| !line.trim().is_empty())
+    let mut lines = raw.lines().filter(|line| !line.trim().is_empty());
+    let last = lines.next_back()?;
+    let end: serde_json::Value = serde_json::from_str(last).ok()?;
+    let expected = end.get("end")?.as_u64()?;
+    let entries: Vec<Entry> = lines
         .map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).ok()?;
             value.get("plan")?;
             serde_json::from_value(value).ok()
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    (entries.len() as u64 == expected).then_some(entries)
 }
 
 /// Every archived task's entry, rebuilding the index first if it is missing,
@@ -412,15 +428,7 @@ fn read_current(archive: &Path) -> Option<Vec<Entry>> {
     if !is_current_at(archive) {
         return None;
     }
-    let raw = std::fs::read_to_string(index_at(archive)).ok()?;
-    // A light write can reach the disk as an empty file after a power loss,
-    // with the stamped time already matching the folder. An index that was
-    // written holds a line per archived task, so empty means damaged; the
-    // rebuild of an archive that really is empty is cheap.
-    if raw.is_empty() {
-        return None;
-    }
-    parse_lines(&raw)
+    parse_lines(&std::fs::read_to_string(index_at(archive)).ok()?)
 }
 
 /// The current index, or the entries rebuilt from the files. A rebuild of an
@@ -497,8 +505,10 @@ fn write_all(archive: &Path, _guard: &Guard, entries: &[Entry]) -> Result<()> {
         out.push_str(&serde_json::to_string(entry)?);
         out.push('\n');
     }
+    out.push_str(&trailer(entries.len()));
     // A light write: a power loss can leave the index empty or short, and
-    // `read_current` treats both as not current, so the cost is a rebuild.
+    // `parse_lines` treats both as damaged through the trailer, so the cost
+    // is a rebuild.
     task::write_atomic_light(&index_at(archive), out)?;
     stamp(archive);
     Ok(())
@@ -511,16 +521,17 @@ pub fn ensure_current(repo: &Repo, guard: &Guard) {
     let _ = read_locked(&repo.archive_dir(), guard, true);
 }
 
-/// Append the line for a task that has just been renamed into `archive/`.
+/// Add the line for a task that has just been renamed into `archive/`.
 ///
-/// One `write` call carries the whole line, so two archivers appending at
-/// once cannot interleave half-lines. [`ensure_current`] must have run before
+/// The index is rewritten whole, so its trailer keeps counting the lines
+/// before it; the guard keeps two archivers from rewriting at once.
+/// [`ensure_current`] must have run before
 /// the rename: if the index was already stale then, the folder's change is
 /// not this task's alone, so the index is left stale for the next read to
 /// rebuild rather than stamped as current with lines missing.
 pub fn record(
     repo: &Repo,
-    _guard: &Guard,
+    guard: &Guard,
     was_current: bool,
     task: &Task,
     archived_at: i64,
@@ -532,19 +543,15 @@ pub fn record(
     // from where the file is now.
     let mut entry = Entry::from_task(task, archived_at);
     entry.created_ns = created_ns(&repo.archive_dir().join(format!("{}.md", entry.id)));
-    let mut line = serde_json::to_string(&entry)?;
-    line.push('\n');
     let path = index_path(repo);
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    file.write_all(line.as_bytes())
-        .with_context(|| format!("appending to {}", path.display()))?;
-    drop(file);
-    stamp(&repo.archive_dir());
-    Ok(())
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    // A damaged index is left unstamped, so the next read rebuilds it.
+    let Some(mut entries) = parse_lines(&raw) else {
+        return Ok(());
+    };
+    entries.push(entry);
+    write_all(&repo.archive_dir(), guard, &entries)
 }
 
 /// Drop the line of every task whose `<id>.md` is no longer in `archive/`.
@@ -576,6 +583,7 @@ pub fn forget_missing(repo: &Repo, guard: &Guard, was_current: bool) {
 mod tests {
     use super::*;
     use crate::scratch::{root, set_mtime};
+    use std::io::Write;
     use std::time::Duration;
 
     fn repo_in(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
@@ -662,25 +670,33 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// An index cut short by a crash reads as not current: cut mid-line it
-    /// fails to parse, and cut to nothing it is empty, with its time still
-    /// matching the folder. Either way the next read rebuilds it.
+    /// An index cut short by a crash reads as not current, with its time
+    /// still matching the folder: cut to nothing, mid-line, or cleanly after
+    /// a whole line, which leaves only lines that parse. The next read
+    /// rebuilds it.
     #[test]
     fn a_truncated_index_is_rebuilt_on_the_next_read() {
-        for keep in [0, 20] {
+        for cut in ["nothing", "mid-line", "whole line", "all entries"] {
             let (repo, base) = repo_in("aidx-truncated");
             archive_file(&repo, "a", "");
             archive_file(&repo, "b", "");
             let whole = parsed(&repo);
             read(&repo);
             let raw = std::fs::read_to_string(index_path(&repo)).unwrap();
+            let lines: Vec<usize> = raw.match_indices('\n').map(|(at, _)| at + 1).collect();
+            let keep = match cut {
+                "nothing" => 0,
+                "mid-line" => 20,
+                "whole line" => lines[0],
+                _ => lines[1],
+            };
             std::fs::write(index_path(&repo), &raw[..keep]).unwrap();
             stamp(&repo.archive_dir());
             assert!(is_current(&repo), "truncation must be the only fault");
 
             let entries = read(&repo);
 
-            assert_eq!(entries, whole, "keeping {keep} bytes");
+            assert_eq!(entries, whole, "cut to {cut}");
             assert_eq!(std::fs::read_to_string(index_path(&repo)).unwrap(), raw);
             std::fs::remove_dir_all(&base).ok();
         }
@@ -768,8 +784,8 @@ mod tests {
         record(&repo, &guard, was_current, &task, 1_790_000_000).unwrap();
 
         let raw = std::fs::read_to_string(index_path(&repo)).unwrap();
-        assert_eq!(raw.lines().count(), 2);
-        let last: Entry = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(raw.lines().count(), 3, "two entries and the trailer");
+        let last: Entry = serde_json::from_str(raw.lines().nth(1).unwrap()).unwrap();
         assert_eq!(last.id, "b");
         assert_eq!(last.depends_on, ["a"]);
         assert_eq!(last.worktree_path, Some(PathBuf::from("/w/b")));
