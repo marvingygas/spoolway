@@ -20856,6 +20856,69 @@ mod tests {
         assert!(first.contains("DISPATCH"), "under the strip: {first}");
     }
 
+    /// A view kept from a visit when the list was longer opens with its
+    /// cursors on the last group and the last task, and leaves them there.
+    #[test]
+    fn a_kept_queue_cursor_past_the_end_lands_on_the_last_row() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture("queue-tab-kept-cursor");
+        write_pending(&repo, "wire", &task_text("wire", "group: a\n", BODY));
+        write_pending(&repo, "pay", &task_text("pay", "group: b\n", BODY));
+        let _hosting = Hosting::open(Tab::Queue);
+        let mut view = QueueView {
+            focus: Focus::Tasks,
+            group_cursor: 9,
+            task_cursor: 9,
+            ..QueueView::default()
+        };
+        let mut out = Vec::new();
+        let leave = queue_tab(
+            &repo,
+            &Pipelines::builtin(),
+            &repo.root,
+            &mut view,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys("1"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Dispatch));
+        assert_eq!((view.group_cursor, view.task_cursor), (1, 0));
+        assert_eq!(view.focus, Focus::Tasks);
+    }
+
+    /// A routines view kept from a longer list opens on the last routine and
+    /// its last task. Its focus on the tasks pane goes back to the list when
+    /// no routine is left under the cursor.
+    #[test]
+    fn a_kept_routines_cursor_past_the_end_lands_on_the_last_row() {
+        let (repo, _root_guard) = fixture("routines-tab-kept-cursor");
+        let task = repo.routines_dir().join("nightly").join("nightly.md");
+        std::fs::create_dir_all(task.parent().unwrap()).unwrap();
+        std::fs::write(
+            &task,
+            "---\nid: nightly\ngroup: nightly\npipeline: default\n---\nbody\n",
+        )
+        .unwrap();
+        let routines = super::super::routines::list_routines(&repo).unwrap();
+        let kept = RoutinesView {
+            focus: Focus::Tasks,
+            folder_cursor: 0,
+            task_cursor: 9,
+        };
+        let nav = kept.nav(&routines);
+        assert_eq!((nav.folder_cursor, nav.task_cursor), (0, 0));
+        assert_eq!(nav.focus, Focus::Tasks);
+
+        let gone = RoutinesView {
+            folder_cursor: 3,
+            ..kept
+        };
+        let nav = gone.nav(&routines);
+        assert_eq!(nav.focus, Focus::Groups);
+        assert_eq!(nav.task_cursor, 0);
+    }
+
     /// Driven through [`run_screen`] directly rather than through the tab,
     /// so nothing hosts the screen: no strip, no `q` on the key line, and
     /// `←` leaves nothing.

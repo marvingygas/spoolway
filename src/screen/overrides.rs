@@ -1477,6 +1477,31 @@ mod tests {
         assert!(!lines(&state)[1].contains("search:"));
     }
 
+    // A view kept from a visit when the lists were longer opens on each
+    // list's last row, its search still in place, and on its section.
+    #[test]
+    fn a_kept_view_opens_its_cursors_on_the_last_row_left() {
+        let (repo, _guard) = project("kept-view");
+        let kept = View {
+            section: Section::Prompts,
+            filter: "dispatch".to_string(),
+            cursor: 999,
+            pipeline: ("model".to_string(), 999),
+            prompts: (String::new(), 999),
+            active: 999,
+        };
+        let state = State::open(&repo, &kept);
+        assert_eq!(state.section, Section::Prompts);
+        assert_eq!(state.filter, "dispatch");
+        assert_eq!(state.cursor, state.matches().len() - 1);
+        assert!(state.cursor < 999);
+        let left = View::of(&state);
+        assert_eq!(left.pipeline.0, "model");
+        assert!(left.pipeline.1 < 999, "{left:?}");
+        assert!(left.prompts.1 < 999, "{left:?}");
+        assert_eq!(left.active, 0, "an empty layer has no row to sit on");
+    }
+
     // A list taller than the screen keeps the cursor's row in view and
     // spends its last row on how many keys are out of sight.
     #[test]

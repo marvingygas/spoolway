@@ -13650,6 +13650,93 @@ mod screen_tests {
         assert!(header_of(last).contains("      ▼USD"), "{last}");
     }
 
+    /// Runs the hosted screen against `repo` on `view`, loading through
+    /// [`load_now`], and hands back how it ended and everything it drew.
+    fn run_on(
+        repo: &Repo,
+        view: &mut View,
+        input: &str,
+    ) -> (crate::screen::shell::Leave, String) {
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            repo,
+            &Pipelines::builtin(),
+            view,
+            |filters| load_now(repo, filters),
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys(input),
+            &mut out,
+        )
+        .unwrap();
+        (leave, String::from_utf8(out).unwrap())
+    }
+
+    /// Left on per task, sorted on `USD/TASK` and filtered to one pipeline,
+    /// the tab opens on exactly that table when it is opened again: the
+    /// view, the sort and the filter all come back.
+    #[test]
+    fn the_tab_opens_on_the_view_sort_and_filters_it_was_left_on() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-view");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut view = View::default();
+        // `f`, `↓` onto the pipeline row, `→` onto its first pipeline and
+        // `enter` to apply; `t` for per task; `d`, sixteen rows down onto
+        // `USD/TASK` and `enter`; `2` leaves for the queue tab.
+        let to_usd_task = DOWN.repeat(16);
+        let (leave, drawn) = run_on(
+            &repo,
+            &mut view,
+            &format!("f{DOWN}{RIGHT}\rtd{to_usd_task}\r2"),
+        );
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let left = last_frame(&drawn).to_string();
+        assert!(left.contains(" · per task "), "{left}");
+        assert!(header_of(&left).contains("▼USD/TASK"), "{left}");
+        assert_eq!(row_order(&left).len(), 1, "one pipeline left: {left}");
+
+        let (leave, drawn) = run_on(&repo, &mut view, "");
+        assert_eq!(leave, Leave::Quit, "the input ran out on the tab");
+        assert_eq!(last_frame(&drawn), left);
+    }
+
+    /// A cursor kept past the end of a table that came back shorter sits on
+    /// its new last row, the same row `↓` held past the end reaches.
+    #[test]
+    fn a_kept_cursor_past_the_last_row_lands_on_it() {
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-cursor");
+        let mut held = View::default();
+        let (_, held_down) = run_on(&repo, &mut held, &DOWN.repeat(20));
+        assert!(held.cursor < 20, "{held:?}");
+        let mut kept = View {
+            cursor: 99,
+            ..View::default()
+        };
+        let (_, drawn) = run_on(&repo, &mut kept, "");
+        assert_eq!(kept.cursor, held.cursor);
+        assert_eq!(last_frame(&drawn), last_frame(&held_down));
+    }
+
+    /// Left while a load runs, the tab keeps the filters that load was
+    /// started with, not the ones on screen under it, and the top row when
+    /// that load would have put the cursor there.
+    #[test]
+    fn left_while_loading_it_keeps_the_filters_the_load_was_for() {
+        let mut state = ScreenState::new(&no_args());
+        state.cursor = 2;
+        let mut asked = state.filters.clone();
+        asked.figures = asked.figures.other();
+        // Never answered, so the load is still running when the tab is left.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut rx = Some(rx);
+        let mut start = |_: &Filters| Pending::new(rx.take().unwrap());
+        state.start_loading(&mut start, asked.clone(), true);
+        let view = state.view();
+        assert_eq!(view.filters, asked);
+        assert_eq!(view.cursor, 0);
+        assert_eq!(view.table, TableKind::Lanes);
+    }
+
     /// `spoolway eval` prints the totals columns closed by `total`, and
     /// `--per-task` the per-task ones closed by the average task.
     #[test]
