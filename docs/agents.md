@@ -50,6 +50,19 @@ where its transcripts are read from.
 
 `spoolway agent list` prints this table for the installed binaries.
 
+### A Claude lane on the trust dialog
+
+Claude Code asks "Is this a project you created or one you trust?" the first time it opens in
+a repository. A lane that meets this dialog is waiting on a person.
+
+spoolway has no screen reader of its own. It takes the lane's state from herdr, and herdr reports
+a Claude lane on this dialog as `blocked`. The board then shows the lane as `● prompt`, and the
+dispatcher leaves it alone. spoolway installs no herdr rule for this.
+
+herdr recognises the dialog through the rules of its Claude agent manifest. Keep that manifest
+current with `herdr server update-agent-manifests`. A herdr that never refreshed its rules may not
+know a newer dialog wording, and then the lane is not reported as `blocked`.
+
 ### Telling an interrupted turn from a finished one
 
 Each kind writes a known last record when a person interrupts a turn with Escape. The

@@ -3988,6 +3988,25 @@ mod tests {
         assert_eq!(row.interactive_ready, None);
     }
 
+    /// A Claude lane sitting on Claude Code's trust dialog, as `herdr agent
+    /// list` reported it: `blocked` with the launch still pending. herdr
+    /// matches the dialog through its generic form rule, so spoolway adds no
+    /// rule of its own and only has to read the status as `Blocked`. Fails if
+    /// `blocked` stops mapping to [`LaneStatus::Blocked`], which would let the
+    /// dispatcher treat a lane waiting on a person as settled.
+    #[test]
+    fn a_lane_on_claudes_trust_dialog_reads_as_blocked() {
+        let payload = r#"{"agents": [
+            {"agent": "claude", "agent_status": "blocked", "name": "probe-a",
+             "pane_id": "w8E:p2", "tab_id": "w8E:t1", "workspace_id": "w8E",
+             "cwd": "/tmp", "launch_pending": true}
+        ]}"#;
+        let list: AgentList = serde_json::from_str(payload).expect("a live agent list parses");
+        let row = &list.agents[0];
+        assert_eq!(row.agent_status, LaneStatus::Blocked);
+        assert_eq!(row.launch_pending, Some(true));
+    }
+
     /// Captured from a real `herdr pane current`, whose `pane_id`
     /// [`Herdr::own_pane_id`] reads.
     #[test]
