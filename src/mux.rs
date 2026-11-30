@@ -1137,11 +1137,11 @@ impl Herdr {
     /// Like [`Herdr::call_watching_for_stall`], this bypasses `repo::run` to
     /// read herdr's own JSON error envelope off stderr, rather than the
     /// formatted message `run` would already have thrown the `code` field
-    /// away to produce — but unlike that caller, `agent_pane_busy` is the
-    /// only code this asks about; every other code, and every failure
-    /// carrying no envelope at all, comes back exactly as fatal as
-    /// [`Herdr::call_ignoring_result`] would have left it, with the same
-    /// message `run` itself would have formatted.
+    /// away to produce — but unlike that caller, it asks about two codes
+    /// only, `agent_pane_busy` and `agent_not_ready` (below); every other
+    /// code, and every failure carrying no envelope at all, comes back
+    /// exactly as fatal as [`Herdr::call_ignoring_result`] would have left
+    /// it, with the same message `run` itself would have formatted.
     ///
     /// `agent_not_ready` is herdr's answer when the agent is up but `blocked`
     /// during startup, as Claude is on its trust dialog: herdr exits 1 yet
@@ -4164,9 +4164,8 @@ mod tests {
         assert!(!is_not_ready_envelope("not json at all"));
     }
 
-    /// Every other code herdr can answer stays exactly as fatal as it is
-    /// today — see the task's own non-goals — so this must read as false for
-    /// anything but the one code it names.
+    /// Only `agent_pane_busy` reads as a busy pane, so this must read as
+    /// false for any other code.
     #[test]
     fn an_unrelated_error_code_is_not_read_as_pane_busy() {
         let stderr = r#"{"error":{"code":"agent_start_failed","message":"no such agent binary"}}"#;

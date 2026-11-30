@@ -2518,7 +2518,21 @@ impl<'a> Dispatcher<'a> {
                                 .get(&lane.name)
                                 .and_then(|r| r.opening.first().cloned());
                             if let Some(next) = next {
-                                self.mux.prompt(&lane.name, &next)?;
+                                // A refusal is this lane's alone: a lane held
+                                // on a dialog is sent its whole briefing here,
+                                // and a second dialog can come up between the
+                                // lane settling and the send. Returning the
+                                // error would fail the whole pass, for every
+                                // task, on every pass after it. The message
+                                // stays on the record for the next pass.
+                                if let Err(err) = self.mux.prompt(&lane.name, &next) {
+                                    report.problems.push(format!(
+                                        "{}: could not send `{}` its next opening message, will retry: {err:#}",
+                                        tasks[index].id(),
+                                        step.id
+                                    ));
+                                    continue;
+                                }
                                 if let Some(record) = self.lanes.get_mut(&lane.name) {
                                     record.opening.remove(0);
                                 }
@@ -32823,6 +32837,37 @@ mod tests {
         assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
         assert_eq!(mux.read(name, 0).unwrap(), briefing);
         assert!(load_lane_records(&repo)[name].opening.is_empty());
+    }
+
+    /// A refusal while sending a held message must not fail the pass: the
+    /// message stays on the record, and a task queued beside it still
+    /// launches in the same pass.
+    #[test]
+    fn a_refused_held_opening_does_not_fail_the_pass() {
+        let (repo, _root_guard) = fixture("prompt-held-refused");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        add_task(&repo, "other", "queued");
+        let mux =
+            FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]).refusing_to_prompt_named(name);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(
+            mux.calls().iter().any(|c| c == "start other · implement"),
+            "{:?}",
+            mux.calls()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
     }
 
     /// Every message of the opening stays in order behind a held first one.
