@@ -68,7 +68,12 @@ impl Project {
             .args(args)
             .current_dir(&self.root)
             .env("HOME", self.base.join("home"))
-            .env("SPOOLWAY_SKIP_VERSION_CHECK", "1");
+            .env("SPOOLWAY_SKIP_VERSION_CHECK", "1")
+            // Doctor asks `origin` for the base with `git ls-remote`. The
+            // fixture origin is a GitHub repository that does not exist, so
+            // GitHub asks for a username, and from a terminal, as a gate in
+            // a pane has, git would wait on `/dev/tty` for ever.
+            .env("GIT_TERMINAL_PROMPT", "0");
         // A test run from inside a lane inherits that lane's identity.
         for (key, _) in std::env::vars() {
             if key.starts_with("SPOOLWAY_") && key != "SPOOLWAY_SKIP_VERSION_CHECK" {
