@@ -511,14 +511,18 @@ impl Board {
     /// The board's own panel wins while one is open: the tab opens no popup
     /// of its own until the board is at rest.
     ///
-    /// Waits for a reading that started after this call before it draws,
-    /// the same full read every frame paid for before [`Reader`] existed.
-    /// The dispatch tab asks for this only on the first frame each time it
-    /// is entered, so the screen never opens on a reading left over from
-    /// before the tab was last left. A reading that fails — the queue
-    /// directory unreadable for an instant — is an error here, so the
-    /// caller leaves the last frame on screen exactly as it always has.
-    /// Every other frame comes from [`Board::hosted_frame_from_memory`].
+    /// The dispatch tab asks for this on the first frame each time it is
+    /// entered. The board's very first one starts the reader, which reads
+    /// once on this thread, so it draws a reading taken just now. Every
+    /// entry after that draws the reading the reader last landed at once and
+    /// asks for a fresh one without waiting for it. Waiting would hold the
+    /// tab blank for a full reading, `herdr` call included. The fresh
+    /// reading signals when it lands, and the tab redraws from it then — see
+    /// [`Board::landed_signal`]. Until it does, the rows can be up to one
+    /// reading old. A last reading that failed — the queue directory
+    /// unreadable for an instant — is an error here, so the caller leaves
+    /// the last frame on screen exactly as it always has. Every other frame
+    /// comes from [`Board::hosted_frame_from_memory`].
     pub(crate) fn hosted_frame(
         &mut self,
         repo: &Repo,
@@ -532,11 +536,10 @@ impl Board {
         // would only read the same files again.
         let started_here = self.reader.is_none();
         let reader = self.reader(repo, pipelines);
-        let snapshot = if started_here {
-            reader.last_reading()?
-        } else {
-            reader.wake_and_wait()?
-        };
+        if !started_here {
+            reader.wake();
+        }
+        let snapshot = reader.last_reading()?;
         Ok(self.paint_from(
             repo,
             pipelines,
@@ -4497,10 +4500,10 @@ fn build(
 /// `herdr` process included, before its frame was drawn, and keys typed
 /// behind a slow read queued up behind it. Started lazily on a board's first
 /// hosted frame, which reads once before anything draws. From then on every
-/// key and the dispatch tab's idle tick ask for one more reading, and a
-/// frame draws from [`Reader::latest`] without waiting for it. A failed or
-/// slow reading leaves [`Reader::latest`] holding whatever the last one
-/// landed.
+/// key, the dispatch tab's idle tick and every entry to the tab ask for one
+/// more reading, and a frame draws from [`Reader::latest`] without waiting
+/// for it. A failed or slow reading leaves [`Reader::latest`] holding
+/// whatever the last one landed.
 ///
 /// Generic over what a reading actually builds — the queue and routines
 /// tabs read their own groups and branch the same way, through
@@ -4511,11 +4514,10 @@ fn build(
 /// `build`, the one thing that differs between a board's own [`Snapshot`]
 /// and the queue tab's.
 pub(crate) struct Reader<T> {
-    /// `None` once the owner has dropped this and the thread has gone with
-    /// it — see [`Reader`]'s own `Drop`. Sending on a dropped receiver is
-    /// also how the thread notices it is time to stop.
+    /// `None` once the owner has dropped this — see [`Reader`]'s own
+    /// `Drop`. A thread waiting for a wake notices the drop by its `recv`
+    /// failing once the sender is gone.
     wake: Option<mpsc::Sender<()>>,
-    handle: Option<std::thread::JoinHandle<()>>,
     /// The last reading to land, paired with `generation` — the count of
     /// readings started so far as of the one that built it — so a caller
     /// that mutates its own copy of `T` directly between readings (the
@@ -4544,6 +4546,12 @@ struct Readings {
     /// Whether the last reading to finish built a snapshot. A failed one
     /// leaves the snapshot before it standing.
     last_ok: bool,
+    /// Set by [`Reader`]'s own `Drop`, under this same lock the thread
+    /// takes to count a reading as started. A wake sent before the drop
+    /// can still be waiting in the channel when the reading in flight
+    /// ends, and without this the thread would answer it with one more
+    /// reading of a repo nobody is watching any more.
+    dropped: bool,
 }
 
 /// How long a reading must run before [`Reader`] hands freed memory back.
@@ -4609,6 +4617,7 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
                 started: 0,
                 finished: 0,
                 last_ok,
+                dropped: false,
             }),
             std::sync::Condvar::new(),
         ));
@@ -4617,7 +4626,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
         let thread_signal = landed_signal.clone();
         let thread_snapshot = Arc::clone(&snapshot);
         let thread_readings = Arc::clone(&readings);
-        let handle = std::thread::spawn(move || {
+        // Never joined: a reading in flight when the owner drops this runs
+        // to its end on its own, and the thread exits after it — see
+        // [`Reader`]'s own `Drop`.
+        std::thread::spawn(move || {
             let (state, landed) = &*thread_readings;
             loop {
                 if wake_rx.recv().is_err() {
@@ -4630,6 +4642,9 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
                 // one reading that follows it, never one per key.
                 while wake_rx.try_recv().is_ok() {}
                 let generation = if let Ok(mut state) = state.lock() {
+                    if state.dropped {
+                        return;
+                    }
                     state.started += 1;
                     state.started
                 } else {
@@ -4664,7 +4679,6 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
 
         Reader {
             wake: Some(wake_tx),
-            handle: Some(handle),
             snapshot,
             readings,
             landed_signal,
@@ -4716,8 +4730,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
 
     /// Ask for one more reading and wait for a reading that started after
     /// this call to finish, rather than drawing from whatever is already
-    /// there — [`Board::hosted_frame`]'s guarantee. An error when that
-    /// reading failed, so the caller can leave its last frame on screen.
+    /// there. An error when that reading failed. Only tests wait like this:
+    /// every screen draws from [`Reader::latest`] and redraws when
+    /// [`Reader::landed_signal`] fires.
+    #[cfg(test)]
     pub(crate) fn wake_and_wait(&self) -> Result<Arc<T>> {
         let (state, landed) = &*self.readings;
         let poisoned = || anyhow::anyhow!("the reader thread panicked mid-reading");
@@ -4763,16 +4779,19 @@ impl Reader<Snapshot> {
 }
 
 impl<T> Drop for Reader<T> {
-    /// Drops the sending half first, so the thread's blocking `recv` wakes
-    /// with an error and returns on its own — then waits for it to, so the
-    /// thread never outlives the owner whose repo it was reading. Bounded by
-    /// at most one reading already in flight: the thread checks for the drop
-    /// only between readings, never partway through one.
+    /// Returns at once, without waiting for the thread. Leaving the queue
+    /// or routines tab drops its reader, and joining here held the screen
+    /// for as long as a reading in flight took, `herdr` call included.
+    /// Marks the drop first, so the thread starts no reading after it, then
+    /// drops the sending half, so a thread waiting for a wake returns on
+    /// its own. A reading already in flight runs to its end and the thread
+    /// exits straight after it: it checks for the drop only between
+    /// readings, never partway through one.
     fn drop(&mut self) {
-        self.wake.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Ok(mut state) = self.readings.0.lock() {
+            state.dropped = true;
         }
+        self.wake.take();
     }
 }
 
@@ -8038,48 +8057,112 @@ mod tests {
         signal.drain();
         assert!(!ready(Duration::ZERO), "draining forgets the signal");
     }
-    /// [`Board::hosted_frame`] waits for a reading that started after it was
-    /// called, so a task written just before it is always on the frame —
-    /// even with keys having woken the reader into readings of their own.
+    /// Entering the dispatch tab after the first time draws the reader's
+    /// last reading at once, while a fresh reading is still running, and the
+    /// fresh one replaces it when it lands — see [`Board::hosted_frame`].
+    /// Every reading after the seed waits here for the test's word, so one
+    /// is still in flight when the frame is asked for. A frame that waited
+    /// for it would block until that wait timed out and the reading failed.
     #[test]
-    fn hosted_frame_shows_a_task_written_just_before_it() {
-        let (repo, _root_guard) = fixture("reader-hosted-frame-is-fresh");
+    fn hosted_frame_draws_the_last_reading_at_once_and_the_fresh_one_when_it_lands() {
+        let (repo, _root_guard) = fixture("reader-hosted-frame-draws-last-reading");
         let pipelines = Pipelines::builtin();
         add(&repo, "login", &[], None);
 
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (read_repo, read_pipelines) = (repo.clone(), pipelines.clone());
+        let mut memory = Memory::new();
+        let mut seed = true;
         let mut board = Board::for_test();
-        board
+        // The seed reading stands for the tab's first entry, which reads
+        // before it draws.
+        board.reader = Some(Reader::start(move || {
+            if !std::mem::take(&mut seed) && go_rx.recv_timeout(Duration::from_secs(10)).is_err()
+            {
+                return None;
+            }
+            build_now(&read_repo, &read_pipelines, &mut memory)
+        }));
+        add(&repo, "late-task", &["login"], None);
+
+        let began = Instant::now();
+        let frame = board
             .hosted_frame(&repo, &pipelines, false, None, true)
-            .unwrap();
-        // Chained, since a group is one chain.
-        let mut previous = "login".to_string();
-        for round in 0..20 {
-            let id = format!("late-{round}");
-            board.wake_reader();
-            add(&repo, &id, &[previous.as_str()], None);
-            previous = id.clone();
-            let frame = board
-                .hosted_frame(&repo, &pipelines, false, None, true)
-                .unwrap();
-            assert!(frame.contains(&id), "{id} missing from:\n{frame}");
+            .expect("the last reading should be drawn while a fresh one runs");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "entering the tab waited {:?} for the fresh reading",
+            began.elapsed()
+        );
+        assert!(frame.contains("login"), "last reading missing:\n{frame}");
+        assert!(
+            !frame.contains("late-task"),
+            "the fresh reading cannot have landed yet:\n{frame}"
+        );
+
+        go_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !board.reading_landed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(board.reading_landed(), "the fresh reading should land");
+        let frame = board.hosted_frame_from_memory(&repo, &pipelines, false, None, true);
+        assert!(
+            frame.contains("late-task"),
+            "the fresh reading should replace the last one:\n{frame}"
+        );
     }
 
-    /// The reader's thread stops, and `Drop` waits for it to, rather than
-    /// leaving it running past the board that started it — see [`Reader`]'s
-    /// own `Drop`. A thread left running would make this loop leak one more
-    /// each time round; fifty of them finishing at all is the proof.
+    /// Leaving the queue or routines tab drops its reader while a reading
+    /// may be running, and that drop returns at once rather than waiting
+    /// for the reading — see [`Reader`]'s own `Drop`. The thread still ends
+    /// the reading in flight, then exits without answering the wake that
+    /// was waiting behind it. A `Drop` that joined the thread would wait
+    /// here until the held reading timed out, ten seconds and more.
     #[test]
-    fn dropping_the_reader_stops_its_thread() {
-        let (repo, _root_guard) = fixture("reader-drop-stops-its-thread");
-        let pipelines = Pipelines::builtin();
-        let start = std::time::Instant::now();
-        for _ in 0..50 {
-            drop(Reader::for_board(repo.clone(), pipelines.clone()));
-        }
+    fn leaving_a_tab_while_its_reader_reads_returns_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        // Owned by the build closure, so it disconnects once the thread has
+        // exited and dropped it.
+        let (gone_tx, gone_rx) = mpsc::channel::<()>();
+        let readings = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&readings);
+        let reader = Reader::<Vec<u8>>::start(move || {
+            let _gone = &gone_tx;
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = entered_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            }
+            Some(vec![1])
+        });
+
+        reader.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the woken reading should start");
+        // Waits in the channel behind the reading in flight.
+        reader.wake();
+        let began = Instant::now();
+        drop(reader);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "dropping a reader should stop its thread promptly, not leak it"
+            began.elapsed() < Duration::from_secs(5),
+            "dropping the reader waited {:?} for its reading",
+            began.elapsed()
+        );
+
+        let _ = go_tx.send(());
+        assert_eq!(
+            gone_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the thread should exit after the reading in flight"
+        );
+        assert_eq!(
+            readings.load(Ordering::SeqCst),
+            2,
+            "the seed and the reading in flight, and none after the drop"
         );
     }
 

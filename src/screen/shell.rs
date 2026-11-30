@@ -1365,11 +1365,13 @@ fn dispatch_tab(
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<Leave> {
-    // The first frame each time the tab is entered waits for a reading of
-    // its own, so the tab never opens on one left over from before it was
-    // last left. Every frame after it, for a key or an idle tick, is drawn
-    // from the board's last reading and only asks the reader for another —
-    // see `status::Reader`.
+    // The first frame each time the tab is entered draws the board's last
+    // reading at once and asks the reader for a fresh one, which is drawn
+    // when it lands. Only the board's very first entry reads before it
+    // draws, since there is no last reading yet — see
+    // `status::Board::hosted_frame`. Every frame after it, for a key or an
+    // idle tick, is drawn from the board's last reading and only asks the
+    // reader for another — see `status::Reader`.
     let mut entered = true;
     loop {
         tab.reap(repo);
