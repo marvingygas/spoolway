@@ -200,7 +200,22 @@ impl Drop for Background {
             if !thread.is_finished() {
                 eprintln!("spoolway: finishing the retention sweep before it exits…");
             }
-            let _ = thread.join();
+            if let Err(panic) = thread.join() {
+                // The panic's own message went to the screen while it was
+                // still up, where the board painted over it. Said again on
+                // the normal screen, because a sweep that stopped between
+                // deleting archived tasks and the plan pages they named
+                // leaves those pages for a person to delete.
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|why| (*why).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_string());
+                eprintln!(
+                    "spoolway: the retention sweep stopped early on a panic ({why}); \
+                     plan pages or mockup folders under plans/ may be left for you to delete."
+                );
+            }
         }
     }
 }

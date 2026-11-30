@@ -675,6 +675,35 @@ mod term_guard_tests {
         );
     }
 
+    /// A panic on a thread other than the one holding the screen leaves the
+    /// board drawing: the hook must not leave the alternate screen for it, or
+    /// the board paints frames over the shell's own screen. The leave bytes
+    /// come once, from the guard's `Drop`, after the panic message.
+    #[test]
+    fn a_panic_off_the_screen_thread_does_not_leave_the_alternate_screen() {
+        let written = probe_merged(
+            "SPOOLWAY_TERMGUARD_PROBE_OTHER_THREAD_PANIC",
+            "platform::term_guard_tests::a_panic_off_the_screen_thread_does_not_leave_the_alternate_screen",
+            || {
+                let term = super::TermGuard::screen();
+                let _ = std::thread::spawn(|| panic!("a panic off the screen thread")).join();
+                drop(term);
+            },
+        );
+
+        let leave_at = written.find(RESTORE_WHEEL_AND_LEAVE_ALT_SCREEN);
+        let panicked_at = written.find("panicked");
+        assert!(
+            leave_at.is_some() && panicked_at.is_some() && panicked_at < leave_at,
+            "expected the panic message before the leave bytes in {written:?}"
+        );
+        assert_eq!(
+            written.matches(RESTORE_WHEEL_AND_LEAVE_ALT_SCREEN).count(),
+            1,
+            "the leave bytes were written more than once in {written:?}"
+        );
+    }
+
     /// See `TermGuard::inert`'s own doc comment: it must write nothing at
     /// all, real terminal or not. `written` also carries the child test
     /// harness's own "running 1 test..." preamble (printed before the body
