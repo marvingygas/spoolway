@@ -8,10 +8,9 @@
 //! It never writes it: only Claude's own Yes saves trust.
 //!
 //! Only the folder a lane starts in is checked. Claude asks about that folder
-//! alone, and never about the folders a lane is granted with `--add-dir`: the
-//! `claude-trust-probe` task started lanes with untrusted grants and saw no
-//! dialog for them. Naming one would send a person to answer a question
-//! Claude is not asking.
+//! alone, and never about the folders a lane is granted with `--add-dir`:
+//! lanes started with untrusted grants show no dialog for them. Naming one
+//! would send a person to answer a question Claude is not asking.
 //!
 //! The rules below are read off Claude Code 2.1.294's own lookup (`rB`, `rw`
 //! and `ow` in its bundle):
@@ -49,6 +48,13 @@ fn untrusted_in(config_file: &Path, worktree: &Path) -> Option<PathBuf> {
 /// Where Claude keeps its global config: `$CLAUDE_CONFIG_DIR/.claude.json`
 /// when that is set, `~/.claude.json` otherwise.
 fn config_file() -> Option<PathBuf> {
+    // A test standing in a scratch home reads only that home's file. The
+    // person running `cargo test` may have `CLAUDE_CONFIG_DIR` set, and
+    // taking it would hand the test their real config instead of its own.
+    #[cfg(test)]
+    if crate::platform::test_home::current().is_some() {
+        return crate::platform::home_dir().map(|home| home.join(".claude.json"));
+    }
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
         None => crate::platform::home_dir().map(|home| home.join(".claude.json")),
@@ -60,25 +66,15 @@ fn config_file() -> Option<PathBuf> {
 struct Checkout {
     /// The checkout's own top folder: the worktree itself for a linked one.
     top: PathBuf,
-    /// The main checkout, which owns the shared `.git`. Claude files a Yes
-    /// given anywhere in the repo under this path.
+    /// The main checkout, which owns the shared git directory. Claude files a
+    /// Yes given anywhere in the repo under this path.
     root: PathBuf,
 }
 
 impl Checkout {
     fn of(folder: &Path) -> Option<Checkout> {
         let top = crate::repo::git_toplevel(folder).ok()?;
-        let common = crate::repo::git_dir(folder).ok()?;
-        let common = common.canonicalize().unwrap_or(common);
-        // A bare repo's common directory is not called `.git` and has no
-        // checkout above it. Its worktree is then the only root there is.
-        let root = match common.file_name().is_some_and(|name| name == ".git") {
-            true => common
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| top.clone()),
-            false => top.clone(),
-        };
+        let root = crate::repo::main_checkout(folder).unwrap_or_else(|| top.clone());
         Some(Checkout { top, root })
     }
 }
@@ -194,6 +190,62 @@ mod tests {
             Path::new("/home/me/.spoolway/shop/worktrees/task-a"),
             Some(&repo)
         ));
+    }
+
+    /// A clone made with `--separate-git-dir` keeps its git directory away
+    /// from the checkout, so the checkout is not that directory's parent.
+    /// Its linked worktree is still covered by a Yes for the main checkout.
+    #[test]
+    fn a_worktree_of_a_trusted_separate_git_dir_clone_is_trusted() {
+        let dir = tempdir();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let base = dir.path().canonicalize().unwrap();
+        let git_dir = base.join("elsewhere").join("git");
+        std::fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        let work = base.join("work");
+        let separate = format!("--separate-git-dir={}", git_dir.display());
+        git(
+            &base,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &separate,
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        // What `spoolway init` records, and how `repo::main_checkout` finds
+        // a checkout whose git directory's parent is not it.
+        crate::repo::stamped_id(&work).unwrap();
+        let worktree = base.join("task-wt");
+        git(
+            &work,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/a",
+                worktree.to_str().unwrap(),
+            ],
+        );
+
+        let file = base.join(".claude.json");
+        let trusted =
+            json!({ "projects": { work.to_string_lossy(): { "hasTrustDialogAccepted": true } } });
+        std::fs::write(&file, trusted.to_string()).unwrap();
+        assert_eq!(untrusted_in(&file, &worktree), None);
     }
 
     #[test]

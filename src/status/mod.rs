@@ -6242,8 +6242,8 @@ fn rows_on(
             //
             // A claude lane whose launch found its folder untrusted is held
             // on Claude's trust dialog, so the row names the folder and the
-            // button. Nothing more: the `claude-trust-probe` task saw a Yes in
-            // the lane save trust for the lane's repo, so no second fix is
+            // button. Nothing more: a Yes in the lane saves trust for the
+            // lane's repo, filed under its main checkout, so no second fix is
             // needed. Any other prompt, the pre-approved-settings dialog
             // included, keeps the plain line.
             Some(_) if live_lane.is_some_and(|l| l.status == crate::mux::LaneStatus::Blocked) => (

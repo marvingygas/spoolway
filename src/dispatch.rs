@@ -495,8 +495,9 @@ pub(crate) struct LaneRecord {
     /// started, absolute — see [`crate::claude_trust`]. The board names it on
     /// the lane's `● prompt` row. Read once at launch rather than on every
     /// redraw, since `~/.claude.json` is large and rewritten often. Cleared
-    /// the first time the lane is seen past `Blocked`: the dialog is answered
-    /// by then, and a later prompt is some other question.
+    /// the first time the lane is seen past `Blocked`, as idle, working or
+    /// done: the dialog is answered by then, and a later prompt is some other
+    /// question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     untrusted: Option<PathBuf>,
 }
@@ -2443,8 +2444,14 @@ impl<'a> Dispatcher<'a> {
                     // A lane seen past `Blocked` has answered the dialog it
                     // launched on, so the folder its launch found untrusted
                     // is no longer what the board names on a later prompt.
+                    // `Unknown` is not past it: herdr reads a row with no
+                    // agent status that way, dialog still up or not, and
+                    // clearing on it would drop the folder for good.
                     if let Some(lane) = lane
-                        && lane.status != LaneStatus::Blocked
+                        && matches!(
+                            lane.status,
+                            LaneStatus::Idle | LaneStatus::Working | LaneStatus::Done
+                        )
                         && self
                             .lanes
                             .get_mut(&lane.name)
@@ -32906,9 +32913,14 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
 
-        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
-        run_pass_with(&repo, &mux, &pipelines);
-        assert!(load_lane_records(&repo)[name].untrusted().is_some());
+        for status in [LaneStatus::Blocked, LaneStatus::Unknown] {
+            let mux = FakeMux::new(vec![lane(&repo, name, status)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert!(
+                load_lane_records(&repo)[name].untrusted().is_some(),
+                "{status:?}"
+            );
+        }
 
         let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
         run_pass_with(&repo, &mux, &pipelines);
