@@ -5539,6 +5539,14 @@ fn publish_in_background(repo: &Repo) -> PublishPending {
     rx
 }
 
+/// The modification time and size of `repo`'s publish record, `None` when
+/// there is none. The record is replaced by a rename on every write, so
+/// either one changing means another publish wrote it.
+fn record_stamp(repo: &Repo) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::publish::record_path(repo)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// `[p] publish`, and the lines the last publish left — see
 /// [`crate::publish::tab_lines`].
 #[derive(Default)]
@@ -5550,16 +5558,46 @@ struct Sharing {
     /// What to say about the last publish: its failure and the fix, or
     /// nothing while it went well.
     lines: Vec<String>,
+    /// The modification time and size of the publish record when `lines`
+    /// was read from it, `None` while there is no record. See
+    /// [`Sharing::watch`].
+    seen: Option<(std::time::SystemTime, u64)>,
 }
 
 impl Sharing {
     /// The sharing state of `repo`, with the lines its record holds now.
     fn read(repo: &Repo) -> Sharing {
-        Sharing {
+        let mut sharing = Sharing {
             on: crate::publish::sharing_on(repo),
-            running: None,
-            lines: crate::publish::tab_lines(repo),
+            ..Sharing::default()
+        };
+        sharing.reread(repo);
+        sharing
+    }
+
+    /// Read the lines from the record again, and note which record they
+    /// came from.
+    fn reread(&mut self, repo: &Repo) {
+        self.seen = record_stamp(repo);
+        self.lines = crate::publish::tab_lines(repo);
+    }
+
+    /// Read the record again when it has changed since the lines were read.
+    /// `true` when the lines changed, which needs drawing again.
+    ///
+    /// Most publishes are not the tab's own: the dispatcher's timer and
+    /// `spoolway publish` in a shell write the same record. Without this a
+    /// failure the timer met while the tab was open stayed off it, and a
+    /// good publish left a fixed failure on screen, until the tab was left
+    /// and opened again. Called on the screen's wake tick, so it costs one
+    /// look at the file's metadata a second, and a read only on a change.
+    fn watch(&mut self, repo: &Repo) -> bool {
+        if !self.on || record_stamp(repo) == self.seen {
+            return false;
         }
+        let before = std::mem::take(&mut self.lines);
+        self.reread(repo);
+        self.lines != before
     }
 
     /// Whether `p` would publish: sharing is on and no publish `p` started
@@ -5586,10 +5624,10 @@ impl Sharing {
             }
         };
         self.running = None;
-        self.lines = match result {
-            Ok(()) => crate::publish::tab_lines(repo),
-            Err(err) => vec![format!("{err:#}.")],
-        };
+        match result {
+            Ok(()) => self.reread(repo),
+            Err(err) => self.lines = vec![format!("{err:#}.")],
+        }
         true
     }
 
@@ -5977,7 +6015,8 @@ fn run_screen_with(
     // still has a strip and other tabs to open, so the reason is held on it
     // rather than printed on the way out.
     let mut failed: Option<String> = None;
-    // Read once a visit, and again whenever a publish `p` started finishes.
+    // Read on opening, and again whenever the record changes — see
+    // `Sharing::watch` — or a publish `p` started finishes.
     state.sharing = Sharing::read(repo);
     state.start_loading(&mut start, state.filters.clone(), false);
 
@@ -5988,6 +6027,7 @@ fn run_screen_with(
     'frames: loop {
         state.settle_clamped(&mut loaded, &mut failed, pipelines);
         state.sharing.settle(repo);
+        state.sharing.watch(repo);
         state.turn_spool();
         match &failed {
             Some(message) => crate::screen::shell::message_frame(message, writer, out),
@@ -6014,7 +6054,9 @@ fn run_screen_with(
                     || wake.get(),
                     || {
                         let settled = state.settle_clamped(&mut loaded, &mut failed, pipelines);
-                        let published = state.sharing.settle(repo);
+                        // `|`, not `||`: a publish landing must not keep
+                        // the record from being looked at on the same tick.
+                        let published = state.sharing.settle(repo) | state.sharing.watch(repo);
                         if state.turn_spool() || settled || published {
                             match &failed {
                                 Some(message) => {
@@ -11147,6 +11189,40 @@ mod screen_tests {
             .unwrap_or_else(|| panic!("`→` was read while the publish ran: {drawn}"));
         let dirs = crate::screen::shell::plain(dirs);
         assert!(dirs.contains("[r] refresh   [q] quit"), "{dirs}");
+    }
+
+    /// A publish the tab did not start reaches it: a good one written to
+    /// the record while the tab is open removes the failure lines, a failed
+    /// one brings them back, and an unchanged record reads as no change.
+    #[test]
+    fn a_publish_from_elsewhere_reaches_an_open_tab() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-watch");
+        let failed = crate::publish::Record {
+            last_good: None,
+            failure: Some(crate::publish::Failure {
+                at: "2026-11-30T14:02:00Z".to_string(),
+                cause: "/mnt/team/spoolway is not there".to_string(),
+                fix: "Fix that, then run `spoolway publish`.".to_string(),
+            }),
+        };
+        write_publish_record(&repo, &failed);
+        let mut sharing = Sharing::read(&repo);
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+        assert!(!sharing.watch(&repo), "the record has not changed");
+
+        write_publish_record(
+            &repo,
+            &crate::publish::Record {
+                last_good: Some("2026-11-30T15:00:00Z".to_string()),
+                failure: None,
+            },
+        );
+        assert!(sharing.watch(&repo), "a good publish was written");
+        assert!(sharing.lines.is_empty(), "{:?}", sharing.lines);
+
+        write_publish_record(&repo, &failed);
+        assert!(sharing.watch(&repo), "a failed publish was written");
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
     }
 
     /// While the last publish failed, its two lines sit between the table and

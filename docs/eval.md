@@ -92,9 +92,8 @@ Mount the shared folder, or set [shared] dir in ~/.spoolway/webshop-a1b2c3/overr
 ```
 
 A good publish removes the two lines, whether it came from `[p]`, `spoolway publish` or the
-dispatcher's timer. The tab reads how the last publish went when it opens, and again when a
-publish `[p]` started finishes. A failure the dispatcher's timer records while the tab is open
-shows the next time the tab opens.
+dispatcher's timer. The tab looks at how the last publish went about once a second while it is
+open, so a publish from the timer or a shell shows there within a second, without a key press.
 
 ### Totals and per task
 

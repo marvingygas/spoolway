@@ -826,6 +826,12 @@ fn thousands(n: usize) -> String {
 /// The file in the project home that holds the [`Record`].
 const RECORD_FILE: &str = "shared-publish.json";
 
+/// Where `repo`'s [`Record`] lives. The eval tab watches this file, so a
+/// publish from the dispatcher's timer or a shell reaches a tab already open.
+pub fn record_path(repo: &Repo) -> PathBuf {
+    repo.home().join(RECORD_FILE)
+}
+
 /// What went wrong in the last publish that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
@@ -854,7 +860,7 @@ impl Record {
     /// read is an error that names it, so a doctor that had nothing to show
     /// does not look like a publish that went well.
     pub fn read(repo: &Repo) -> Result<Record> {
-        let path = repo.home().join(RECORD_FILE);
+        let path = record_path(repo);
         let unreadable = |why: &dyn std::fmt::Display| {
             anyhow::anyhow!(
                 "{} cannot be read ({why}), so the last publish is not known. Delete it, and \
@@ -873,7 +879,7 @@ impl Record {
         // Not fatal: a home that cannot be written to has bigger problems,
         // and the publish itself has already finished.
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = crate::task::write_atomic(&repo.home().join(RECORD_FILE), text + "\n");
+            let _ = crate::task::write_atomic(&record_path(repo), text + "\n");
         }
     }
 }
