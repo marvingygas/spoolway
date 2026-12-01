@@ -61,11 +61,14 @@ finishes.
 | `[f]` | Open the filter panel |
 | `[e]` | Export the table on screen, in the view drawn, to a CSV file |
 | `[r]` | Re-read the ledger |
+| `[p]` | Publish this VM's CSV to the shared folder now, only while `[shared]` is set |
 | `[q]` | Quit |
 
 The key line names a key only while it would act. While the filter panel, the sort popup or the
 calendar is open, that popup reads every key but `[q]`. While the spool turns, only a tab's
-digit and `[q]` work. In each case the key line reads `[q] quit` alone.
+digit and `[q]` work. In each case the key line reads `[q] quit` alone. `[p] publish` is named
+only while `[shared]` names a folder and sharing is on, and not while a publish it started is
+still running.
 
 The cursor stops at the last row of the table, so one `[↑]` always moves it up. When a read, a
 filter or `[t]` leaves fewer rows than the cursor's position, the cursor moves to the new last
@@ -75,6 +78,29 @@ While you browse, keys that arrive faster than the screen draws are all applied 
 typed, and the screen draws one frame for them. Holding `[↓]` and then pressing a tab's digit
 opens that tab at once. Opening a popup, the filter panel, the calendar or a notice ends the burst,
 and that frame is drawn before the next key is read.
+
+### Publishing from the tab
+
+When [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team) is set, the key line
+gains `[p] publish` before `[q] quit`. `[p]` publishes this VM's CSV at once, the same publish
+`spoolway publish` runs. The publish runs in the background, so the other keys keep working
+while it does. Quitting while it runs waits up to 30 seconds for it to finish, and says so.
+
+```
+[a] ascending   [d] descending   [t] per task   [f] filters   [e] export   [r] refresh   [p] publish   [q] quit
+```
+
+While the last publish failed, two lines sit between the table and the key line. The first gives
+the time it failed, the cause and the last good publish. The second gives the fix.
+
+```
+publish failed 14:02: /mnt/team/spoolway is not there. Last good publish 13:02.
+Mount the shared folder, or set [shared] dir in ~/.spoolway/webshop-a1b2c3/overrides/config.toml, then press [p].
+```
+
+A good publish removes the two lines, whether it came from `[p]`, `spoolway publish` or the
+dispatcher's timer. The tab checks how the last publish went while it is open, so a publish from
+the timer or a shell shows there within a second, without a key press.
 
 ### Totals and per task
 

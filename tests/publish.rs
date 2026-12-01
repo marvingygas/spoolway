@@ -1,0 +1,823 @@
+//! `spoolway publish` through the real binary: a project with a ledger and an
+//! `origin` writes one CSV at `<dir>/<person>/<hostname>-<id>/<repo>.csv`, and
+//! a project without sharing, or without an `origin`, writes nothing.
+//!
+//! A shared folder that is a git clone is committed and pushed to as well: the
+//! tests below publish into a clone of a bare repo, as a team would.
+//!
+//! The ledger holds a lane line, a command step line and a directory line, so
+//! the header has to be the union of their keys, with the nested `tokens`
+//! object spread over columns.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const LEDGER: &str = r#"{"ts":"2026-11-28T07:55:42+00:00","task":"cart-totals","step":"implement","pipeline":"impl","agent":"claude","kind":"claude","model":"claude-sonnet-5","session":"e330f202","round":1,"wall_s":372,"turns":43,"tokens":{"input":86,"output":23798,"cache_read":2847401,"cache_write_5m":0,"cache_write_1h":72518,"reasoning":0},"cost_usd":1.09,"outcome":"pass","run":"reb9ec7cff920e0d8"}
+{"ts":"2026-11-28T09:00:00+00:00","task":"lint","step":"check","kind":"command","command":{"id":"c1","exit":0},"wall_s":3}
+{"ts":"2026-11-28T20:01:25+00:00","kind":"pi","model":"claude-haiku-5-5","session":"01a0821e","wall_s":0,"turns":2,"tokens":{"input":13693,"output":800},"cost_usd":0.03,"dir":"/home/alice/src/web, shop"}
+"#;
+
+struct Project {
+    base: PathBuf,
+    root: PathBuf,
+    shared: PathBuf,
+}
+
+impl Project {
+    fn new(origin: Option<&str>) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "spoolway-publish-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("proj");
+        let shared = base.join("shared");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(base.join("home")).unwrap();
+        let project = Self { base, root, shared };
+        project.git(&["init", "-q", "-b", "main"]);
+        if let Some(url) = origin {
+            project.git(&["remote", "add", "origin", url]);
+        }
+        let init =
+            project.spoolway(&["init", "--yes", "--provider", "claude", "--tracker", "none"]);
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        project
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&self.root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn spoolway(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spoolway"));
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env("HOME", self.base.join("home"))
+            .env("SPOOLWAY_SKIP_VERSION_CHECK", "1")
+            // Doctor asks `origin` for the base with `git ls-remote`. The
+            // fixture origin is a GitHub repository that does not exist, so
+            // GitHub asks for a username, and from a terminal, as a gate in
+            // a pane has, git would wait on `/dev/tty` for ever.
+            .env("GIT_TERMINAL_PROMPT", "0");
+        // A test run from inside a lane inherits that lane's identity.
+        for (key, _) in std::env::vars() {
+            if key.starts_with("SPOOLWAY_") && key != "SPOOLWAY_SKIP_VERSION_CHECK" {
+                command.env_remove(key);
+            }
+        }
+        command.output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.spoolway(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Writes `LEDGER` where the project keeps its ledger: the one folder
+    /// `init` made under the scratch home.
+    fn bank_ledger(&self) {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("init made a project home");
+        fs::write(home.join("usage.jsonl"), LEDGER).unwrap();
+    }
+
+    fn bank_ledger_with(&self, ledger: &str) {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("init made a project home");
+        fs::write(home.join("usage.jsonl"), ledger).unwrap();
+    }
+
+    fn csvs(&self) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.shared, &mut out);
+        out
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// The tracked config names the folder and the overrides layer names the
+/// person. One file lands at the drawn path with one row per ledger line.
+#[test]
+fn publishes_one_csv_per_vm_and_repo() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.person=alice"]);
+
+    let said = project.ok(&["publish"]);
+
+    let files = project.csvs();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let path = &files[0];
+    let relative = path.strip_prefix(&project.shared).unwrap();
+    let parts: Vec<_> = relative.iter().map(|p| p.to_str().unwrap()).collect();
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert_eq!(parts[0], "alice");
+    assert_eq!(parts[2], "github.com-acme-webshop.csv");
+    let host = parts[1];
+    assert!(
+        host.rsplit_once('-').is_some_and(|(_, id)| id.len() == 4),
+        "<hostname>-<id>: {host}"
+    );
+    assert_eq!(said, format!("wrote   {}  3 rows\n", path.display()));
+
+    let csv = fs::read_to_string(path).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "person,host,project,ts,task,step,pipeline,agent,kind,model,session,round,run,outcome,\
+         dir,turns,wall_s,tokens_input,tokens_output,tokens_cache_read,tokens_cache_write_5m,\
+         tokens_cache_write_1h,tokens_reasoning,cost_usd,command_id,command_exit"
+    );
+    let prefix = format!("alice,{host},github.com/acme/webshop,");
+    let rows: Vec<&str> = lines.collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.starts_with(&prefix)), "{rows:?}");
+    assert!(
+        rows[0].contains(",cart-totals,implement,impl,claude,claude,"),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows[0].contains(",86,23798,2847401,0,72518,0,1.09,"),
+        "{}",
+        rows[0]
+    );
+    assert!(rows[1].ends_with(",c1,0"), "{}", rows[1]);
+    // A directory path is kept as it is, quoted because it holds a comma.
+    assert!(
+        rows[2].contains(",\"/home/alice/src/web, shop\","),
+        "{}",
+        rows[2]
+    );
+
+    // Nothing but the finished file is left in the folder.
+    let beside: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(beside.len(), 1, "{beside:?}");
+}
+
+/// `--json` has no meaning for `publish`, so it is refused rather than
+/// answered with text a script cannot parse.
+#[test]
+fn json_is_refused() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    let out = project.spoolway(&["--json", "publish"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no JSON form"), "{err}");
+}
+
+/// A second publish replaces the file rather than adding to it.
+#[test]
+fn a_second_publish_rewrites_the_same_file() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+    let again = project.ok(&["publish"]);
+    assert!(again.contains("3 rows"), "{again}");
+    assert_eq!(project.csvs().len(), 1);
+}
+
+/// With no `origin` nothing is written, and the error says why and what to do.
+#[test]
+fn no_origin_writes_nothing_and_says_what_to_do() {
+    let project = Project::new(None);
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+
+    let out = project.spoolway(&["publish"]);
+
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no git origin"), "{err}");
+    assert!(err.contains("git remote add origin <url>"), "{err}");
+    assert!(err.contains("enabled = false"), "{err}");
+    assert!(project.csvs().is_empty());
+}
+
+/// Sharing off, by `enabled = false` or by a blank `dir`, writes nothing and
+/// still succeeds, and `enabled = false` needs no `origin`.
+#[test]
+fn sharing_off_writes_nothing() {
+    let project = Project::new(None);
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.enabled=false"]);
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("enabled = false"), "{said}");
+    assert!(project.csvs().is_empty());
+
+    let blank = Project::new(Some("git@github.com:acme/webshop.git"));
+    blank.bank_ledger();
+    let said = blank.ok(&["publish"]);
+    assert!(said.contains("`dir` is not set"), "{said}");
+    assert!(blank.csvs().is_empty());
+}
+
+/// A value the config cannot read is refused the way other keys are.
+#[test]
+fn bad_values_are_refused() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    assert!(
+        !project
+            .spoolway(&["config", "set", "shared.publish_every", "soon"])
+            .status
+            .success()
+    );
+    assert!(
+        !project
+            .spoolway(&["config", "set", "shared.enabled", "maybe"])
+            .status
+            .success()
+    );
+    for args in [
+        &["config", "set", "shared.dir", "team/share"][..],
+        &["config", "override", "--set", "shared.dir=team/share"][..],
+    ] {
+        let relative = project.spoolway(args);
+        assert!(!relative.status.success(), "{args:?} saved a relative dir");
+        let err = String::from_utf8_lossy(&relative.stderr);
+        assert!(err.contains("absolute path or start with ~"), "{err}");
+    }
+    // A value written by hand gets past `config set`, and `publish` still
+    // refuses it.
+    let config = project.root.join(".spoolway/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("dir = \"\""), "{text}");
+    fs::write(
+        &config,
+        text.replacen("dir = \"\"", "dir = \"team/share\"", 1),
+    )
+    .unwrap();
+    let out = project.spoolway(&["publish"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("not an absolute path"),
+        "{err}"
+    );
+}
+
+/// `git` in `dir`, panicking with git's message when it refuses.
+fn git_at(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A bare repo and a clone of it for `project` to publish into.
+fn shared_clone(project: &Project, name: &str) -> (PathBuf, PathBuf) {
+    let bare = project.base.join("bare.git");
+    git_at(
+        &project.base,
+        &["init", "-q", "--bare", "-b", "main", "bare.git"],
+    );
+    let clone = project.base.join(name);
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git_at(&clone, &["config", "user.name", "t"]);
+    git_at(&clone, &["config", "user.email", "t@example.com"]);
+    (bare, clone)
+}
+
+fn publish_into(project: &Project, clone: &Path) {
+    project.ok(&["config", "set", "shared.dir", clone.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+}
+
+/// Two publishes with another VM's push between them both reach the bare
+/// repo, a file left changed in the clone is not committed, and a second
+/// publish with nothing new makes no commit.
+#[test]
+fn a_git_folder_is_committed_pulled_and_pushed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "mine").unwrap();
+    git_at(&clone, &["add", "notes.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "left changed").unwrap();
+    fs::write(clone.join("scratch.txt"), "untracked").unwrap();
+
+    let said = project.ok(&["publish"]);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert!(lines[0].starts_with("wrote   "), "{said}");
+    assert_eq!(lines[1], format!("pushed  {}", bare.display()));
+    let after_first = git_at(&bare, &["rev-list", "--count", "main"]);
+    assert_eq!(after_first, "2");
+    let committed = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        committed.contains("github.com-acme-webshop.csv"),
+        "{committed}"
+    );
+    assert_eq!(git_at(&bare, &["show", "main:notes.txt"]), "mine");
+    assert!(!committed.contains("scratch.txt"), "{committed}");
+    assert_eq!(
+        fs::read_to_string(clone.join("notes.txt")).unwrap(),
+        "left changed"
+    );
+    assert!(git_at(&clone, &["status", "--porcelain"]).contains("notes.txt"));
+
+    // Nothing changed: no commit, and the push has nothing to send.
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // Another VM pushes its own file, then this one publishes new rows.
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(other.join("bob")).unwrap();
+    fs::write(other.join("bob/theirs.csv"), "a,b\n").unwrap();
+    git_at(&other, &["add", "bob"]);
+    git_at(&other, &["commit", "-q", "-m", "bob"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "4");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("bob/theirs.csv"), "{tree}");
+    assert!(tree.contains("github.com-acme-webshop.csv"), "{tree}");
+}
+
+/// A push the bare repo refuses once is pulled and pushed again, and one it
+/// refuses twice ends the command with git's message.
+#[cfg(unix)]
+#[test]
+fn a_refused_push_is_tried_once_more_then_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    let hook = bare.join("hooks/pre-receive");
+    let count = project.base.join("refusals");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nn=$(cat '{0}' 2>/dev/null || echo 0)\necho $((n+1)) > '{0}'\n\
+             [ \"$n\" -ge \"$(cat '{1}')\" ] && exit 0\necho 'no access for alice' >&2\nexit 1\n",
+            count.display(),
+            project.base.join("allow_after").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Refused once, then accepted.
+    fs::write(project.base.join("allow_after"), "1").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("pushed  "), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "1");
+
+    // Refused for good.
+    fs::write(project.base.join("allow_after"), "99").unwrap();
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+    let out = project.spoolway(&["publish"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no access for alice"), "{err}");
+    assert!(err.contains("refused twice"), "{err}");
+    assert!(err.contains("then run `spoolway publish` again"), "{err}");
+}
+
+/// A pull that stops on a conflict puts the clone back on its branch, says
+/// the fault is the pull and not the push, and leaves no rebase behind.
+#[test]
+fn a_pull_conflict_is_aborted_and_named() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    project.ok(&["publish"]);
+
+    // Another clone rewrites this VM's own file, as two VMs that share a
+    // folder name would.
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let file = git_at(&other, &["ls-files"]);
+    fs::write(other.join(&file), "someone else's rows\n").unwrap();
+    git_at(&other, &["commit", "-qam", "theirs"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    project.bank_ledger_with(&format!("{LEDGER}{}", LEDGER.lines().next().unwrap()));
+
+    for _ in 0..2 {
+        let out = project.spoolway(&["publish"]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("pulling `origin` main"), "{err}");
+        assert!(err.contains("put back as it was"), "{err}");
+        assert!(!err.contains("refused"), "{err}");
+        assert_eq!(
+            git_at(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+        assert!(!clone.join(".git/rebase-merge").exists());
+        assert!(!clone.join(".git/rebase-apply").exists());
+    }
+}
+
+/// A folder inside a checkout whose top level is some other folder is a plain
+/// folder: nothing is committed or pushed there.
+#[test]
+fn a_folder_inside_a_larger_checkout_is_not_pushed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    let inner = clone.join("team");
+    fs::create_dir_all(&inner).unwrap();
+    publish_into(&project, &inner);
+
+    let said = project.ok(&["publish"]);
+
+    assert!(!said.contains("pushed"), "{said}");
+    assert!(
+        inner.join("alice").is_dir(),
+        "the CSV is written into the folder"
+    );
+    assert!(git_at(&clone, &["status", "--porcelain"]).contains("team/"));
+    assert!(git_at(&clone, &["rev-list", "--all", "--count"]) == "0");
+    assert_eq!(git_at(&bare, &["for-each-ref"]), "");
+}
+
+/// A token in `origin`'s URL is not printed in the error a failed publish
+/// ends with.
+#[test]
+fn a_token_in_the_origin_url_is_not_printed() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (_bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    git_at(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "http://x-access-token:s3cr3t@127.0.0.1:1/shared.git",
+        ],
+    );
+
+    let out = project.spoolway(&["publish"]);
+
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot reach `origin`"), "{err}");
+    assert!(!err.contains("s3cr3t"), "{err}");
+}
+
+/// Changes the person left in the clone that conflict with incoming commits
+/// are not hidden: the publish stops before pushing, names each file and says
+/// the changes are in the stash. Dropping the markers with the checkout it
+/// names, and dropping the stash, bring the clone back, and the next publish
+/// goes through. The clone sits in a folder with a space in its name, so the
+/// printed command has to quote it.
+#[test]
+fn a_left_change_that_conflicts_is_named_and_recoverable() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "my clone");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "base\n").unwrap();
+    fs::write(clone.join("ä b.txt"), "base\n").unwrap();
+    git_at(&clone, &["add", "notes.txt", "ä b.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    let other = project.base.join("theirs");
+    git_at(
+        &project.base,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::write(other.join("notes.txt"), "theirs\n").unwrap();
+    fs::write(other.join("ä b.txt"), "theirs\n").unwrap();
+    git_at(&other, &["commit", "-qam", "theirs"]);
+    git_at(&other, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "mine\n").unwrap();
+    fs::write(clone.join("ä b.txt"), "mine\n").unwrap();
+
+    let out = project.spoolway(&["publish"]);
+
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("notes.txt"), "{err}");
+    assert!(err.contains("ä b.txt"), "{err}");
+    assert!(err.contains("stash"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("pushed"));
+    assert!(git_at(&clone, &["stash", "list"]).contains("autostash"));
+
+    let checkout = err
+        .split("Run `")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no checkout command in {err}"));
+    let ran = Command::new("sh").args(["-c", checkout]).output().unwrap();
+    assert!(ran.status.success(), "{checkout}: {ran:?}");
+    assert!(git_at(&clone, &["diff", "--name-only", "--diff-filter=U"]).is_empty());
+    git_at(&clone, &["stash", "drop", "-q"]);
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("pushed  "), "{said}");
+}
+
+/// What `spoolway doctor` printed, success or not: it exits non-zero when it
+/// finds a problem, and a note is not one, but the test reads both streams.
+/// `--no-live`: run from a herdr pane, as the gate is, doctor would otherwise
+/// open a real pane in that session and wait on it.
+fn doctor(project: &Project) -> String {
+    let out = project.spoolway(&["doctor", "--no-live"]);
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A publish into a folder that cannot be made fails, doctor then says when,
+/// why and what to do, and the next good publish takes the note away.
+///
+/// Fails before the record: doctor had nothing to say about a publish, and
+/// the failed one left no trace once its error scrolled by.
+#[test]
+fn a_failed_publish_is_a_doctor_note_until_a_good_one() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    // A folder under a regular file can never be made, whoever runs this.
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+
+    let out = project.spoolway(&["publish"]);
+    assert!(!out.status.success());
+
+    let said = doctor(&project);
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!("{} is not there", missing.display())),
+        "{note}"
+    );
+    assert!(note.contains("No publish has worked yet."), "{note}");
+    assert!(
+        note.contains("Mount the shared folder, or set [shared] dir in"),
+        "{note}"
+    );
+    assert!(note.contains("then run `spoolway publish`."), "{note}");
+    // The scratch home is `$HOME`, so the overrides file is named from `~`.
+    assert!(
+        note.contains("set [shared] dir in ~/.spoolway/")
+            && note.contains("/overrides/config.toml"),
+        "{note}"
+    );
+
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["publish"]);
+    let said = doctor(&project);
+    assert!(!said.contains("shared publish failed"), "{said}");
+}
+
+/// A failure after a good publish names the time of the good one.
+#[test]
+fn a_failure_names_the_last_good_publish() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        blocker.join("team").to_str().unwrap(),
+    ]);
+    assert!(!project.spoolway(&["publish"]).status.success());
+
+    let said = doctor(&project);
+    assert!(said.contains("Last good publish "), "{said}");
+    assert!(!said.contains("No publish has worked yet."), "{said}");
+}
+
+/// A project with no `origin` gets one doctor note when sharing is on, and
+/// none when it is off.
+#[test]
+fn doctor_says_a_project_without_origin_is_not_published() {
+    let project = Project::new(None);
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+
+    let said = doctor(&project);
+    assert!(
+        said.contains("shared: this project is not published, because it has no git origin"),
+        "{said}"
+    );
+    assert!(said.contains("`git remote add origin <url>`"), "{said}");
+    assert!(
+        said.contains("`enabled = false` under [shared] in ~/.spoolway/"),
+        "{said}"
+    );
+
+    project.ok(&["config", "set", "shared.enabled", "false"]);
+    assert!(!doctor(&project).contains("not published"));
+}
+
+/// A record that cannot be parsed is named in doctor, not read as a publish
+/// that went well, and a good publish writes a fresh one.
+#[test]
+fn doctor_names_a_record_it_cannot_read() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+    let home = fs::read_dir(project.base.join("home/.spoolway"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join("shared-publish.json").exists())
+        .expect("a publish wrote the record");
+    fs::write(home.join("shared-publish.json"), "{ not json").unwrap();
+
+    let said = doctor(&project);
+    assert!(
+        said.contains("shared-publish.json cannot be read"),
+        "{said}"
+    );
+    assert!(said.contains("Delete it"), "{said}");
+
+    project.ok(&["publish"]);
+    assert!(!doctor(&project).contains("cannot be read"));
+}
+
+/// A share that refuses the file, though its folders exist, gets the same
+/// note and the same fix as one that is not mounted.
+#[cfg(unix)]
+#[test]
+fn a_share_that_refuses_the_file_names_the_folder_and_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project.ok(&["publish"]);
+    let folder = project.csvs()[0].parent().unwrap().to_path_buf();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    // A superuser writes through any mode, so there is nothing to refuse.
+    let refused = fs::write(folder.join("probe"), "").is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!(
+            "{} cannot be written to",
+            project.shared.display()
+        )),
+        "{note}"
+    );
+    assert!(
+        note.contains("Mount the shared folder, or set [shared] dir in"),
+        "{note}"
+    );
+}

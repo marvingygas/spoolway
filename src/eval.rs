@@ -4942,27 +4942,31 @@ const NOTICE_CHROME: usize = 4;
 /// confirmation's two short lines are untouched.
 fn wrap_notice(body: &str, width: usize) -> Vec<String> {
     let wrap_width = width.saturating_sub(NOTICE_CHROME).max(1);
-    let mut out = Vec::new();
-    for line in body.lines() {
-        if line.chars().count() <= wrap_width {
-            out.push(line.to_string());
-            continue;
-        }
-        let mut current = String::new();
-        for word in line.split_whitespace() {
-            let extra = if current.is_empty() { 0 } else { 1 };
-            if !current.is_empty()
-                && current.chars().count() + extra + word.chars().count() > wrap_width
-            {
-                out.push(std::mem::take(&mut current));
-            }
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(word);
-        }
-        out.push(current);
+    body.lines()
+        .flat_map(|line| wrap_words(line, wrap_width))
+        .collect()
+}
+
+/// One line of text broken between its words into rows no wider than
+/// `width`, or kept whole when it fits. A word wider than `width` on its own
+/// gets a row of its own.
+fn wrap_words(line: &str, width: usize) -> Vec<String> {
+    if line.chars().count() <= width {
+        return vec![line.to_string()];
     }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for word in line.split_whitespace() {
+        let extra = if current.is_empty() { 0 } else { 1 };
+        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > width {
+            out.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    out.push(current);
     out
 }
 
@@ -5079,8 +5083,10 @@ fn filters_label(
 /// runs only `q` and a tab's digit are read, so each leaves `[q] quit` alone.
 /// `rows` is how many rows the table on screen holds: on an empty trials
 /// table `enter` has no trial to open, and `[enter] open` goes until one
-/// comes back.
-fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> String {
+/// comes back. `publish` is whether `p` would publish — see
+/// [`Sharing::can_publish`] — and puts `[p] publish` before `[q] quit` on
+/// every table.
+fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize, publish: bool) -> String {
     if matches!(
         mode,
         Mode::Filter(_) | Mode::Calendar { .. } | Mode::Sort { .. } | Mode::Loading { .. }
@@ -5088,7 +5094,7 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
         return format!(" {}", key_hint(&[("q", "quit")]));
     }
     let flip = ("t", figures.other().label(table));
-    let keys: &[(&str, &str)] = match table {
+    let table_keys: &[(&str, &str)] = match table {
         TableKind::Trials if rows == 0 => &[
             ("a", "ascending"),
             ("d", "descending"),
@@ -5114,7 +5120,11 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
             ("q", "quit"),
         ],
     };
-    format!(" {}", key_hint(keys))
+    let mut keys = table_keys.to_vec();
+    if publish {
+        keys.insert(keys.len() - 1, ("p", "publish"));
+    }
+    format!(" {}", key_hint(&keys))
 }
 
 /// One frame, painted through `writer` — see [`eval_frame_rows`] for the
@@ -5184,8 +5194,12 @@ fn eval_frame_rows_at(
         state.filters.figures,
         &state.mode,
         row_count(&lines),
+        state.sharing.can_publish(),
     ));
-    let rows = frame_rows(height, keys.len());
+    // The failure lines of the last publish sit between the frame and the
+    // key line, so they take their rows from the body as the key line does.
+    let mut notes = state.sharing.rows();
+    let rows = frame_rows(height, keys.len() + notes.len());
     let mut body = render_lines(&lines, state.cursor, width);
     let cursor_line = cursor_line_index(&lines, state.cursor);
     // The `total` line comes off before `clip` and goes back after it, so a
@@ -5275,18 +5289,20 @@ fn eval_frame_rows_at(
     }
     frame.push(frame_bottom(width));
 
-    // Everything behind a panel is drawn dim — the strip, the table and the
-    // key line — see `crate::screen::dim`.
+    // Everything behind a panel is drawn dim — the strip, the table, the
+    // publish failure and the key line — see `crate::screen::dim`.
     if let Some(overlay_lines) = &overlay_panel {
-        for rows in [&mut rows_out, &mut frame, &mut keys] {
+        for rows in [&mut rows_out, &mut frame, &mut notes, &mut keys] {
             crate::screen::dim(rows);
         }
         overlay(&mut frame, overlay_lines);
     }
 
     rows_out.extend(frame);
+    rows_out.extend(notes);
     rows_out.extend(keys);
-    // The spool dims the strip, the table and the key line itself. A pane
+    // The spool dims the strip, the table, the publish failure and the key
+    // line itself. A pane
     // too small for its patch draws the tab as it is, as every other wait
     // draws no spool there.
     if let Mode::Loading {
@@ -5629,6 +5645,169 @@ impl Kept {
     }
 }
 
+/// The result of a publish `p` started — see [`publish_in_background`]. The
+/// publish writes how it went into the project's publish record, which the
+/// screen reads once it lands, so only a publish that never ran sends an
+/// error here.
+type PublishPending = std::sync::mpsc::Receiver<Result<()>>;
+
+/// Run [`crate::publish::publish_recorded`], the same publish
+/// `spoolway publish` runs, on a thread of its own. A publish into a slow
+/// mount or across the network to a git host can take seconds, and on the
+/// draw loop it would freeze the screen for all of them.
+fn publish_in_background(repo: &Repo) -> PublishPending {
+    let repo = repo.clone();
+    publish_on_thread(move || {
+        // Its outcome is in the record, failure included.
+        let _ = crate::publish::publish_recorded(&repo);
+    })
+}
+
+/// [`publish_in_background`] for any `publish`, apart so a test can run one
+/// that does not touch a share.
+///
+/// The thread comes from [`crate::publish::spawn`], as the dispatcher's
+/// timer's does, so leaving the tab or quitting does not cut the publish
+/// off: bare `spoolway` waits for it before the process exits. A thread the
+/// operating system refuses becomes a line on the tab instead of a panic
+/// that ends the shell.
+fn publish_on_thread(publish: impl FnOnce() + Send + 'static) -> PublishPending {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let failed = tx.clone();
+    let spawned = crate::publish::spawn(move || {
+        publish();
+        // A send into a dropped receiver is the person having left the tab.
+        let _ = tx.send(Ok(()));
+    });
+    if let Err(err) = spawned {
+        let _ = failed.send(Err(err.into()));
+    }
+    rx
+}
+
+/// The modification time and size of `repo`'s publish record, `None` when
+/// there is none. The record is replaced by a rename on every write, so
+/// either one changing means another publish wrote it.
+fn record_stamp(repo: &Repo) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::publish::record_path(repo)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// `[p] publish`, and the lines the last publish left — see
+/// [`crate::publish::tab_lines`].
+#[derive(Default)]
+struct Sharing {
+    /// Whether this project publishes at all. `[p]` is offered only then.
+    on: bool,
+    /// A publish `p` started, while it runs.
+    running: Option<PublishPending>,
+    /// What to say about the last publish: its failure and the fix, or
+    /// nothing while it went well.
+    lines: Vec<String>,
+    /// The modification time and size of the publish record when `lines`
+    /// was read from it, `None` while there is no record. See
+    /// [`Sharing::watch`].
+    seen: Option<(std::time::SystemTime, u64)>,
+}
+
+impl Sharing {
+    /// The sharing state of `repo`, with the lines its record holds now.
+    fn read(repo: &Repo) -> Sharing {
+        let mut sharing = Sharing {
+            on: crate::publish::sharing_on(repo),
+            ..Sharing::default()
+        };
+        sharing.reread(repo);
+        sharing
+    }
+
+    /// Read the lines from the record again, and note which record they
+    /// came from.
+    fn reread(&mut self, repo: &Repo) {
+        self.seen = record_stamp(repo);
+        self.lines = crate::publish::tab_lines(repo);
+    }
+
+    /// Read the record again when it has changed since the lines were read.
+    /// `true` when the lines changed, which needs drawing again.
+    ///
+    /// Most publishes are not the tab's own: the dispatcher's timer and
+    /// `spoolway publish` in a shell write the same record. Without this a
+    /// failure the timer met while the tab was open stayed off it, and a
+    /// good publish left a fixed failure on screen, until the tab was left
+    /// and opened again. Called on every pass and on the screen's wake tick,
+    /// so it costs a look at the file's metadata about once a second while
+    /// idle, and a read only on a change.
+    fn watch(&mut self, repo: &Repo) -> bool {
+        if !self.on || record_stamp(repo) == self.seen {
+            return false;
+        }
+        let before = std::mem::take(&mut self.lines);
+        self.reread(repo);
+        self.lines != before
+    }
+
+    /// Whether `p` would publish: sharing is on and no publish `p` started
+    /// is still running. A second press while one runs is not read, since
+    /// the second would only wait on the first's lock and write the same
+    /// file again.
+    fn can_publish(&self) -> bool {
+        self.on && self.running.is_none()
+    }
+
+    /// Pick up the publish in flight, if it has finished, and read what it
+    /// left in the record. `true` once one has, which needs drawing again.
+    fn settle(&mut self, repo: &Repo) -> bool {
+        let Some(pending) = &self.running else {
+            return false;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The thread ended without sending: the publish panicked, so the
+            // record may not say how it went.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.running = None;
+                self.lines = vec![
+                    "publish stopped before it finished, so how it went may not be recorded. \
+                     Press [p] to publish again."
+                        .to_string(),
+                ];
+                return true;
+            }
+        };
+        self.running = None;
+        match result {
+            Ok(()) => self.reread(repo),
+            Err(err) => {
+                self.lines = vec![format!(
+                    "publish could not start: {err:#}. Nothing was published. Press [p] to try \
+                     again."
+                )]
+            }
+        }
+        true
+    }
+
+    /// [`Sharing::lines`] as the rows drawn under the frame: lined up under
+    /// the key line's first key, and broken between words to the drawing
+    /// area's width, as the key line itself is. With no terminal to measure
+    /// each stays one row.
+    fn rows(&self) -> Vec<String> {
+        // The key line's lead: `footer`'s space and `key_hint`'s own.
+        const LEAD: &str = "  ";
+        let width = crate::screen::drawing_area().map(|(width, _)| width);
+        self.lines
+            .iter()
+            .flat_map(|line| match width {
+                Some(width) => wrap_words(line, width.saturating_sub(LEAD.len()).max(1)),
+                None => vec![line.clone()],
+            })
+            .map(|row| format!("{LEAD}{row}"))
+            .collect()
+    }
+}
+
 struct ScreenState {
     table: TableKind,
     cursor: usize,
@@ -5640,6 +5819,9 @@ struct ScreenState {
     /// The table last built, kept so a frame that changes only the cursor
     /// clips rows already built — see [`ScreenState::table_lines`].
     built: RefCell<Option<TableCache>>,
+    /// `[p] publish` and the last publish's failure, off until
+    /// [`run_screen_with`] reads the project's own.
+    sharing: Sharing,
 }
 
 /// A built table, and the inputs it was built from.
@@ -5676,6 +5858,7 @@ impl ScreenState {
             filters,
             mode: Mode::Browsing,
             built: RefCell::new(None),
+            sharing: Sharing::default(),
         }
     }
 
@@ -5934,6 +6117,7 @@ fn run_screen(
         pipelines,
         kept,
         |filters| load_in_background(repo, filters),
+        || publish_in_background(repo),
         writer,
         input,
         out,
@@ -5943,17 +6127,21 @@ fn run_screen(
 /// [`run_screen_on`] opening on `args` as filters, for the tests that
 /// drive the screen from a set of flags.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn run_screen_with(
     repo: &Repo,
     pipelines: &Pipelines,
     args: &EvalArgs,
     start: impl FnMut(&Filters) -> Pending,
+    publish: impl FnMut() -> PublishPending,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
     let mut kept = Kept::on(View::from_args(args));
-    run_screen_on(repo, pipelines, &mut kept, start, writer, input, out)
+    run_screen_on(
+        repo, pipelines, &mut kept, start, publish, writer, input, out,
+    )
 }
 
 /// The screen's own loop. Ends in [`Leave::Quit`] on `q` or when the input
@@ -5967,6 +6155,11 @@ fn run_screen_with(
 /// with rows kept starts none. Apart from [`run_screen`] so a test can hand
 /// in a load that answers at once, or one it answers itself: a scripted
 /// input always has a key pending, and would otherwise race the thread.
+/// Every publish `p` starts goes through `publish` in the same way, and keys
+/// go on being read while it runs. `publish` takes the arguments past
+/// clippy's count. Each is a separate part of the screen, and bundling
+/// `start` with it would only hide that, the reason `commands::queue`'s
+/// `run_screen_from` gives for its own allow.
 ///
 /// While browsing, keys waiting when one is read are applied before the next
 /// frame, so a held key draws one frame for the burst rather than one each;
@@ -5977,11 +6170,13 @@ fn run_screen_with(
 /// `spoolway` can open its eval tab the way it was left.
 ///
 /// [`Leave::Quit`]: crate::screen::shell::Leave::Quit
+#[allow(clippy::too_many_arguments)]
 fn run_screen_on(
     repo: &Repo,
     pipelines: &Pipelines,
     kept: &mut Kept,
     mut start: impl FnMut(&Filters) -> Pending,
+    mut publish: impl FnMut() -> PublishPending,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
@@ -5999,6 +6194,9 @@ fn run_screen_on(
     // still has a strip and other tabs to open, so the reason is held on it
     // rather than printed on the way out.
     let mut failed: Option<String> = None;
+    // Read on opening, and again whenever the record changes — see
+    // `Sharing::watch` — or a publish `p` started finishes.
+    state.sharing = Sharing::read(repo);
     // A load left running picks up where it was, and one that landed while
     // the tab was away is taken by the first `settle` below. With neither,
     // the rows kept are drawn as they are, and only a visit with none loads.
@@ -6016,6 +6214,8 @@ fn run_screen_on(
 
     'frames: loop {
         state.settle_clamped(&mut loaded, &mut failed, pipelines);
+        state.sharing.settle(repo);
+        state.sharing.watch(repo);
         state.turn_spool();
         match &failed {
             Some(message) => crate::screen::shell::message_frame(message, writer, out),
@@ -6048,7 +6248,10 @@ fn run_screen_on(
                     || wake.get(),
                     || {
                         let settled = state.settle_clamped(&mut loaded, &mut failed, pipelines);
-                        if state.turn_spool() || settled {
+                        // `|`, not `||`: a publish landing must not keep
+                        // the record from being looked at on the same tick.
+                        let published = state.sharing.settle(repo) | state.sharing.watch(repo);
+                        if state.turn_spool() || settled || published {
                             match &failed {
                                 Some(message) => {
                                     crate::screen::shell::message_frame(message, writer, out)
@@ -6265,6 +6468,11 @@ fn run_screen_on(
                         }
                         Key::Char('r') => {
                             state.start_loading(&mut start, state.filters.clone(), false);
+                        }
+                        // Off the draw loop: the screen goes on reading keys
+                        // while it runs, and draws what it left once it lands.
+                        Key::Char('p') if state.sharing.can_publish() => {
+                            state.sharing.running = Some(publish());
                         }
                         Key::Char('t') if state.table != TableKind::Trials => {
                             state.filters.flip_figures();
@@ -9468,6 +9676,12 @@ mod screen_tests {
         Pending::new(rx)
     }
 
+    /// A publish that never lands: its sender is gone, so a `p` pressed with
+    /// sharing on reads as a publish that stopped.
+    fn no_publish() -> PublishPending {
+        std::sync::mpsc::channel().1
+    }
+
     /// [`run_screen_with`] over `repo`, loading through [`load_now`].
     fn run_now(
         repo: &Repo,
@@ -9480,6 +9694,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             args,
             |filters| load_now(repo, filters),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             input,
             out,
@@ -9687,6 +9902,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |_| held(&senders),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -9802,6 +10018,7 @@ mod screen_tests {
                 tx.send(Ok(shorter)).unwrap();
                 Pending::new(rx)
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -9948,6 +10165,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |_| held(&senders),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -10101,6 +10319,7 @@ mod screen_tests {
                         held(&senders)
                     }
                 },
+                no_publish,
                 &mut crate::screen::frame_writer::FrameWriter::new(),
                 &mut input,
                 &mut out,
@@ -10207,6 +10426,7 @@ mod screen_tests {
                     held(&senders)
                 }
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -10250,6 +10470,7 @@ mod screen_tests {
                         held(&senders)
                     }
                 },
+                no_publish,
                 &mut crate::screen::frame_writer::FrameWriter::new(),
                 &mut input,
                 &mut out,
@@ -10473,6 +10694,7 @@ mod screen_tests {
                 pending.wake = crate::screen::Wake::new().map(std::sync::Arc::new);
                 pending
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut Vec::new(),
@@ -11024,7 +11246,7 @@ mod screen_tests {
             (TableKind::Trials, "[enter] open"),
         ] {
             for figures in [Figures::Totals, Figures::Average] {
-                let line = footer(table, figures, &Mode::Browsing, 1);
+                let line = footer(table, figures, &Mode::Browsing, 1, false);
                 assert!(!line.contains("↑↓"), "{line:?}");
                 assert!(
                     line.starts_with(&format!(" {} {first}", crate::status::DIM)),
@@ -11064,7 +11286,8 @@ mod screen_tests {
                 },
             ];
             for mode in &modes {
-                let line = crate::screen::shell::plain(&footer(table, Figures::Totals, mode, 3));
+                let line =
+                    crate::screen::shell::plain(&footer(table, Figures::Totals, mode, 3, true));
                 assert_eq!(line, "  [q] quit", "{table:?}");
             }
         }
@@ -11080,6 +11303,7 @@ mod screen_tests {
                 Figures::Totals,
                 &Mode::Browsing,
                 rows,
+                false,
             ))
         };
         assert_eq!(
@@ -11089,6 +11313,291 @@ mod screen_tests {
         assert_eq!(
             line(1),
             "  [enter] open   [a] ascending   [d] descending   [f] filters   [r] refresh   [q] quit"
+        );
+    }
+
+    /// A fixture with one run banked and sharing on, its shared folder a path
+    /// that is not there.
+    fn fixture_sharing(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
+        let (mut repo, root_guard) = fixture_with_one_run(name);
+        repo.config.shared.dir = repo.root.join("no-mount").display().to_string();
+        (repo, root_guard)
+    }
+
+    /// Writes `record` as the project's publish record, as a publish would.
+    fn write_publish_record(repo: &Repo, record: &crate::publish::Record) {
+        std::fs::write(
+            crate::publish::record_path(repo),
+            serde_json::to_string(record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The lines of the last frame in `text`, without colour.
+    fn last_plain_lines(text: &str) -> Vec<String> {
+        crate::screen::shell::plain(last_frame(text))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// With `[shared]` set, the key line names `[p] publish` before
+    /// `[q] quit`; without it the key line is as it was.
+    #[test]
+    fn the_key_line_names_p_publish_only_with_shared_set() {
+        let key_line = |repo: &Repo| {
+            let lines = last_plain_lines(&screen(repo, ""));
+            lines
+                .into_iter()
+                .find(|l| l.contains("[a] ascending"))
+                .unwrap()
+        };
+        let (repo, _root_guard) = fixture_with_one_run("screen-publish-key-off");
+        assert_eq!(
+            key_line(&repo),
+            "   [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   \
+             [r] refresh   [q] quit"
+        );
+        let (repo, _root_guard) = fixture_sharing("screen-publish-key-on");
+        assert_eq!(
+            key_line(&repo),
+            "   [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   \
+             [r] refresh   [p] publish   [q] quit"
+        );
+    }
+
+    /// `p` publishes off the draw loop: while the publish runs, a second `p`
+    /// starts no second publish, the keys after it still act — `→` moves to
+    /// the directory table and `f` opens the filter panel — and the frame
+    /// `→` draws no longer names `[p]`.
+    #[test]
+    fn keys_still_answer_while_a_publish_runs() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-running");
+        let senders: RefCell<Vec<std::sync::mpsc::Sender<Result<()>>>> = RefCell::default();
+        let mut input = keys("pp\x1b[Cf");
+        let mut out = Vec::new();
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |filters| load_now(&repo, filters),
+            || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                senders.borrow_mut().push(tx);
+                rx
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(senders.borrow().len(), 1, "one publish, started once");
+        let drawn = String::from_utf8(out).unwrap();
+        let last = last_frame(&drawn);
+        assert!(
+            last.contains(&format!("{TOP_LEFT}─ filters")),
+            "`f` was read while the publish ran: {last}"
+        );
+        let dirs = frames(&drawn)
+            .into_iter()
+            .find(|f| has_top(f, TableKind::Dirs, "by dir "))
+            .unwrap_or_else(|| panic!("`→` was read while the publish ran: {drawn}"));
+        let dirs = crate::screen::shell::plain(dirs);
+        assert!(dirs.contains("[r] refresh   [q] quit"), "{dirs}");
+    }
+
+    /// A publish the tab did not start reaches it: a good one written to
+    /// the record while the tab is open removes the failure lines, a failed
+    /// one brings them back, and an unchanged record reads as no change.
+    #[test]
+    fn a_publish_from_elsewhere_reaches_an_open_tab() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-watch");
+        let failed = crate::publish::Record {
+            last_good: None,
+            failure: Some(crate::publish::Failure {
+                at: "2026-11-30T14:02:00Z".to_string(),
+                cause: "/mnt/team/spoolway is not there".to_string(),
+                fix: "Fix that, then run `spoolway publish`.".to_string(),
+            }),
+        };
+        write_publish_record(&repo, &failed);
+        let mut sharing = Sharing::read(&repo);
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+        assert!(!sharing.watch(&repo), "the record has not changed");
+
+        write_publish_record(
+            &repo,
+            &crate::publish::Record {
+                last_good: Some("2026-11-30T15:00:00Z".to_string()),
+                failure: None,
+            },
+        );
+        assert!(sharing.watch(&repo), "a good publish was written");
+        assert!(sharing.lines.is_empty(), "{:?}", sharing.lines);
+
+        write_publish_record(&repo, &failed);
+        assert!(sharing.watch(&repo), "a failed publish was written");
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+    }
+
+    /// A `[p]` publish runs on a thread the process waits for at its exit,
+    /// so quitting the tab under it does not cut it off. Fails when the
+    /// thread is not started through `crate::publish::spawn`: `wait_all`
+    /// knows nothing of it and returns before it finishes.
+    #[test]
+    fn the_exit_waits_for_a_p_publish_still_running() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let pending = publish_on_thread(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(pending);
+        crate::publish::wait_all(std::time::Duration::from_secs(10));
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the exit did not wait for the publish"
+        );
+    }
+
+    /// A publish that ends without a word, as one that panicked does, and
+    /// one whose thread never started, each leave one line that says what
+    /// happened and to press `[p]`, and `[p]` is offered again.
+    #[test]
+    fn a_publish_that_stops_or_never_starts_says_so_and_offers_p_again() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-stopped");
+        let run = |publish: &dyn Fn() -> PublishPending| {
+            let mut input = keys("p");
+            let mut out = Vec::new();
+            run_screen_with(
+                &repo,
+                &Pipelines::builtin(),
+                &no_args(),
+                |filters| load_now(&repo, filters),
+                publish,
+                &mut crate::screen::frame_writer::FrameWriter::new(),
+                &mut input,
+                &mut out,
+            )
+            .unwrap();
+            last_plain_lines(&String::from_utf8(out).unwrap())
+        };
+
+        let stopped = run(&no_publish);
+        let line = stopped.iter().position(|l| l.contains("publish stopped"));
+        let line = line.unwrap_or_else(|| panic!("{stopped:#?}"));
+        assert_eq!(
+            stopped[line],
+            "   publish stopped before it finished, so how it went may not be recorded. \
+             Press [p] to publish again."
+        );
+        assert!(stopped[line + 1].contains("[p] publish"), "{stopped:#?}");
+
+        let refused = run(&|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Err(std::io::Error::other("no threads left").into()))
+                .unwrap();
+            rx
+        });
+        let line = refused.iter().position(|l| l.contains("could not start"));
+        let line = line.unwrap_or_else(|| panic!("{refused:#?}"));
+        assert_eq!(
+            refused[line],
+            "   publish could not start: no threads left. Nothing was published. Press [p] to \
+             try again."
+        );
+        assert!(refused[line + 1].contains("[p] publish"), "{refused:#?}");
+    }
+
+    /// While the last publish failed, its two lines sit between the table and
+    /// the key line: the cause with the last good publish, then the fix
+    /// ending on `[p]`. A good publish from `p` removes them.
+    #[test]
+    fn a_failed_publish_shows_two_lines_until_a_good_one() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-failed");
+        let at = |raw: &str| crate::clock::format_local(raw, "%H:%M").unwrap();
+        write_publish_record(
+            &repo,
+            &crate::publish::Record {
+                last_good: Some("2026-11-30T13:02:00Z".to_string()),
+                failure: Some(crate::publish::Failure {
+                    at: "2026-11-30T14:02:00Z".to_string(),
+                    cause: "/mnt/team/spoolway is not there".to_string(),
+                    fix: "Mount the shared folder, or set [shared] dir in \
+                          ~/.spoolway/webshop-a1b2c3/overrides/config.toml, then run \
+                          `spoolway publish`."
+                        .to_string(),
+                }),
+            },
+        );
+        let mut input = keys("p");
+        let mut out = Vec::new();
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |filters| load_now(&repo, filters),
+            || {
+                write_publish_record(
+                    &repo,
+                    &crate::publish::Record {
+                        last_good: Some("2026-11-30T15:00:00Z".to_string()),
+                        failure: None,
+                    },
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Ok(())).unwrap();
+                rx
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        let drawn = String::from_utf8(out).unwrap();
+
+        let first: Vec<String> = crate::screen::shell::plain(frames(&drawn)[0])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let failed = first
+            .iter()
+            .position(|l| l.starts_with("   publish failed"))
+            .unwrap_or_else(|| panic!("no failure line: {first:#?}"));
+        assert!(
+            first[failed - 1].trim_start().starts_with(BOTTOM_LEFT),
+            "{first:#?}"
+        );
+        assert_eq!(
+            first[failed],
+            format!(
+                "   publish failed {}: /mnt/team/spoolway is not there. Last good publish {}.",
+                at("2026-11-30T14:02:00Z"),
+                at("2026-11-30T13:02:00Z")
+            )
+        );
+        assert_eq!(
+            first[failed + 1],
+            "   Mount the shared folder, or set [shared] dir in \
+             ~/.spoolway/webshop-a1b2c3/overrides/config.toml, then press [p]."
+        );
+        assert!(
+            first[failed + 2].starts_with("   [a] ascending"),
+            "{first:#?}"
+        );
+
+        let last = last_plain_lines(&drawn);
+        assert!(
+            !last.iter().any(|l| l.contains("publish failed")),
+            "a good publish removed them: {last:#?}"
+        );
+        let bottom = last
+            .iter()
+            .position(|l| l.trim_start().starts_with(BOTTOM_LEFT))
+            .unwrap();
+        assert!(
+            last[bottom + 1].starts_with("   [a] ascending"),
+            "{last:#?}"
         );
     }
 
@@ -11323,6 +11832,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |filters| load_now(&repo, filters),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys("e"),
             &mut out,
@@ -13724,6 +14234,7 @@ mod screen_tests {
                 loads.set(loads.get() + 1);
                 load_now(repo, filters)
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys(input),
             &mut out,
@@ -13822,6 +14333,7 @@ mod screen_tests {
                     .unwrap();
                 Pending::new(rx)
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys("2"),
             &mut out,
@@ -13865,6 +14377,7 @@ mod screen_tests {
                 }
                 None => load_now(&repo, filters),
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys(&format!("{DOWN}f{DOWN}{RIGHT}\r2")),
             &mut out,

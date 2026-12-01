@@ -45,6 +45,7 @@ mod pipeline_snapshot;
 mod platform;
 mod problem_log;
 mod prompt;
+mod publish;
 mod release;
 mod release_notes;
 mod reload;
@@ -500,6 +501,10 @@ fn run() -> Result<()> {
                     )
                 }
                 Command::Eval(args) => eval::run(&repo, args, cli.json, graph.as_ref().ok()),
+                Command::Publish => {
+                    commands::refuse_json("publish", cli.json)?;
+                    publish::run(&repo)
+                }
                 Command::Report(args) => {
                     // The one place the lane's own step is read. Everything
                     // below takes it as an argument.
@@ -539,7 +544,15 @@ fn run() -> Result<()> {
                 // dispatch, queue, jobs and eval tabs. Off a terminal no
                 // command at all never gets this far — `cli::parse` prints
                 // the grouped help instead.
-                Command::Screen => screen::shell::run(&repo, routing(&graph)?, &cwd),
+                // A `[p]` publish from the eval tab may still be running
+                // once the screen closes. Ending the process under it would
+                // leave no record and a half-written file in the team's
+                // folder, so it is waited for here.
+                Command::Screen => {
+                    let ran = screen::shell::run(&repo, routing(&graph)?, &cwd);
+                    crate::publish::wait_at_exit();
+                    ran
+                }
                 Command::Queue(QueueCommand::List) => {
                     let files = routing_for_rows(&repo, &graph)?;
                     commands::queue_list(&repo, &files, cli.json)

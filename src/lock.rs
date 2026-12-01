@@ -526,6 +526,91 @@ impl Drop for LedgerLock {
     }
 }
 
+/// A short-lived advisory lock that lets one publish per VM run at a time.
+///
+/// `spoolway publish` by hand and the dispatcher's timer can start while
+/// another publish is still writing the same CSV. Both would write the
+/// same `<file>.tmp` and the loser's rename would find it gone. The second
+/// publish waits here instead, and by the time it holds the lock the first
+/// has renamed its file into place, so the second writes a fresh copy over it.
+///
+/// One lock per VM rather than per project: it lives in the user's own
+/// `~/.spoolway/`, and every publish on the machine is short.
+///
+/// The same `link_into_place` + [`Lock::holder`] machinery [`LedgerLock`]
+/// uses, and a crashed holder's file is reaped on the next try. `acquire`
+/// returns `Err` once a live holder has held it past [`PublishLock::WAIT`].
+pub struct PublishLock {
+    path: PathBuf,
+}
+
+impl PublishLock {
+    /// How long a live holder is waited out. Writing one CSV is quick, so a
+    /// holder past this has stalled, most likely on a share that stopped
+    /// answering, and waiting longer would only stack up behind it.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    pub fn acquire(path: &Path) -> Result<PublishLock> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "cannot make {}. Check that this VM can write its own home, then run \
+                     `spoolway publish` again",
+                    parent.display()
+                )
+            })?;
+        }
+        let pid = std::process::id();
+        let contents = format!("{pid}\n{}\n", started_at(pid).unwrap_or_default());
+        let deadline = std::time::Instant::now() + Self::WAIT;
+        loop {
+            match link_into_place(path, &contents) {
+                Ok(true) => {
+                    return Ok(PublishLock {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Ok(false) => match Lock::holder(path)? {
+                    Some(pid) => {
+                        if std::time::Instant::now() >= deadline {
+                            bail!(
+                                "another publish (pid {pid}) has held {} for {:?}; wait for it \
+                                 to finish, or stop it if it is stuck on the shared folder",
+                                path.display(),
+                                Self::WAIT
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                },
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "writing {}. Check that this VM can write its own home, then run \
+                             `spoolway publish` again",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PublishLock {
+    fn drop(&mut self) {
+        // Only if it still names this process — same reasoning as [`Lock`].
+        if let Ok(Some(holder)) = Lock::holder(&self.path)
+            && holder == std::process::id()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// An advisory lock over everything that touches `archive/index.jsonl` or
 /// changes what is in `archive/`.
 ///

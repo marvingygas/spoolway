@@ -53,7 +53,7 @@ override`, `doctor`, `jobs list` and `sync`.
 say so instead of printing prose: `pipeline check`, `pipeline override`, `prompt contract`,
 `prompt list`, `prompt override`, `config show`, `config get`, `config contract`,
 `config override`, `config source`, `template contract`, `hook contract`, `override contract`,
-`group list`, `sync`, `queue add`, `queue show`, `prompt show` and `whats-new`.
+`group list`, `sync`, `queue add`, `queue show`, `prompt show`, `publish` and `whats-new`.
 
 ## Your work
 
@@ -1102,6 +1102,7 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 | `[f]` | Open the filter panel |
 | `[e]` | Export the table on screen, in the view drawn, to `.spoolway/evals/eval-by-<by>-<view>-<date>-<time>.csv` |
 | `[r]` | Refresh |
+| `[p]` | Publish this VM's CSV now, only while `[shared]` is set. See [Publishing from the tab](eval.md#publishing-from-the-tab) |
 | `[q]` | Quit |
 
 | Flag | Default | What it does |
@@ -1126,6 +1127,50 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 `--json` prints `{"by", "rows", "total", "commands"}` rather than a bare array, with an empty `rows` when no lane matches. Each row carries the same columns as `--csv`, and `total` follows the same view. `commands` holds the command steps table. `--csv` prints the lanes table only, and its last line is labelled `total`, or `average` under `--per-task`.
 
 See [Comparing pipelines](eval.md).
+
+### `spoolway publish`
+
+Write this VM's whole ledger as one CSV file into the shared folder named by
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
+```
+spoolway publish
+```
+
+It prints the file and the number of rows:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+```
+
+When the shared folder is a git clone, it also prints the remote it pushed to:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+pushed  git@github.com:acme/spoolway-shared.git
+```
+
+The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](cost.md#published-as-csv)
+for what the rows hold. Only the ledger is read, so no transcript or message text can reach the file.
+
+| Case | What happens |
+|---|---|
+| `[shared] dir` is blank, or `enabled = false` | Nothing is written. The command says why and exits 0. |
+| The project has no `origin` remote | Nothing is written. The command exits with an error that names the two ways out: `git remote add origin <url>`, or `enabled = false` under `[shared]` in the overrides file. |
+| `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
+| `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
+| The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
+| The shared folder is the top level of a git clone | The command commits this VM's file alone, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when the file did not change. |
+| A push to `origin` fails | The command pulls and pushes once more. A second failure exits with an error that holds git's message. |
+| The pull stops on a conflict | The pull is aborted and the command exits with an error that says so. |
+| A change the person left in the clone conflicts with a pulled commit | The change stays in git's stash. The command exits before pushing, with an error that names the file and the commands that bring the change back. |
+| The clone has no `origin`, or is on a detached HEAD | The command exits with an error that says what to run. |
+| The shared folder is not the top level of a git clone | The file is written and nothing else happens. No `pushed` line is printed. |
+
+Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
+
+Each publish, a failed one too, updates `shared-publish.json` in the project home. See
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## When something needs you
 
@@ -2416,6 +2461,14 @@ A `FAIL` row labelled ``task template of pipeline `<name>` `` names a pipeline w
 
 ```
   note  2 project home(s) under ~/.spoolway/ record a checkout that is gone; delete a folder to remove it: /home/you/.spoolway/scratch-1a2b, /home/you/.spoolway/demo-3c4d
+```
+
+With `[shared]` on, a note names a failed publish with its cause, the last good publish and the
+fix. A project with no `origin` gets a note that says how to add one or turn sharing off. A
+publish record that cannot be read gets a note too.
+
+```
+  note  shared publish failed at 14:02: /mnt/team/spoolway is not there. Last good publish 13:02. Mount the shared folder, or set [shared] dir in ~/.spoolway/webshop-1a2b/overrides/config.toml, then run `spoolway publish`.
 ```
 
 A note names every key in `config.toml` that this spoolway does not know. See
