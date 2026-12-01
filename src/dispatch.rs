@@ -459,7 +459,8 @@ pub(crate) struct LaneRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_grace_since: Option<i64>,
     /// The opening messages not yet typed into the pane, in order. Empty for
-    /// every lane but one whose step lists `skills:`.
+    /// every lane but one whose step lists `skills:`, or one that came up
+    /// `Blocked` — see `boot_prompt` — whose whole opening waits here.
     ///
     /// Each skill is a message, and each message is a whole turn: a `/name`
     /// typed while the turn before it runs is queued input that never expands
@@ -491,6 +492,15 @@ pub(crate) struct LaneRecord {
     /// for their routine, whose name is still the numbered id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     task: String,
+    /// The folder Claude was going to ask a person to trust when this lane
+    /// started, absolute — see [`crate::claude_trust`]. The board names it on
+    /// the lane's `● prompt` row. Read once at launch rather than on every
+    /// redraw, since `~/.claude.json` is large and rewritten often. Cleared
+    /// the first time the lane is seen past `Blocked`, as idle, working or
+    /// done: the dialog is answered by then, and a later prompt is some other
+    /// question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted: Option<PathBuf>,
 }
 
 impl LaneRecord {
@@ -543,6 +553,12 @@ impl LaneRecord {
         self.kept
     }
 
+    /// The folder this lane's launch found untrusted, while the lane has not
+    /// yet been seen past its trust dialog. See the field's own doc.
+    pub(crate) fn untrusted(&self) -> Option<&Path> {
+        self.untrusted.as_deref()
+    }
+
     /// When this lane started, in milliseconds: what the board's `focus` on a
     /// stopped row orders a task's open panes by. [`lanes_to_close`] orders by
     /// whole seconds, but two steps of a fast task can start within one, and
@@ -589,6 +605,7 @@ impl LaneRecord {
             opening: Vec::new(),
             verdict: None,
             task: String::new(),
+            untrusted: None,
         }
     }
 
@@ -2522,6 +2539,24 @@ impl<'a> Dispatcher<'a> {
                     if running && tasks[index].launch_landed() {
                         self.persist(&mut tasks[index])?;
                     }
+                    // A lane seen past `Blocked` has answered the dialog it
+                    // launched on, so the folder its launch found untrusted
+                    // is no longer what the board names on a later prompt.
+                    // `Unknown` is not past it: herdr reads a row with no
+                    // agent status that way, dialog still up or not, and
+                    // clearing on it would drop the folder for good.
+                    if let Some(lane) = lane
+                        && matches!(
+                            lane.status,
+                            LaneStatus::Idle | LaneStatus::Working | LaneStatus::Done
+                        )
+                        && self
+                            .lanes
+                            .get_mut(&lane.name)
+                            .is_some_and(|record| record.untrusted.take().is_some())
+                    {
+                        self.save_lanes("after a lane passed its trust dialog");
+                    }
                     match lane {
                         // A busy lane is working. There is nothing to *decide*
                         // about one until its turn ends. The
@@ -2615,7 +2650,21 @@ impl<'a> Dispatcher<'a> {
                                 .get(&lane.name)
                                 .and_then(|r| r.opening.first().cloned());
                             if let Some(next) = next {
-                                self.mux.prompt(&lane.name, &next)?;
+                                // A refusal is this lane's alone: a lane held
+                                // on a dialog is sent its whole briefing here,
+                                // and a second dialog can come up between the
+                                // lane settling and the send. Returning the
+                                // error would fail the whole pass, for every
+                                // task, on every pass after it. The message
+                                // stays on the record for the next pass.
+                                if let Err(err) = self.mux.prompt(&lane.name, &next) {
+                                    report.problems.push(format!(
+                                        "{}: could not send `{}` its next opening message, will retry: {err:#}",
+                                        tasks[index].id(),
+                                        step.id
+                                    ));
+                                    continue;
+                                }
                                 if let Some(record) = self.lanes.get_mut(&lane.name) {
                                     record.opening.remove(0);
                                 }
@@ -5564,6 +5613,7 @@ impl<'a> Dispatcher<'a> {
                             opening: started.opening,
                             verdict: None,
                             task: task.id().to_string(),
+                            untrusted: pending[i].boot.untrusted.clone(),
                         },
                     );
                     // Written now, not left for the end of the pass: the unsent
@@ -8262,6 +8312,9 @@ struct Boot {
     /// launch below is not a fresh prompt to bank — see `bank_launch`'s own
     /// call in `finish_launch_bookkeeping`.
     parked_with_session: bool,
+    /// The folder Claude will ask to trust, for a claude lane whose worktree
+    /// it has no Yes for — see [`LaneRecord::untrusted`].
+    untrusted: Option<PathBuf>,
 }
 
 impl Boot {
@@ -8469,6 +8522,26 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
     // one typed while it runs is queued input that never expands as a slash
     // command, so the rest wait on the lane record for a later pass to find
     // the lane settled — see [`LaneRecord::opening`].
+    //
+    // Nothing is typed at all into a lane that came up `Blocked`. Claude's
+    // trust dialog is one such: its cursor starts on "No", so the Enter that
+    // submits a message answers the dialog for the person, closing Claude or
+    // dropping the project's permissions. The first message is kept with the
+    // rest on the lane record instead, and the settled-lane arm of the
+    // dispatcher types it once the person has answered and the lane is at
+    // its prompt. The lane is not torn down for waiting, either: that is not
+    // a failed prompt.
+    if lane_is_blocked(mux, &boot.name) {
+        return Ok(Started {
+            name: boot.name.clone(),
+            session: boot.session.clone(),
+            model: boot.model.clone(),
+            head: boot.head.clone(),
+            note: boot.note.clone(),
+            persisted,
+            opening: boot.prompts.clone(),
+        });
+    }
     if let Err(err) = mux.prompt(&boot.name, &boot.prompts[0]) {
         let _ = mux.stop_lane(&boot.name, &boot.pane_id);
         // The one boot failure that can happen after its own stage move
@@ -8485,6 +8558,18 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
         note: boot.note.clone(),
         persisted,
         opening: boot.prompts[1..].to_vec(),
+    })
+}
+
+/// Whether the multiplexer reports the lane `name` as `Blocked` right now.
+/// A multiplexer that cannot list its lanes answers `false`: the prompt then
+/// goes as it always has, and a failure to deliver it is handled by
+/// [`boot_prompt`]'s own take-back.
+fn lane_is_blocked(mux: &dyn Mux, name: &str) -> bool {
+    mux.list_lanes().is_ok_and(|lanes| {
+        lanes
+            .iter()
+            .any(|lane| lane.name == name && lane.status == LaneStatus::Blocked)
     })
 }
 
@@ -9070,6 +9155,13 @@ fn prepare_boot(
     // the same directory it already reads and writes, not a guess at one —
     // see `crate::repo::git_dir`.
     let git_dir = crate::repo::git_dir(&worktree)?;
+    // Read once, before the lane starts, and only for claude, whose trust
+    // dialog is the one this names. The lane starts either way: the person
+    // answers the dialog in its pane, and Claude saves the Yes itself.
+    let untrusted = match profile.kind.as_str() {
+        "claude" => crate::claude_trust::untrusted_folder(&worktree),
+        _ => None,
+    };
     // The worktree's own git directory, which codex's sandbox keeps read-only
     // even inside the grant above — see `crate::repo::worktree_git_dir`.
     let worktree_git_dir = crate::repo::worktree_git_dir(&worktree)?;
@@ -9318,6 +9410,7 @@ fn prepare_boot(
         restarting,
         parked,
         parked_with_session: previous.is_some(),
+        untrusted,
     })
 }
 
@@ -10241,6 +10334,11 @@ mod tests {
         /// a freshly started session never begins its turn — the lane is up,
         /// and `Mux::prompt` still comes back an error.
         refuse_prompt: bool,
+        /// Whether a lane stands `Blocked` the moment it starts, as one does
+        /// on Claude's trust dialog.
+        blocks_on_start: bool,
+        /// The lanes `start_lane` has started under `blocks_on_start`.
+        started_blocked: Mutex<Vec<String>>,
         /// Make `agent start` refuse for this one lane's name alone, the
         /// other candidates a pass claims alongside it none the wiser — for
         /// a test that wants to see a boot failure recorded on its own lane
@@ -10383,6 +10481,8 @@ mod tests {
                 refuse_start_pane_busy: false,
                 refuse_start_mid_turn: false,
                 refuse_prompt: false,
+                blocks_on_start: false,
+                started_blocked: Mutex::new(Vec::new()),
                 refuse_start_named: None,
                 refuse_prompt_named: None,
                 refuse_split_beside: false,
@@ -10584,6 +10684,12 @@ mod tests {
             self.refuse_prompt = true;
             self
         }
+        /// A backend whose lanes stand `Blocked` the moment they start, as a
+        /// Claude lane does on its trust dialog.
+        fn blocking_on_start(mut self) -> FakeMux {
+            self.blocks_on_start = true;
+            self
+        }
         /// A backend whose `agent start` refuses for `name` alone — every
         /// other lane a pass boots alongside it starts normally.
         fn refusing_to_start_named(mut self, name: &str) -> FakeMux {
@@ -10723,7 +10829,11 @@ mod tests {
             if self.list_fails {
                 anyhow::bail!("the fake multiplexer is gone");
             }
-            Ok(self.lanes.clone())
+            let mut lanes = self.lanes.clone();
+            for name in self.started_blocked.lock().unwrap().iter() {
+                lanes.push(lane_at(Path::new("/"), name, LaneStatus::Blocked));
+            }
+            Ok(lanes)
         }
         /// Answers `Some(true)` for a lane a test has marked with
         /// `with_busy_child`, the same sturdier-than-the-screen signal a
@@ -11055,6 +11165,12 @@ mod tests {
                     "herdr agent start {} --pane {}: agent target pane {} is not an available shell",
                     spec.name, spec.pane_id, spec.pane_id
                 )));
+            }
+            if self.blocks_on_start {
+                self.started_blocked
+                    .lock()
+                    .unwrap()
+                    .push(spec.name.to_string());
             }
             Ok(())
         }
@@ -16431,10 +16547,14 @@ mod tests {
         mux.take_asked();
 
         // The lane has gone: the lane list alone shows it, and that pass
-        // looks.
+        // looks. It also relaunches the lane, and the launch reads the list
+        // once more to see whether the new lane came up blocked.
         let gone = FakeMux::new(vec![]);
         let (_, memory) = pass_remembering(&repo, &gone, memory);
-        assert_eq!(gone.take_asked(), ["list_lanes", "tabs_for_sweep"]);
+        assert_eq!(
+            gone.take_asked(),
+            ["list_lanes", "tabs_for_sweep", "list_lanes"]
+        );
 
         // A lane has started.
         let (_, memory) = pass_remembering(&repo, &mux, memory);
@@ -32865,6 +32985,194 @@ mod tests {
         run_pass_with(&repo, &mux, &pipelines);
         assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
         assert_eq!(reload(&path).stage(), "implement");
+    }
+
+    /// A lane that comes up on a dialog is not typed at: the Enter of the
+    /// opening prompt would answer the dialog for the person. The whole
+    /// opening waits on the lane record, the lane stays up, and it is sent
+    /// once the lane settles.
+    #[test]
+    fn a_lane_blocked_at_launch_is_held_its_opening_until_it_settles() {
+        let (repo, _root_guard) = fixture("prompt-held-blocked");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+        assert!(mux.did("stop").is_empty(), "{:?}", mux.calls());
+        assert_eq!(reload(&path).stage(), "implement");
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
+
+        // Still on the dialog: still nothing typed.
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
+        assert_eq!(mux.read(name, 0).unwrap(), briefing);
+        assert!(load_lane_records(&repo)[name].opening.is_empty());
+    }
+
+    /// A claude lane started in a folder `~/.claude.json` has no Yes for
+    /// keeps that folder on its record for the board, without the file being
+    /// touched, and drops it once the lane is seen past the dialog.
+    #[test]
+    fn a_claude_lane_in_an_untrusted_folder_records_it_until_answered() {
+        let (mut repo, _root_guard) = fixture("trust-recorded");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        let written = r#"{"projects": {}}"#;
+        std::fs::write(&config, written).unwrap();
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), "implement");
+        let worktree = reload(&path).front.worktree_path.unwrap();
+        assert_eq!(
+            load_lane_records(&repo)[name].untrusted(),
+            Some(worktree.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+
+        for status in [LaneStatus::Blocked, LaneStatus::Unknown] {
+            let mux = FakeMux::new(vec![lane(&repo, name, status)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert!(
+                load_lane_records(&repo)[name].untrusted().is_some(),
+                "{status:?}"
+            );
+        }
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(load_lane_records(&repo)[name].untrusted(), None);
+    }
+
+    /// A lane whose repo `~/.claude.json` trusts records nothing, and neither
+    /// does one when the file cannot be read.
+    #[test]
+    fn a_claude_lane_in_a_trusted_or_unreadable_setup_records_nothing() {
+        let (mut repo, _root_guard) = fixture("trust-trusted");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        // Every lane in these fixtures works in this one shared checkout.
+        let root = Path::new("/tmp/spoolway-fake-worktree")
+            .canonicalize()
+            .unwrap();
+        let trusted = serde_json::json!({
+            "projects": { root.to_string_lossy(): { "hasTrustDialogAccepted": true } }
+        });
+        std::fs::write(&config, trusted.to_string()).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
+
+        let (mut repo, _root_guard) = fixture("trust-unreadable");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        std::fs::write(&config, r#"{"projects": {"#).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
+    }
+
+    /// A refusal while sending a held message must not fail the pass: the
+    /// message stays on the record, and a task queued beside it still
+    /// launches in the same pass.
+    #[test]
+    fn a_refused_held_opening_does_not_fail_the_pass() {
+        let (repo, _root_guard) = fixture("prompt-held-refused");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        add_task(&repo, "other", "queued");
+        let mux =
+            FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]).refusing_to_prompt_named(name);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(
+            mux.calls().iter().any(|c| c == "start other · implement"),
+            "{:?}",
+            mux.calls()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
+    }
+
+    /// Every message of the opening stays in order behind a held first one.
+    #[test]
+    fn a_held_opening_keeps_its_skills_in_order() {
+        let (repo, _root_guard) = fixture("prompt-held-skills");
+        let path = add_task(&repo, "demo", "queued");
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .get_mut("default")
+            .unwrap()
+            .steps
+            .iter_mut()
+            .find(|s| s.id == "implement")
+            .unwrap()
+            .skills = vec!["code-review".to_string()];
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            ["/code-review".to_string(), briefing.clone()]
+        );
+        for expected in ["/code-review".to_string(), briefing] {
+            let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert_eq!(mux.read(name, 0).unwrap(), expected);
+        }
     }
 
     /// The unsent opening messages live only on the lane record, so they must

@@ -11,6 +11,7 @@ mod ask;
 mod assets;
 mod browser;
 mod claim;
+mod claude_trust;
 mod cli;
 mod clock;
 mod command_step;

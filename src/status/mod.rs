@@ -6332,9 +6332,22 @@ fn rows_on(
             // the one thing to do about a live prompt is press a key in the
             // pane holding it, not reroute the task through `spoolway
             // resume`.
+            //
+            // A claude lane whose launch found its folder untrusted is held
+            // on Claude's trust dialog, so the row names the folder and the
+            // button. Nothing more: a Yes in the lane saves trust for the
+            // lane's repo, filed under its main checkout, so no second fix is
+            // needed. Any other prompt, the pre-approved-settings dialog
+            // included, keeps the plain line.
             Some(_) if live_lane.is_some_and(|l| l.status == crate::mux::LaneStatus::Blocked) => (
                 State::Prompt,
-                format!("press a key in pane `{lane}`"),
+                match lane_records.get(&lane).and_then(|r| r.untrusted()) {
+                    Some(folder) => format!(
+                        "trust {}: press Yes in pane `{lane}`",
+                        crate::repo::shorten_home(folder)
+                    ),
+                    None => format!("press a key in pane `{lane}`"),
+                },
                 false,
             ),
             // The task's worktree is being cut by a run beside the
@@ -9965,6 +9978,56 @@ mod tests {
             "settled-but-unreported is no longer a source of `paused`: {}",
             row.next
         );
+    }
+
+    /// A claude lane whose launch found its folder untrusted sits on Claude's
+    /// trust dialog, so its prompt row names the folder from `~` and the
+    /// button to press. Without that finding the row keeps the plain line.
+    #[test]
+    fn a_blocked_lane_with_an_untrusted_folder_names_it() {
+        let (repo, _root_guard) = fixture("blocked-lane-names-untrusted");
+        let pipelines = Pipelines::builtin();
+        add(&repo, "login", &[], Some("implement"));
+        let tasks = repo.tasks().unwrap();
+        let graph = Graph::build(&tasks, &repo.archive_dir());
+        let folder = crate::platform::home_dir()
+            .unwrap()
+            .join(".spoolway/shop/worktrees/login");
+        let record = serde_json::json!({
+            "login · implement": {
+                "started_at": 1,
+                "last_progress": 1,
+                "output_hash": 0,
+                "untrusted": folder,
+            }
+        });
+        std::fs::write(repo.lanes_file(), record.to_string()).unwrap();
+
+        let mut prompting = lane("login · implement", &repo.root);
+        prompting.status = crate::mux::LaneStatus::Blocked;
+        let draw = |lanes: &[crate::mux::Lane]| {
+            let rows = build_rows(
+                &repo,
+                &tasks,
+                &pipelines,
+                &graph,
+                lanes,
+                &Default::default(),
+                None,
+            )
+            .unwrap();
+            rows.into_iter().find(|r| r.id == "login").unwrap()
+        };
+        let row = draw(std::slice::from_ref(&prompting));
+        assert!(matches!(row.state, State::Prompt), "{}", row.next);
+        assert_eq!(
+            row.next,
+            "trust ~/.spoolway/shop/worktrees/login: press Yes in pane `login · implement`"
+        );
+
+        write_lane_records(&repo, &[("login · implement", 1, false)]);
+        let row = draw(std::slice::from_ref(&prompting));
+        assert_eq!(row.next, "press a key in pane `login · implement`");
     }
 
     /// The one live source of a lane-level stop the board still draws: herdr
