@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/reload.rs", "src/cut.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs"]
 ---
 
 # The dispatcher
@@ -288,6 +288,11 @@ turns while that count is above zero. On `enter`, until the child's first pass i
 dispatcher has started a lane or a command step, the tab covers the board with a keyless `starting dispatcher` popup. See
 [`spoolway`](cli-reference.md#spoolway).
 
+The dispatch tab opens on its last reading and refreshes. The first time it opens, it reads the
+queue before it draws. Each time you come back to it, it draws the reading it last took at once
+and starts a fresh one, which replaces the rows when it lands. Until then the rows can be up to
+one reading old. Leaving the queue or routines tab does not wait for a reading still running.
+
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
 or command step is running, `enter` opens the stop popup instead:
@@ -386,7 +391,7 @@ The greeting follows the local hour and ends in a full stop.
 | 18:00 to 21:59 | `Good evening` |
 | 22:00 to 04:59 | `Working late` |
 
-The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board reads the name once, when it opens.
+The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board draws its first frame without the name and adds it within about a second. It reads the name once, when it opens.
 
 While a dispatcher holds the lock and at least one job is enabled, the job ledger follows `nothing queued`, after one blank row. It uses the busy board's own words and order, and is centred as one block. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running lists no jobs. When a job fires and queues its routine, the board switches back to the busy layout by itself.
 
@@ -1663,7 +1668,18 @@ override follows the same rule: `spoolway pipeline override` writes a patch file
 dispatcher uses it only after a restart or a reload. `spoolway pipeline check` names each
 pipeline file or override patch that differs from the loaded copy. The board's
 [`config changed` line](#the-config-changed-line) says when pipelines or config keys differ, and
-its `u` key reloads them. `spoolway pipeline check` prints:
+its `u` key reloads them. These commands and the board read the copy, each pipeline file and
+`config.toml` again only when its size, modification time, inode or change time is different. They
+list each pipeline folder every time, so an added or removed pipeline file shows on the next
+reading.
+
+The board applies the same rule to `lanes.json`, `lane_aliases.json` and the two job stores. It
+reads each file again only when its size, modification time, inode or change time is different, so
+a change to any of them shows on the next reading. It resolves each task's `worktree_path` once,
+and resolves it again when the path in the task file changes. It works out the release channel
+once for each process.
+
+`spoolway pipeline check` prints:
 
 ```
 $ spoolway pipeline check
@@ -1814,6 +1830,10 @@ A lane whose multiplexer reports it `blocked` is on a permission prompt. The boa
 live off the lane list every redraw: the row draws `● prompt` with the pane named in NEXT, and
 nothing is sent to it. The task's own stage does not move. Answer the prompt and the row reads
 `running` again on the next redraw.
+
+The board waits at most two seconds for herdr's answer. When herdr is slower, the board stops that
+call and draws the lane states from the last answer it got. The next redraw asks again. A board
+that has no earlier answer draws no lane states. The dispatcher's own herdr calls have no such limit.
 
 A lane whose last reminder is unanswered is silent. The board and `spoolway queue list` read
 this from the lane's record in `lanes.json` and draw `● silent`.
@@ -2238,7 +2258,7 @@ When a task reaches `done`:
 6. The `removing/<task>` file is deleted. The `conflicts` and `pull req` lines that the handover
    step printed are copied into a `## Handover` section of the task file. The task file moves to
    `archive/`. The task's run files and every codex session home made for it are deleted.
-7. One line for the task is appended to `archive/index.jsonl`.
+7. The task's line is added to `archive/index.jsonl`.
 
 ### A worktree that is off its branch
 
@@ -2355,8 +2375,9 @@ standard error and leaves the task queued. Run the command again once the worktr
 
 ### The archive index
 
-`archive/index.jsonl` holds one JSON line for each archived task. The `<id>.md` files in
-`archive/` stay as they are, and the index is a copy that spoolway can always rebuild from them.
+`archive/index.jsonl` holds one JSON line for each archived task. The last line is `{"end":N}`, where
+`N` is the number of task lines before it. The `<id>.md` files in `archive/` stay as they are, and
+the index is a copy that spoolway can always rebuild from them.
 
 | Field | Holds |
 |---|---|
@@ -2392,7 +2413,9 @@ folder's.
 Archiving a task adds its line to a screen's cache without reading any other archived file.
 
 The index is rebuilt from the `<id>.md` files when it is missing, when a line does not parse or
-has no `plan` field, or when the folder has changed since the index was written. A file that does not parse is left out.
+has no `plan` field, when the last line is not an `{"end":N}` line or `N` does not match the
+number of task lines, or when the folder has changed since the index was written. A power loss
+that cuts the index short therefore costs a rebuild and nothing else. A file that does not parse is left out.
 A rebuilt line uses the file's modification time as `archived_at` and the file's creation time as `created_ns`.
 
 The retention sweep removes the line of every archive file it deletes. It never deletes

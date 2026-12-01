@@ -7725,8 +7725,8 @@ type QueueReader = crate::status::Reader<QueueSnapshot>;
 /// [`QueueReader::start`], seeded with `initial` — already read by the
 /// caller, on its own thread, before the tab decided its opening message —
 /// so this never pays for a second read of the same files right away.
-/// Unlike the dispatch tab's own reader, nothing here ever blocks waiting
-/// for a reading to land: the queue tab's very first frame is already read
+/// Like the dispatch tab after its first entry, nothing here ever waits for
+/// a reading to land: the queue tab's very first frame is already read
 /// before this is even started, so there is no "first frame" case that
 /// needs one.
 fn start_queue_reader(repo: Repo, cwd: std::path::PathBuf, initial: QueueSnapshot) -> QueueReader {
@@ -26070,6 +26070,133 @@ mod tests {
         assert!(state.jobs.as_ref().unwrap().is_empty());
         reload_jobs(&repo, &routines, &mut state);
         assert_eq!(state.jobs.as_ref().unwrap().len(), 1);
+    }
+
+    /// Two readings over one unchanged project with live lanes: the second
+    /// parses no `lanes.json`, no lane alias file and no job store, and
+    /// resolves no worktree path. A reading lists the lanes through a herdr
+    /// stand-in, as the board does, asks which rows can be focused, and
+    /// reloads the routines tab's jobs. Fails before the caches existed, when
+    /// every call in a reading parsed its file again.
+    #[test]
+    fn a_second_reading_with_live_lanes_parses_no_file_again() {
+        use crate::file_stamp::parsed::{ALIASES, JOBS, LANES, RESOLVED};
+        use crate::jobs::Scope;
+        let counts = || {
+            (
+                LANES.with(|c| c.get()),
+                ALIASES.with(|c| c.get()),
+                JOBS.with(|c| c.get()),
+                RESOLVED.with(|c| c.get()),
+            )
+        };
+
+        // The status fixture, whose checkout has the `group/demo` branch the
+        // tasks below are queued onto.
+        let (repo, _root_guard) = crate::status::testutil::fixture("reading-reuses-every-file");
+        seed_two_routines(&repo);
+        write_job(&repo, Scope::User, "whole", "maintenance");
+        let routines = super::super::routines::list_routines(&repo).unwrap();
+
+        let ids = ["one", "two", "three"];
+        let mut records = std::collections::HashMap::new();
+        let mut agents = Vec::new();
+        for (n, id) in ids.iter().enumerate() {
+            crate::status::testutil::add_to(&repo, id, &[], Some("implement"), Some(id));
+            let worktree = repo.root.join(format!("worktree-{id}"));
+            std::fs::create_dir_all(&worktree).unwrap();
+            let mut task = repo.task(id).unwrap();
+            task.front.worktree_path = Some(worktree);
+            task.save().unwrap();
+            let (name, pane) = (format!("{id} · implement"), format!("w2:p{n}"));
+            let alias = crate::lane_alias::reserve(
+                repo.home(),
+                &name,
+                &pane,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap();
+            agents.push(format!(
+                r#"{{"name":"{alias}","agent":"claude","pane_id":"{pane}","agent_status":"working"}}"#
+            ));
+            let record = crate::dispatch::LaneRecord::readopted(
+                &repo,
+                &name,
+                0,
+                &crate::usage::LedgerTotals::default(),
+            );
+            records.insert(name, record);
+        }
+        crate::dispatch::save_lane_records(&repo, &records).unwrap();
+        let herdr_path = crate::mux::herdr_stand_in(
+            &repo.root,
+            &format!(r#"echo '{{"result":{{"agents":[{}]}}}}'"#, agents.join(",")),
+        );
+        let herdr = crate::mux::Herdr::new(&repo.root, &repo.root, repo.home());
+        let pipelines = crate::pipeline::Pipelines::builtin();
+        let tasks = repo.tasks().unwrap();
+        let mut state = ScreenState::new();
+        state.mode = Mode::Routines(RoutineNav::new());
+        let mut reading = || {
+            let lanes = herdr
+                .list_lanes_via(
+                    herdr_path.to_str().unwrap(),
+                    std::time::Duration::from_secs(5),
+                )
+                .unwrap();
+            let names: Vec<&str> = lanes.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["one · implement", "two · implement", "three · implement"]
+            );
+            crate::status::focusable_ids(
+                &repo,
+                &pipelines,
+                &tasks,
+                ids.iter().copied(),
+                &herdr,
+                &lanes,
+            );
+            reload_jobs(&repo, &routines, &mut state);
+        };
+
+        reading();
+        let first = counts();
+        assert!(
+            first.0 > 0 && first.1 > 0 && first.2 > 0 && first.3 > 0,
+            "the first reading left a file unread: {first:?}"
+        );
+        reading();
+        assert_eq!(counts(), first, "the second reading read a file again");
+    }
+
+    /// Reloading the routines tab's jobs over unchanged stores parses neither
+    /// store, and a job written afterwards shows on the very next reload.
+    /// Fails before the cache existed, when every reload parsed both stores.
+    #[test]
+    fn reload_jobs_parses_no_store_that_has_not_changed() {
+        use crate::file_stamp::parsed::JOBS;
+        use crate::jobs::Scope;
+        let parsed = || JOBS.with(|c| c.get());
+
+        let (repo, _root_guard) = fixture("routine-jobs-cached");
+        seed_two_routines(&repo);
+        write_job(&repo, Scope::User, "whole", "maintenance");
+        let routines = super::super::routines::list_routines(&repo).unwrap();
+        let mut state = ScreenState::new();
+        state.mode = Mode::Routines(RoutineNav::new());
+
+        reload_jobs(&repo, &routines, &mut state);
+        let first = parsed();
+        assert_eq!(first, 1);
+        reload_jobs(&repo, &routines, &mut state);
+        assert_eq!(parsed(), first, "the second reload parsed a store");
+        assert_eq!(state.jobs.as_ref().unwrap().len(), 1);
+
+        write_job(&repo, Scope::Project, "later", "nightly");
+        reload_jobs(&repo, &routines, &mut state);
+        assert_eq!(parsed(), first + 1, "the new job was not read");
+        assert_eq!(state.jobs.as_ref().unwrap().len(), 2);
     }
 
     /// A job points into a routine when its path is the folder or anything

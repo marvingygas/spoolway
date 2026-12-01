@@ -476,9 +476,9 @@ fn host(
         let leave = {
             let _hosting = Hosting::open_in(tab, tabs, setup.clone());
             // The tab being left's last frame, for the loading spool to turn
-            // over while the next one reads its rows, runs git or waits on a
-            // reading before its first frame. Nothing on the very first
-            // entry, when nothing is on screen yet.
+            // over while the next one reads its rows, runs git or takes the
+            // board's first reading before its first frame. Nothing on the
+            // very first entry, when nothing is on screen yet.
             let left = writer.last().cloned();
             writer.forget();
             super::spool::until_drawn(left, &mut *out, input, |out, input| match tab {
@@ -1365,11 +1365,13 @@ fn dispatch_tab(
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<Leave> {
-    // The first frame each time the tab is entered waits for a reading of
-    // its own, so the tab never opens on one left over from before it was
-    // last left. Every frame after it, for a key or an idle tick, is drawn
-    // from the board's last reading and only asks the reader for another —
-    // see `status::Reader`.
+    // The first frame each time the tab is entered draws the board's last
+    // reading at once and asks the reader for a fresh one, which is drawn
+    // when it lands. Only the board's very first entry reads before it
+    // draws, since there is no last reading yet — see
+    // `status::Board::hosted_frame`. Every frame after it, for a key or an
+    // idle tick, is drawn from the board's last reading and only asks the
+    // reader for another — see `status::Reader`.
     let mut entered = true;
     loop {
         tab.reap(repo);
@@ -2084,6 +2086,54 @@ mod tests {
         assert!(last.contains("─ [groups]"), "{last}");
     }
 
+    /// A screen buffer that tells the sweep, on its first write, that a frame
+    /// has been drawn.
+    struct SignalOnWrite(Vec<u8>, Option<std::sync::mpsc::Sender<()>>);
+
+    impl Write for SignalOnWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty()
+                && let Some(drawn) = self.1.take()
+            {
+                let _ = drawn.send(());
+            }
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The sweep a bare start runs in the background must not hold the first
+    // frame back. This one blocks until the screen has written something and
+    // reports whether it did. Run inline ahead of `host`, it gives up at its
+    // ten-second deadline with no frame drawn, then `host` draws, and the
+    // assertion fails.
+    #[test]
+    fn the_first_frame_is_drawn_while_the_sweep_is_still_running() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-sweep-order");
+        let (drawn, frame_drawn) = std::sync::mpsc::channel();
+        let (report, saw_frame) = std::sync::mpsc::channel();
+        let _sweep = crate::retain::sweep_for_start(&repo, false, true, move |_| {
+            let _ = report.send(frame_drawn.recv_timeout(Duration::from_secs(10)).is_ok());
+        });
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut out = SignalOnWrite(Vec::new(), Some(drawn));
+        host(
+            &repo,
+            &Pipelines::builtin_with_plain_descriptions(),
+            &repo.root,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            saw_frame.recv_timeout(Duration::from_secs(15)).unwrap(),
+            "the sweep ran with no frame drawn yet"
+        );
+    }
+
     // A home-mode project draws four tabs and still opens on dispatch, the
     // first of them.
     #[test]
@@ -2562,6 +2612,18 @@ mod tests {
         let mut task = repo.task("wire").unwrap();
         task.set_stage("implement", None);
         task.save().unwrap();
+        // Entering the tab draws the last reading without waiting for a
+        // fresh one, so the move is on screen only once a reading after it
+        // has landed — the reading the idle tab redraws for.
+        board.wake_reader();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !board.reading_landed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            board.reading_landed(),
+            "a reading after the move should land"
+        );
 
         draw_idle_board(
             &repo,

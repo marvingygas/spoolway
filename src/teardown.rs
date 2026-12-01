@@ -462,12 +462,12 @@ impl<'a> Dispatcher<'a> {
             task.save()?;
         }
 
-        // The lock spans the currency check, the rename and the append: the
+        // The lock spans the currency check, the rename and the record: the
         // rename moves the folder's modification time, and without the lock
         // another process's change could land between and be stamped as this
         // task's own. Whether the index matched the folder *before* this task
-        // arrived decides whether one appended line keeps it correct. With
-        // no lock the index is left to rebuild on its next read.
+        // arrived decides whether adding this task's line keeps it correct.
+        // With no lock the index is left to rebuild on its next read.
         let index_guard = crate::archive_index::lock(self.repo);
         let index_was_current = index_guard.as_ref().is_some_and(|guard| {
             crate::archive_index::ensure_current(self.repo, guard);
@@ -484,7 +484,7 @@ impl<'a> Dispatcher<'a> {
         })?;
 
         // The folder of files is the record; the index is a copy of it that
-        // rebuilds itself on its next read, so a failed append is a problem
+        // rebuilds itself on its next read, so a failed index update is a problem
         // to name and not a reason to stop.
         if let Some(guard) = &index_guard
             && let Err(e) = crate::archive_index::record(

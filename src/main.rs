@@ -25,6 +25,7 @@ mod dispatch;
 mod editor;
 mod eval;
 mod fault;
+mod file_stamp;
 mod fmt;
 mod gitignore;
 mod graph;
@@ -420,9 +421,19 @@ fn run() -> Result<()> {
             // person's own project is even readable is the thing this comment
             // already rules out for every command above; reaching this arm
             // at all must not put it back.
-            if !lenient {
-                retain::sweep_once(&repo);
-            }
+            //
+            // Bare `spoolway` is the one command that does not wait for it
+            // here: its sweep runs on a thread, so a large backlog never
+            // holds the first frame back. The thread is waited for when
+            // this arm ends, on every way out of it bar a second `ctrl-c`,
+            // which kills the process on purpose — see
+            // `retain::Background`.
+            let _sweep = retain::sweep_for_start(
+                &repo,
+                lenient,
+                matches!(command, Command::Screen),
+                retain::sweep_once,
+            );
 
             // The graph that *routes* the queue is the project's, read from
             // `repo.setup_source()` — `repo.root`, and never the checkout's,

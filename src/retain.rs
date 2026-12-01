@@ -114,13 +114,110 @@ const SECS_PER_DAY: u64 = 86_400;
 /// Sweep every byproduct directory in `repo`'s home, at most once per
 /// process.
 ///
-/// Called from every command's own startup rather than wired to one in
-/// particular — the `Once` gate is what makes that safe: a `spoolway queue
-/// list` right after a `spoolway report` in the same process sweeps nothing
-/// twice.
+/// Called from every command's own startup, and from [`Background`] for bare
+/// `spoolway`, rather than wired to one in particular — the `Once`
+/// gate is what makes that safe: a `spoolway queue list` right after a
+/// `spoolway report` in the same process sweeps nothing twice.
 pub fn sweep_once(repo: &Repo) {
     static DONE: Once = Once::new();
     DONE.call_once(|| sweep_now(repo));
+}
+
+/// Run the retention sweep for one start of `spoolway`, as that start wants
+/// it, and return what `main` must hold until the command ends.
+///
+/// `lenient` commands run against a config that may be made up, so they
+/// sweep nothing — see the note at the call in `main`. Bare `spoolway`
+/// (`screen`) starts `sweep` in the [`Background`] and returns at once, so the
+/// first frame does not wait for it. Every other command runs `sweep` here,
+/// before it does anything else.
+pub fn sweep_for_start(
+    repo: &Repo,
+    lenient: bool,
+    screen: bool,
+    sweep: impl FnOnce(&Repo) + Send + 'static,
+) -> Option<Background> {
+    if lenient {
+        None
+    } else if screen {
+        Some(Background::start_with(repo, sweep))
+    } else {
+        sweep(repo);
+        None
+    }
+}
+
+/// The sweep on a thread of its own, for bare `spoolway`, whose first frame
+/// must not wait for up to [`SWEEP_LIMIT`] deletions.
+///
+/// Dropping it waits for the sweep to finish. `main` holds it across the whole
+/// command, so the sweep runs to the end on every start bar a second `ctrl-c`,
+/// which kills the process on purpose: a start that refuses because a
+/// dispatcher is running, one whose pipelines do not load and one the person
+/// quits mid-sweep all wait here, after the screen is gone, rather than
+/// leaving the sweep cut short. A cut would be unsafe, not merely late:
+/// `sweep_archive` deletes archived tasks first and the plan pages and mockup
+/// folders they named afterwards, and a quit in between leaves those with no
+/// task to name them, so no later start deletes them.
+pub struct Background(Option<std::thread::JoinHandle<()>>);
+
+impl Background {
+    /// Start `sweep` for `repo` on its own thread. A thread that cannot be
+    /// made runs `sweep` here instead, so the first frame waits for it as it
+    /// did before the sweep moved, rather than the start not sweeping at all.
+    fn start_with(repo: &Repo, sweep: impl FnOnce(&Repo) + Send + 'static) -> Background {
+        use std::sync::{Arc, Mutex};
+        // Shared so a failed spawn, which drops the closure it was given,
+        // leaves the sweep here to run.
+        let job = Arc::new(Mutex::new(Some(sweep)));
+        let thread_job = Arc::clone(&job);
+        let thread_repo = repo.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let sweep = thread_job.lock().ok().and_then(|mut job| job.take());
+            if let Some(sweep) = sweep {
+                sweep(&thread_repo);
+            }
+        });
+        match spawned {
+            Ok(thread) => Background(Some(thread)),
+            Err(_) => {
+                let sweep = job.lock().ok().and_then(|mut job| job.take());
+                if let Some(sweep) = sweep {
+                    sweep(repo);
+                }
+                Background(None)
+            }
+        }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            // Said, because the terminal is already restored and a prompt
+            // that does not come back reads as a hang. A second `ctrl-c` on
+            // it would cut the sweep where this wait exists to prevent that.
+            if !thread.is_finished() {
+                eprintln!("spoolway: finishing the retention sweep before it exits…");
+            }
+            if let Err(panic) = thread.join() {
+                // The panic's own message went to the screen while it was
+                // still up, where the board painted over it. Said again on
+                // the normal screen, because a sweep that stopped between
+                // deleting archived tasks and the plan pages they named
+                // leaves those pages for a person to delete.
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|why| (*why).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_string());
+                eprintln!(
+                    "spoolway: the retention sweep stopped early on a panic ({why}); \
+                     plan pages or mockup folders under plans/ may be left for you to delete."
+                );
+            }
+        }
+    }
 }
 
 /// `days` as a [`Duration`], or `None` for `0`, which both retention keys
@@ -544,6 +641,9 @@ fn sweep_dir_observing(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
     use super::*;
 
     /// The sweep dates a top-level directory by its own modification time
@@ -825,7 +925,11 @@ mod tests {
 
         assert!(!repo.archive_dir().join("old.md").exists());
         let raw = std::fs::read_to_string(repo.archive_dir().join("index.jsonl")).unwrap();
-        assert_eq!(raw.lines().collect::<Vec<_>>(), [kept_line.as_str()]);
+        assert_eq!(
+            raw.lines().collect::<Vec<_>>(),
+            [kept_line.as_str(), "{\"end\":1}"],
+            "the kept line and the count line that closes the index"
+        );
         assert!(crate::archive_index::is_current(&repo));
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1634,5 +1738,45 @@ mod tests {
                     /h/plans/ /h/plans/../x /other/h/plans/three/y /h/plans/four";
         let found: Vec<_> = linked_folders(text, prefix).into_iter().collect();
         assert_eq!(found, ["one", "two"]);
+    }
+
+    /// What [`sweep_for_start`] does for each kind of start, with a sweep that
+    /// records that it ran. Bare `spoolway` must get its guard back while the
+    /// sweep is still held, which an inline sweep could not do: the call
+    /// would never return.
+    #[test]
+    fn a_screen_start_sweeps_in_the_background_and_others_inline() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("retain-sweep-for-start");
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let (release, held) = mpsc::channel::<()>();
+        let flag = Arc::clone(&ran);
+        let guard = sweep_for_start(&repo, false, true, move |_| {
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(guard.is_some());
+        assert!(!ran.load(Ordering::SeqCst), "the screen waited for it");
+        release.send(()).unwrap();
+        drop(guard);
+        assert!(ran.load(Ordering::SeqCst), "dropping did not wait for it");
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let guard = sweep_for_start(&repo, false, false, move |_| {
+            flag.store(true, Ordering::SeqCst)
+        });
+        assert!(guard.is_none());
+        assert!(ran.load(Ordering::SeqCst), "another command did not sweep");
+
+        for screen in [false, true] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&ran);
+            let guard = sweep_for_start(&repo, true, screen, move |_| {
+                flag.store(true, Ordering::SeqCst)
+            });
+            assert!(guard.is_none());
+            assert!(!ran.load(Ordering::SeqCst), "a lenient command swept");
+        }
     }
 }

@@ -430,10 +430,14 @@ pub struct Board {
     /// it.
     reader: Option<Reader<Snapshot>>,
     /// The first word of git's `user.name`, for the empty board's greeting —
-    /// `None` until the first frame reads it, then `Some(None)` when git had
-    /// no name to give. Read once per board and kept, so a changed name
-    /// shows the next time the board opens. See [`git_first_name`].
+    /// `None` until git has answered, then `Some(None)` when it had no name
+    /// to give. Asked once per board and kept, so a changed name shows the
+    /// next time the board opens. See [`Board::greeting_name`].
     name: Option<Option<String>>,
+    /// Where the thread asking git for [`Board::name`] sends its answer.
+    /// `None` until the first frame starts that thread, and again once the
+    /// answer has been taken.
+    name_rx: Option<mpsc::Receiver<Option<String>>>,
     /// The tips the dispatch tab's last row deals from, shuffled when the
     /// board opens. Kept here rather than made per frame, so the tip on
     /// screen and its 30-second clock carry from one redraw to the next —
@@ -457,6 +461,7 @@ impl Board {
             current: None,
             reader: None,
             name: None,
+            name_rx: None,
             tips: crate::tips::Deck::for_board(),
             #[cfg(test)]
             memory: Memory::new(),
@@ -506,14 +511,23 @@ impl Board {
     /// The board's own panel wins while one is open: the tab opens no popup
     /// of its own until the board is at rest.
     ///
-    /// Waits for a reading that started after this call before it draws,
-    /// the same full read every frame paid for before [`Reader`] existed.
-    /// The dispatch tab asks for this only on the first frame each time it
-    /// is entered, so the screen never opens on a reading left over from
-    /// before the tab was last left. A reading that fails — the queue
-    /// directory unreadable for an instant — is an error here, so the
-    /// caller leaves the last frame on screen exactly as it always has.
-    /// Every other frame comes from [`Board::hosted_frame_from_memory`].
+    /// The dispatch tab asks for this on the first frame each time it is
+    /// entered. The board's very first one starts the reader, which reads
+    /// once on this thread, so it draws a reading taken just now. Every
+    /// entry after that draws the reading the reader last landed at once and
+    /// asks for a fresh one without waiting for it. Waiting would hold the
+    /// tab blank for a full reading, `herdr` call included. The fresh
+    /// reading signals when it lands, and the tab redraws from it then — see
+    /// [`Board::landed_signal`]. Until it does, the rows can be up to one
+    /// reading old. A failed reading — the queue directory unreadable for
+    /// an instant — leaves the one before it standing, and re-entry draws
+    /// that one too. The failure happened before the tab was left,
+    /// possibly minutes ago, and refusing to draw over it would hold the
+    /// screen until the next reading lands, the very wait this skips. Only a failed reading
+    /// on the board's very first entry is an error, since it has nothing
+    /// before it but an empty board; the caller then leaves the last frame
+    /// on screen exactly as it always has. Every other frame comes from
+    /// [`Board::hosted_frame_from_memory`].
     pub(crate) fn hosted_frame(
         &mut self,
         repo: &Repo,
@@ -530,7 +544,8 @@ impl Board {
         let snapshot = if started_here {
             reader.last_reading()?
         } else {
-            reader.wake_and_wait()?
+            reader.wake();
+            reader.latest()
         };
         Ok(self.paint_from(
             repo,
@@ -651,11 +666,33 @@ impl Board {
         self.tips.current(Instant::now())
     }
 
-    /// [`Board::name`], read off git on the first call and kept after.
+    /// [`Board::name`], asked of git on a thread the first call starts and
+    /// kept once it answers. Until then this is `None`, so the first frame
+    /// draws the greeting without a name rather than waiting on a process;
+    /// the idle redraw adds the name on a later frame. Under test the answer
+    /// is awaited, so a frame built there never depends on thread timing.
     fn greeting_name(&mut self, repo: &Repo) -> Option<String> {
-        self.name
-            .get_or_insert_with(|| git_first_name(repo))
-            .clone()
+        self.greeting_name_waiting(repo, cfg!(test))
+    }
+
+    /// [`Board::greeting_name`], with whether to wait for git's answer chosen
+    /// by the caller, so a test can run the path the screen takes.
+    fn greeting_name_waiting(&mut self, repo: &Repo, wait: bool) -> Option<String> {
+        if self.name.is_none() {
+            let rx = self
+                .name_rx
+                .get_or_insert_with(|| ask_name(repo, git_first_name));
+            let answer = if wait {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            if let Some(answer) = answer {
+                self.name = Some(answer);
+                self.name_rx = None;
+            }
+        }
+        self.name.clone().flatten()
     }
 
     /// One frame, built whole before anything is written so a slow read never
@@ -1838,7 +1875,7 @@ fn stopped(task: &crate::task::Task) -> bool {
 /// list, handed to every lookup instead of each one asking `mux` again: a
 /// board of many rows on agent steps would otherwise make a herdr call per
 /// row on every reading.
-fn focusable_ids<'a>(
+pub(crate) fn focusable_ids<'a>(
     repo: &Repo,
     pipelines: &Pipelines,
     tasks: &[crate::task::Task],
@@ -4226,6 +4263,9 @@ struct Memory {
     /// announced as news the moment the board opens.
     adopted: bool,
     jobs_next: Option<crate::jobs::ActiveJobsMemo>,
+    /// The lane list the multiplexer last gave, kept for a reading whose
+    /// listing times out — see [`board_lanes`].
+    lanes: Vec<crate::mux::Lane>,
 }
 
 impl Memory {
@@ -4237,7 +4277,30 @@ impl Memory {
             recent: VecDeque::new(),
             adopted: false,
             jobs_next: None,
+            lanes: Vec::new(),
         }
+    }
+}
+
+/// How long a reading waits for the multiplexer's lane list. A normal answer
+/// takes milliseconds, so two seconds is far past healthy and short enough
+/// that a hung herdr costs a reading little more than that.
+const LANES_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The lane list a reading draws from. A listing that answers is kept; one
+/// that times out is replaced by the last one that answered, so the board
+/// keeps showing the last known lane states instead of freezing on herdr.
+/// Any other failure reads as no lanes, as it always has, and leaves the kept
+/// list alone. A first reading that times out has no earlier list to reuse,
+/// so it reads as no lanes too. The next reading asks again either way.
+fn board_lanes(mux: &dyn crate::mux::Mux, memory: &mut Memory) -> Vec<crate::mux::Lane> {
+    match mux.list_lanes_within(LANES_LIMIT) {
+        Ok(lanes) => {
+            memory.lanes = lanes.clone();
+            lanes
+        }
+        Err(e) if e.is::<crate::mux::ListTimedOut>() => memory.lanes.clone(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -4266,7 +4329,7 @@ fn build(
     let tasks = crate::task::skip_archived_ids(tasks, &mut load_problems, &repo.archive_dir());
     let graph = Graph::build(&tasks, &repo.archive_dir());
     let mux = crate::mux::backend(repo)?;
-    let lanes = mux.list_lanes().unwrap_or_default();
+    let lanes = board_lanes(&*mux, memory);
 
     // The ticker sees the queue move: a stage that changed, or a task that
     // left the queue finished. A task entering the queue is already a new row
@@ -4444,10 +4507,10 @@ fn build(
 /// `herdr` process included, before its frame was drawn, and keys typed
 /// behind a slow read queued up behind it. Started lazily on a board's first
 /// hosted frame, which reads once before anything draws. From then on every
-/// key and the dispatch tab's idle tick ask for one more reading, and a
-/// frame draws from [`Reader::latest`] without waiting for it. A failed or
-/// slow reading leaves [`Reader::latest`] holding whatever the last one
-/// landed.
+/// key, the dispatch tab's idle tick and every entry to the tab ask for one
+/// more reading, and a frame draws from [`Reader::latest`] without waiting
+/// for it. A failed or slow reading leaves [`Reader::latest`] holding
+/// whatever the last one landed.
 ///
 /// Generic over what a reading actually builds — the queue and routines
 /// tabs read their own groups and branch the same way, through
@@ -4458,11 +4521,10 @@ fn build(
 /// `build`, the one thing that differs between a board's own [`Snapshot`]
 /// and the queue tab's.
 pub(crate) struct Reader<T> {
-    /// `None` once the owner has dropped this and the thread has gone with
-    /// it — see [`Reader`]'s own `Drop`. Sending on a dropped receiver is
-    /// also how the thread notices it is time to stop.
+    /// `None` once the owner has dropped this — see [`Reader`]'s own
+    /// `Drop`. A thread waiting for a wake notices the drop by its `recv`
+    /// failing once the sender is gone.
     wake: Option<mpsc::Sender<()>>,
-    handle: Option<std::thread::JoinHandle<()>>,
     /// The last reading to land, paired with `generation` — the count of
     /// readings started so far as of the one that built it — so a caller
     /// that mutates its own copy of `T` directly between readings (the
@@ -4491,6 +4553,12 @@ struct Readings {
     /// Whether the last reading to finish built a snapshot. A failed one
     /// leaves the snapshot before it standing.
     last_ok: bool,
+    /// Set by [`Reader`]'s own `Drop`, under this same lock the thread
+    /// takes to count a reading as started. A wake sent before the drop
+    /// can still be waiting in the channel when the reading in flight
+    /// ends, and without this the thread would answer it with one more
+    /// reading of a repo nobody is watching any more.
+    dropped: bool,
 }
 
 /// How long a reading must run before [`Reader`] hands freed memory back.
@@ -4556,6 +4624,7 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
                 started: 0,
                 finished: 0,
                 last_ok,
+                dropped: false,
             }),
             std::sync::Condvar::new(),
         ));
@@ -4564,7 +4633,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
         let thread_signal = landed_signal.clone();
         let thread_snapshot = Arc::clone(&snapshot);
         let thread_readings = Arc::clone(&readings);
-        let handle = std::thread::spawn(move || {
+        // Never joined: a reading in flight when the owner drops this runs
+        // to its end on its own, and the thread exits after it — see
+        // [`Reader`]'s own `Drop`.
+        std::thread::spawn(move || {
             let (state, landed) = &*thread_readings;
             loop {
                 if wake_rx.recv().is_err() {
@@ -4577,6 +4649,9 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
                 // one reading that follows it, never one per key.
                 while wake_rx.try_recv().is_ok() {}
                 let generation = if let Ok(mut state) = state.lock() {
+                    if state.dropped {
+                        return;
+                    }
                     state.started += 1;
                     state.started
                 } else {
@@ -4611,7 +4686,6 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
 
         Reader {
             wake: Some(wake_tx),
-            handle: Some(handle),
             snapshot,
             readings,
             landed_signal,
@@ -4663,8 +4737,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
 
     /// Ask for one more reading and wait for a reading that started after
     /// this call to finish, rather than drawing from whatever is already
-    /// there — [`Board::hosted_frame`]'s guarantee. An error when that
-    /// reading failed, so the caller can leave its last frame on screen.
+    /// there. An error when that reading failed. Only tests wait like this:
+    /// every screen draws from [`Reader::latest`] and redraws when
+    /// [`Reader::landed_signal`] fires.
+    #[cfg(test)]
     pub(crate) fn wake_and_wait(&self) -> Result<Arc<T>> {
         let (state, landed) = &*self.readings;
         let poisoned = || anyhow::anyhow!("the reader thread panicked mid-reading");
@@ -4685,8 +4761,10 @@ impl<T: Send + Sync + Default + 'static> Reader<T> {
     }
 
     /// [`Reader::latest`], or an error when the last reading to finish
-    /// failed and left an older one standing — so [`Board::hosted_frame`]
-    /// can leave its last frame on screen, as a failed frame always did.
+    /// failed and left an older one standing — so the board's very first
+    /// [`Board::hosted_frame`], whose seed reading has nothing before it but
+    /// an empty default, can leave the last frame on screen, as a failed
+    /// frame always did.
     pub(crate) fn last_reading(&self) -> Result<Arc<T>> {
         let (state, _) = &*self.readings;
         let ok = state.lock().map(|state| state.last_ok).unwrap_or(false);
@@ -4710,16 +4788,19 @@ impl Reader<Snapshot> {
 }
 
 impl<T> Drop for Reader<T> {
-    /// Drops the sending half first, so the thread's blocking `recv` wakes
-    /// with an error and returns on its own — then waits for it to, so the
-    /// thread never outlives the owner whose repo it was reading. Bounded by
-    /// at most one reading already in flight: the thread checks for the drop
-    /// only between readings, never partway through one.
+    /// Returns at once, without waiting for the thread. Leaving the queue
+    /// or routines tab drops its reader, and joining here held the screen
+    /// for as long as a reading in flight took, `herdr` call included.
+    /// Marks the drop first, so the thread starts no reading after it, then
+    /// drops the sending half, so a thread waiting for a wake returns on
+    /// its own. A reading already in flight runs to its end and the thread
+    /// exits straight after it: it checks for the drop only between
+    /// readings, never partway through one.
     fn drop(&mut self) {
-        self.wake.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Ok(mut state) = self.readings.0.lock() {
+            state.dropped = true;
         }
+        self.wake.take();
     }
 }
 
@@ -5211,6 +5292,18 @@ fn paint_empty(
     }
     frame.push_str(&format!("{keys}\n"));
     clamp_rows(&frame, height)
+}
+
+/// Run `read` on its own thread and hand back the receiver its answer comes
+/// on. A function of its own, with `read` passed in, so a test can see which
+/// thread the read ran on without starting git.
+fn ask_name(repo: &Repo, read: fn(&Repo) -> Option<String>) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    let repo = repo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read(&repo));
+    });
+    rx
 }
 
 /// The first word of git's `user.name` in `repo`, for an empty board's
@@ -7973,48 +8066,153 @@ mod tests {
         signal.drain();
         assert!(!ready(Duration::ZERO), "draining forgets the signal");
     }
-    /// [`Board::hosted_frame`] waits for a reading that started after it was
-    /// called, so a task written just before it is always on the frame —
-    /// even with keys having woken the reader into readings of their own.
+    /// Entering the dispatch tab after the first time draws the reader's
+    /// last reading at once, while a fresh reading is still running, and the
+    /// fresh one replaces it when it lands — see [`Board::hosted_frame`].
+    /// Every reading after the seed waits here for the test's word, so one
+    /// is still in flight when the frame is asked for. A frame that waited
+    /// for it would block until that wait timed out and the reading failed.
     #[test]
-    fn hosted_frame_shows_a_task_written_just_before_it() {
-        let (repo, _root_guard) = fixture("reader-hosted-frame-is-fresh");
+    fn hosted_frame_draws_the_last_reading_at_once_and_the_fresh_one_when_it_lands() {
+        let (repo, _root_guard) = fixture("reader-hosted-frame-draws-last-reading");
         let pipelines = Pipelines::builtin();
         add(&repo, "login", &[], None);
 
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (read_repo, read_pipelines) = (repo.clone(), pipelines.clone());
+        let mut memory = Memory::new();
+        let mut seed = true;
         let mut board = Board::for_test();
-        board
+        // The seed reading stands for the tab's first entry, which reads
+        // before it draws.
+        board.reader = Some(Reader::start(move || {
+            if !std::mem::take(&mut seed) && go_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                return None;
+            }
+            build_now(&read_repo, &read_pipelines, &mut memory)
+        }));
+        add(&repo, "late-task", &["login"], None);
+
+        let began = Instant::now();
+        let frame = board
             .hosted_frame(&repo, &pipelines, false, None, true)
-            .unwrap();
-        // Chained, since a group is one chain.
-        let mut previous = "login".to_string();
-        for round in 0..20 {
-            let id = format!("late-{round}");
-            board.wake_reader();
-            add(&repo, &id, &[previous.as_str()], None);
-            previous = id.clone();
-            let frame = board
-                .hosted_frame(&repo, &pipelines, false, None, true)
-                .unwrap();
-            assert!(frame.contains(&id), "{id} missing from:\n{frame}");
+            .expect("the last reading should be drawn while a fresh one runs");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "entering the tab waited {:?} for the fresh reading",
+            began.elapsed()
+        );
+        assert!(frame.contains("login"), "last reading missing:\n{frame}");
+        assert!(
+            !frame.contains("late-task"),
+            "the fresh reading cannot have landed yet:\n{frame}"
+        );
+
+        go_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !board.reading_landed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(board.reading_landed(), "the fresh reading should land");
+        let frame = board.hosted_frame_from_memory(&repo, &pipelines, false, None, true);
+        assert!(
+            frame.contains("late-task"),
+            "the fresh reading should replace the last one:\n{frame}"
+        );
     }
 
-    /// The reader's thread stops, and `Drop` waits for it to, rather than
-    /// leaving it running past the board that started it — see [`Reader`]'s
-    /// own `Drop`. A thread left running would make this loop leak one more
-    /// each time round; fifty of them finishing at all is the proof.
+    /// Re-entering the dispatch tab after a failed reading still draws at
+    /// once, from the good reading the failure left standing — see
+    /// [`Board::hosted_frame`]. A frame refused over that failure would
+    /// leave the screen on the tab just left until a later reading landed.
     #[test]
-    fn dropping_the_reader_stops_its_thread() {
-        let (repo, _root_guard) = fixture("reader-drop-stops-its-thread");
+    fn hosted_frame_after_a_failed_reading_draws_the_one_before_it() {
+        let (repo, _root_guard) = fixture("reader-hosted-frame-after-a-failure");
         let pipelines = Pipelines::builtin();
-        let start = std::time::Instant::now();
-        for _ in 0..50 {
-            drop(Reader::for_board(repo.clone(), pipelines.clone()));
-        }
+        add(&repo, "login", &[], None);
+
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (read_repo, read_pipelines) = (repo.clone(), pipelines.clone());
+        let mut memory = Memory::new();
+        let mut calls = 0;
+        let mut board = Board::for_test();
+        // The seed reads, the next reading fails, and every one after it
+        // waits for the test's word, so the re-entry below finds the
+        // failure still the last reading to finish.
+        board.reader = Some(Reader::start(move || {
+            calls += 1;
+            match calls {
+                1 => build_now(&read_repo, &read_pipelines, &mut memory),
+                2 => None,
+                _ => {
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    None
+                }
+            }
+        }));
+        let reader = board.reader.as_ref().unwrap();
+        assert!(reader.wake_and_wait().is_err(), "the second reading fails");
+
+        let frame = board
+            .hosted_frame(&repo, &pipelines, false, None, true)
+            .expect("re-entry should draw the reading the failure left");
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "dropping a reader should stop its thread promptly, not leak it"
+            frame.contains("login"),
+            "standing reading missing:\n{frame}"
+        );
+        let _ = go_tx.send(());
+    }
+
+    /// Leaving the queue or routines tab drops its reader while a reading
+    /// may be running, and that drop returns at once rather than waiting
+    /// for the reading — see [`Reader`]'s own `Drop`. The thread still ends
+    /// the reading in flight, then exits without answering the wake that
+    /// was waiting behind it. A `Drop` that joined the thread would wait
+    /// here until the held reading timed out, ten seconds and more.
+    #[test]
+    fn leaving_a_tab_while_its_reader_reads_returns_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        // Owned by the build closure, so it disconnects once the thread has
+        // exited and dropped it.
+        let (gone_tx, gone_rx) = mpsc::channel::<()>();
+        let readings = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&readings);
+        let reader = Reader::<Vec<u8>>::start(move || {
+            let _gone = &gone_tx;
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = entered_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            }
+            Some(vec![1])
+        });
+
+        reader.wake();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the woken reading should start");
+        // Waits in the channel behind the reading in flight.
+        reader.wake();
+        let began = Instant::now();
+        drop(reader);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "dropping the reader waited {:?} for its reading",
+            began.elapsed()
+        );
+
+        let _ = go_tx.send(());
+        assert_eq!(
+            gone_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the thread should exit after the reading in flight"
+        );
+        assert_eq!(
+            readings.load(Ordering::SeqCst),
+            2,
+            "the seed and the reading in flight, and none after the drop"
         );
     }
 
@@ -13608,6 +13806,11 @@ mod tests {
         refuse: Option<&'static str>,
         focused: std::sync::Mutex<Vec<String>>,
         listed: std::sync::atomic::AtomicUsize,
+        /// While set, the bounded listing the board uses gives up as a slow
+        /// herdr does.
+        slow: std::sync::atomic::AtomicBool,
+        /// While set, the bounded listing fails with an ordinary error.
+        broken: std::sync::atomic::AtomicBool,
     }
 
     impl FocusMux {
@@ -13640,6 +13843,15 @@ mod tests {
             self.listed
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.lanes.clone())
+        }
+        fn list_lanes_within(&self, limit: std::time::Duration) -> Result<Vec<crate::mux::Lane>> {
+            if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("herdr agent list failed");
+            }
+            if self.slow.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::mux::ListTimedOut(format!("no answer in {limit:?}")).into());
+            }
+            self.list_lanes()
         }
         fn can_focus_pane(&self) -> bool {
             self.can
@@ -13728,6 +13940,106 @@ mod tests {
             pane_id: pane.to_string(),
             ..lane(&format!("{id} · {step}"), &repo.root)
         }
+    }
+
+    /// A second reading over an unchanged project with live lanes parses no
+    /// `lanes.json` and resolves no worktree path again, and a rewritten
+    /// `lanes.json` or a task moved to another worktree is read again on the
+    /// very next one. Fails before the caches existed, when every row of every
+    /// reading parsed the file and resolved every task's path.
+    #[test]
+    fn a_second_reading_with_live_lanes_parses_and_resolves_nothing_again() {
+        use crate::file_stamp::parsed::{LANES, RESOLVED};
+        let count = |counter: &'static std::thread::LocalKey<std::cell::Cell<u32>>| {
+            counter.with(|c| c.get())
+        };
+        let (repo, _root_guard) = fixture("reading-reuses-lanes");
+        let pipelines = Pipelines::builtin();
+        let ids = ["one", "two", "three"];
+        let mut lanes = Vec::new();
+        let mut records = std::collections::HashMap::new();
+        for (n, id) in ids.iter().enumerate() {
+            add_to(&repo, id, &[], Some("implement"), Some(id));
+            let worktree = repo.root.join(format!("worktree-{id}"));
+            std::fs::create_dir_all(&worktree).unwrap();
+            let mut task = repo.task(id).unwrap();
+            task.front.worktree_path = Some(worktree);
+            task.save().unwrap();
+            lanes.push(lane_in(&repo, id, "implement", &format!("w2:p{n}")));
+            let name = format!("{id} · implement");
+            let record = crate::dispatch::LaneRecord::readopted(
+                &repo,
+                &name,
+                0,
+                &crate::usage::LedgerTotals::default(),
+            );
+            records.insert(name, record);
+        }
+        crate::dispatch::save_lane_records(&repo, &records).unwrap();
+        let mux = FocusMux::with(lanes.clone());
+        let tasks = repo.tasks().unwrap();
+        let reading = || {
+            focusable_ids(&repo, &pipelines, &tasks, ids.iter().copied(), &mux, &lanes);
+        };
+
+        reading();
+        let (parsed, resolved) = (count(&LANES), count(&RESOLVED));
+        assert!(parsed > 0, "the first reading never read lanes.json");
+        assert_eq!(resolved, 4, "the checkout and one worktree per task");
+        reading();
+        assert_eq!(count(&LANES), parsed, "lanes.json was parsed again");
+        assert_eq!(count(&RESOLVED), resolved, "a path was resolved again");
+
+        records.remove("one · implement");
+        crate::dispatch::save_lane_records(&repo, &records).unwrap();
+        reading();
+        assert_eq!(count(&LANES), parsed + 1, "the rewrite was not read");
+
+        let moved = repo.root.join("worktree-moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        let mut task = repo.task("one").unwrap();
+        task.front.worktree_path = Some(moved);
+        task.save().unwrap();
+        let tasks = repo.tasks().unwrap();
+        focusable_ids(&repo, &pipelines, &tasks, ids.iter().copied(), &mux, &lanes);
+        assert_eq!(
+            count(&RESOLVED),
+            resolved + 1,
+            "the new path was not resolved"
+        );
+    }
+
+    /// A listing that times out is drawn from the last one that answered, a
+    /// failure of any other kind reads as no lanes and keeps that list for
+    /// the next reading, and a first reading that times out has nothing to
+    /// reuse. Fails without `board_lanes`, which a timed-out listing then
+    /// reads as no lanes at all.
+    #[test]
+    fn a_slow_lane_listing_is_drawn_from_the_last_answer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (repo, _root_guard) = fixture("board-lanes-slow");
+        let mux = FocusMux::with(vec![lane_in(&repo, "one", "implement", "w2:p1")]);
+        let mut memory = Memory::new();
+
+        mux.slow.store(true, Relaxed);
+        assert!(board_lanes(&mux, &mut memory).is_empty());
+
+        mux.slow.store(false, Relaxed);
+        let fresh = board_lanes(&mux, &mut memory);
+        assert_eq!(fresh.len(), 1);
+
+        mux.slow.store(true, Relaxed);
+        let reused = board_lanes(&mux, &mut memory);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].pane_id, "w2:p1");
+
+        mux.slow.store(false, Relaxed);
+        mux.broken.store(true, Relaxed);
+        assert!(board_lanes(&mux, &mut memory).is_empty());
+
+        mux.slow.store(true, Relaxed);
+        mux.broken.store(false, Relaxed);
+        assert_eq!(board_lanes(&mux, &mut memory).len(), 1);
     }
 
     /// A running agent row whose lane is live has a pane to focus, and it is
@@ -15849,6 +16161,81 @@ mod tests {
 
         press(&mut board, &repo, &edited, &[crate::screen::Key::Enter]);
         assert_eq!(repo.task("gate").unwrap().stage(), loaded_next);
+    }
+
+    /// A second reading over an unchanged project parses no snapshot, reads no
+    /// pipeline file and loads no `config.toml`; an edit, an added file or a
+    /// removed one is read again on the very next reading. Fails before the
+    /// caches existed, when every reading parsed all three.
+    #[test]
+    fn a_second_reading_over_unchanged_files_parses_none_of_them() {
+        let (repo, _root_guard) = fixture("reading-reuses-files");
+        let dir = Pipelines::dir_in(&repo.root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
+        repo.config.save(&repo.root).unwrap();
+        let pipelines = Pipelines::builtin();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
+
+        let waiting = || {
+            let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
+            (reading.waiting.pipelines, reading.waiting.keys)
+        };
+        let counts = crate::file_stamp::parsed::counts;
+
+        assert_eq!(waiting(), (vec![], vec![]));
+        let first = counts();
+        assert!(first.0 > 0 && first.1 > 0 && first.2 > 0, "{first:?}");
+        assert_eq!(waiting(), (vec![], vec![]));
+        assert_eq!(counts(), first, "the second reading read a file again");
+
+        // A different length from the old text, so the size differs whatever
+        // the clock says.
+        std::fs::write(dir.join("t.yml"), "# edited by a person\n").unwrap();
+        assert_eq!(waiting().0, vec!["t.yml".to_string()]);
+        std::fs::write(dir.join("added.yml"), "steps: []\n").unwrap();
+        assert_eq!(waiting().0, vec!["added.yml", "t.yml"]);
+        std::fs::remove_file(dir.join("added.yml")).unwrap();
+        std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
+        assert_eq!(waiting().0, Vec::<String>::new());
+
+        // `config.toml` is read again once it changes: the lock records the
+        // mode it started in, and the file now says the other one.
+        let mut config = repo.config.clone();
+        config.unattended.enabled = !config.unattended.enabled;
+        config.save(&repo.root).unwrap();
+        assert_eq!(waiting().1, vec!["unattended.enabled".to_string()]);
+    }
+
+    /// A `config.toml` that could not be read when a reading cached it is read
+    /// again once its permission is fixed, though the fix changes neither its
+    /// size nor its modification time.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_made_readable_again_shows_on_the_next_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _root_guard) = fixture("reading-sees-chmod");
+        let mut config = repo.config.clone();
+        config.unattended.enabled = !config.unattended.enabled;
+        config.save(&repo.root).unwrap();
+        let file = crate::config::Config::path_in(&repo.root);
+        let pipelines = Pipelines::builtin();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
+        let keys = || {
+            let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
+            reading.waiting.keys
+        };
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as a user that ignores permissions would read it anyway.
+        if std::fs::read_to_string(&file).is_ok() {
+            return;
+        }
+        assert_eq!(keys(), Vec::<String>::new());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(keys(), vec!["unattended.enabled".to_string()]);
     }
 
     /// A row's NEXT — the board's column and `queue list`'s — names the step
@@ -20027,6 +20414,36 @@ mod tests {
         }
         let frame = full_frame(&repo, "cart-empty-state", 19);
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
+    }
+
+    /// The screen's own path through the greeting: a first call returns at
+    /// once with no name while the read is still outstanding, and a later
+    /// call returns the name once it has landed.
+    #[test]
+    fn the_greeting_name_does_not_wait_for_git() {
+        let (repo, _root_guard) = fixture("board-name-nowait");
+        let mut board = Board::for_test();
+        let (answer, rx) = mpsc::channel();
+        board.name_rx = Some(rx);
+        assert_eq!(board.greeting_name_waiting(&repo, false), None);
+        answer.send(Some("Ada".to_string())).unwrap();
+        assert_eq!(
+            board.greeting_name_waiting(&repo, false).as_deref(),
+            Some("Ada")
+        );
+    }
+
+    /// The git name is asked of git on a thread of its own, never on the one
+    /// drawing the board.
+    #[test]
+    fn the_greeting_name_is_read_off_the_drawing_thread() {
+        let (repo, _root_guard) = fixture("board-name-thread");
+        let here = format!("{:?}", std::thread::current().id());
+        let rx = ask_name(&repo, |_| {
+            Some(format!("{:?}", std::thread::current().id()))
+        });
+        let there = rx.recv().unwrap().unwrap();
+        assert_ne!(there, here);
     }
 
     /// The whole table fits, so nothing scrolls, no marker is drawn, and

@@ -175,7 +175,7 @@ struct Store {
 }
 
 /// One job, merged from whichever store it came from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Job {
     pub name: String,
     pub scope: Scope,
@@ -393,7 +393,38 @@ pub fn routines_dir_named(routines_dir: &Path) -> String {
 /// store, each job carrying its [`Scope`] and source path. A missing file is
 /// an empty list. A file that is present but will not parse is an error, and
 /// so is one name defined in both stores — the two paths are printed.
+///
+/// The routines tab loads both stores on every tick and key, so a good load is
+/// kept per pair of store paths and answered again while both files'
+/// [`Stamp`](crate::file_stamp::Stamp)s are as they were. A load that
+/// failed is never kept, so a store left broken keeps failing with its message
+/// until it is fixed.
 pub fn load(repo: &Repo) -> Result<Vec<Job>> {
+    type Key = (PathBuf, PathBuf);
+    type Stamps = [Option<crate::file_stamp::Stamp>; 2];
+    static CACHE: std::sync::Mutex<BTreeMap<Key, (Stamps, Vec<Job>)>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let key = (repo.user_jobs_file(), repo.jobs_file());
+    // Stamped before the stores are read, so an edit landing in between
+    // leaves the old stamp on the new text and the next call reads it again.
+    let stamps: Stamps = [
+        crate::file_stamp::stamp(&key.0),
+        crate::file_stamp::stamp(&key.1),
+    ];
+    if let Some((seen, jobs)) = crate::file_stamp::held(&CACHE).get(&key)
+        && *seen == stamps
+    {
+        return Ok(jobs.clone());
+    }
+    let jobs = load_stores(repo)?;
+    crate::file_stamp::held(&CACHE).insert(key, (stamps, jobs.clone()));
+    Ok(jobs)
+}
+
+/// Both stores read from disk, with no memory of an earlier read.
+fn load_stores(repo: &Repo) -> Result<Vec<Job>> {
+    #[cfg(test)]
+    crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::JOBS);
     let mut jobs = Vec::new();
     let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
 

@@ -92,6 +92,11 @@ The screen draws on the terminal's alternate screen for as long as it is open, s
 finds nothing older than the current frame and the mouse wheel does nothing. `q` puts the
 terminal back exactly as it was before spoolway started.
 
+The screen draws its first frame before the retention sweep runs. The sweep then runs in the
+background, once per start, and deletes what [`[housekeeping]`](configuration.md#housekeeping--everything-spoolway-does-for-its-own-upkeep)
+says to delete. When you quit before it finishes, spoolway prints
+`spoolway: finishing the retention sweep before it exits…` and waits for it.
+
 The strip is drawn bold, with no colour. Tab labels are written in capitals, each after its
 digit in brackets: `[1] DISPATCH`, `[2] QUEUE`. The open tab's label is drawn at normal
 brightness and every other label is dimmed. One blank row sits above the strip and one
