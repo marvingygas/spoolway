@@ -4399,6 +4399,7 @@ fn build(
         Some(&memory.arrived),
         &slots,
         &holds,
+        holder.is_none(),
     )?;
     active_rows.extend(opening_rows(repo, &tasks));
     // How many steps are still working with no dispatcher up to move them on
@@ -4452,8 +4453,9 @@ fn build(
         .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
         .collect();
 
-    // The footer's count of each hold, off the very holds the rows' NEXT
-    // was read from above.
+    // The footer's count of each hold, off the very holds a running board's
+    // NEXT was read from above. A stopped board's queued rows name no hold,
+    // since the dispatcher is what they wait on.
     let held = holds
         .into_iter()
         .map(|(cap, groups)| (cap, groups.len()))
@@ -5928,7 +5930,7 @@ fn build_rows(
     let used = slots_used(repo, tasks, &routing.pipelines, lanes);
     let held = held_slots(repo, &routing.pipelines, tasks, graph, &used);
     rows_on(
-        repo, tasks, &routing, graph, lanes, ledger, grace, &used, &held,
+        repo, tasks, &routing, graph, lanes, ledger, grace, &used, &held, false,
     )
 }
 
@@ -5968,6 +5970,12 @@ fn route<'p>(repo: &Repo, tasks: &[crate::task::Task], pipelines: &'p Pipelines)
 /// [`build_rows`] over a frame's [`route`], its [`slots_used`] walk and its
 /// [`held_slots`], all three read once by the caller, so [`build`] can hand
 /// the same reading to the footer.
+///
+/// `stopped` is true only for the dispatch tab while no dispatcher holds the
+/// lock: a queued task that nothing but the dispatcher holds back then reads
+/// `dispatcher is not running`, since no worker slot will ever free up for
+/// it. `spoolway queue list` reads with `false`, so its rows do not depend on
+/// whether a dispatcher is up.
 #[allow(clippy::too_many_arguments)]
 fn rows_on(
     repo: &Repo,
@@ -5979,6 +5987,7 @@ fn rows_on(
     grace: Option<&BTreeMap<String, Instant>>,
     used: &SlotsUsed,
     held: &BTreeMap<crate::dispatch::Cap, Vec<String>>,
+    stopped: bool,
 ) -> Result<Vec<Row>> {
     let pipelines = &*routing.pipelines;
     let refused = &routing.refused;
@@ -6190,7 +6199,14 @@ fn rows_on(
                     // started group under `reserve` is what keeps it out,
                     // and the row names the group. Otherwise, when its
                     // dependency has finished, the base it is cut from and
-                    // opens against is not the dependency's branch.
+                    // opens against is not the dependency's branch. With no
+                    // dispatcher running, all three give way to the one
+                    // thing actually missing, which is the dispatcher.
+                    (None, None, None, None) if stopped => (
+                        State::Queued,
+                        "dispatcher is not running".to_string(),
+                        false,
+                    ),
                     (None, None, None, None) => (
                         State::Queued,
                         held_note(repo, pipeline, graph, task, dependents, used, held)
@@ -8635,6 +8651,104 @@ mod tests {
         );
     }
 
+    /// The NEXT of `id` on the dispatch tab's board, built with `holder`.
+    fn board_next(repo: &Repo, pipelines: &Pipelines, holder: Option<u32>, id: &str) -> String {
+        let snapshot = build(repo, pipelines, holder, &mut Memory::new()).unwrap();
+        snapshot.rows.into_iter().find(|r| r.id == id).unwrap().next
+    }
+
+    /// A stopped board tells a queued task nothing but the dispatcher holds
+    /// back to wait for the dispatcher, in each of the three readings that
+    /// otherwise blame a slot or a base. A running board and `queue list`
+    /// keep those readings. Fails without `rows_on`'s `stopped` arm: the
+    /// stopped board reads "waiting for a worker slot to free up" and the
+    /// held note.
+    #[test]
+    fn a_stopped_board_says_the_dispatcher_is_not_running_on_a_queued_row() {
+        // A free slot's wait.
+        let (repo, _root_guard) = fixture("stopped-queued-free");
+        let pipelines = Pipelines::builtin();
+        add(&repo, "idle", &[], None);
+        assert_eq!(
+            board_next(&repo, &pipelines, None, "idle"),
+            "dispatcher is not running"
+        );
+        assert_eq!(
+            board_next(&repo, &pipelines, Some(1), "idle"),
+            "waiting for a worker slot to free up"
+        );
+        let listed = rows(&repo, &pipelines).unwrap();
+        assert_eq!(
+            listed.iter().find(|r| r.id == "idle").unwrap().next,
+            "waiting for a worker slot to free up"
+        );
+
+        // A slot held for another group.
+        let (repo, _root_guard) = cart_on_a_command_step("stopped-queued-held", 1);
+        let pipelines = reserve_pipelines();
+        assert_eq!(
+            board_next(&repo, &pipelines, None, "zed"),
+            "dispatcher is not running"
+        );
+        assert_eq!(
+            board_next(&repo, &pipelines, Some(1), "zed"),
+            "pi slot held for group cart"
+        );
+        assert_eq!(
+            next_of(&repo, &pipelines, &[], "zed"),
+            "pi slot held for group cart"
+        );
+
+        // A closed dependency's base.
+        let (repo, _root_guard) = fixture("stopped-queued-closed");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "a-noop", &[], Some("implement"), Some("a-noop"));
+        let mut task = repo.task("a-noop").unwrap();
+        task.front.patch = Some(crate::task::Patch::default());
+        task.save().unwrap();
+        archive_on(&repo, "a-noop", crate::pipeline::DONE);
+        add_to(&repo, "b-dep", &["a-noop"], None, Some("a-noop"));
+        assert_eq!(
+            board_next(&repo, &pipelines, None, "b-dep"),
+            "dispatcher is not running"
+        );
+        assert_eq!(
+            board_next(&repo, &pipelines, Some(1), "b-dep"),
+            "based on `group/demo`: `a-noop` closed without a pull request"
+        );
+    }
+
+    /// A queued task waiting on a dependency or a running hook keeps its own
+    /// reason on a stopped board, since the dispatcher is not what holds it.
+    /// Fails if the stopped line were chosen by `State::Queued` alone.
+    #[test]
+    fn a_stopped_board_keeps_a_dependency_and_a_hook_reason() {
+        let (repo, _root_guard) = fixture("stopped-queued-reasons");
+        let pipelines = Pipelines::builtin();
+        add(&repo, "first", &[], Some("implement"));
+        add(&repo, "second", &["first"], None);
+        assert_eq!(
+            board_next(&repo, &pipelines, None, "second"),
+            "waiting on: first"
+        );
+
+        add_to(
+            &repo,
+            "other",
+            &[],
+            Some(crate::pipeline::QUEUED),
+            Some("other"),
+        );
+        let runs = crate::command_step::Runs::new(&repo.tracking_dir());
+        let key = crate::command_step::Runs::key(crate::pipeline::STARTED, "other");
+        runs.start(&key, "sleep 60", &repo.root, &Default::default())
+            .unwrap();
+        let hook = board_next(&repo, &pipelines, None, "other");
+        // Stopped before the assertion, so a failure leaves no `sleep` behind.
+        runs.stop(&key);
+        assert!(hook.starts_with("`started` hook running"), "{hook}");
+    }
+
     /// A task the gate has ranked behind another group is not held by the
     /// graph, so `dependency_note` reads `None` for it — the NEXT column
     /// falls through to the same "waiting for a worker slot" wording every
@@ -8821,9 +8935,11 @@ mod tests {
         assert!(held_slots(&repo, &pipelines, &tasks, &graph, &used).is_empty());
     }
 
-    /// A reading over `pipelines` painted as the board draws it, stripped.
+    /// A reading over `pipelines` painted as the board draws it, stripped,
+    /// with a dispatcher holding the lock: a stopped board does not read the
+    /// slot notes these tests look for.
     fn painted(repo: &Repo, pipelines: &Pipelines) -> (Snapshot, String) {
-        let snapshot = build(repo, pipelines, None, &mut Memory::new()).unwrap();
+        let snapshot = build(repo, pipelines, Some(1), &mut Memory::new()).unwrap();
         let frame = strip(&paint_at(
             repo,
             pipelines,
