@@ -53,7 +53,7 @@ override`, `doctor`, `jobs list` and `sync`.
 say so instead of printing prose: `pipeline check`, `pipeline override`, `prompt contract`,
 `prompt list`, `prompt override`, `config show`, `config get`, `config contract`,
 `config override`, `config source`, `template contract`, `hook contract`, `override contract`,
-`group list`, `sync`, `queue add`, `queue show`, `prompt show` and `whats-new`.
+`group list`, `sync`, `queue add`, `queue show`, `prompt show`, `publish` and `whats-new`.
 
 ## Your work
 
@@ -91,6 +91,11 @@ never refuses one opened in another.
 The screen draws on the terminal's alternate screen for as long as it is open, so scrolling up
 finds nothing older than the current frame and the mouse wheel does nothing. `q` puts the
 terminal back exactly as it was before spoolway started.
+
+The screen draws its first frame before the retention sweep runs. The sweep then runs in the
+background, once per start, and deletes what [`[housekeeping]`](configuration.md#housekeeping--everything-spoolway-does-for-its-own-upkeep)
+says to delete. When you quit before it finishes, spoolway prints
+`spoolway: finishing the retention sweep before it exits…` and waits for it.
 
 The strip is drawn bold, with no colour. Tab labels are written in capitals, each after its
 digit in brackets: `[1] DISPATCH`, `[2] QUEUE`. The open tab's label is drawn at normal
@@ -148,7 +153,7 @@ strip, the tab's frame and its key line, so the popup is the only bright thing o
 whole strip is dim, including the open tab's label. The dim stops at the popup's border. When the popup closes, the tab draws in its own colours again.
 
 The loading spool shows that the screen is busy. It is the spoolway mark alone, six columns by
-three rows, in bright white, with no box and no text. It shows when work has been running for 200 ms.
+three rows, in bright white, with no box and no text. It shows when work has been running for 300 ms.
 The work that can show it is:
 
 | Tab | Keys |
@@ -156,7 +161,7 @@ The work that can show it is:
 | Dispatch | `enter` and the stop answers, `u`, and the board's `o`, `r` and `k` with every answer in their menus and confirms |
 | Queue and routines | `enter`, the issue question's `enter`, every item in the options menu, every save in a picker, the second stage of a trial, save as routine, every delete confirm, the routines tab's `o`, and the new-job save |
 | Overrides | `w`, saving a set value, delete, copying a prompt, saving a pipeline value, and every action in the layer menu: edit, promote, delete and set |
-| Eval | Opening the tab, `r`, the filter panel's `enter`, and `e` |
+| Eval | The first opening of the tab, a return to a read still running, `r`, the filter panel's `enter`, and `e` |
 | Any tab | A switch to another tab |
 
 Moving the cursor, `esc`, `f`, typing in a field, filter or search, and moves inside a picker
@@ -164,8 +169,8 @@ never show it. A picker that lists branches first, such as edit lands in, draws 
 spool has gone. On a tab switch, the spool stays over the tab being left until the next tab
 draws its first frame. It sits on a blank patch eight columns by five rows in the middle of the
 tab, and the rest of the tab is drawn dim behind it. It switches between the mark's two frames
-every 250 ms. Once it shows, it stays up for at least 250 ms, even when the work ends sooner.
-Work that ends within 200 ms draws nothing. A pane too small for the patch draws no spool.
+every 250 ms. It goes the moment the work ends.
+Work that ends within 300 ms draws nothing. A pane too small for the patch draws no spool.
 
 When a spool has shown, every key typed while the work ran is thrown away when the work ends, so
 a second `enter` does not land on the screen that follows. When it never showed, typed keys are
@@ -263,7 +268,7 @@ board's branch.
 | `space` | Select a group |
 | `enter` | Check the selection, queue what can be queued, and show what queued and what did not |
 | `o` | Open the options menu of the row the focused pane highlights, titled with its name |
-| `f` | Search groups by name, task id and title. The footer reads `[enter] search   [esc] cancel` while you type. `enter` keeps the search, `esc` clears it |
+| `f` | Search groups by name, task id and title. The footer reads `[enter] search   [esc] cancel` while you type. `enter` keeps the search and its `search:` row stays drawn, `esc` clears it |
 | `h` | Show or hide done groups. A queued group never appears |
 
 The options menu follows focus. Over the tasks pane it offers these items for the highlighted
@@ -1097,6 +1102,7 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 | `[f]` | Open the filter panel |
 | `[e]` | Export the table on screen, in the view drawn, to `.spoolway/evals/eval-by-<by>-<view>-<date>-<time>.csv` |
 | `[r]` | Refresh |
+| `[p]` | Publish this VM's CSV now, only while `[shared]` is set. See [Publishing from the tab](eval.md#publishing-from-the-tab) |
 | `[q]` | Quit |
 
 | Flag | Default | What it does |
@@ -1121,6 +1127,50 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 `--json` prints `{"by", "rows", "total", "commands"}` rather than a bare array, with an empty `rows` when no lane matches. Each row carries the same columns as `--csv`, and `total` follows the same view. `commands` holds the command steps table. `--csv` prints the lanes table only, and its last line is labelled `total`, or `average` under `--per-task`.
 
 See [Comparing pipelines](eval.md).
+
+### `spoolway publish`
+
+Write this VM's whole ledger as one CSV file into the shared folder named by
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
+```
+spoolway publish
+```
+
+It prints the file and the number of rows:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+```
+
+When the shared folder is a git clone, it also prints the remote it pushed to:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+pushed  git@github.com:acme/spoolway-shared.git
+```
+
+The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](cost.md#published-as-csv)
+for what the rows hold. Only the ledger is read, so no transcript or message text can reach the file.
+
+| Case | What happens |
+|---|---|
+| `[shared] dir` is blank, or `enabled = false` | Nothing is written. The command says why and exits 0. |
+| The project has no `origin` remote | Nothing is written. The command exits with an error that names the two ways out: `git remote add origin <url>`, or `enabled = false` under `[shared]` in the overrides file. |
+| `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
+| `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
+| The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
+| The shared folder is the top level of a git clone | The command commits this VM's file alone, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when the file did not change. |
+| A push to `origin` fails | The command pulls and pushes once more. A second failure exits with an error that holds git's message. |
+| The pull stops on a conflict | The pull is aborted and the command exits with an error that says so. |
+| A change the person left in the clone conflicts with a pulled commit | The change stays in git's stash. The command exits before pushing, with an error that names the file and the commands that bring the change back. |
+| The clone has no `origin`, or is on a detached HEAD | The command exits with an error that says what to run. |
+| The shared folder is not the top level of a git clone | The file is written and nothing else happens. No `pushed` line is printed. |
+
+Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
+
+Each publish, a failed one too, updates `shared-publish.json` in the project home. See
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## When something needs you
 
@@ -2411,6 +2461,14 @@ A `FAIL` row labelled ``task template of pipeline `<name>` `` names a pipeline w
 
 ```
   note  2 project home(s) under ~/.spoolway/ record a checkout that is gone; delete a folder to remove it: /home/you/.spoolway/scratch-1a2b, /home/you/.spoolway/demo-3c4d
+```
+
+With `[shared]` on, a note names a failed publish with its cause, the last good publish and the
+fix. A project with no `origin` gets a note that says how to add one or turn sharing off. A
+publish record that cannot be read gets a note too.
+
+```
+  note  shared publish failed at 14:02: /mnt/team/spoolway is not there. Last good publish 13:02. Mount the shared folder, or set [shared] dir in ~/.spoolway/webshop-1a2b/overrides/config.toml, then run `spoolway publish`.
 ```
 
 A note names every key in `config.toml` that this spoolway does not know. See

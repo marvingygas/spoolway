@@ -28,6 +28,14 @@
 //! inside its filters or its popups, keep its own meaning without this
 //! module knowing what any of them are.
 //!
+//! Each tab hands back how it was left as well: its search, filters, sort,
+//! cursor and section, kept here until the screen quits and handed to it on
+//! the next visit, so it opens the way it was left. Only those values are
+//! kept, but for the eval tab's. Every other tab reads its rows again on
+//! every visit, and its readers live and end inside the visit. The eval tab
+//! keeps its rows and a load still running too, and reads the ledger again
+//! only on `r` or its filter panel — see [`crate::eval::Kept`].
+//!
 //! The screen opens with nothing to say about the project's setup. A note
 //! printed ahead of it would be wiped by the first frame before anybody could
 //! read it, so `main` silences every config, override and workspace note for
@@ -457,6 +465,15 @@ fn host(
     // once above.
     let mut board = crate::status::Board::hosted();
     let mut dispatch = DispatchTab::default();
+    // How each other tab was last left: its search, filters, sort, cursor
+    // and section, kept until the screen quits so a visit opens the way the
+    // last one ended. Only view values, but for eval's: each other tab still
+    // reads its rows again on every visit, and starts and stops its own
+    // readers inside the visit. Eval keeps its rows and a load in flight.
+    let mut queue = crate::commands::QueueView::default();
+    let mut routines = crate::commands::RoutinesView::default();
+    let mut overrides = super::overrides::View::default();
+    let mut eval = crate::eval::Kept::default();
     let mut tab = Tab::Dispatch;
     let tabs = tabs_for(repo);
     // Read once, when the screen opens, as `repo`'s config was: the row names
@@ -476,9 +493,9 @@ fn host(
         let leave = {
             let _hosting = Hosting::open_in(tab, tabs, setup.clone());
             // The tab being left's last frame, for the loading spool to turn
-            // over while the next one reads its rows, runs git or waits on a
-            // reading before its first frame. Nothing on the very first
-            // entry, when nothing is on screen yet.
+            // over while the next one reads its rows, runs git or takes the
+            // board's first reading before its first frame. Nothing on the
+            // very first entry, when nothing is on screen yet.
             let left = writer.last().cloned();
             writer.forget();
             super::spool::until_drawn(left, &mut *out, input, |out, input| match tab {
@@ -492,19 +509,33 @@ fn host(
                     input,
                     out,
                 ),
-                Tab::Queue => {
-                    crate::commands::queue_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Queue => crate::commands::queue_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut queue,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Its routine folders are read again on every visit, so a
                 // routine saved with save as routine on the queue tab is
                 // already listed.
-                Tab::Routines => {
-                    crate::commands::routines_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Routines => crate::commands::routines_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut routines,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Read again on every visit, so a key set from the CLI while
                 // another tab was open is already listed with its value.
-                Tab::Overrides => super::overrides::tab(repo, &mut writer, input, out),
-                Tab::Eval => crate::eval::tab(repo, pipelines, &mut writer, input, out),
+                Tab::Overrides => {
+                    super::overrides::tab(repo, &mut overrides, &mut writer, input, out)
+                }
+                Tab::Eval => crate::eval::tab(repo, pipelines, &mut eval, &mut writer, input, out),
             })?
         };
         // A caught `ctrl-c` ends every tab's own wait with `None` — see
@@ -1365,11 +1396,13 @@ fn dispatch_tab(
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<Leave> {
-    // The first frame each time the tab is entered waits for a reading of
-    // its own, so the tab never opens on one left over from before it was
-    // last left. Every frame after it, for a key or an idle tick, is drawn
-    // from the board's last reading and only asks the reader for another —
-    // see `status::Reader`.
+    // The first frame each time the tab is entered draws the board's last
+    // reading at once and asks the reader for a fresh one, which is drawn
+    // when it lands. Only the board's very first entry reads before it
+    // draws, since there is no last reading yet — see
+    // `status::Board::hosted_frame`. Every frame after it, for a key or an
+    // idle tick, is drawn from the board's last reading and only asks the
+    // reader for another — see `status::Reader`.
     let mut entered = true;
     loop {
         tab.reap(repo);
@@ -2084,6 +2117,54 @@ mod tests {
         assert!(last.contains("─ [groups]"), "{last}");
     }
 
+    /// A screen buffer that tells the sweep, on its first write, that a frame
+    /// has been drawn.
+    struct SignalOnWrite(Vec<u8>, Option<std::sync::mpsc::Sender<()>>);
+
+    impl Write for SignalOnWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty()
+                && let Some(drawn) = self.1.take()
+            {
+                let _ = drawn.send(());
+            }
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The sweep a bare start runs in the background must not hold the first
+    // frame back. This one blocks until the screen has written something and
+    // reports whether it did. Run inline ahead of `host`, it gives up at its
+    // ten-second deadline with no frame drawn, then `host` draws, and the
+    // assertion fails.
+    #[test]
+    fn the_first_frame_is_drawn_while_the_sweep_is_still_running() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-sweep-order");
+        let (drawn, frame_drawn) = std::sync::mpsc::channel();
+        let (report, saw_frame) = std::sync::mpsc::channel();
+        let _sweep = crate::retain::sweep_for_start(&repo, false, true, move |_| {
+            let _ = report.send(frame_drawn.recv_timeout(Duration::from_secs(10)).is_ok());
+        });
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut out = SignalOnWrite(Vec::new(), Some(drawn));
+        host(
+            &repo,
+            &Pipelines::builtin_with_plain_descriptions(),
+            &repo.root,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            saw_frame.recv_timeout(Duration::from_secs(15)).unwrap(),
+            "the sweep ran with no frame drawn yet"
+        );
+    }
+
     // A home-mode project draws four tabs and still opens on dispatch, the
     // first of them.
     #[test]
@@ -2562,6 +2643,18 @@ mod tests {
         let mut task = repo.task("wire").unwrap();
         task.set_stage("implement", None);
         task.save().unwrap();
+        // Entering the tab draws the last reading without waiting for a
+        // fresh one, so the move is on screen only once a reading after it
+        // has landed — the reading the idle tab redraws for.
+        board.wake_reader();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !board.reading_landed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            board.reading_landed(),
+            "a reading after the move should land"
+        );
 
         draw_idle_board(
             &repo,
@@ -2659,6 +2752,93 @@ mod tests {
         );
         let frames = drive_host(&repo, "4\x1b[C4");
         assert_eq!(frames.last().unwrap(), moved);
+    }
+
+    /// Two pending groups, `alpha` and `beta`, one task each.
+    fn fixture_with_two_groups(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
+        let (repo, root_guard) = crate::status::testutil::fixture(name);
+        for group in ["alpha", "beta"] {
+            std::fs::write(
+                repo.pending_dir().join(format!("{group}-1.md")),
+                format!(
+                    "---\nid: {group}-1\ntitle: {group}-1\npipeline: default\ngroup: {group}\n\
+                     ---\nbody\n"
+                ),
+            )
+            .unwrap();
+        }
+        (repo, root_guard)
+    }
+
+    // A search left on the queue tab is still there on the way back: the
+    // list is as narrow as it was, and the search row says why.
+    #[test]
+    fn the_queue_tab_keeps_its_search_across_a_visit_to_another_tab() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-search");
+        let left = drive_host(&repo, "fbeta\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("> [ ] beta"), "{left}");
+        assert!(!left.contains("alpha"), "{left}");
+
+        let frames = drive_host(&repo, "fbeta\r32");
+        let back = frames.last().unwrap();
+        assert!(back.contains("[2] QUEUE"), "{back}");
+        assert!(back.contains("search: beta "), "{back}");
+        assert!(back.contains("> [ ] beta"), "{back}");
+        assert!(!back.contains("alpha"), "{back}");
+    }
+
+    // The queue tab's cursor and its focus are where they were left: on the
+    // second group, in the tasks pane.
+    #[test]
+    fn the_queue_tab_keeps_its_cursor_and_focus_across_a_visit() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-cursor");
+        let left = drive_host(&repo, "\x1b[B\x1b[C");
+        let left = left.last().unwrap().clone();
+        let frames = drive_host(&repo, "\x1b[B\x1b[C52");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The routines tab's cursor is where it was left, on the second routine.
+    #[test]
+    fn the_routines_tab_keeps_its_cursor_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-routines");
+        for name in ["daily", "nightly"] {
+            let task = repo.routines_dir().join(name).join(format!("{name}.md"));
+            std::fs::create_dir_all(task.parent().unwrap()).unwrap();
+            std::fs::write(
+                &task,
+                format!("---\nid: {name}\ngroup: {name}\npipeline: default\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let left = drive_host(&repo, "3\x1b[B");
+        let left = left.last().unwrap().clone();
+        assert!(left.contains("> [ ] nightly"), "{left}");
+        let frames = drive_host(&repo, "3\x1b[B23");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The overrides tab opens on the section it was left on, with that
+    // section's search still narrowing its list and drawn above it.
+    #[test]
+    fn the_overrides_tab_keeps_its_section_and_search_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-overrides");
+        let left = drive_host(&repo, "4fdispatch\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("search: dispatch "), "{left}");
+        let frames = drive_host(&repo, "4fdispatch\r24");
+        assert_eq!(frames.last().unwrap(), left);
+
+        let left = drive_host(&repo, "4\x1b[C");
+        let left = left.last().unwrap();
+        let frames = drive_host(&repo, "4\x1b[C24");
+        let back = frames.last().unwrap();
+        assert!(
+            back.contains("─ config   [pipeline]   prompts   active (0) ─"),
+            "{back}"
+        );
+        assert_eq!(back, left);
     }
 
     #[test]

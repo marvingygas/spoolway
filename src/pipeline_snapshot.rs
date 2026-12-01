@@ -35,13 +35,24 @@
 //! A snapshot a crashed dispatcher left behind is never current, and with
 //! no dispatcher running every command reads the files exactly as it did
 //! before this existed.
+//!
+//! The board reads all of this once a second, and almost nothing changes
+//! between two readings. So every reader of a live snapshot keeps what it
+//! parsed — the snapshot, the pipeline file texts and the two config files'
+//! unattended keys — and reads a file again only when its [`Stamp`] differs.
+//! The board is the one that gains. The dispatcher's own writes and its own
+//! pass never go through these caches.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::file_stamp::parsed;
+use crate::file_stamp::{Stamp, held, stamp};
 use crate::pipeline::{Pipeline, Pipelines};
 use crate::repo::Repo;
 use crate::task::Task;
@@ -253,16 +264,40 @@ pub fn recorded_config(repo: &Repo) -> Result<Option<crate::config::Config>> {
     Ok(Some(config))
 }
 
+/// Each project home's snapshot as last parsed, with the stamp of the file it
+/// came from.
+static SNAPSHOT_CACHE: Mutex<BTreeMap<PathBuf, (Stamp, Arc<Written>)>> =
+    Mutex::new(BTreeMap::new());
+
 /// The snapshot in project home `home` and its path, when it was written by
 /// the dispatcher holding that home's lock now. A home, not a [`Repo`]: a lane
 /// asks before it has one, to find which folder its project's setup is in.
-fn read_live(home: &Path) -> Option<(Written, PathBuf)> {
+///
+/// The lock file is read every time, because it is what says the snapshot is
+/// still current. The snapshot itself is parsed again only when its [`Stamp`]
+/// changes: a reload rewrites it through `write_atomic`, which changes the
+/// inode.
+fn read_live(home: &Path) -> Option<(Arc<Written>, PathBuf)> {
     let lock_file = home.join(crate::lock::LOCK_FILE);
     crate::lock::Lock::holder(&lock_file).ok().flatten()?;
     let lock = std::fs::read_to_string(&lock_file).ok()?;
     let path = home.join(SNAPSHOT_FILE);
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let written: Written = serde_json::from_str(&raw).ok()?;
+    let seen = stamp(&path)?;
+    let cached = held(&SNAPSHOT_CACHE)
+        .get(&path)
+        .filter(|(then, _)| *then == seen)
+        .map(|(_, written)| Arc::clone(written));
+    let written = match cached {
+        Some(written) => written,
+        None => {
+            let raw = std::fs::read_to_string(&path).ok()?;
+            #[cfg(test)]
+            parsed::bump(&parsed::SNAPSHOTS);
+            let written: Arc<Written> = Arc::new(serde_json::from_str(&raw).ok()?);
+            held(&SNAPSHOT_CACHE).insert(path.clone(), (seen, Arc::clone(&written)));
+            written
+        }
+    };
     (written.lock == lock).then_some((written, path))
 }
 
@@ -274,13 +309,13 @@ fn read_live(home: &Path) -> Option<(Written, PathBuf)> {
 /// reload rewrites the snapshot, so a lane follows the dispatcher to wherever
 /// a reload moved it.
 pub fn live_setup_folder(home: &Path) -> Option<PathBuf> {
-    read_live(home)?.0.source
+    read_live(home)?.0.source.clone()
 }
 
 /// A snapshot whose writer is the dispatcher running now.
 #[derive(Debug)]
 pub struct LoadedPipelines {
-    written: Written,
+    written: Arc<Written>,
     path: PathBuf,
 }
 
@@ -369,7 +404,7 @@ impl LoadedPipelines {
     /// dispatcher loaded — edited, added or removed since — by label,
     /// sorted.
     pub fn changed(&self, repo: &Repo) -> Vec<String> {
-        changed_between(&self.written.sources, &sources(&self.source(repo)))
+        changed_between(&self.written.sources, &cached_sources(&self.source(repo)))
     }
 
     /// The folder the dispatcher read its pipelines from, which `sources`
@@ -522,19 +557,69 @@ pub fn config_changed_since_start(repo: &Repo) -> Vec<String> {
     let Some(loaded) = LoadedPipelines::live(repo) else {
         return Vec::new();
     };
-    let Ok(config) = crate::config::Config::load_present(&repo.setup_source()) else {
+    let Some(unattended) = cached_unattended(&repo.setup_source()) else {
         return Vec::new();
     };
     let mut changed = Vec::new();
-    if crate::lock::Lock::unattended(&repo.lock_file())
-        .is_some_and(|run| run != config.unattended.enabled)
+    if crate::lock::Lock::unattended(&repo.lock_file()).is_some_and(|run| run != unattended.enabled)
     {
         changed.push("unattended.enabled".to_string());
     }
     if let Some(run) = &loaded.written.blocked {
-        changed.extend(run.changed(&BlockedKeys::of(&config.unattended)));
+        changed.extend(run.changed(&unattended.blocked));
     }
     changed
+}
+
+/// The two values [`config_changed_since_start`] compares, as `config.toml`
+/// and its override patch now give them.
+#[derive(Clone)]
+struct Unattended {
+    enabled: bool,
+    blocked: BlockedKeys,
+}
+
+/// What a [`cached_unattended`] answer was parsed from: the two files
+/// `Config::load` merges. A file that is absent has no stamp, so creating or
+/// deleting one differs from the cached answer as an edit does.
+#[derive(PartialEq, Eq)]
+struct ConfigFiles {
+    tracked: Option<Stamp>,
+    patch: Option<Stamp>,
+}
+
+/// The last answer for each setup folder: what the files looked like, and
+/// the keys they gave, or `None` when `config.toml` did not load.
+static CONFIG_CACHE: Mutex<BTreeMap<PathBuf, (ConfigFiles, Option<Unattended>)>> =
+    Mutex::new(BTreeMap::new());
+
+/// The unattended keys `config.toml` under `setup` gives, or `None` when it
+/// does not load, parsing it again only when it or its override patch has a
+/// new [`Stamp`]. A load that failed is kept too, so a config left broken is
+/// not parsed once a second.
+fn cached_unattended(setup: &Path) -> Option<Unattended> {
+    let files = ConfigFiles {
+        tracked: stamp(&crate::config::Config::path_in(setup)),
+        patch: crate::overrides::dir_if_identified(setup)
+            .ok()
+            .flatten()
+            .and_then(|dir| stamp(&crate::overrides::config_patch_path(&dir))),
+    };
+    if let Some((then, keys)) = held(&CONFIG_CACHE).get(setup)
+        && *then == files
+    {
+        return keys.clone();
+    }
+    #[cfg(test)]
+    parsed::bump(&parsed::CONFIGS);
+    let keys = crate::config::Config::load_present(setup)
+        .ok()
+        .map(|config| Unattended {
+            enabled: config.unattended.enabled,
+            blocked: BlockedKeys::of(&config.unattended),
+        });
+    held(&CONFIG_CACHE).insert(setup.to_path_buf(), (files, keys.clone()));
+    keys
 }
 
 /// The line `pipeline check` prints about `changed`, or `None` when nothing
@@ -574,7 +659,7 @@ fn changed_between(then: &BTreeMap<String, String>, now: &BTreeMap<String, Strin
 /// name no file defines is no restart's to fix, and the reader holds the task
 /// with [`Pipelines::missing_line`] instead of sending the person to one.
 fn gone_from_disk(root: &Path, name: &str) -> bool {
-    !sources(root)
+    !cached_sources(root)
         .keys()
         .filter(|label| !label.starts_with("overrides/"))
         .any(|label| {
@@ -586,39 +671,102 @@ fn gone_from_disk(root: &Path, name: &str) -> bool {
 /// Every file [`Pipelines::load`] reads for `root`, label to text: the
 /// tracked pipelines, the private layer's and the override patches.
 ///
-/// The tracked files are labelled by bare file name, since that is the name
-/// a person edited them under. The other two carry their directory under the
-/// project home, so a private `t.yml` is never mistaken for the tracked one.
-///
 /// Best effort throughout: a directory or file that cannot be read is left
 /// out rather than failing, because the one thing this feeds is a notice.
 /// The worst a gap costs is a restart nobody was told about, which is what
 /// every run cost before.
 fn sources(root: &Path) -> BTreeMap<String, String> {
-    let mut sources = BTreeMap::new();
-    read_yaml_into(&Pipelines::dir_in(root), "", &mut sources);
+    texts_of(&source_paths(root))
+}
+
+/// The text of each file in `paths`, leaving out one that cannot be read.
+fn texts_of(paths: &BTreeMap<String, PathBuf>) -> BTreeMap<String, String> {
+    paths
+        .iter()
+        .filter_map(|(label, path)| Some((label.clone(), std::fs::read_to_string(path).ok()?)))
+        .collect()
+}
+
+/// What a [`cached_sources`] answer was read from: each file's path and
+/// [`Stamp`], by label.
+type SourceStamps = BTreeMap<String, (PathBuf, Option<Stamp>)>;
+
+/// Pipeline file texts by label, shared so a cache hit copies nothing.
+type SourceTexts = Arc<BTreeMap<String, String>>;
+
+/// The last answer for each setup folder: the files it was read from, and
+/// their texts.
+static SOURCE_CACHE: Mutex<BTreeMap<PathBuf, (SourceStamps, SourceTexts)>> =
+    Mutex::new(BTreeMap::new());
+
+/// [`sources`] for a reader comparing against a live snapshot, reading a file
+/// again only when its [`Stamp`] changed.
+///
+/// The folders are listed on every call, and the listing is part of what is
+/// compared. A pipeline file added or removed changes no other file's stamp,
+/// so only the listing shows it, and it shows without trusting a folder's
+/// modification time. The dispatcher's own [`write`] stays on [`sources`]:
+/// what it records must be what the files held at that moment.
+fn cached_sources(root: &Path) -> SourceTexts {
+    let paths = source_paths(root);
+    let seen: SourceStamps = paths
+        .into_iter()
+        .map(|(label, path)| {
+            let stamp = stamp(&path);
+            (label, (path, stamp))
+        })
+        .collect();
+    if let Some((then, texts)) = held(&SOURCE_CACHE).get(root)
+        && *then == seen
+    {
+        return Arc::clone(texts);
+    }
+    // Stamped before it is read, so an edit landing in between leaves the
+    // stamp behind the text and the next reading reads the file again.
+    #[cfg(test)]
+    for _ in &seen {
+        parsed::bump(&parsed::SOURCES);
+    }
+    let paths = seen
+        .iter()
+        .map(|(label, (path, _))| (label.clone(), path.clone()))
+        .collect();
+    let texts = Arc::new(texts_of(&paths));
+    held(&SOURCE_CACHE).insert(root.to_path_buf(), (seen, Arc::clone(&texts)));
+    texts
+}
+
+/// Every pipeline file [`Pipelines::load`] could read for `root`, label to
+/// path.
+///
+/// The tracked files are labelled by bare file name, since that is the name
+/// a person edited them under. The other two carry their directory under the
+/// project home, so a private `t.yml` is never mistaken for the tracked one.
+fn source_paths(root: &Path) -> BTreeMap<String, PathBuf> {
+    let mut paths = BTreeMap::new();
+    yaml_paths_into(&Pipelines::dir_in(root), "", &mut paths);
     if crate::local::is_repo_mode(root)
         && let Ok(local) = crate::local::dir_for(root)
     {
-        read_yaml_into(
+        yaml_paths_into(
             &crate::local::pipelines_dir(&local),
             "local/pipelines/",
-            &mut sources,
+            &mut paths,
         );
     }
     if let Ok(overrides) = crate::overrides::dir_for(root) {
-        read_yaml_into(
+        yaml_paths_into(
             &crate::overrides::pipeline_patches_dir(&overrides),
             "overrides/pipelines/",
-            &mut sources,
+            &mut paths,
         );
     }
-    sources
+    paths
 }
 
 /// Every `.yml` and `.yaml` file directly under `dir`, labelled `prefix`
 /// then its file name — the same two extensions [`Pipelines::load`] reads.
-fn read_yaml_into(dir: &Path, prefix: &str, into: &mut BTreeMap<String, String>) {
+fn yaml_paths_into(dir: &Path, prefix: &str, into: &mut BTreeMap<String, PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -630,11 +778,8 @@ fn read_yaml_into(dir: &Path, prefix: &str, into: &mut BTreeMap<String, String>)
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_yaml {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            into.insert(format!("{prefix}{file_name}"), text);
+        if is_yaml {
+            into.insert(format!("{prefix}{file_name}"), path);
         }
     }
 }

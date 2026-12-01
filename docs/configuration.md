@@ -89,6 +89,7 @@ These keys are refused:
 | Key | Refused when | Allowed |
 |---|---|---|
 | `issue_tracking.hook` | The value is not a bare filename | A bare filename in `.spoolway/hooks/`, or blank |
+| `shared.dir` | The value is not blank, not absolute and is neither `~` nor starts with `~/` | An absolute path, `~` or a path starting with `~/`, or blank |
 | `models.<glob>.input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, and the same rates under an `above_<N>k_tokens` tier | The value is negative, `inf` or `NaN` | A finite number of dollars per million tokens, 0 or more |
 | `unattended.max_cost_usd` | The value is negative, `inf` or `NaN` | A finite number of dollars, 0 or more |
 | `dispatch.lane_quiet`, `dispatch.lane_child_ceiling` | The value is `0`, `0s` or any other zero duration | A duration above zero, such as `15m` or `1h` |
@@ -971,6 +972,71 @@ Both scripts sweep the whole group on any merge in it, the same way: a stack mer
 `pull_request closed` event per pull request at nearly the same time, so whichever run goes
 last still finds every sibling merged and closes the group once. Neither ships in the binary
 or in `spoolway init`; they belong to this repository only.
+
+## `[shared]` — publish the ledger for a team
+
+```toml
+[shared]
+dir = "/mnt/team/spoolway"
+publish_every = "1h"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dir` | blank | The shared folder, absolute or `~`-relative. Blank means nothing is published. |
+| `publish_every` | `1h` | How often a running dispatcher publishes. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
+| `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
+| `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
+
+Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM running spoolway then
+writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
+in a spreadsheet, with no spoolway installed. See [Published as CSV](cost.md#published-as-csv).
+
+Put `dir` and `publish_every` in the tracked config, so the whole repo shares once. Each person's
+[overrides layer](#the-overrides-layer) then holds only what is theirs. The folder sits at a
+different path on each VM, so a person sets their own `dir`. They can set `person` too, and
+`enabled = false` to opt out:
+
+```toml
+# ~/.spoolway/<project>/overrides/config.toml
+[shared]
+person = "alice"
+dir = "~/Sync/team-spoolway"
+# enabled = false
+```
+
+A team can share the folder as a git repository. Each person clones it and sets `dir` to the
+clone. spoolway never clones it. When `dir` is the top level of a git clone, a publish also
+commits this VM's file, pulls with rebase and pushes the current branch to `origin`. A `dir` that
+is only a folder inside some other checkout is written to and nothing more, so a home directory
+kept in git is never pushed.
+
+Only that one file is staged and committed, so other files changed in the clone are never
+committed. A change the person had staged is left unstaged after a publish, with its content kept.
+A change that conflicts with a commit pulled in stays in git's stash. The publish stops before
+pushing, and the error names the file and the commands that bring the change back.
+
+A push that fails is pulled and pushed once more. A second failure makes `spoolway publish` exit
+with an error that holds git's message. A pull that stops on a conflict is aborted and the error
+says so. A clone with no `origin`, or one on a detached HEAD, also makes the command exit with an
+error that says what to run. Each git call is stopped after 60 seconds and never asks for a
+password. Any `user:password@` in the remote's URL is dropped from what is printed.
+
+A running dispatcher publishes on a timer. It publishes once when it starts, then once every
+`publish_every`, and never when sharing is off. A publish that fails is not tried again until the
+next interval. Each publish, from the timer, from `spoolway publish` or from `[p]` on the eval tab,
+updates a small record in the project home, `shared-publish.json`. It holds the time of the last good publish, and the time,
+cause and fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
+note while the last publish failed, with the cause, the last good publish and what to do. A record
+that cannot be read is named in a note too, and the next publish replaces it. Doctor also prints a
+note for a project with no `origin` while sharing is on, because that project cannot be named and
+so is not published. The eval tab shows the same failure on two lines between its table and its key line. See
+[Publishing from the tab](eval.md#publishing-from-the-tab).
+
+A value that cannot be read, such as `publish_every = "soon"` or `enabled = "maybe"`, is refused
+like any other key. So is a relative `dir`, because one tracked line would then name a different
+folder in every checkout. `spoolway config set` and `config override --set` refuse it, and so does
+`spoolway publish` when a relative one was written by hand.
 
 ## `[agents.*]` — who runs a step
 

@@ -98,11 +98,12 @@ fn run_to(
         .map(|text| parse_sort(args.by, text))
         .transpose()?;
 
-    // Reading is also what catches the ledger up — see `usage::sweep`.
-    crate::usage::sweep(repo);
+    // Reading is also what catches the ledger up — see `usage::sweep`. The
+    // ledger the sweep read, with what it appended, is the one read below.
+    let swept = crate::usage::sweep(repo, &mut crate::usage::StoreListing::default(), &|| false);
 
     let (mut entries, scope) =
-        crate::spend::collect_scoped(repo, args.project.as_deref(), args.all)?;
+        crate::spend::collect_scoped(repo, args.project.as_deref(), args.all, swept)?;
 
     // A command step's run is the third population: it spent no tokens and
     // belongs to no session, so it gets a table of its own below the lanes
@@ -3943,8 +3944,9 @@ struct Filters {
     trial_sort: Option<Sort>,
     /// Which figures the lanes and directory tables draw, flipped by `t` —
     /// kept here for the same reason the sorts are, so it rides along with
-    /// `←`/`→`, `r`, a change of `by` and the filter panel. Never saved: every
-    /// visit opens on totals.
+    /// `←`/`→`, `r`, a change of `by` and the filter panel. Never saved to
+    /// disk: bare `spoolway` keeps it between visits to the eval tab, in the
+    /// tab's [`View`], until it quits.
     figures: Figures,
 }
 
@@ -4081,15 +4083,30 @@ struct Loaded {
 /// The next [`Loaded::generation`].
 static LOAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
-    crate::usage::sweep(repo);
+/// Read the ledger and the transcripts and build what the eval tabs show,
+/// stopping early once `cancelled` answers `true`.
+///
+/// One walk of each transcript store and one parse of the ledger serve the
+/// whole load: the sweep's lane catch-up, its directory pass and the session
+/// reads below share the listing, and the table is built from the ledger the
+/// sweep already read with the lines it appended. A load that is told to stop
+/// while it is still sweeping leaves the ledger lock after at most the session
+/// or the store walk it is in, instead of holding it against the load that
+/// replaced it. Once past its sweep it holds no lock and runs to the end, and
+/// its result is never read.
+fn load(repo: &Repo, filters: &Filters, cancelled: &dyn Fn() -> bool) -> Result<Loaded> {
+    let mut listing = crate::usage::StoreListing::default();
+    let swept = crate::usage::sweep(repo, &mut listing, cancelled);
+    if cancelled() {
+        bail!("this load was replaced by a newer one and stopped early; its result is not used");
+    }
 
     let (project, all) = match &filters.scope {
         Scope::Mine => (None, false),
         Scope::Named(name) => (Some(name.as_str()), false),
         Scope::All => (None, true),
     };
-    let (all_entries, _scope) = crate::spend::collect_scoped(repo, project, all)?;
+    let (all_entries, _scope) = crate::spend::collect_scoped(repo, project, all, swept)?;
 
     let mut entries: Vec<Entry> = all_entries
         .iter()
@@ -4128,6 +4145,7 @@ fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
         distinct
             .iter()
             .map(|(session, kind)| (kind.as_str(), session.as_str())),
+        &mut listing,
     );
 
     // A subagent has no session of its own to show: `agent-<id>` is only the
@@ -4180,6 +4198,7 @@ fn load(repo: &Repo, filters: &Filters) -> Result<Loaded> {
         missing
             .iter()
             .filter_map(|session| Some((*parent_kind.get(session)?, *session))),
+        &mut listing,
     );
 
     let mut skills_by_session: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -4923,27 +4942,31 @@ const NOTICE_CHROME: usize = 4;
 /// confirmation's two short lines are untouched.
 fn wrap_notice(body: &str, width: usize) -> Vec<String> {
     let wrap_width = width.saturating_sub(NOTICE_CHROME).max(1);
-    let mut out = Vec::new();
-    for line in body.lines() {
-        if line.chars().count() <= wrap_width {
-            out.push(line.to_string());
-            continue;
-        }
-        let mut current = String::new();
-        for word in line.split_whitespace() {
-            let extra = if current.is_empty() { 0 } else { 1 };
-            if !current.is_empty()
-                && current.chars().count() + extra + word.chars().count() > wrap_width
-            {
-                out.push(std::mem::take(&mut current));
-            }
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(word);
-        }
-        out.push(current);
+    body.lines()
+        .flat_map(|line| wrap_words(line, wrap_width))
+        .collect()
+}
+
+/// One line of text broken between its words into rows no wider than
+/// `width`, or kept whole when it fits. A word wider than `width` on its own
+/// gets a row of its own.
+fn wrap_words(line: &str, width: usize) -> Vec<String> {
+    if line.chars().count() <= width {
+        return vec![line.to_string()];
     }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for word in line.split_whitespace() {
+        let extra = if current.is_empty() { 0 } else { 1 };
+        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > width {
+            out.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    out.push(current);
     out
 }
 
@@ -5060,8 +5083,10 @@ fn filters_label(
 /// runs only `q` and a tab's digit are read, so each leaves `[q] quit` alone.
 /// `rows` is how many rows the table on screen holds: on an empty trials
 /// table `enter` has no trial to open, and `[enter] open` goes until one
-/// comes back.
-fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> String {
+/// comes back. `publish` is whether `p` would publish — see
+/// [`Sharing::can_publish`] — and puts `[p] publish` before `[q] quit` on
+/// every table.
+fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize, publish: bool) -> String {
     if matches!(
         mode,
         Mode::Filter(_) | Mode::Calendar { .. } | Mode::Sort { .. } | Mode::Loading { .. }
@@ -5069,7 +5094,7 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
         return format!(" {}", key_hint(&[("q", "quit")]));
     }
     let flip = ("t", figures.other().label(table));
-    let keys: &[(&str, &str)] = match table {
+    let table_keys: &[(&str, &str)] = match table {
         TableKind::Trials if rows == 0 => &[
             ("a", "ascending"),
             ("d", "descending"),
@@ -5095,35 +5120,31 @@ fn footer(table: TableKind, figures: Figures, mode: &Mode, rows: usize) -> Strin
             ("q", "quit"),
         ],
     };
-    format!(" {}", key_hint(keys))
+    let mut keys = table_keys.to_vec();
+    if publish {
+        keys.insert(keys.len() - 1, ("p", "publish"));
+    }
+    format!(" {}", key_hint(&keys))
 }
 
 /// One frame, painted through `writer` — see [`eval_frame_rows`] for the
 /// rows themselves, split out so a test can play the very same rows through
 /// today's frozen write and through [`crate::screen::frame_writer`] and
 /// require the same picture, without duplicating everything this builds.
-///
-/// A frame that carried the loading spool is recorded on `state` as shown,
-/// which starts its hold — see [`ScreenState::spool_drawn`].
 fn draw(
     pipelines: &Pipelines,
     loaded: Option<&Loaded>,
-    state: &mut ScreenState,
+    state: &ScreenState,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     out: &mut impl std::io::Write,
 ) {
     let rows = eval_frame_rows(pipelines, loaded, state);
     writer.write_frame(&rows, crate::screen::pane_size(), out);
-    // Laying the spool keeps the frame's size, so the rows fit it exactly
-    // when it was laid over them.
-    if spool::fits(&rows) {
-        state.spool_drawn();
-    }
 }
 
 /// The eval tab's own frame, as the rows [`draw`] paints — `loaded` is
-/// `None` only on a visit whose first load has not landed yet, when the
-/// frame is drawn empty under the loading spool.
+/// `None` only until a load has landed, when the frame is drawn empty under
+/// the loading spool.
 fn eval_frame_rows(
     pipelines: &Pipelines,
     loaded: Option<&Loaded>,
@@ -5173,8 +5194,12 @@ fn eval_frame_rows_at(
         state.filters.figures,
         &state.mode,
         row_count(&lines),
+        state.sharing.can_publish(),
     ));
-    let rows = frame_rows(height, keys.len());
+    // The failure lines of the last publish sit between the frame and the
+    // key line, so they take their rows from the body as the key line does.
+    let mut notes = state.sharing.rows();
+    let rows = frame_rows(height, keys.len() + notes.len());
     let mut body = render_lines(&lines, state.cursor, width);
     let cursor_line = cursor_line_index(&lines, state.cursor);
     // The `total` line comes off before `clip` and goes back after it, so a
@@ -5264,18 +5289,20 @@ fn eval_frame_rows_at(
     }
     frame.push(frame_bottom(width));
 
-    // Everything behind a panel is drawn dim — the strip, the table and the
-    // key line — see `crate::screen::dim`.
+    // Everything behind a panel is drawn dim — the strip, the table, the
+    // publish failure and the key line — see `crate::screen::dim`.
     if let Some(overlay_lines) = &overlay_panel {
-        for rows in [&mut rows_out, &mut frame, &mut keys] {
+        for rows in [&mut rows_out, &mut frame, &mut notes, &mut keys] {
             crate::screen::dim(rows);
         }
         overlay(&mut frame, overlay_lines);
     }
 
     rows_out.extend(frame);
+    rows_out.extend(notes);
     rows_out.extend(keys);
-    // The spool dims the strip, the table and the key line itself. A pane
+    // The spool dims the strip, the table, the publish failure and the key
+    // line itself. A pane
     // too small for its patch draws the tab as it is, as every other wait
     // draws no spool there.
     if let Mode::Loading {
@@ -5344,7 +5371,7 @@ fn filter_fields(table: TableKind) -> &'static [FilterField] {
 /// moment `f` opened the panel, since nothing in [`Mode::Filter`] lets the
 /// arrows change the table while it is up: there they change a row's value.
 /// `esc` drops this untouched; `enter` turns it back into the real `Filters`
-/// and reloads — see `run_screen_with`'s own handling of [`Mode::Filter`].
+/// and reloads — see `run_screen_on`'s own handling of [`Mode::Filter`].
 #[derive(Debug, Clone)]
 struct Draft {
     field: usize,
@@ -5411,24 +5438,21 @@ enum Mode {
     /// The loop draws the spool itself, on the clock every other wait keeps
     /// — see [`ScreenState::turn_spool`]. `since` is when the load started,
     /// `spool` the frame of the mark the clock is on, `None` until
-    /// [`spool::DELAY`] has passed, and `shown` how far into the load a
-    /// frame first carried it: still `None` in a pane too small for the
-    /// spool, which draws none, so no hold keeps a result back there.
-    /// `landed` holds a result that arrived while a shown spool still has to
-    /// stay up out to [`spool::HOLD`], so it never flickers on and off.
+    /// [`spool::DELAY`] has passed. A result is taken onto the screen the
+    /// moment it lands, so the spool goes as soon as the load ends.
     ///
-    /// The screen owns the only receiver, so a load replaced by a newer one,
-    /// or one still running when the person leaves the tab, sends into a
-    /// dropped channel: its thread finishes on its own and its result is
-    /// never read.
+    /// The screen owns the only [`Pending`], so a load replaced by a newer
+    /// one, or one still running when spoolway quits, is cancelled when it
+    /// is dropped: one still sweeping stops at its next session and lets go
+    /// of the ledger lock, one past its sweep runs to the end, and neither
+    /// result is read. Leaving the tab hands this mode to [`Kept`] whole,
+    /// so the load runs on and the next visit picks it up.
     Loading {
         pending: Pending,
         filters: Filters,
         reset_cursor: bool,
         since: std::time::Instant,
         spool: Option<usize>,
-        shown: Option<std::time::Duration>,
-        landed: Option<Box<Result<Loaded>>>,
     },
     /// The sort popup `a` (ascending) or `d` (descending) opens: `default
     /// order`, then every column the table on screen draws — `columns`, as
@@ -5443,7 +5467,55 @@ enum Mode {
 
 /// The result of a [`load`] running on its own thread — see
 /// [`load_in_background`].
-type Pending = std::sync::mpsc::Receiver<Result<Loaded>>;
+///
+/// Dropping it cancels the load: a load the screen has replaced with a newer
+/// one, or one still running when spoolway quits, is told to stop. Leaving
+/// the tab does not drop it — see [`Kept`]. One still sweeping stops at its
+/// next session and lets go of the ledger lock, instead of making the newer
+/// load wait it out. One past its sweep holds no lock and runs to the end,
+/// and its result is never read.
+struct Pending {
+    result: std::sync::mpsc::Receiver<Result<Loaded>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Signalled by the load's thread right after it sends, so the loop's
+    /// wait for a key ends the moment the result lands instead of at the
+    /// next tick of the spool's clock. `None` for a load a test answers by
+    /// hand, and where no signal can be made; the clock then bounds the wait.
+    wake: Option<std::sync::Arc<crate::screen::Wake>>,
+}
+
+impl Pending {
+    fn new(result: std::sync::mpsc::Receiver<Result<Loaded>>) -> Pending {
+        Pending {
+            result,
+            cancel: Default::default(),
+            wake: None,
+        }
+    }
+
+    fn try_recv(&self) -> Result<Result<Loaded>, std::sync::mpsc::TryRecvError> {
+        self.result.try_recv()
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Signals a load's wake when dropped — see [`load_in_background`], which
+/// drops it after the result's sender.
+struct SignalOnDrop(Option<std::sync::Arc<crate::screen::Wake>>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.0 {
+            wake.notify();
+        }
+    }
+}
 
 /// Run [`load`] on a thread of its own and hand back where its result will
 /// land. `load` sweeps the ledger and reads every session's transcript,
@@ -5454,19 +5526,29 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
     let failed = tx.clone();
     let repo = repo.clone();
     let filters = filters.clone();
+    let mut pending = Pending::new(rx);
+    pending.wake = crate::screen::Wake::new().map(std::sync::Arc::new);
+    let cancel = pending.cancel.clone();
+    let landed = pending.wake.clone();
     // The fallible builder, not `thread::spawn`, which panics when the OS
     // cannot start a thread: that reason reaches the person as a failed
     // load instead of tearing the whole shell down.
     if let Err(err) = std::thread::Builder::new().spawn(move || {
-        let result = load(&repo, &filters);
+        // Declared before `tx` so it drops after it, on a normal end and on
+        // a panic in `load` alike: the loop is woken only once the result,
+        // or the disconnect a panic leaves, is there to find.
+        let _signal = SignalOnDrop(landed);
+        let tx = tx;
+        let result = load(&repo, &filters, &|| {
+            cancel.load(std::sync::atomic::Ordering::Relaxed)
+        });
         // The load's transcript buffers are freed by now. Without this, glibc
         // keeps them resident for the rest of the session.
         crate::memory::trim();
         // A send into a dropped receiver is the screen having moved on — a
-        // newer load, or the person leaving the tab — and nothing to report.
-        // The table it hands back is freed here, after the trim above and
-        // after the screen's own trim on leaving, so trim once more or a
-        // tab left mid-load keeps the whole table resident.
+        // newer load, or spoolway quitting — and nothing to report. The
+        // table it hands back is freed here, after the trim above, so trim
+        // once more or a replaced load keeps the whole table resident.
         if let Err(unsent) = tx.send(result) {
             drop(unsent);
             crate::memory::trim();
@@ -5476,11 +5558,11 @@ fn load_in_background(repo: &Repo, filters: &Filters) -> Pending {
             anyhow::Error::new(err).context("could not start the load")
         ));
     }
-    rx
+    pending
 }
 
 /// Hands freed memory back to the system when dropped — see the use in
-/// [`run_screen_with`] for why its place among the locals matters.
+/// [`run_screen_on`] for why its place among the locals matters.
 struct TrimOnDrop;
 
 impl Drop for TrimOnDrop {
@@ -5491,6 +5573,240 @@ impl Drop for TrimOnDrop {
 
 /// The hint under an error notice.
 const NOTICE_KEYS: &str = "[any key] continue";
+
+/// How bare `spoolway`'s eval tab was left: the table on screen, the
+/// cursor, and the filters its rows were loaded through, which carry each
+/// table's sort and the totals or per-task figures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct View {
+    table: TableKind,
+    cursor: usize,
+    filters: Filters,
+}
+
+impl View {
+    /// What a first visit opens on: the lanes table, the top row, and
+    /// `args` as filters.
+    fn from_args(args: &EvalArgs) -> View {
+        View {
+            table: TableKind::Lanes,
+            cursor: 0,
+            filters: Filters::from_args(args),
+        }
+    }
+}
+
+impl Default for View {
+    /// What bare `spoolway`'s eval tab opens on before it has been left once.
+    fn default() -> View {
+        View::from_args(&bare_args())
+    }
+}
+
+/// What bare `spoolway`'s eval tab keeps from one visit to the next: its
+/// [`View`], the rows of the last load that landed, and a load left running.
+/// The shell keeps one for as long as it runs and hands it back on the next
+/// visit, so the tab opens the way it was left and draws its rows at once.
+///
+/// The ledger is read again only on `r` or an applied filter panel. A visit
+/// with no rows kept, the first one included, loads as soon as it opens.
+#[derive(Default)]
+pub(crate) struct Kept {
+    view: View,
+    /// The rows on screen when the tab was left, loaded through
+    /// `view.filters`. `None` until a load has landed.
+    loaded: Option<Loaded>,
+    /// The [`Mode::Loading`] the tab was left in, still running. Kept rather
+    /// than dropped, which would stop it, so a load that lands while another
+    /// tab is open is the one the next visit draws, and a load still running
+    /// then goes on under the spool as if the tab had never been left.
+    loading: Option<Mode>,
+}
+
+impl Kept {
+    /// A visit's state with nothing loaded yet, opening on `view`.
+    #[cfg(test)]
+    fn on(view: View) -> Kept {
+        Kept {
+            view,
+            ..Kept::default()
+        }
+    }
+
+    /// Take back what the visit ending now leaves: the view on screen, its
+    /// rows, and the load in flight if there is one.
+    fn keep(&mut self, state: &mut ScreenState, loaded: Option<Loaded>) {
+        self.view = state.view();
+        self.loaded = loaded;
+        self.loading = match std::mem::replace(&mut state.mode, Mode::Browsing) {
+            loading @ Mode::Loading { .. } => Some(loading),
+            _ => None,
+        };
+    }
+}
+
+/// The result of a publish `p` started — see [`publish_in_background`]. The
+/// publish writes how it went into the project's publish record, which the
+/// screen reads once it lands, so only a publish that never ran sends an
+/// error here.
+type PublishPending = std::sync::mpsc::Receiver<Result<()>>;
+
+/// Run [`crate::publish::publish_recorded`], the same publish
+/// `spoolway publish` runs, on a thread of its own. A publish into a slow
+/// mount or across the network to a git host can take seconds, and on the
+/// draw loop it would freeze the screen for all of them.
+fn publish_in_background(repo: &Repo) -> PublishPending {
+    let repo = repo.clone();
+    publish_on_thread(move || {
+        // Its outcome is in the record, failure included.
+        let _ = crate::publish::publish_recorded(&repo);
+    })
+}
+
+/// [`publish_in_background`] for any `publish`, apart so a test can run one
+/// that does not touch a share.
+///
+/// The thread comes from [`crate::publish::spawn`], as the dispatcher's
+/// timer's does, so leaving the tab or quitting does not cut the publish
+/// off: bare `spoolway` waits for it before the process exits. A thread the
+/// operating system refuses becomes a line on the tab instead of a panic
+/// that ends the shell.
+fn publish_on_thread(publish: impl FnOnce() + Send + 'static) -> PublishPending {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let failed = tx.clone();
+    let spawned = crate::publish::spawn(move || {
+        publish();
+        // A send into a dropped receiver is the person having left the tab.
+        let _ = tx.send(Ok(()));
+    });
+    if let Err(err) = spawned {
+        let _ = failed.send(Err(err.into()));
+    }
+    rx
+}
+
+/// The modification time and size of `repo`'s publish record, `None` when
+/// there is none. The record is replaced by a rename on every write, so
+/// either one changing means another publish wrote it.
+fn record_stamp(repo: &Repo) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::publish::record_path(repo)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// `[p] publish`, and the lines the last publish left — see
+/// [`crate::publish::tab_lines`].
+#[derive(Default)]
+struct Sharing {
+    /// Whether this project publishes at all. `[p]` is offered only then.
+    on: bool,
+    /// A publish `p` started, while it runs.
+    running: Option<PublishPending>,
+    /// What to say about the last publish: its failure and the fix, or
+    /// nothing while it went well.
+    lines: Vec<String>,
+    /// The modification time and size of the publish record when `lines`
+    /// was read from it, `None` while there is no record. See
+    /// [`Sharing::watch`].
+    seen: Option<(std::time::SystemTime, u64)>,
+}
+
+impl Sharing {
+    /// The sharing state of `repo`, with the lines its record holds now.
+    fn read(repo: &Repo) -> Sharing {
+        let mut sharing = Sharing {
+            on: crate::publish::sharing_on(repo),
+            ..Sharing::default()
+        };
+        sharing.reread(repo);
+        sharing
+    }
+
+    /// Read the lines from the record again, and note which record they
+    /// came from.
+    fn reread(&mut self, repo: &Repo) {
+        self.seen = record_stamp(repo);
+        self.lines = crate::publish::tab_lines(repo);
+    }
+
+    /// Read the record again when it has changed since the lines were read.
+    /// `true` when the lines changed, which needs drawing again.
+    ///
+    /// Most publishes are not the tab's own: the dispatcher's timer and
+    /// `spoolway publish` in a shell write the same record. Without this a
+    /// failure the timer met while the tab was open stayed off it, and a
+    /// good publish left a fixed failure on screen, until the tab was left
+    /// and opened again. Called on every pass and on the screen's wake tick,
+    /// so it costs a look at the file's metadata about once a second while
+    /// idle, and a read only on a change.
+    fn watch(&mut self, repo: &Repo) -> bool {
+        if !self.on || record_stamp(repo) == self.seen {
+            return false;
+        }
+        let before = std::mem::take(&mut self.lines);
+        self.reread(repo);
+        self.lines != before
+    }
+
+    /// Whether `p` would publish: sharing is on and no publish `p` started
+    /// is still running. A second press while one runs is not read, since
+    /// the second would only wait on the first's lock and write the same
+    /// file again.
+    fn can_publish(&self) -> bool {
+        self.on && self.running.is_none()
+    }
+
+    /// Pick up the publish in flight, if it has finished, and read what it
+    /// left in the record. `true` once one has, which needs drawing again.
+    fn settle(&mut self, repo: &Repo) -> bool {
+        let Some(pending) = &self.running else {
+            return false;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The thread ended without sending: the publish panicked, so the
+            // record may not say how it went.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.running = None;
+                self.lines = vec![
+                    "publish stopped before it finished, so how it went may not be recorded. \
+                     Press [p] to publish again."
+                        .to_string(),
+                ];
+                return true;
+            }
+        };
+        self.running = None;
+        match result {
+            Ok(()) => self.reread(repo),
+            Err(err) => {
+                self.lines = vec![format!(
+                    "publish could not start: {err:#}. Nothing was published. Press [p] to try \
+                     again."
+                )]
+            }
+        }
+        true
+    }
+
+    /// [`Sharing::lines`] as the rows drawn under the frame: lined up under
+    /// the key line's first key, and broken between words to the drawing
+    /// area's width, as the key line itself is. With no terminal to measure
+    /// each stays one row.
+    fn rows(&self) -> Vec<String> {
+        // The key line's lead: `footer`'s space and `key_hint`'s own.
+        const LEAD: &str = "  ";
+        let width = crate::screen::drawing_area().map(|(width, _)| width);
+        self.lines
+            .iter()
+            .flat_map(|line| match width {
+                Some(width) => wrap_words(line, width.saturating_sub(LEAD.len()).max(1)),
+                None => vec![line.clone()],
+            })
+            .map(|row| format!("{LEAD}{row}"))
+            .collect()
+    }
+}
 
 struct ScreenState {
     table: TableKind,
@@ -5503,6 +5819,9 @@ struct ScreenState {
     /// The table last built, kept so a frame that changes only the cursor
     /// clips rows already built — see [`ScreenState::table_lines`].
     built: RefCell<Option<TableCache>>,
+    /// `[p] publish` and the last publish's failure, off until
+    /// [`run_screen_with`] reads the project's own.
+    sharing: Sharing,
 }
 
 /// A built table, and the inputs it was built from.
@@ -5519,15 +5838,39 @@ struct TableCache {
 }
 
 impl ScreenState {
+    #[cfg(test)]
     fn new(args: &EvalArgs) -> ScreenState {
-        let filters = Filters::from_args(args);
+        ScreenState::from_view(View::from_args(args))
+    }
+
+    /// The screen state a visit opens on, the way `view` says. The rows,
+    /// kept or yet to load, live beside it in [`run_screen_on`].
+    fn from_view(view: View) -> ScreenState {
+        let View {
+            table,
+            cursor,
+            filters,
+        } = view;
         ScreenState {
-            table: TableKind::Lanes,
-            cursor: 0,
+            table,
+            cursor,
             scope_label: filters.scope.label(),
             filters,
             mode: Mode::Browsing,
             built: RefCell::new(None),
+            sharing: Sharing::default(),
+        }
+    }
+
+    /// The view on screen: the table, the cursor and the filters its rows
+    /// were loaded through. Left while a load runs, it is still the view
+    /// under that load: the load is kept with it — see [`Kept::loading`] —
+    /// and puts its own filters on screen only when it lands.
+    fn view(&self) -> View {
+        View {
+            table: self.table,
+            cursor: self.cursor,
+            filters: self.filters.clone(),
         }
     }
 
@@ -5592,21 +5935,24 @@ impl ScreenState {
         filters: Filters,
         reset_cursor: bool,
     ) {
+        // The load being replaced, if one is running, is dropped first: that
+        // tells it to stop before the new load starts. It may still hold the
+        // ledger lock when the new load's sweep asks for it, and the sweep
+        // then waits in the lock's own wait until the old one reaches its next
+        // check and lets go.
+        self.mode = Mode::Browsing;
         self.mode = Mode::Loading {
             pending: start(&filters),
             filters,
             reset_cursor,
             since: std::time::Instant::now(),
             spool: None,
-            shown: None,
-            landed: None,
         };
     }
 
     /// Move the spool on to the frame of the mark the load's clock says
     /// shows now. `true` when that moved it, and the frame needs drawing
-    /// again. Whether the spool is then drawn is up to the pane's size, and
-    /// is recorded apart by [`ScreenState::spool_drawn`].
+    /// again.
     fn turn_spool(&mut self) -> bool {
         let Mode::Loading {
             since,
@@ -5624,27 +5970,9 @@ impl ScreenState {
         true
     }
 
-    /// Record that a frame carrying the spool was just written, if one has
-    /// not been before, so a result landing from here on waits out the
-    /// spool's hold. Not done in [`ScreenState::turn_spool`]: a pane too
-    /// small for the spool draws the tab without it, and a result held back
-    /// for a spool nobody saw would only be late.
-    fn spool_drawn(&mut self) {
-        if let Mode::Loading {
-            since,
-            spool: Some(_),
-            shown,
-            ..
-        } = &mut self.mode
-        {
-            shown.get_or_insert(since.elapsed());
-        }
-    }
-
     /// How long the loop may wait for a key before the frame on screen is
-    /// due to change: the spool's next flip, or the end of its hold over a
-    /// result that already landed, while loading. Otherwise the shell's own
-    /// once-a-second tick, as every tab waits.
+    /// due to change: the spool's next flip while loading. Otherwise the
+    /// shell's own once-a-second tick, as every tab waits.
     ///
     /// No wait at all while the clock is already past the frame
     /// [`ScreenState::turn_spool`] last turned to. That reads the clock
@@ -5655,8 +5983,6 @@ impl ScreenState {
         let Mode::Loading {
             since,
             spool: turned,
-            shown,
-            landed,
             ..
         } = &self.mode
         else {
@@ -5666,60 +5992,39 @@ impl ScreenState {
         if spool::frame_at(elapsed) != *turned {
             return std::time::Duration::ZERO;
         }
-        let flip = spool::until_change(elapsed);
-        match (landed, shown) {
-            (Some(_), Some(shown)) => flip.min(spool::hold_left(*shown, elapsed)),
-            _ => flip,
-        }
+        spool::until_change(elapsed)
     }
 
     /// Pick up the load in flight, if it has landed. `true` once a landed
-    /// result is taken onto the screen, which needs drawing again. A result
-    /// landing while a shown spool's hold still runs is kept in `landed`, and
-    /// this answers `false` until the hold is over.
+    /// result is taken onto the screen, which needs drawing again. It is
+    /// taken the moment it lands, with the spool still turning or not, so
+    /// the spool never outlasts the load.
     ///
     /// A failure with a table already on screen becomes the same notice
     /// every other failure here is; one on the visit's first load has no
-    /// table to sit over, and lands in `failed` for [`run_screen_with`] to
+    /// table to sit over, and lands in `failed` for [`run_screen_on`] to
     /// hold on the tab.
     fn settle(&mut self, loaded: &mut Option<Loaded>, failed: &mut Option<String>) -> bool {
-        let Mode::Loading {
-            pending,
-            since,
-            shown,
-            landed,
-            ..
-        } = &mut self.mode
-        else {
+        let Mode::Loading { pending, .. } = &mut self.mode else {
             return false;
         };
-        if landed.is_none() {
-            *landed = Some(Box::new(match pending.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-                // The thread ended without sending: `load` panicked.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("the load stopped before it finished"))
-                }
-            }));
-        }
-        // A spool that has shown stays up out to its hold, so a load landing
-        // just after it appeared does not flicker it on and straight off.
-        if let Some(shown) = shown
-            && !spool::hold_left(*shown, since.elapsed()).is_zero()
-        {
-            return false;
-        }
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // The thread ended without sending: `load` panicked.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("the load stopped before it finished"))
+            }
+        };
         let Mode::Loading {
             filters,
             reset_cursor,
-            landed: Some(result),
             ..
         } = std::mem::replace(&mut self.mode, Mode::Browsing)
         else {
-            unreachable!("matched as loading, with its result landed, above");
+            unreachable!("matched as loading above");
         };
-        match *result {
+        match result {
             Ok(fresh) => {
                 let replaced = loaded.replace(fresh).is_some();
                 // The table this one replaces was freed just now, after the
@@ -5733,7 +6038,13 @@ impl ScreenState {
                     self.cursor = 0;
                 }
             }
-            Err(err) if loaded.is_none() => *failed = Some(format!("spoolway eval: {err:#}")),
+            // Only a load with no rows on screen yet fails here: `r` and the
+            // filter panel read keys only over a table. Its filters are the
+            // ones the visit opened on, so the next visit, having no rows
+            // kept, loads them again.
+            Err(err) if loaded.is_none() => {
+                *failed = Some(format!("spoolway eval: {err:#}"));
+            }
             Err(err) => {
                 self.mode = Mode::Notice {
                     title: "eval",
@@ -5751,14 +6062,19 @@ impl ScreenState {
 /// Nothing below the strip differs. `spoolway eval` itself never opens
 /// this any more — it prints, same as every other flag — so this tab is
 /// the one place left that reaches it at all.
+///
+/// Opens on what `kept` holds and leaves in it what the tab was left with,
+/// so the shell can hand it back on the next visit. A visit with rows kept
+/// draws them at once and reads nothing until `r` or the filter panel.
 pub(crate) fn tab(
     repo: &Repo,
     pipelines: &Pipelines,
+    kept: &mut Kept,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    run_screen(repo, pipelines, &bare_args(), writer, input, out)
+    run_screen(repo, pipelines, kept, writer, input, out)
 }
 
 /// Every flag at its bare default — what bare `spoolway`'s eval tab opens
@@ -5787,23 +6103,44 @@ fn bare_args() -> EvalArgs {
 }
 
 /// The screen's own loop, loading on a thread of its own — see
-/// [`run_screen_with`].
+/// [`run_screen_on`].
 fn run_screen(
     repo: &Repo,
     pipelines: &Pipelines,
-    args: &EvalArgs,
+    kept: &mut Kept,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
-    run_screen_with(
+    run_screen_on(
         repo,
         pipelines,
-        args,
+        kept,
         |filters| load_in_background(repo, filters),
+        || publish_in_background(repo),
         writer,
         input,
         out,
+    )
+}
+
+/// [`run_screen_on`] opening on `args` as filters, for the tests that
+/// drive the screen from a set of flags.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_screen_with(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    args: &EvalArgs,
+    start: impl FnMut(&Filters) -> Pending,
+    publish: impl FnMut() -> PublishPending,
+    writer: &mut crate::screen::frame_writer::FrameWriter,
+    input: &mut impl PollableRead,
+    out: &mut (impl std::io::Write + Send),
+) -> Result<crate::screen::shell::Leave> {
+    let mut kept = Kept::on(View::from_args(args));
+    run_screen_on(
+        repo, pipelines, &mut kept, start, publish, writer, input, out,
     )
 }
 
@@ -5814,39 +6151,62 @@ fn run_screen(
 ///
 /// Every load goes through `start` and lands through [`Mode::Loading`], the
 /// first one included, so the frame is drawn on the keypress that opened
-/// the tab rather than once the ledger has been read. Apart from
-/// [`run_screen`] so a test can hand in a load that answers at once, or one
-/// it answers itself: a scripted input always has a key pending, and would
-/// otherwise race the thread.
+/// the tab rather than once the ledger has been read. A visit that opens
+/// with rows kept starts none. Apart from [`run_screen`] so a test can hand
+/// in a load that answers at once, or one it answers itself: a scripted
+/// input always has a key pending, and would otherwise race the thread.
+/// Every publish `p` starts goes through `publish` in the same way, and keys
+/// go on being read while it runs. `publish` takes the arguments past
+/// clippy's count. Each is a separate part of the screen, and bundling
+/// `start` with it would only hide that, the reason `commands::queue`'s
+/// `run_screen_from` gives for its own allow.
 ///
 /// While browsing, keys waiting when one is read are applied before the next
 /// frame, so a held key draws one frame for the burst rather than one each;
 /// see the loop for what ends a burst early.
 ///
+/// Opens on what `kept` holds and leaves in it the view, the rows and the
+/// load in flight the screen ended with, however it ended, so bare
+/// `spoolway` can open its eval tab the way it was left.
+///
 /// [`Leave::Quit`]: crate::screen::shell::Leave::Quit
-fn run_screen_with(
+#[allow(clippy::too_many_arguments)]
+fn run_screen_on(
     repo: &Repo,
     pipelines: &Pipelines,
-    args: &EvalArgs,
+    kept: &mut Kept,
     mut start: impl FnMut(&Filters) -> Pending,
+    mut publish: impl FnMut() -> PublishPending,
     writer: &mut crate::screen::frame_writer::FrameWriter,
     input: &mut impl PollableRead,
     out: &mut (impl std::io::Write + Send),
 ) -> Result<crate::screen::shell::Leave> {
     use crate::screen::shell::Leave;
 
-    // The first local, on purpose: locals drop in reverse order, so `loaded`
-    // and `state` (whose `built` cache holds every rendered row) are both
-    // freed before this trims, on every way out of the function. Leaving the
-    // tab is when the table's memory should go back.
+    // The first local, on purpose: locals drop in reverse order, so `state`
+    // (whose `built` cache holds every rendered row) is freed before this
+    // trims, on every way out of the function. The loaded rows themselves
+    // go back to `kept`, and stay.
     let _trim_on_leave = TrimOnDrop;
-    let mut state = ScreenState::new(args);
-    let mut loaded: Option<Loaded> = None;
+    let mut state = ScreenState::from_view(kept.view.clone());
+    let mut loaded = kept.loaded.take();
     // The reason the visit's first load failed, once it has. Hosted, the tab
     // still has a strip and other tabs to open, so the reason is held on it
     // rather than printed on the way out.
     let mut failed: Option<String> = None;
-    state.start_loading(&mut start, state.filters.clone(), false);
+    // Read on opening, and again whenever the record changes — see
+    // `Sharing::watch` — or a publish `p` started finishes.
+    state.sharing = Sharing::read(repo);
+    // A load left running picks up where it was, and one that landed while
+    // the tab was away is taken by the first `settle` below. With neither,
+    // the rows kept are drawn as they are, and only a visit with none loads.
+    match kept.loading.take() {
+        Some(loading) => state.mode = loading,
+        None if loaded.is_none() => {
+            state.start_loading(&mut start, state.filters.clone(), false);
+        }
+        None => {}
+    }
 
     // The `q` a burst stopped on, kept for the next pass round the loop: the
     // frame the keys before it made is drawn first, and it quits after.
@@ -5854,10 +6214,12 @@ fn run_screen_with(
 
     'frames: loop {
         state.settle_clamped(&mut loaded, &mut failed, pipelines);
+        state.sharing.settle(repo);
+        state.sharing.watch(repo);
         state.turn_spool();
         match &failed {
             Some(message) => crate::screen::shell::message_frame(message, writer, out),
-            None => draw(pipelines, loaded.as_ref(), &mut state, writer, out),
+            None => draw(pipelines, loaded.as_ref(), &state, writer, out),
         }
         // Not a bare `read_key`: inside bare `spoolway` a `ctrl-c` has to end
         // this wait too, and a blocking read never sees one — see
@@ -5871,21 +6233,30 @@ fn run_screen_with(
         // A `Cell`, because the wait asks `next` how long to sleep while
         // `idle` holds `state` mutably; `idle` leaves the answer here for it.
         let wake = std::cell::Cell::new(state.wake_in());
+        // The load in flight's signal, so a result landing ends the wait at
+        // once. Taken per frame: a key can start a new load, with its own.
+        let landed = match &state.mode {
+            Mode::Loading { pending, .. } => pending.wake.clone(),
+            _ => None,
+        };
         let mut key = match held_back.take() {
             Some(key) => key,
             None => {
                 let Some(key) = crate::screen::shell::wait_key_woken(
                     input,
-                    None,
+                    landed.as_deref(),
                     || wake.get(),
                     || {
                         let settled = state.settle_clamped(&mut loaded, &mut failed, pipelines);
-                        if state.turn_spool() || settled {
+                        // `|`, not `||`: a publish landing must not keep
+                        // the record from being looked at on the same tick.
+                        let published = state.sharing.settle(repo) | state.sharing.watch(repo);
+                        if state.turn_spool() || settled || published {
                             match &failed {
                                 Some(message) => {
                                     crate::screen::shell::message_frame(message, writer, out)
                                 }
-                                None => draw(pipelines, loaded.as_ref(), &mut state, writer, out),
+                                None => draw(pipelines, loaded.as_ref(), &state, writer, out),
                             }
                         }
                         wake.set(state.wake_in());
@@ -5897,6 +6268,7 @@ fn run_screen_with(
             }
         };
         if let Some(message) = failed {
+            kept.keep(&mut state, loaded);
             return Ok(match crate::screen::shell::leave_on(key) {
                 Some(leave) => leave,
                 None if crate::screen::shell::hosted().is_some() => {
@@ -5922,6 +6294,7 @@ fn run_screen_with(
                 if matches!(state.mode, Mode::Browsing | Mode::Loading { .. })
                     && let Some(leave) = crate::screen::shell::leave_on(key)
                 {
+                    kept.keep(&mut state, loaded);
                     return Ok(leave);
                 }
                 if key == Key::Char('q') {
@@ -6096,6 +6469,11 @@ fn run_screen_with(
                         Key::Char('r') => {
                             state.start_loading(&mut start, state.filters.clone(), false);
                         }
+                        // Off the draw loop: the screen goes on reading keys
+                        // while it runs, and draws what it left once it lands.
+                        Key::Char('p') if state.sharing.can_publish() => {
+                            state.sharing.running = Some(publish());
+                        }
                         Key::Char('t') if state.table != TableKind::Trials => {
                             state.filters.flip_figures();
                         }
@@ -6160,6 +6538,7 @@ fn run_screen_with(
             }
         }
     }
+    kept.keep(&mut state, loaded);
     Ok(Leave::Quit)
 }
 
@@ -9144,6 +9523,11 @@ mod screen_tests {
     use crate::commands::testutil::fixture;
     use crate::screen::corner::{BOTTOM_LEFT, TOP_LEFT, TOP_RIGHT};
 
+    /// [`load`] that is never told to stop.
+    fn load_to_end(repo: &Repo, filters: &Filters) -> Result<Loaded> {
+        load(repo, filters, &|| false)
+    }
+
     fn keys(s: &str) -> std::io::Cursor<Vec<u8>> {
         std::io::Cursor::new(s.as_bytes().to_vec())
     }
@@ -9268,7 +9652,7 @@ mod screen_tests {
         )
         .unwrap();
 
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         assert_eq!(loaded.entries.len(), 1, "the interactive line stayed out");
         assert!(loaded.entries.iter().all(Entry::is_lane));
         assert_eq!(
@@ -9288,8 +9672,14 @@ mod screen_tests {
     /// thread every key would race the load.
     fn load_now(repo: &Repo, filters: &Filters) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(load(repo, filters)).unwrap();
-        rx
+        tx.send(load_to_end(repo, filters)).unwrap();
+        Pending::new(rx)
+    }
+
+    /// A publish that never lands: its sender is gone, so a `p` pressed with
+    /// sharing on reads as a publish that stopped.
+    fn no_publish() -> PublishPending {
+        std::sync::mpsc::channel().1
     }
 
     /// [`run_screen_with`] over `repo`, loading through [`load_now`].
@@ -9304,6 +9694,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             args,
             |filters| load_now(repo, filters),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             input,
             out,
@@ -9456,6 +9847,12 @@ mod screen_tests {
         text.rsplit("\x1b[?2026h\x1b[H").next().unwrap_or(text)
     }
 
+    /// The first frame in `text`: the one a visit opens on, before any key
+    /// or landing load could change it.
+    fn first_frame(text: &str) -> &str {
+        text.split("\x1b[?2026h\x1b[H").nth(1).unwrap_or(text)
+    }
+
     /// Whether `frame` draws the eval tab's top border with `table`'s
     /// section open on its left side and `right` opening its right side.
     fn has_top(frame: &str, table: TableKind, right: &str) -> bool {
@@ -9484,7 +9881,7 @@ mod screen_tests {
     fn held(senders: &Senders) -> Pending {
         let (tx, rx) = std::sync::mpsc::channel();
         senders.borrow_mut().push(tx);
-        rx
+        Pending::new(rx)
     }
 
     /// Hosted, switching to eval draws the strip and the eval frame before
@@ -9505,6 +9902,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |_| held(&senders),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -9573,7 +9971,7 @@ mod screen_tests {
     fn a_table_that_shrinks_leaves_the_cursor_on_its_new_last_row() {
         let (repo, _root_guard) = fixture_to_sort("screen-cursor-shrinks");
         let pipelines = Pipelines::builtin();
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         let mut state = ScreenState::new(&no_args());
         state.cursor = 2;
         state.clamp_cursor(&loaded, &pipelines);
@@ -9613,13 +10011,14 @@ mod screen_tests {
                 }
                 // The second load: the ledger now holds two of the three
                 // pipelines.
-                let mut shorter = load(&repo, filters).unwrap();
+                let mut shorter = load_to_end(&repo, filters).unwrap();
                 shorter.entries.retain(|e| e.pipeline != "alpha");
                 shorter.fallback = fallback_keys(&shorter.entries);
                 let (tx, rx) = std::sync::mpsc::channel();
                 tx.send(Ok(shorter)).unwrap();
-                rx
+                Pending::new(rx)
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -9748,7 +10147,7 @@ mod screen_tests {
     }
 
     /// Standalone, a result landing 100 ms into the load, inside the
-    /// spool's 200 ms delay, draws the table on the idle slice it landed
+    /// spool's delay, draws the table on the idle slice it landed
     /// in, with no key pressed and no spool ever drawn.
     #[test]
     fn a_result_landing_within_the_delay_draws_the_table_and_no_spool() {
@@ -9757,7 +10156,7 @@ mod screen_tests {
         let mut input = LandsWhileIdle {
             keys: keys("q"),
             senders: senders.clone(),
-            result: std::cell::RefCell::new(Some(load(&repo, &no_filters()))),
+            result: std::cell::RefCell::new(Some(load_to_end(&repo, &no_filters()))),
             after: std::time::Duration::from_millis(100),
         };
         let mut out = Vec::new();
@@ -9766,6 +10165,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |_| held(&senders),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -9906,7 +10306,7 @@ mod screen_tests {
                 seen,
                 &[0, 1],
                 &senders,
-                Then::Land(Box::new(load(&repo, &no_filters()))),
+                Then::Land(Box::new(load_to_end(&repo, &no_filters()))),
             );
             run_screen_with(
                 &repo,
@@ -9919,6 +10319,7 @@ mod screen_tests {
                         held(&senders)
                     }
                 },
+                no_publish,
                 &mut crate::screen::frame_writer::FrameWriter::new(),
                 &mut input,
                 &mut out,
@@ -10012,7 +10413,7 @@ mod screen_tests {
             seen,
             &[0, 1],
             &senders,
-            Then::Land(Box::new(load(&repo, &no_filters()))),
+            Then::Land(Box::new(load_to_end(&repo, &no_filters()))),
         );
         run_screen_with(
             &repo,
@@ -10025,6 +10426,7 @@ mod screen_tests {
                     held(&senders)
                 }
             },
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut input,
             &mut out,
@@ -10068,6 +10470,7 @@ mod screen_tests {
                         held(&senders)
                     }
                 },
+                no_publish,
                 &mut crate::screen::frame_writer::FrameWriter::new(),
                 &mut input,
                 &mut out,
@@ -10083,115 +10486,41 @@ mod screen_tests {
         }
     }
 
-    /// A result that lands while the spool has been up for less than its
-    /// hold is kept back until the hold runs out, and the loop is woken for
-    /// that moment; past the hold it lands at once.
+    /// A result that lands just after the spool was drawn is taken onto the
+    /// screen at once: the spool has no hold to wait out, so it goes the
+    /// moment the load ends. Played in the loop's own order over a table the
+    /// spool fits: turn, draw, then the result lands.
     #[test]
-    fn a_result_landing_just_after_the_spool_shows_waits_out_its_hold() {
-        use crate::screen::spool::HOLD;
+    fn a_result_landing_just_after_the_spool_shows_lands_at_once() {
+        use crate::screen::spool::{DELAY, fits};
         use std::time::{Duration, Instant};
 
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-no-hold");
         let pipelines = Pipelines::builtin();
-        let loading = |shown_ago: Duration| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(Ok(loaded(Vec::new()))).unwrap();
-            let mut state = ScreenState::new(&no_args());
-            let started = Duration::from_millis(1000);
-            state.mode = Mode::Loading {
-                pending: rx,
-                filters: no_filters(),
-                reset_cursor: false,
-                since: Instant::now() - started,
-                spool: crate::screen::spool::frame_at(started),
-                shown: Some(started - shown_ago),
-                landed: None,
-            };
-            state
+        let table = load_to_end(&repo, &no_filters()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = ScreenState::new(&no_args());
+        state.mode = Mode::Loading {
+            pending: Pending::new(rx),
+            filters: no_filters(),
+            reset_cursor: false,
+            since: Instant::now() - (DELAY + Duration::from_millis(20)),
+            spool: None,
         };
-
-        let mut state = loading(Duration::from_millis(50));
-        let (mut loaded, mut failed) = (None, None);
-        assert!(!state.settle_clamped(&mut loaded, &mut failed, &pipelines));
-        assert!(loaded.is_none(), "held back while the spool is up");
-        assert!(matches!(
-            state.mode,
-            Mode::Loading {
-                landed: Some(_),
-                ..
-            }
-        ));
-        let wake = state.wake_in();
-        assert!(
-            wake <= HOLD - Duration::from_millis(50),
-            "woken when the hold runs out: {wake:?}"
-        );
-
-        let mut state = loading(HOLD);
-        assert!(state.settle_clamped(&mut loaded, &mut failed, &pipelines));
-        assert!(loaded.is_some(), "the hold had run out");
-        assert!(matches!(state.mode, Mode::Browsing));
-    }
-
-    /// A result is held back only behind a spool a frame actually carried.
-    /// A pane too small for the spool draws the tab without it, so a result
-    /// landing past the delay there is taken onto the screen at once: there
-    /// is no spool up whose hold could keep it back. Over a table the spool
-    /// fits, the same result waits out the hold.
-    #[test]
-    fn a_result_is_held_only_behind_a_spool_that_was_drawn() {
-        use crate::screen::spool::{DELAY, FLIP, fits};
-        use std::time::{Duration, Instant};
-
-        let (repo, _root_guard) = fixture_with_one_run("screen-loading-hold-drawn");
-        let pipelines = Pipelines::builtin();
-        let table = load(&repo, &no_filters()).unwrap();
-        // The loop's own order, half a flip past the delay so the clock is
-        // on frame 0 and nowhere near its next turn: turn, draw over `under`,
-        // then the result lands. Whether `settle` took it at once.
-        let settles_at_once = |under: Option<&Loaded>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut state = ScreenState::new(&no_args());
-            state.mode = Mode::Loading {
-                pending: rx,
-                filters: no_filters(),
-                reset_cursor: false,
-                since: Instant::now() - (DELAY + FLIP / 2),
-                spool: None,
-                shown: None,
-                landed: None,
-            };
-            assert!(state.turn_spool(), "the clock is past the delay");
-            draw(
-                &pipelines,
-                under,
-                &mut state,
-                &mut crate::screen::frame_writer::FrameWriter::new(),
-                &mut Vec::new(),
-            );
-            assert!(
-                state.wake_in() > Duration::ZERO,
-                "the frame the clock is on counts as turned, drawn or not"
-            );
-            tx.send(Ok(loaded(Vec::new()))).unwrap();
-            let (mut loaded, mut failed) = (None, None);
-            let settled = state.settle_clamped(&mut loaded, &mut failed, &pipelines);
-            assert_eq!(settled, loaded.is_some());
-            settled
-        };
-
-        // A first load's frame has no table yet: too short for the patch.
-        let state = ScreenState::new(&no_args());
-        assert!(!fits(&eval_frame_rows(&pipelines, None, &state)));
-        assert!(
-            settles_at_once(None),
-            "no spool was drawn, so nothing holds the result back"
-        );
-
+        assert!(state.turn_spool(), "the clock is past the delay");
         assert!(fits(&eval_frame_rows(&pipelines, Some(&table), &state)));
-        assert!(
-            !settles_at_once(Some(&table)),
-            "the spool was drawn over the table, so its hold keeps the result back"
+        draw(
+            &pipelines,
+            Some(&table),
+            &state,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut Vec::new(),
         );
+        tx.send(Ok(loaded(Vec::new()))).unwrap();
+        let (mut loaded, mut failed) = (None, None);
+        assert!(state.settle_clamped(&mut loaded, &mut failed, &pipelines));
+        assert!(loaded.is_some(), "taken the moment it landed");
+        assert!(matches!(state.mode, Mode::Browsing));
     }
 
     /// The acceptance criterion this task exists for: the eval tab's own
@@ -10203,7 +10532,7 @@ mod screen_tests {
         let (repo, _root_guard) = fixture_with_one_run("eval-paints-as-before");
         let pipelines = Pipelines::builtin();
         let state = ScreenState::new(&no_args());
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         let frame = eval_frame_rows(&pipelines, Some(&loaded), &state);
         // Wide enough that no row here reaches the pane's own edge.
         let pane_size = (250, 60);
@@ -10224,7 +10553,7 @@ mod screen_tests {
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-reload-error");
         let senders = Senders::default();
         let mut state = ScreenState::new(&no_args());
-        let mut loaded = Some(load(&repo, &no_filters()).unwrap());
+        let mut loaded = Some(load_to_end(&repo, &no_filters()).unwrap());
         let mut failed = None;
         state.start_loading(&mut |_| held(&senders), no_filters(), false);
         senders.borrow()[0]
@@ -10284,11 +10613,94 @@ mod screen_tests {
     fn load_in_background_lands_what_load_reads() {
         let (repo, _root_guard) = fixture_with_one_run("screen-loading-thread");
         let landed = load_in_background(&repo, &no_filters())
+            .result
             .recv()
             .unwrap()
             .unwrap();
         assert_eq!(landed.entries.len(), 1);
         assert_eq!(landed.entries[0].task, "a");
+    }
+
+    /// The load's thread signals the wake it carries once its result is
+    /// sent, which is what ends the loop's wait for a key the moment a load
+    /// lands. Without the signal the loop sees the result only at the next
+    /// tick of the spool's clock, up to 300 ms after a quick load ends.
+    #[cfg(unix)]
+    #[test]
+    fn load_in_background_signals_once_its_result_is_sent() {
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-signal");
+        let pending = load_in_background(&repo, &no_filters());
+        let wake = pending.wake.clone().expect("a wake on this platform");
+        let ready =
+            crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::from_secs(30));
+        assert_eq!(ready, vec![true], "the load never signalled");
+        assert!(pending.try_recv().is_ok(), "signalled before the send");
+    }
+
+    /// The signal is sent when the guard drops, which is what makes a load
+    /// that panics wake the loop too: unwinding drops it like a normal end.
+    #[cfg(unix)]
+    #[test]
+    fn the_signal_guard_signals_when_dropped() {
+        let wake = std::sync::Arc::new(crate::screen::Wake::new().unwrap());
+        let guard = SignalOnDrop(Some(wake.clone()));
+        let quiet = crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::ZERO);
+        assert_eq!(quiet, vec![false], "nothing signalled while it lives");
+        drop(guard);
+        let ready = crate::screen::poll_ready(&[wake.read_fd()], std::time::Duration::ZERO);
+        assert_eq!(ready, vec![true]);
+    }
+
+    /// While a load runs, the loop's wait for a key is handed that load's
+    /// signal, so it ends when the load lands rather than on the clock.
+    #[cfg(unix)]
+    #[test]
+    fn the_wait_for_a_key_is_handed_the_loads_signal() {
+        struct Probe {
+            keys: std::io::Cursor<Vec<u8>>,
+            signalled: std::cell::RefCell<Vec<bool>>,
+        }
+        impl std::io::Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.keys.read(buf)
+            }
+        }
+        impl PollableRead for Probe {
+            fn byte_pending(&self, _: std::time::Duration) -> bool {
+                true
+            }
+            fn wait_pending(
+                &self,
+                _: std::time::Duration,
+                wake: Option<&crate::screen::Wake>,
+            ) -> bool {
+                self.signalled.borrow_mut().push(wake.is_some());
+                true
+            }
+        }
+
+        let (repo, _root_guard) = fixture_with_one_run("screen-loading-handed");
+        let senders = Senders::default();
+        let mut input = Probe {
+            keys: keys("q"),
+            signalled: Default::default(),
+        };
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |_| {
+                let mut pending = held(&senders);
+                pending.wake = crate::screen::Wake::new().map(std::sync::Arc::new);
+                pending
+            },
+            no_publish,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(*input.signalled.borrow(), vec![true]);
     }
 
     /// A cursor move re-clips the table already built; a new load, a filter,
@@ -10416,7 +10828,7 @@ mod screen_tests {
     fn load_resolves_the_models_of_its_lines() {
         let (repo, _root_guard) = fixture_with_one_run("load-resolves-models");
         bank_dir(&repo, "2026-09-01T09:00:00+00:00", "spoolway", "s1", 0.70);
-        let loaded = load(&repo, &no_filters()).unwrap();
+        let loaded = load_to_end(&repo, &no_filters()).unwrap();
         assert!(loaded.models.resolved.contains_key("qwen"));
         assert!(loaded.models.resolved.contains_key("claude-opus-5"));
     }
@@ -10834,7 +11246,7 @@ mod screen_tests {
             (TableKind::Trials, "[enter] open"),
         ] {
             for figures in [Figures::Totals, Figures::Average] {
-                let line = footer(table, figures, &Mode::Browsing, 1);
+                let line = footer(table, figures, &Mode::Browsing, 1, false);
                 assert!(!line.contains("↑↓"), "{line:?}");
                 assert!(
                     line.starts_with(&format!(" {} {first}", crate::status::DIM)),
@@ -10866,17 +11278,16 @@ mod screen_tests {
                     cursor: 0,
                 },
                 Mode::Loading {
-                    pending: std::sync::mpsc::channel().1,
+                    pending: Pending::new(std::sync::mpsc::channel().1),
                     filters: no_filters(),
                     reset_cursor: false,
                     since: std::time::Instant::now(),
                     spool: Some(0),
-                    shown: None,
-                    landed: None,
                 },
             ];
             for mode in &modes {
-                let line = crate::screen::shell::plain(&footer(table, Figures::Totals, mode, 3));
+                let line =
+                    crate::screen::shell::plain(&footer(table, Figures::Totals, mode, 3, true));
                 assert_eq!(line, "  [q] quit", "{table:?}");
             }
         }
@@ -10892,6 +11303,7 @@ mod screen_tests {
                 Figures::Totals,
                 &Mode::Browsing,
                 rows,
+                false,
             ))
         };
         assert_eq!(
@@ -10901,6 +11313,291 @@ mod screen_tests {
         assert_eq!(
             line(1),
             "  [enter] open   [a] ascending   [d] descending   [f] filters   [r] refresh   [q] quit"
+        );
+    }
+
+    /// A fixture with one run banked and sharing on, its shared folder a path
+    /// that is not there.
+    fn fixture_sharing(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
+        let (mut repo, root_guard) = fixture_with_one_run(name);
+        repo.config.shared.dir = repo.root.join("no-mount").display().to_string();
+        (repo, root_guard)
+    }
+
+    /// Writes `record` as the project's publish record, as a publish would.
+    fn write_publish_record(repo: &Repo, record: &crate::publish::Record) {
+        std::fs::write(
+            crate::publish::record_path(repo),
+            serde_json::to_string(record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The lines of the last frame in `text`, without colour.
+    fn last_plain_lines(text: &str) -> Vec<String> {
+        crate::screen::shell::plain(last_frame(text))
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// With `[shared]` set, the key line names `[p] publish` before
+    /// `[q] quit`; without it the key line is as it was.
+    #[test]
+    fn the_key_line_names_p_publish_only_with_shared_set() {
+        let key_line = |repo: &Repo| {
+            let lines = last_plain_lines(&screen(repo, ""));
+            lines
+                .into_iter()
+                .find(|l| l.contains("[a] ascending"))
+                .unwrap()
+        };
+        let (repo, _root_guard) = fixture_with_one_run("screen-publish-key-off");
+        assert_eq!(
+            key_line(&repo),
+            "   [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   \
+             [r] refresh   [q] quit"
+        );
+        let (repo, _root_guard) = fixture_sharing("screen-publish-key-on");
+        assert_eq!(
+            key_line(&repo),
+            "   [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   \
+             [r] refresh   [p] publish   [q] quit"
+        );
+    }
+
+    /// `p` publishes off the draw loop: while the publish runs, a second `p`
+    /// starts no second publish, the keys after it still act — `→` moves to
+    /// the directory table and `f` opens the filter panel — and the frame
+    /// `→` draws no longer names `[p]`.
+    #[test]
+    fn keys_still_answer_while_a_publish_runs() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-running");
+        let senders: RefCell<Vec<std::sync::mpsc::Sender<Result<()>>>> = RefCell::default();
+        let mut input = keys("pp\x1b[Cf");
+        let mut out = Vec::new();
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |filters| load_now(&repo, filters),
+            || {
+                let (tx, rx) = std::sync::mpsc::channel();
+                senders.borrow_mut().push(tx);
+                rx
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(senders.borrow().len(), 1, "one publish, started once");
+        let drawn = String::from_utf8(out).unwrap();
+        let last = last_frame(&drawn);
+        assert!(
+            last.contains(&format!("{TOP_LEFT}─ filters")),
+            "`f` was read while the publish ran: {last}"
+        );
+        let dirs = frames(&drawn)
+            .into_iter()
+            .find(|f| has_top(f, TableKind::Dirs, "by dir "))
+            .unwrap_or_else(|| panic!("`→` was read while the publish ran: {drawn}"));
+        let dirs = crate::screen::shell::plain(dirs);
+        assert!(dirs.contains("[r] refresh   [q] quit"), "{dirs}");
+    }
+
+    /// A publish the tab did not start reaches it: a good one written to
+    /// the record while the tab is open removes the failure lines, a failed
+    /// one brings them back, and an unchanged record reads as no change.
+    #[test]
+    fn a_publish_from_elsewhere_reaches_an_open_tab() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-watch");
+        let failed = crate::publish::Record {
+            last_good: None,
+            failure: Some(crate::publish::Failure {
+                at: "2026-11-30T14:02:00Z".to_string(),
+                cause: "/mnt/team/spoolway is not there".to_string(),
+                fix: "Fix that, then run `spoolway publish`.".to_string(),
+            }),
+        };
+        write_publish_record(&repo, &failed);
+        let mut sharing = Sharing::read(&repo);
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+        assert!(!sharing.watch(&repo), "the record has not changed");
+
+        write_publish_record(
+            &repo,
+            &crate::publish::Record {
+                last_good: Some("2026-11-30T15:00:00Z".to_string()),
+                failure: None,
+            },
+        );
+        assert!(sharing.watch(&repo), "a good publish was written");
+        assert!(sharing.lines.is_empty(), "{:?}", sharing.lines);
+
+        write_publish_record(&repo, &failed);
+        assert!(sharing.watch(&repo), "a failed publish was written");
+        assert_eq!(sharing.lines.len(), 2, "{:?}", sharing.lines);
+    }
+
+    /// A `[p]` publish runs on a thread the process waits for at its exit,
+    /// so quitting the tab under it does not cut it off. Fails when the
+    /// thread is not started through `crate::publish::spawn`: `wait_all`
+    /// knows nothing of it and returns before it finishes.
+    #[test]
+    fn the_exit_waits_for_a_p_publish_still_running() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let pending = publish_on_thread(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(pending);
+        crate::publish::wait_all(std::time::Duration::from_secs(10));
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the exit did not wait for the publish"
+        );
+    }
+
+    /// A publish that ends without a word, as one that panicked does, and
+    /// one whose thread never started, each leave one line that says what
+    /// happened and to press `[p]`, and `[p]` is offered again.
+    #[test]
+    fn a_publish_that_stops_or_never_starts_says_so_and_offers_p_again() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-stopped");
+        let run = |publish: &dyn Fn() -> PublishPending| {
+            let mut input = keys("p");
+            let mut out = Vec::new();
+            run_screen_with(
+                &repo,
+                &Pipelines::builtin(),
+                &no_args(),
+                |filters| load_now(&repo, filters),
+                publish,
+                &mut crate::screen::frame_writer::FrameWriter::new(),
+                &mut input,
+                &mut out,
+            )
+            .unwrap();
+            last_plain_lines(&String::from_utf8(out).unwrap())
+        };
+
+        let stopped = run(&no_publish);
+        let line = stopped.iter().position(|l| l.contains("publish stopped"));
+        let line = line.unwrap_or_else(|| panic!("{stopped:#?}"));
+        assert_eq!(
+            stopped[line],
+            "   publish stopped before it finished, so how it went may not be recorded. \
+             Press [p] to publish again."
+        );
+        assert!(stopped[line + 1].contains("[p] publish"), "{stopped:#?}");
+
+        let refused = run(&|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Err(std::io::Error::other("no threads left").into()))
+                .unwrap();
+            rx
+        });
+        let line = refused.iter().position(|l| l.contains("could not start"));
+        let line = line.unwrap_or_else(|| panic!("{refused:#?}"));
+        assert_eq!(
+            refused[line],
+            "   publish could not start: no threads left. Nothing was published. Press [p] to \
+             try again."
+        );
+        assert!(refused[line + 1].contains("[p] publish"), "{refused:#?}");
+    }
+
+    /// While the last publish failed, its two lines sit between the table and
+    /// the key line: the cause with the last good publish, then the fix
+    /// ending on `[p]`. A good publish from `p` removes them.
+    #[test]
+    fn a_failed_publish_shows_two_lines_until_a_good_one() {
+        let (repo, _root_guard) = fixture_sharing("screen-publish-failed");
+        let at = |raw: &str| crate::clock::format_local(raw, "%H:%M").unwrap();
+        write_publish_record(
+            &repo,
+            &crate::publish::Record {
+                last_good: Some("2026-11-30T13:02:00Z".to_string()),
+                failure: Some(crate::publish::Failure {
+                    at: "2026-11-30T14:02:00Z".to_string(),
+                    cause: "/mnt/team/spoolway is not there".to_string(),
+                    fix: "Mount the shared folder, or set [shared] dir in \
+                          ~/.spoolway/webshop-a1b2c3/overrides/config.toml, then run \
+                          `spoolway publish`."
+                        .to_string(),
+                }),
+            },
+        );
+        let mut input = keys("p");
+        let mut out = Vec::new();
+        run_screen_with(
+            &repo,
+            &Pipelines::builtin(),
+            &no_args(),
+            |filters| load_now(&repo, filters),
+            || {
+                write_publish_record(
+                    &repo,
+                    &crate::publish::Record {
+                        last_good: Some("2026-11-30T15:00:00Z".to_string()),
+                        failure: None,
+                    },
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Ok(())).unwrap();
+                rx
+            },
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        let drawn = String::from_utf8(out).unwrap();
+
+        let first: Vec<String> = crate::screen::shell::plain(frames(&drawn)[0])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let failed = first
+            .iter()
+            .position(|l| l.starts_with("   publish failed"))
+            .unwrap_or_else(|| panic!("no failure line: {first:#?}"));
+        assert!(
+            first[failed - 1].trim_start().starts_with(BOTTOM_LEFT),
+            "{first:#?}"
+        );
+        assert_eq!(
+            first[failed],
+            format!(
+                "   publish failed {}: /mnt/team/spoolway is not there. Last good publish {}.",
+                at("2026-11-30T14:02:00Z"),
+                at("2026-11-30T13:02:00Z")
+            )
+        );
+        assert_eq!(
+            first[failed + 1],
+            "   Mount the shared folder, or set [shared] dir in \
+             ~/.spoolway/webshop-a1b2c3/overrides/config.toml, then press [p]."
+        );
+        assert!(
+            first[failed + 2].starts_with("   [a] ascending"),
+            "{first:#?}"
+        );
+
+        let last = last_plain_lines(&drawn);
+        assert!(
+            !last.iter().any(|l| l.contains("publish failed")),
+            "a good publish removed them: {last:#?}"
+        );
+        let bottom = last
+            .iter()
+            .position(|l| l.trim_start().starts_with(BOTTOM_LEFT))
+            .unwrap();
+        assert!(
+            last[bottom + 1].starts_with("   [a] ascending"),
+            "{last:#?}"
         );
     }
 
@@ -11135,6 +11832,7 @@ mod screen_tests {
             &Pipelines::builtin(),
             &no_args(),
             |filters| load_now(&repo, filters),
+            no_publish,
             &mut crate::screen::frame_writer::FrameWriter::new(),
             &mut keys("e"),
             &mut out,
@@ -11156,7 +11854,7 @@ mod screen_tests {
             let repo = Repo::discover(&project.detached).unwrap();
             assert_eq!(repo.source_in_use(), None, "it has a setup of its own");
             let filters = no_filters();
-            let loaded = load(&repo, &filters).unwrap();
+            let loaded = load_to_end(&repo, &filters).unwrap();
             let refused = export(
                 &repo,
                 &loaded,
@@ -11186,7 +11884,7 @@ mod screen_tests {
         bank_dir(&repo, "2026-09-01T09:00:00+00:00", "spoolway", "s1", 0.70);
         let project = crate::usage::registry::name_of(&repo.root);
         let mut filters = no_filters();
-        let loaded = load(&repo, &filters).unwrap();
+        let loaded = load_to_end(&repo, &filters).unwrap();
         let pipelines = Pipelines::builtin();
 
         let (path, rows) = export(&repo, &loaded, &filters, &pipelines, TableKind::Dirs).unwrap();
@@ -11798,7 +12496,7 @@ mod screen_tests {
             ..no_filters()
         };
         let loaded =
-            crate::platform::test_home::with_home(&root, || load(&repo, &filters).unwrap());
+            crate::platform::test_home::with_home(&root, || load_to_end(&repo, &filters).unwrap());
 
         assert_eq!(
             loaded
@@ -11935,7 +12633,7 @@ mod screen_tests {
         let elapsed = crate::platform::test_home::with_home(&root, || {
             out_of_lane(|| {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert!(!loaded.entries.is_empty());
                 start.elapsed()
             })
@@ -11989,7 +12687,7 @@ mod screen_tests {
             );
             let elapsed_small = crate::platform::test_home::with_home(&home_small, || {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo_small, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo_small, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), SMALL_N * 2);
                 start.elapsed()
             });
@@ -12003,7 +12701,7 @@ mod screen_tests {
             );
             let elapsed_large = crate::platform::test_home::with_home(&home_large, || {
                 let start = std::time::Instant::now();
-                let loaded = load(&repo_large, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo_large, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), LARGE_N * 2);
                 start.elapsed()
             });
@@ -12032,6 +12730,91 @@ mod screen_tests {
         );
     }
 
+    /// One load walks the transcript store once and parses the ledger once,
+    /// however many places want the one and the other: a settled lane's
+    /// catch-up, the watched directory, and the sessions a table shows. Each
+    /// walked the store, and the table read the ledger the sweep had read,
+    /// before. The rows are the ones the ledger holds, the lane's among them.
+    #[test]
+    fn one_load_walks_the_store_once_and_parses_the_ledger_once() {
+        use crate::usage::lane_env::{AMBIENT_ENV, out_of_lane};
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 20;
+
+        let (repo, _guard) = fixture("eval-load-one-walk");
+        let home = many_sessions_home("one-walk", &repo, N, 10);
+        let project = home.join(".claude/projects/-nonsense-escaping-nobody-should-read");
+        // A settled lane with a transcript, so the lane catch-up has a store
+        // to look in as well as the directory pass and the session read.
+        std::fs::write(project.join("lane-0.jsonl"), perf_lines("lane-0", 20)).unwrap();
+        let old = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(600);
+        crate::usage::append(
+            &repo,
+            &Entry {
+                ts: crate::clock::rfc3339(old),
+                kind: "claude".into(),
+                agent: "claude".into(),
+                model: "claude-opus-5".into(),
+                session: "lane-0".into(),
+                ..lane_entry("demo", "implement")
+            },
+        )
+        .unwrap();
+
+        let (loaded, walks, parses) = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| {
+                let (walks, parses) = (crate::usage::store_walks(), crate::usage::ledger_parses());
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
+                (
+                    loaded,
+                    crate::usage::store_walks() - walks,
+                    crate::usage::ledger_parses() - parses,
+                )
+            })
+        });
+
+        assert_eq!(
+            walks,
+            crate::usage::store_count(),
+            "one walk of each store, however many places ask about it"
+        );
+        assert_eq!(parses, 1, "one parse of the ledger");
+        assert_eq!(loaded.dirs.len(), N * 2, "every directory session is a row");
+        assert_eq!(
+            loaded
+                .entries
+                .iter()
+                .filter(|e| e.session == "lane-0")
+                .count(),
+            1,
+            "the lane's own line is a row"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A load told to stop before it has swept returns without a table, and
+    /// takes no ledger lock on the way.
+    #[test]
+    fn a_cancelled_load_returns_without_a_table() {
+        let (repo, _guard) = fixture("eval-load-cancelled");
+        let Err(err) = load(&repo, &no_filters(), &|| true) else {
+            panic!("a cancelled load returned a table");
+        };
+        assert!(err.to_string().contains("replaced by a newer one"), "{err}");
+    }
+
+    /// Dropping a [`Pending`] cancels its load, which is what a newer load
+    /// does to the one it replaces.
+    #[test]
+    fn dropping_a_pending_load_cancels_it() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let pending = Pending::new(rx);
+        let cancel = pending.cancel.clone();
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        drop(pending);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     /// A second `load` over the same `repo` with nothing changed on disk
     /// must not pay to read every transcript again — see the task's own
     /// account of `[r]` and the filter panel's `enter`, both of which call
@@ -12056,12 +12839,12 @@ mod screen_tests {
         let (first, second, changed, deleted_gone) =
             crate::platform::test_home::with_home(&home, || {
                 let before = crate::usage::session_reads_under(&home);
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), N * 2);
                 let first = crate::usage::session_reads_under(&home) - before;
 
                 let before = crate::usage::session_reads_under(&home);
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 assert_eq!(loaded.dirs.len(), N * 2);
                 let second = crate::usage::session_reads_under(&home) - before;
 
@@ -12078,7 +12861,7 @@ mod screen_tests {
                 std::fs::remove_file(project.join("perf-0001.jsonl")).unwrap();
                 std::fs::remove_dir_all(project.join("perf-0001")).unwrap();
 
-                let loaded = load(&repo, &no_filters()).unwrap();
+                let loaded = load_to_end(&repo, &no_filters()).unwrap();
                 let changed = loaded
                     .skills_by_session
                     .get("perf-0000")
@@ -12488,7 +13271,7 @@ mod screen_tests {
         );
         bank_dir(&repo, "2026-09-01T10:00:00+00:00", "spoolway", "dear", 0.90);
         let mut filters = no_filters();
-        let loaded = load(&repo, &filters).unwrap();
+        let loaded = load_to_end(&repo, &filters).unwrap();
         let pipelines = Pipelines::builtin();
 
         filters.lane_sort = Some(Sort {
@@ -13427,6 +14210,198 @@ mod screen_tests {
         let text = screen(&repo, &format!("td{to_usd_task}\rtq"));
         let last = last_frame(&text);
         assert!(header_of(last).contains("      ▼USD"), "{last}");
+    }
+
+    /// Runs the hosted screen against `repo` on `kept`, loading through
+    /// [`load_now`], and hands back how it ended and everything it drew.
+    fn run_on(repo: &Repo, kept: &mut Kept, input: &str) -> (crate::screen::shell::Leave, String) {
+        run_counting(repo, kept, input, &std::cell::Cell::new(0))
+    }
+
+    /// [`run_on`], adding every load the visit starts to `loads`.
+    fn run_counting(
+        repo: &Repo,
+        kept: &mut Kept,
+        input: &str,
+        loads: &std::cell::Cell<usize>,
+    ) -> (crate::screen::shell::Leave, String) {
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            repo,
+            &Pipelines::builtin(),
+            kept,
+            |filters| {
+                loads.set(loads.get() + 1);
+                load_now(repo, filters)
+            },
+            no_publish,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys(input),
+            &mut out,
+        )
+        .unwrap();
+        (leave, String::from_utf8(out).unwrap())
+    }
+
+    /// Left on per task, sorted on `USD/TASK` and filtered to one pipeline,
+    /// the tab opens on exactly that table when it is opened again: the
+    /// view, the sort and the filter all come back.
+    #[test]
+    fn the_tab_opens_on_the_view_sort_and_filters_it_was_left_on() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-view");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        // `f`, `↓` onto the pipeline row, `→` onto its first pipeline and
+        // `enter` to apply; `t` for per task; `d`, sixteen rows down onto
+        // `USD/TASK` and `enter`; `2` leaves for the queue tab.
+        let to_usd_task = DOWN.repeat(16);
+        let (leave, drawn) = run_on(
+            &repo,
+            &mut kept,
+            &format!("f{DOWN}{RIGHT}\rtd{to_usd_task}\r2"),
+        );
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let left = last_frame(&drawn).to_string();
+        assert!(left.contains(" · per task "), "{left}");
+        assert!(header_of(&left).contains("▼USD/TASK"), "{left}");
+        assert_eq!(row_order(&left).len(), 1, "one pipeline left: {left}");
+
+        let (leave, drawn) = run_on(&repo, &mut kept, "");
+        assert_eq!(leave, Leave::Quit, "the input ran out on the tab");
+        assert_eq!(last_frame(&drawn), left);
+    }
+
+    /// A cursor kept past the end of a table that came back shorter sits on
+    /// its new last row, the same row `↓` held past the end reaches.
+    #[test]
+    fn a_kept_cursor_past_the_last_row_lands_on_it() {
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-cursor");
+        let mut held = Kept::default();
+        let (_, held_down) = run_on(&repo, &mut held, &DOWN.repeat(20));
+        assert!(held.view.cursor < 20, "{:?}", held.view);
+        let mut kept = Kept::on(View {
+            cursor: 99,
+            ..View::default()
+        });
+        let (_, drawn) = run_on(&repo, &mut kept, "");
+        assert_eq!(kept.view.cursor, held.view.cursor);
+        assert_eq!(last_frame(&drawn), last_frame(&held_down));
+    }
+
+    /// After the first visit's load, a later visit draws the rows it left
+    /// on its very first frame and starts no load: the ledger is not read
+    /// and no spool can turn. `r` on that visit reads it again as ever.
+    #[test]
+    fn a_later_visit_draws_the_last_rows_and_loads_only_on_r() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-rows");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        let loads = std::cell::Cell::new(0);
+        let (leave, drawn) = run_counting(&repo, &mut kept, "2", &loads);
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        assert_eq!(loads.get(), 1, "the first visit loads");
+        let left = last_frame(&drawn).to_string();
+
+        let (leave, drawn) = run_counting(&repo, &mut kept, "2", &loads);
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        assert_eq!(loads.get(), 1, "the second visit reads nothing");
+        assert_eq!(first_frame(&drawn), left);
+
+        let (_, drawn) = run_counting(&repo, &mut kept, "r", &loads);
+        assert_eq!(loads.get(), 2, "`r` reads the ledger again");
+        assert_eq!(last_frame(&drawn), left);
+    }
+
+    /// A first load that fails keeps no rows, so the next visit loads again
+    /// the way the first one did.
+    #[test]
+    fn a_visit_after_a_failed_first_load_loads_again() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-failed");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            &repo,
+            &Pipelines::builtin(),
+            &mut kept,
+            |_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(Err(anyhow::anyhow!("the ledger is locked")))
+                    .unwrap();
+                Pending::new(rx)
+            },
+            no_publish,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys("2"),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let drawn = String::from_utf8(out).unwrap();
+        assert!(drawn.contains("the ledger is locked"), "{drawn}");
+        assert!(kept.loaded.is_none() && kept.loading.is_none());
+
+        let loads = std::cell::Cell::new(0);
+        let (_, drawn) = run_counting(&repo, &mut kept, "", &loads);
+        assert_eq!(loads.get(), 1);
+        assert!(!drawn.contains("spoolway eval:"), "{drawn}");
+    }
+
+    /// Left while a load runs, the tab keeps that load running, with the
+    /// view and the rows on screen under it. When it lands while another
+    /// tab is open, the next visit draws its rows, on its filters and its
+    /// reset cursor, and starts no load of its own.
+    #[test]
+    fn a_load_left_running_lands_on_the_next_visit() {
+        use crate::screen::shell::{Hosting, Leave, Tab};
+        let (repo, _root_guard) = fixture_to_sort("screen-keep-landing");
+        let _hosting = Hosting::open(Tab::Eval);
+        let mut kept = Kept::default();
+        // The first load lands at once; the one the filter panel's `enter`
+        // starts is answered only once the tab has been left.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut later = Some(rx);
+        let mut asked = None;
+        let mut out = Vec::new();
+        let leave = run_screen_on(
+            &repo,
+            &Pipelines::builtin(),
+            &mut kept,
+            |filters| match filters.pipeline {
+                Some(_) => {
+                    asked = Some(filters.clone());
+                    Pending::new(later.take().unwrap())
+                }
+                None => load_now(&repo, filters),
+            },
+            no_publish,
+            &mut crate::screen::frame_writer::FrameWriter::new(),
+            &mut keys(&format!("{DOWN}f{DOWN}{RIGHT}\r2")),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(leave, Leave::Open(Tab::Queue));
+        let asked = asked.expect("the filter panel started a load");
+        assert!(matches!(kept.loading, Some(Mode::Loading { .. })));
+        assert_eq!(kept.view.filters, View::default().filters);
+        assert_eq!(kept.view.cursor, 1, "the view under the load");
+        let before = kept.loaded.as_ref().map(|l| l.generation);
+        assert!(before.is_some(), "the first load's rows are kept");
+
+        let fresh = load_to_end(&repo, &asked).unwrap();
+        let generation = fresh.generation;
+        tx.send(Ok(fresh)).unwrap();
+        let loads = std::cell::Cell::new(0);
+        let (_, drawn) = run_counting(&repo, &mut kept, "", &loads);
+        assert_eq!(loads.get(), 0);
+        assert!(kept.loading.is_none());
+        assert_eq!(kept.loaded.as_ref().map(|l| l.generation), Some(generation));
+        assert_eq!(kept.view.filters, asked);
+        assert_eq!(kept.view.cursor, 0);
+        assert_eq!(row_order(last_frame(&drawn)).len(), 1, "{drawn}");
     }
 
     /// `spoolway eval` prints the totals columns closed by `total`, and

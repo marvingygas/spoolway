@@ -5677,7 +5677,7 @@ pub fn refuse_nested_setup(top: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_toplevel(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     let out = run(dir, "git", &["rev-parse", "--show-toplevel"])?;
     // The same spelling rule as `main_checkout`: git's answer, in the form
     // `canonicalize` would give, so paths derived from either compare equal.
@@ -5724,9 +5724,11 @@ pub fn toplevel_raw(cwd: &Path) -> Result<PathBuf> {
 
 /// Run a command in `cwd` and return its stdout, or an error carrying stderr.
 ///
-/// Every `git` call and every `herdr` call the multiplexer backend makes runs
-/// through here, so a test can count them — see [`PROCESS_RUNS`]. Other
-/// processes, such as a lane's agent started by `herdr agent start` or a
+/// Every herdr call the multiplexer backend makes through `Herdr::call`, and
+/// most of its git calls, run through here, so a test can count them — see
+/// [`PROCESS_RUNS`]. A bounded call that stands in for one of them, such as
+/// [`run_git_hooked`] or the board's time-limited `agent list`, counts itself.
+/// Other processes, such as a lane's agent started by `herdr agent start` or a
 /// `kill`, are started elsewhere and are not counted.
 pub fn run(cwd: &Path, program: &str, args: &[&str]) -> Result<String> {
     run_with_env(cwd, program, args, &[])
@@ -5742,9 +5744,7 @@ pub fn run_with_env(
     envs: &[(&str, &str)],
 ) -> Result<String> {
     #[cfg(test)]
-    if let Ok(mut runs) = PROCESS_RUNS.lock() {
-        runs.push((cwd.to_path_buf(), std::thread::current().id()));
-    }
+    note_process_run(cwd);
     let output = Command::new(program)
         .args(args)
         .envs(envs.iter().copied())
@@ -5811,9 +5811,7 @@ pub(crate) fn run_git_hooked_within(
     limit: std::time::Duration,
 ) -> Result<String> {
     #[cfg(test)]
-    if let Ok(mut runs) = PROCESS_RUNS.lock() {
-        runs.push((cwd.to_path_buf(), std::thread::current().id()));
-    }
+    note_process_run(cwd);
     let shown = format!("git {}", args.join(" "));
     // Looked at when the deadline passes and before git is signalled: the
     // hook is gone afterwards.
@@ -5960,6 +5958,15 @@ pub(crate) fn running_hook_name(cwd: &Path, group: u32, hooks: &[&str]) -> Optio
 #[cfg(test)]
 static PROCESS_RUNS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Counts one process started outside [`run`] but standing in for one of its
+/// calls, such as the board's bounded `herdr agent list`.
+#[cfg(test)]
+pub(crate) fn note_process_run(cwd: &Path) {
+    if let Ok(mut runs) = PROCESS_RUNS.lock() {
+        runs.push((cwd.to_path_buf(), std::thread::current().id()));
+    }
+}
 
 /// How many processes [`run`] has started with `cwd` under `dir` so far, on
 /// any thread — see [`PROCESS_RUNS`].

@@ -25,8 +25,8 @@
 //! The eval tab's load turns the spool with neither. That load already runs
 //! on a thread of its own while the tab's loop reads a tab's digit and `q`,
 //! so the loop draws each frame itself between key reads, laid down by
-//! [`spool_frame`] on the clock [`frame_at`], [`until_change`] and
-//! [`hold_left`] keep for every wait here.
+//! [`spool_frame`] on the clock [`frame_at`] and [`until_change`] keep for
+//! every wait here.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -39,17 +39,15 @@ use super::PollableRead;
 use super::frame_writer::FrameWriter;
 
 /// How long the work runs before the spool shows. A key that finishes
-/// sooner draws nothing, so a quick key never flashes the spool up.
-pub(crate) const DELAY: Duration = Duration::from_millis(200);
+/// sooner draws nothing, so a quick key never flashes the spool up. There is
+/// no hold after it: the spool comes down the moment the work ends, so no
+/// wait ever lasts longer than the work itself.
+pub(crate) const DELAY: Duration = Duration::from_millis(300);
 
 /// How long each frame of the mark stays up before the other replaces it:
 /// four times the board masthead's once a second, so even a one-second
 /// wait visibly turns.
 pub(crate) const FLIP: Duration = Duration::from_millis(250);
-
-/// The least time the spool stays up once it has shown, however soon the
-/// work returns after it, so it never flickers on and straight off.
-pub(crate) const HOLD: Duration = Duration::from_millis(250);
 
 /// The mark alone, with no wordmark, as half-block art: six columns by three
 /// rows, one row set per frame of the mark.
@@ -152,19 +150,13 @@ pub(crate) fn until_change(elapsed: Duration) -> Duration {
     }
 }
 
-/// How much longer the spool stays up once the work ended at `ended`, having
-/// first shown at `shown` — both measured from the work's start.
-pub(crate) fn hold_left(shown: Duration, ended: Duration) -> Duration {
-    (shown + HOLD).saturating_sub(ended)
-}
-
 /// A frame already on screen, and the pane size it was written for: what
 /// [`FrameWriter::last`] answers, and what the spool is laid over.
 type Last = (Vec<String>, (usize, usize));
 
 /// The drawing thread: turn the spool over `last` through `writer` until
-/// `stop` says the work is done, then hold it up out to [`HOLD`]. Whether
-/// the spool was ever drawn.
+/// `stop` says the work is done, and answer whether the spool was ever
+/// drawn.
 ///
 /// A dropped sender stops it the same as a sent stop, so a work that panics
 /// never leaves this turning while the scope it runs in waits to join it.
@@ -176,7 +168,6 @@ fn turn(
     start: Instant,
 ) -> bool {
     let mut drawn = None;
-    let mut shown = None;
     loop {
         let elapsed = start.elapsed();
         if let Some(frame) = frame_at(elapsed)
@@ -190,18 +181,13 @@ fn turn(
             // the loop's next normal frame, not by this one.
             writer.write_frame(&rows, pane, out);
             drawn = Some(frame);
-            shown.get_or_insert(elapsed);
         }
         match stop.recv_timeout(until_change(start.elapsed())) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let Some(shown) = shown else {
-        return false;
-    };
-    std::thread::sleep(hold_left(shown, start.elapsed()));
-    true
+    drawn.is_some()
 }
 
 /// Run `work` on this thread with the loading spool turning over the tab
@@ -260,7 +246,7 @@ pub(crate) fn under_spool<T>(
 /// work until the work returns, and a tab returns only once the person
 /// leaves it again. So `work` is handed the terminal as [`Drawn`], whose
 /// first write stops the drawing thread, waits for it, and only then writes.
-/// The spool keeps to the same clock and hold either way.
+/// The spool keeps to the same clock either way.
 ///
 /// Typed keys are thrown away once the spool has shown, as [`under_spool`]
 /// throws them away, but when `work` next asks the keyboard for a key rather
@@ -334,7 +320,7 @@ pub(crate) struct Drawn<'a, W> {
 
 impl<W> Drawn<'_, W> {
     /// Stop the drawing thread, if it still turns, and wait for it to let go
-    /// of the terminal, held up out to [`HOLD`] if it showed.
+    /// of the terminal.
     fn stop(&mut self) {
         let Some((stop, turning)) = self.turning.take() else {
             return;
@@ -554,30 +540,22 @@ mod tests {
     #[test]
     fn the_spool_waits_out_the_delay_before_it_shows() {
         assert_eq!(frame_at(Duration::ZERO), None);
-        assert_eq!(frame_at(ms(199)), None);
-        assert_eq!(frame_at(ms(200)), Some(0));
-        assert_eq!(until_change(Duration::ZERO), ms(200));
-        assert_eq!(until_change(ms(120)), ms(80));
+        assert_eq!(frame_at(ms(299)), None);
+        assert_eq!(frame_at(ms(300)), Some(0));
+        assert_eq!(until_change(Duration::ZERO), ms(300));
+        assert_eq!(until_change(ms(120)), ms(180));
     }
 
     #[test]
     fn the_spool_flips_every_quarter_second_once_up() {
-        assert_eq!(frame_at(ms(449)), Some(0));
-        assert_eq!(frame_at(ms(450)), Some(1));
-        assert_eq!(frame_at(ms(699)), Some(1));
-        assert_eq!(frame_at(ms(700)), Some(0));
+        assert_eq!(frame_at(ms(549)), Some(0));
+        assert_eq!(frame_at(ms(550)), Some(1));
+        assert_eq!(frame_at(ms(799)), Some(1));
+        assert_eq!(frame_at(ms(800)), Some(0));
         assert_eq!(frame_at(ms(2400)), Some(0));
-        assert_eq!(until_change(ms(200)), ms(250));
-        assert_eq!(until_change(ms(300)), ms(150));
-        assert_eq!(until_change(ms(450)), ms(250));
-    }
-
-    #[test]
-    fn the_spool_stays_up_at_least_the_hold_once_shown() {
-        // Shown at 200 ms, work back at 300 ms: held out to 450 ms.
-        assert_eq!(hold_left(ms(200), ms(300)), ms(150));
-        assert_eq!(hold_left(ms(200), ms(450)), Duration::ZERO);
-        assert_eq!(hold_left(ms(200), ms(2400)), Duration::ZERO);
+        assert_eq!(until_change(ms(300)), ms(250));
+        assert_eq!(until_change(ms(400)), ms(150));
+        assert_eq!(until_change(ms(550)), ms(250));
     }
 
     #[test]
@@ -738,11 +716,11 @@ mod tests {
         assert!(input.discarded);
     }
 
-    /// The work returns the moment frame A is on screen, and the spool is
-    /// still held up out to the hold. The spool cannot show before the delay
-    /// and the hold is a sleep, so the bound holds on any machine.
+    /// The work returns the moment frame A is on screen, and the spool comes
+    /// down with it, well before frame B would have been due. A hold would
+    /// keep it up out to a fixed time past the first frame instead.
     #[test]
-    fn the_spool_is_held_up_when_the_work_returns_just_after_it_shows() {
+    fn the_spool_comes_down_the_moment_the_work_returns_after_it_shows() {
         let mut writer = written();
         let ((mut out, seen), mut input) = (watched(), Typed::default());
         let start = Instant::now();
@@ -750,7 +728,10 @@ mod tests {
             seen.recv_timeout(BACKSTOP).expect("frame A never drawn");
         });
         let took = start.elapsed();
-        assert!(took >= DELAY + HOLD, "the spool came down after {took:?}");
+        assert!(
+            took < DELAY + FLIP,
+            "the spool stayed up until {took:?}, past the work's end"
+        );
         assert!(input.discarded);
     }
 

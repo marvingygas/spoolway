@@ -27,7 +27,9 @@ enum View {
     Failed(Notice),
 }
 
-/// The prompts section while the tab is open. Built fresh on every visit.
+/// The prompts section while the tab is open. Built fresh on every visit, then
+/// opened on the cursor and search the tab kept from the last one — see
+/// [`super::View`].
 pub(super) struct PromptsSection {
     /// Every prompt the checkout's `.spoolway/prompts/` holds, sorted.
     names: Vec<String>,
@@ -38,9 +40,9 @@ pub(super) struct PromptsSection {
     pub(super) stale: Option<String>,
     view: View,
     /// Which prompt the cursor is on, among the ones the search leaves.
-    cursor: usize,
+    pub(super) cursor: usize,
     /// The search query, kept after `enter` leaves the search row.
-    filter: String,
+    pub(super) filter: String,
 }
 
 /// The column `overridden` starts at, counted from the prompt's name: the
@@ -219,13 +221,17 @@ impl PromptsSection {
     }
 
     /// The list box's lines, `width` columns each: the search row while a
-    /// query is typed, a blank row, then every prompt the search leaves with
-    /// `overridden` beside those the layer holds, cut to `rows` with the
-    /// cursor's row kept in view.
+    /// query is typed or narrows the list, a blank row, then every prompt
+    /// the search leaves with `overridden` beside those the layer holds, cut
+    /// to `rows` with the cursor's row kept in view.
     pub(super) fn lines(&self, rows: Option<usize>, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
+        // A search left in place keeps its row without the cursor, as the
+        // config section's does.
         if matches!(self.view, View::Search) {
             lines.push(format!("search: {}▏", self.filter));
+        } else if !self.filter.is_empty() {
+            lines.push(format!("search: {}", self.filter));
         }
         lines.push(String::new());
         let matches = self.matches();

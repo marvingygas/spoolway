@@ -338,6 +338,9 @@ pub struct Config {
     /// field order is `config.toml`'s section order (see [`Config::render`]),
     /// so this is declared here rather than after every open-ended table.
     pub issue_tracking: IssueTrackingConfig,
+    /// Where this VM publishes its ledger as CSV for the rest of a team to
+    /// read. See [`SharedConfig`] and [`crate::publish`].
+    pub shared: SharedConfig,
     /// Agent profiles, referenced by name from a pipeline step's `agent:`.
     pub agents: BTreeMap<String, AgentProfile>,
     /// What a model costs, and how big its context window is, keyed by a glob
@@ -376,6 +379,7 @@ impl Default for Config {
             housekeeping: HousekeepingConfig::default(),
             watch: WatchConfig::default(),
             issue_tracking: IssueTrackingConfig::default(),
+            shared: SharedConfig::default(),
             agents: AgentProfile::defaults(),
             // Empty for the same reason no model name ships in `[agents]`:
             // spoolway does not know what you run, and a guessed price is worse
@@ -446,6 +450,64 @@ impl Default for IssueTrackingConfig {
             project_key: String::new(),
             key_in_names: true,
             ask_to_deactivate: true,
+        }
+    }
+}
+
+/// `[shared]`: publishing this VM's ledger as CSV into a folder a team
+/// shares. Nothing is published until `dir` is set, so a project that never
+/// names it behaves exactly as before.
+///
+/// The tracked config says where the folder is and how often to publish, once
+/// for everyone. A person's overrides layer then changes only what is theirs:
+/// their name, the folder's path on their VM, the interval, or `enabled`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SharedConfig {
+    /// The shared folder: absolute, or `~`-relative. Blank means sharing is
+    /// off. A relative path is refused by `spoolway publish` rather than read
+    /// against the repo root, since the same tracked line would then name a
+    /// different folder in every checkout.
+    pub dir: String,
+
+    /// How often a running dispatcher publishes, spelled the way
+    /// `housekeeping.calibrate_window` is, through [`human_duration`]. Read
+    /// through [`SharedConfig::interval`], which never goes under a minute.
+    #[serde(with = "human_duration")]
+    pub publish_every: Duration,
+
+    /// Whose rows these are. Blank reads `git config user.name`. It sits in
+    /// the file path, so it is what keeps two people's files apart.
+    pub person: String,
+
+    /// `false` stops this VM publishing whatever `dir` says. The tracked
+    /// config switches sharing on for everyone, and this is how one person
+    /// opts out from their own overrides.
+    pub enabled: bool,
+}
+
+impl SharedConfig {
+    /// The shortest time between two publishes. A `publish_every` of `0s`
+    /// parses, and would publish after every pass: a commit and a push to the
+    /// team's git host every few seconds. Anything under this is read as this.
+    pub const MIN_PUBLISH_EVERY: Duration = Duration::from_secs(60);
+
+    /// `publish_every`, raised to [`SharedConfig::MIN_PUBLISH_EVERY`].
+    pub fn interval(&self) -> Duration {
+        self.publish_every.max(Self::MIN_PUBLISH_EVERY)
+    }
+}
+
+impl Default for SharedConfig {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            // Publishing on every banked line would rewrite the file each
+            // time. An hour keeps the numbers recent enough to read in a
+            // meeting without that churn.
+            publish_every: Duration::from_secs(3_600),
+            person: String::new(),
+            enabled: true,
         }
     }
 }
@@ -1906,6 +1968,9 @@ pub(crate) fn unknown_keys(raw: &str) -> Vec<Vec<String>> {
     }
     if let Some(table) = sub("issue_tracking") {
         collect_refused::<IssueTrackingConfig>(&["issue_tracking"], table, &mut out);
+    }
+    if let Some(table) = sub("shared") {
+        collect_refused::<SharedConfig>(&["shared"], table, &mut out);
     }
     if let Some(agents) = sub("agents") {
         for (name, profile) in agents {

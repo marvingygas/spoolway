@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/reload.rs", "src/cut.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs"]
 ---
 
 # The dispatcher
@@ -187,6 +187,23 @@ for the list of agents once.
 A lane that ends is noticed on the next pass, because the list of agents no longer shows it.
 That pass also asks herdr for workspaces, panes and tabs.
 
+### Publishing for a team
+
+When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV. The first
+publish happens when the dispatcher starts, and then one happens every `publish_every`, which is
+one hour by default. With sharing off, the dispatcher never publishes.
+
+The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
+pass. A publish that is still running when the next interval comes is not joined by a second one.
+
+When the dispatcher stops, it waits up to 30 seconds for a publish that is still running, so the
+last publish of a run is not cut off. A publish that has not finished by then is left behind.
+
+A failed publish does not stop or slow the dispatcher. The dispatcher tries again at the next
+interval, and not on every pass, so an unreachable folder is asked once per interval. Each publish
+writes `shared-publish.json` in the project home with the last good publish and the last failure.
+`spoolway doctor` reads it. See [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+
 ## What runs next
 
 When more tasks are ready than there are free slots, the pass sorts them:
@@ -230,9 +247,14 @@ The opening is one message naming the task file's path. A step that lists `skill
 one message per skill, in the order listed, and then that message. The first message is typed
 when the lane starts. The unsent ones are saved with the lane in `lanes.json`.
 
+A lane that is `blocked` when it starts is sent nothing, and it is not stopped. This is the case
+for a Claude lane on its [trust dialog](agents.md#a-claude-lane-on-the-trust-dialog). Every
+message stays in `lanes.json` until the person has answered and the lane is at its prompt.
+
 A later pass types the next message when the lane's turn has ended. It types nothing into a
 lane that is working or waiting on a permission prompt. A step with several skills therefore
-takes one pass per skill to open.
+takes one pass per skill to open. If herdr refuses a message, the pass shows a problem line,
+keeps the message and tries again on the next pass.
 
 ## The spoolway a lane runs
 
@@ -287,6 +309,21 @@ with no pid once it has stopped, next to a count of the steps still working: `di
 turns while that count is above zero. On `enter`, until the child's first pass is over, or the
 dispatcher has started a lane or a command step, the tab covers the board with a keyless `starting dispatcher` popup. See
 [`spoolway`](cli-reference.md#spoolway).
+
+The dispatch tab opens on its last reading and refreshes. The first time it opens, it reads the
+queue before it draws. Each time you come back to it, it draws the reading it last took at once
+and starts a fresh one, which replaces the rows when it lands. Until then the rows can be up to
+one reading old. Leaving the queue or routines tab does not wait for a reading still running.
+
+A tab keeps its view until spoolway quits. Coming back to any tab shows its search, filters,
+sort, cursor, section, and the eval tab's totals or per-task view as they were left. Every
+tab but eval reads its rows again on every visit, so a change made from the command line shows.
+The eval tab keeps the rows of its last read until `r` or the filter panel, as
+[Comparing pipelines](eval.md) describes. A cursor past the end of a list that came back
+shorter moves to its last row. The queue tab's
+cursor follows its group, so it stays on that group when another group above it leaves the list.
+A search that narrows a list keeps its `search:` row drawn, so a row it hides is accounted for.
+Ticked rows and gates are not kept. Nothing of this is saved to disk.
 
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
@@ -386,7 +423,7 @@ The greeting follows the local hour and ends in a full stop.
 | 18:00 to 21:59 | `Good evening` |
 | 22:00 to 04:59 | `Working late` |
 
-The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board reads the name once, when it opens.
+The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board draws its first frame without the name and adds it within about a second. It reads the name once, when it opens.
 
 While a dispatcher holds the lock and at least one job is enabled, the job ledger follows `nothing queued`, after one blank row. It uses the busy board's own words and order, and is centred as one block. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running lists no jobs. When a job fires and queues its routine, the board switches back to the busy layout by itself.
 
@@ -415,7 +452,7 @@ An empty board draws no `RECENT`, whether a dispatcher is running or not. The bo
 | OUT | Output tokens this step has produced. |
 | COST | What this step has cost. |
 | TIME | How long the lane's pane has been busy on this step. A paused or blocked row's TIME does not grow. |
-| NEXT | For a running or starting task, the step it goes to on pass. For one with a scheduled pause, `→ paused after <step>`. For a queued task, what it waits on, the issue hook it is running, such as `` `started` hook running 2m (stopped at 10m)``, the worktree cut it is waiting on, such as `cutting worktree 24s (stopped at 10m)`, or that a dependency it names is not a task. Under `dispatch.priority = "reserve"`, a task that a held slot keeps out reads `<cap> slot held for group <group>`, where `<cap>` is the agent profile or, for a model's own `slots`, the model. A task that waits because the cap is full reads `waiting for a worker slot to free up`. A queued task whose first dependency was closed without a pull request reads `` based on `main`: `a-noop` closed without a pull request `` once nothing else holds it. For a command step that has exited non-zero, the destination of its failure: the step's `on_fail`, or `blocked` when it names none, or the exit of its destination's spent `loop:`. For a paused task, the outcome the pause caught and where a resume sends it, key first: `[r] review failed → implement`; a caught pass reads `[r] → e2e`. A task parked before it ever started reads `→ queued — [r] resumes it`. A queued task, or one parked before it started, whose `gate_at:` names a step its pipeline does not define reads ``<queued or live> task `<id>` has `gate_at: <step>`, which pipeline `<pipeline>` does not define. change `gate_at:` in the task to a step `<pipeline>` has.`` One whose `gate_at:` names a command step reads ``<queued or live> task `<id>` has `gate_at: <step>`, which runs a command in pipeline `<pipeline>` — only an agent step can be held for a person. its exit is not held. change `gate_at:` in the task to an agent step, or delete it.`` A task the dispatch tab's stop popup parked reads `→ <step> — resumes when dispatching starts`. A paused task held or parked on a step its pipeline no longer defines reads ``stopped at `<step>`, which `<pipeline>` no longer defines``. A paused task whose resume has no other step to name reads `[r] resume`, or `no step named` while a dependency or its own lane is busy. A `hook_failed` task reads `[r] rerun hook  [k] skip hook`. A blocked task waiting for a person reads `[r] → <step>`, naming the step a resume sends it back to. When that step is not in the pipeline, it reads ``[r] pick a step — `<step>` is gone``. A task that cleanup held for a worktree off its branch reads `[r]` and the reason instead, such as ``[r] worktree on a detached HEAD, not `task/cart-totals` ``. While a dependency or the task's own lane is busy, the row reads `→ <step>` with no key. For a lane holding a permission prompt, `press a key in pane \`<task> · <step>\``. NEXT never names a step the task walks past. When a pass or a resume leads onto one, NEXT names the first step after it that the task runs. |
+| NEXT | For a running or starting task, the step it goes to on pass. For one with a scheduled pause, `→ paused after <step>`. For a queued task, what it waits on, the issue hook it is running, such as `` `started` hook running 2m (stopped at 10m)``, the worktree cut it is waiting on, such as `cutting worktree 24s (stopped at 10m)`, or that a dependency it names is not a task. Under `dispatch.priority = "reserve"`, a task that a held slot keeps out reads `<cap> slot held for group <group>`, where `<cap>` is the agent profile or, for a model's own `slots`, the model. A task that waits because the cap is full reads `waiting for a worker slot to free up`. A queued task whose first dependency was closed without a pull request reads `` based on `main`: `a-noop` closed without a pull request `` once nothing else holds it. On a stopped dispatch tab, with no dispatcher running, a queued task that would read any of those three lines reads `dispatcher is not running` instead. `spoolway queue list` never reads it. For a command step that has exited non-zero, the destination of its failure: the step's `on_fail`, or `blocked` when it names none, or the exit of its destination's spent `loop:`. For a paused task, the outcome the pause caught and where a resume sends it, key first: `[r] review failed → implement`; a caught pass reads `[r] → e2e`. A task parked before it ever started reads `→ queued — [r] resumes it`. A queued task, or one parked before it started, whose `gate_at:` names a step its pipeline does not define reads ``<queued or live> task `<id>` has `gate_at: <step>`, which pipeline `<pipeline>` does not define. change `gate_at:` in the task to a step `<pipeline>` has.`` One whose `gate_at:` names a command step reads ``<queued or live> task `<id>` has `gate_at: <step>`, which runs a command in pipeline `<pipeline>` — only an agent step can be held for a person. its exit is not held. change `gate_at:` in the task to an agent step, or delete it.`` A task the dispatch tab's stop popup parked reads `→ <step> — resumes when dispatching starts`. A paused task held or parked on a step its pipeline no longer defines reads ``stopped at `<step>`, which `<pipeline>` no longer defines``. A paused task whose resume has no other step to name reads `[r] resume`, or `no step named` while a dependency or its own lane is busy. A `hook_failed` task reads `[r] rerun hook  [k] skip hook`. A blocked task waiting for a person reads `[r] → <step>`, naming the step a resume sends it back to. When that step is not in the pipeline, it reads ``[r] pick a step — `<step>` is gone``. A task that cleanup held for a worktree off its branch reads `[r]` and the reason instead, such as ``[r] worktree on a detached HEAD, not `task/cart-totals` ``. While a dependency or the task's own lane is busy, the row reads `→ <step>` with no key. For a lane holding a permission prompt, `press a key in pane \`<task> · <step>\``. For a Claude lane held on its trust dialog, ``trust <folder>: press Yes in pane `<task> · <step>` `` — see the `prompt` state below. NEXT never names a step the task walks past. When a pass or a resume leads onto one, NEXT names the first step after it that the task runs. |
 
 `spoolway eval --by task` gives the task's whole bill.
 
@@ -447,10 +484,10 @@ stateDiagram-v2
 
 | State | Meaning |
 |---|---|
-| `queued` | Waiting for its dependencies and a free slot. Also a task back on a step whose old lane is still open and idle, until a new lane starts. |
+| `queued` | Waiting for its dependencies and a free slot. Also a task back on a step whose old lane is still open and idle, until a new lane starts. On a stopped dispatch tab, a queued task that only needs a dispatcher reads `dispatcher is not running` in NEXT. |
 | `starting` | The dispatcher is booting the lane, or cutting the worktree and starting the run of a command step. herdr does not list a lane until the boot is well along. The logo turns the same as it does for `running`. |
 | `running` | A lane is working the current step. The row reads `● running`. For a command step that runs with no pane, TIME shows how long it has run. |
-| `prompt` | A live lane's pane is holding a permission prompt. Read fresh off the lane list every redraw, and gone the instant the prompt is answered. Not resumable: the task has not stopped. |
+| `prompt` | A live lane's pane is holding a permission prompt. Read fresh off the lane list every redraw, and gone the instant the prompt is answered. Not resumable: the task has not stopped. NEXT reads ``press a key in pane `<task> · <step>` ``. A Claude lane that started in a folder Claude does not trust is on Claude's trust dialog. Its NEXT names that folder from `~` instead: ``trust ~/.spoolway/shop/worktrees/login: press Yes in pane `login · implement` ``. The dispatcher reads Claude's config file once, before the lane starts, and writes nothing to it. A Yes in the pane saves trust for the lane's repo, so later lanes there start without asking. The folders a lane is granted with `--add-dir` are never named, because Claude does not ask about them. Any other prompt, the pre-approved-settings dialog included, keeps the plain line. |
 | `silent` | A live lane has not answered the last reminder the dispatcher sent it. Drawn `● silent`. The task stays on its step and the lane is reminded again. A usage limit clears by itself, and the row reads `running` once the lane writes a turn. A lane that will never answer, such as a dead pane, stays silent: restart the step with `restart` in the board's options menu. See [A lane that settles without reporting](#a-lane-that-settles-without-reporting). |
 | `paused` | The task's own stage is `paused`: a gate, or a `pause` from the options menu or the dispatch tab's stop. |
 | `hook_failed` | The task's own stage is `hook_failed`: an issue-tracking hook failed on `queued`, `started` or `done`. Drawn `● hook failed`. NEXT reads `[r] rerun hook  [k] skip hook`. |
@@ -580,7 +617,7 @@ panels are drawn this way, and so is the pause panel on a command step.
 `u` writes the same reload request as `spoolway dispatch reload` and waits for the dispatcher's
 answer. See [Reloading](#reloading). The loading spool turns over the dimmed board while the
 reload is asked, the same as for every other key that does work. It shows only once the wait
-passes 200 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
+passes 300 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
 the spool shows are thrown away. A dispatcher in the middle of a pass answers only once that pass
 ends, so the spool can turn for some seconds.
 
@@ -979,7 +1016,7 @@ claude   slots 0/1 · 1 held
 pi   slots 1/∞   small-local   0/1 · 1 held
 ```
 
-The count is the number of slots started groups hold on that cap. The NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
+The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
 
 The job ledger lists every enabled job with its next firing:
 
@@ -1070,9 +1107,10 @@ checked-in file to override. Its strip numbers `DISPATCH`, `QUEUE`, `ROUTINES` a
 to `4`, and `4` opens eval.
 
 The tab has four sections, named in its list box's title. The open one is bracketed. The tab
-always opens on config. `→` moves the brackets one section right, wrapping from active back to
-config, and `←` moves them one section left, wrapping from config to active. They move the
-section only while the section is at rest. They do nothing inside a search row or a popup.
+opens on config the first time, and on the section it was left on after that. `→` moves the
+brackets one section right, wrapping from active back to config, and `←` moves them one section
+left, wrapping from config to active. They move the section only while the section is at rest.
+They do nothing inside a search row or a popup.
 
 ```
 ╭─ [config]   pipeline   prompts   active (2) ─────────────────────────────────╮
@@ -1137,7 +1175,8 @@ The options menu is titled with the key. It offers `delete override` when the la
 
 While the `search:` row is open the key line reads `[enter] search   [esc] cancel`. What is
 typed narrows the list to the keys whose dotted name or shown value holds it, so `not set` finds
-exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. A search that
+exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. After `enter`, the `search:` row stays at
+the top of the list while the search narrows it. A search that
 leaves no key leaves nothing for `enter` or `o` to open, so the key line drops
 `[enter] set value` and `[o] options` until a key matches again. A list taller than
 the screen keeps the cursor's row in view, and its last row says how many keys are out of sight,
@@ -1217,6 +1256,7 @@ number of steps it is set on. Only the pipelines in the repo's `.spoolway/` are 
 ```
 
 `↑` and `↓` move the cursor, and `f` opens a `search:` row that narrows the list by field name.
+After `enter`, the `search:` row stays at the top of the list while the search narrows it.
 A search that leaves no field drops `[enter] select` and `[o] options` from the key line until a
 field matches again, since neither has a field to act on.
 `w` opens the overrides folder.
@@ -1342,7 +1382,8 @@ layer already holds a copy of reads `overridden`.
 ```
 
 `↑` and `↓` move the cursor. `f` opens a `search:` row that narrows the list to the prompts whose
-name holds what is typed, and `overridden` finds the prompts the layer holds. A search that leaves
+name holds what is typed, and `overridden` finds the prompts the layer holds. After `enter`, the
+`search:` row stays at the top of the list while the search narrows it. A search that leaves
 no prompt drops `[enter] override` from the key line until a prompt matches again.
 
 A prompt override replaces the whole `PROMPT.md`, so the tab has no field for it and starts no
@@ -1663,7 +1704,18 @@ override follows the same rule: `spoolway pipeline override` writes a patch file
 dispatcher uses it only after a restart or a reload. `spoolway pipeline check` names each
 pipeline file or override patch that differs from the loaded copy. The board's
 [`config changed` line](#the-config-changed-line) says when pipelines or config keys differ, and
-its `u` key reloads them. `spoolway pipeline check` prints:
+its `u` key reloads them. These commands and the board read the copy, each pipeline file and
+`config.toml` again only when its size, modification time, inode or change time is different. They
+list each pipeline folder every time, so an added or removed pipeline file shows on the next
+reading.
+
+The board applies the same rule to `lanes.json`, `lane_aliases.json` and the two job stores. It
+reads each file again only when its size, modification time, inode or change time is different, so
+a change to any of them shows on the next reading. It resolves each task's `worktree_path` once,
+and resolves it again when the path in the task file changes. It works out the release channel
+once for each process.
+
+`spoolway pipeline check` prints:
 
 ```
 $ spoolway pipeline check
@@ -1814,6 +1866,10 @@ A lane whose multiplexer reports it `blocked` is on a permission prompt. The boa
 live off the lane list every redraw: the row draws `● prompt` with the pane named in NEXT, and
 nothing is sent to it. The task's own stage does not move. Answer the prompt and the row reads
 `running` again on the next redraw.
+
+The board waits at most two seconds for herdr's answer. When herdr is slower, the board stops that
+call and draws the lane states from the last answer it got. The next redraw asks again. A board
+that has no earlier answer draws no lane states. The dispatcher's own herdr calls have no such limit.
 
 A lane whose last reminder is unanswered is silent. The board and `spoolway queue list` read
 this from the lane's record in `lanes.json` and draw `● silent`.
@@ -2238,7 +2294,7 @@ When a task reaches `done`:
 6. The `removing/<task>` file is deleted. The `conflicts` and `pull req` lines that the handover
    step printed are copied into a `## Handover` section of the task file. The task file moves to
    `archive/`. The task's run files and every codex session home made for it are deleted.
-7. One line for the task is appended to `archive/index.jsonl`.
+7. The task's line is added to `archive/index.jsonl`.
 
 ### A worktree that is off its branch
 
@@ -2355,8 +2411,9 @@ standard error and leaves the task queued. Run the command again once the worktr
 
 ### The archive index
 
-`archive/index.jsonl` holds one JSON line for each archived task. The `<id>.md` files in
-`archive/` stay as they are, and the index is a copy that spoolway can always rebuild from them.
+`archive/index.jsonl` holds one JSON line for each archived task. The last line is `{"end":N}`, where
+`N` is the number of task lines before it. The `<id>.md` files in `archive/` stay as they are, and
+the index is a copy that spoolway can always rebuild from them.
 
 | Field | Holds |
 |---|---|
@@ -2392,7 +2449,9 @@ folder's.
 Archiving a task adds its line to a screen's cache without reading any other archived file.
 
 The index is rebuilt from the `<id>.md` files when it is missing, when a line does not parse or
-has no `plan` field, or when the folder has changed since the index was written. A file that does not parse is left out.
+has no `plan` field, when the last line is not an `{"end":N}` line or `N` does not match the
+number of task lines, or when the folder has changed since the index was written. A power loss
+that cuts the index short therefore costs a rebuild and nothing else. A file that does not parse is left out.
 A rebuilt line uses the file's modification time as `archived_at` and the file's creation time as `created_ns`.
 
 The retention sweep removes the line of every archive file it deletes. It never deletes

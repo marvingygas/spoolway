@@ -48,8 +48,9 @@ const THRESHOLD: libc::c_int = 128 * 1024;
 /// thread's own arena instead of a mapping of their own, and that arena keeps
 /// up to 64 MB free at its top. [`trim`] does not shrink the top of an arena
 /// other than the main one, so on glibc 2.39 about 30 MB stayed resident
-/// after every load that landed that way: `footprint`'s check that the UI is
-/// back under budget after leaving Eval failed in about half its runs on CI.
+/// after every load that landed that way: `footprint`'s check on the UI after
+/// leaving Eval, which allows the rows the tab keeps but not this, failed in
+/// about half its runs on CI.
 /// Setting either value also turns the raising off.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn fix_thresholds() {

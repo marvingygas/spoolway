@@ -1,6 +1,6 @@
 ---
 domain: cost
-covers: ["src/usage.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
+covers: ["src/usage.rs", "src/transcript_index.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs", "src/publish.rs"]
 ---
 
 # Cost accounting
@@ -51,7 +51,7 @@ the check that sees the lane finished, so a lane of a few seconds can show up to
 A transcript can grow after the lane is torn down. Every `spoolway eval` reads settled sessions
 again and appends one line for the turns that arrived later. That line carries no `outcome`.
 Lanes still running are left alone. One read walks the transcript store of
-claude and pi once, however many sessions the ledger names. codex sessions are looked up one
+claude and pi once, and parses the ledger once, however many sessions the ledger names. codex sessions are looked up one
 at a time.
 
 A lane banked more than once still counts as one lane. `spoolway eval`
@@ -111,6 +111,31 @@ subagent on its own. See [The directory table](eval.md#the-directory-table).
 
 codex sessions are not swept. Its session store records no working directory, so there is
 nothing to match against a watched root.
+
+### The transcript index
+
+The sweep remembers what it learns about each transcript in `~/.local/state/spoolway/transcript-index`.
+For each transcript path it keeps the directory the session ran in, and the size and modification
+time the file had when it was last read. An unchanged transcript is not opened again. A transcript
+outside every watched directory is opened once on the machine, by whichever project reads it
+first. One inside a watched directory is opened once by each project that watches it.
+
+The index also keeps the skills and the time span that `spoolway eval` shows for a session. A new
+`spoolway eval` process reads these from the index, so it opens no transcript that is unchanged
+since the last read. A skill read stored by a build that finds skills differently is read again.
+A transcript that cannot be read is not stored.
+
+When spoolway looks for the transcript of a session id, it checks the index first. If the index
+holds a file for that id, spoolway uses it without walking the transcript store. If that file has
+moved, spoolway walks the store.
+
+A transcript counts as unchanged only while its size and modification time match the index. A
+transcript that grew is read again. One that shrank or was replaced is read from the start.
+
+The index is only a shortcut. If the file is missing or damaged, spoolway reads the transcripts
+and writes a fresh one. If a project's ledger is deleted and set up again, its transcripts are
+read again and banked into the new ledger. Entries for transcripts that are no longer on disk are
+dropped.
 
 ### Worktree spend
 
@@ -307,6 +332,49 @@ record no cost, so the price table answers for them, one turn at a time.
 
 Each line records the `pipeline_version` its pipeline file carried when the lane started, and
 what the lane reported. See [Comparing pipelines](eval.md).
+
+## Published as CSV
+
+`spoolway publish` writes the whole ledger as one CSV file into the shared folder named by
+[`[shared] dir`](configuration.md#shared--publish-the-ledger-for-a-team). No ledger line says which
+person or VM wrote it, so the file adds that.
+
+```
+<dir>/<person>/<hostname>-<id>/<repo>.csv
+```
+
+`<id>` is the first four characters of `/etc/machine-id`, so two VMs cloned with one hostname still
+get a folder each. A machine without that file, such as macOS, takes an id made once and kept in
+`~/.spoolway/machine-id`. `<repo>` is the `origin` remote URL folded into a file name, such as
+`github.com-acme-webshop`. `git@github.com:acme/webshop.git` and `https://github.com/acme/webshop`
+give the same name. Any character in `<person>`, `<hostname>` or `<repo>` other than a letter, a
+digit, `.`, `_` or `-` becomes `-`. No two VMs write one file, so any number can publish into one
+folder.
+
+The file has one row per ledger line. Its first three columns are:
+
+| Column | Holds |
+|---|---|
+| `person` | Who publishes, from `[shared] person` or `git config user.name`. |
+| `host` | The same `<hostname>-<id>` as the folder. |
+| `project` | The remote URL as `github.com/acme/webshop`. |
+
+Every key any ledger line holds is a column after them. A nested object spreads over one column per field,
+so `tokens` becomes `tokens_input`, `tokens_output`, `tokens_cache_read`, `tokens_cache_write_5m`,
+`tokens_cache_write_1h` and `tokens_reasoning`, and a command step's `command` becomes `command_id`
+and `command_exit`. A line that lacks a key leaves its cell empty, so lane lines, command step lines
+and directory lines share one header. A directory line's `dir` path is kept as it is.
+
+The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `pipeline_version`, `agent`, `kind`, `model`,
+`session`, `round`, `run`, `outcome`, `commit`, `dir`, `turns`, `ctx_peak`, `wall_s`, the token
+columns, `cost_usd`, `reported_usd`, `blocked` and `complexity` come first when the ledger has them. Any other key follows, in the order the
+ledger first shows it.
+
+Only `usage.jsonl` is read. The file holds names, ids, counts, costs and paths, never a prompt, a
+reply or a message. A publish writes `<file>.tmp` and renames it over the old file, so a reader
+never sees half a file. A project with no `origin` remote is not published. When the shared folder
+is a git clone, the publish also commits and pushes the file. See
+[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## One ledger per project
 

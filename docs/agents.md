@@ -50,6 +50,35 @@ where its transcripts are read from.
 
 `spoolway agent list` prints this table for the installed binaries.
 
+### A Claude lane on the trust dialog
+
+Claude Code asks "Is this a project you created or one you trust?" when it opens in a folder it
+has not been told to trust. A lane that meets this dialog is waiting on a person.
+
+spoolway has no screen reader of its own. It takes the lane's state from herdr. herdr reports a
+Claude lane on this dialog as `blocked`, and spoolway reads that as a blocked lane. spoolway
+installs no herdr rule for this.
+
+herdr answers `agent start` with `agent_not_ready` while the dialog is up. spoolway reads that as
+a lane that has started. The pane stays open and the launch is not counted as a failure.
+
+spoolway sends no key to the dialog and no opening message to the lane. It sends the opening
+messages once the person has answered the dialog and the lane is at its prompt. See [What a lane
+is sent](dispatcher.md#what-a-lane-is-sent). If the person picks No and Claude exits, the lane is
+gone and is launched again like any lane that is gone.
+
+Before a Claude lane starts, spoolway reads Claude's config file, `~/.claude.json`, to see whether
+the lane's folder is trusted. When `CLAUDE_CONFIG_DIR` is set, it reads `.claude.json` in that
+folder instead. It writes nothing there. When the folder is not trusted, the board
+names it on the lane's prompt row, as described under [`prompt`](dispatcher.md#states).
+Claude saves the Yes for the lane's repo, so the next lane in that repo starts without asking. The
+folders a lane is granted with `--add-dir` are not checked, because Claude does not ask about
+them.
+
+herdr recognises the dialog through the rules of its Claude agent manifest. Keep that manifest
+current with `herdr server update-agent-manifests`. A herdr with outdated rules may not know a
+newer dialog wording. Then it does not report the lane as `blocked`.
+
 ### Telling an interrupted turn from a finished one
 
 Each kind writes a known last record when a person interrupts a turn with Escape. The

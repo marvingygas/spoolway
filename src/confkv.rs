@@ -194,6 +194,28 @@ pub const REFERENCE: &[Reference] = &[
                     tickets. false = open every group's tickets without asking.",
     },
     Reference {
+        key: "shared.dir",
+        values: "folder, or blank",
+        sentence: "The folder every VM publishes its ledger into as CSV, absolute or starting \
+                    with ~. Blank = publish nothing.",
+    },
+    Reference {
+        key: "shared.publish_every",
+        values: "time, e.g. 1h",
+        sentence: "How often a running dispatcher publishes this VM's CSV. Less than 1m \
+                    is read as 1m.",
+    },
+    Reference {
+        key: "shared.person",
+        values: "name, or blank",
+        sentence: "Whose rows these are. Blank = git's user.name.",
+    },
+    Reference {
+        key: "shared.enabled",
+        values: "true, false",
+        sentence: "false = this VM publishes nothing, whatever dir says.",
+    },
+    Reference {
         key: "agents.<profile>.kind",
         values: "claude, codex, pi",
         sentence: "Which agent program this profile starts.",
@@ -875,6 +897,21 @@ pub fn check_typed(key: &str, input: &str) -> Result<()> {
         && let Some(problem) = crate::tracking::not_bare_filename_problem(input)
     {
         bail!("{key}: it {problem}");
+    }
+    // The tracked line is read in every checkout, so a relative folder would
+    // name a different place in each, and `spoolway publish` refuses it. Said
+    // here as well, so the mistake is caught when it is typed.
+    if key == "shared.dir" {
+        let dir = input.trim();
+        // `~` and `~/...` only: `~alice/share` would need a home lookup that
+        // `spoolway publish` does not make, and it would refuse the value.
+        let home_relative = dir == "~" || dir.starts_with("~/");
+        if !dir.is_empty() && !home_relative && !std::path::Path::new(dir).is_absolute() {
+            bail!(
+                "`{key}` must be an absolute path or start with ~/, got `{input}`; write the \
+                 whole path, for example `spoolway config set {key} ~/Sync/team-spoolway`"
+            );
+        }
     }
     Ok(())
 }
@@ -1751,6 +1788,22 @@ mod tests {
         assert_eq!(kind("agents.claude.session_reuse_ctx"), Kind::Number);
         assert_eq!(kind("agents.pi.kind"), Kind::Text);
         assert_eq!(kind("housekeeping.update_check"), Kind::Bool);
+    }
+
+    /// A relative `shared.dir` is refused when typed, and blank, absolute and
+    /// `~` ones are not.
+    #[test]
+    fn a_relative_shared_dir_is_refused_when_typed() {
+        for ok in ["", "/mnt/team", "~", "~/Sync/team"] {
+            check_typed("shared.dir", ok).unwrap();
+        }
+        for bad in ["team/share", "~nobody/share"] {
+            let err = check_typed("shared.dir", bad).unwrap_err().to_string();
+            assert!(
+                err.contains("absolute path or start with ~"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// A list of scalars is one editable field, whichever key it sits under —

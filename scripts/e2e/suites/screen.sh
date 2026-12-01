@@ -206,6 +206,32 @@ has "space ticks the group" "> [x] cart" "$LAST"
 has "and the key line names enter once something is selected" \
   "[space] select   [enter] queue   [o] options   [f] search" "$LAST"
 
+# Back on the dispatch tab after another one, the board draws the reading it
+# last had at once and does not wait for a new one. `herdr` here is a wrapper
+# that holds every `agent list` for 2.5 seconds before the double answers it,
+# so a reading takes that long. The keys are `2`, then `1` after the first
+# reading has landed and the entry's own has begun, then one second of quiet
+# that ends well inside the slow reading. A board that waited for a fresh
+# reading on entry would still be waiting when the keys ran out, and the last
+# frame it drew would be the queue tab's. Leaving the queue tab with a reading
+# in flight must not hold the screen either, or `1` would draw nothing.
+SLOWBIN="$LIVE/herdr-bin-slow"
+SLOWSTATE="$LIVE/herdr-stub-slow"
+mkdir -p "$SLOWBIN" "$SLOWSTATE"
+install -m 755 "$HERE/../herdr-stub.sh" "$SLOWBIN/herdr-double"
+cat >"$SLOWBIN/herdr" <<WRAP
+#!/usr/bin/env bash
+case "\$*" in *"agent list"*) sleep 2.5 ;; esac
+exec "$SLOWBIN/herdr-double" "\$@"
+WRAP
+chmod +x "$SLOWBIN/herdr"
+BACK="$LIVE/back.txt"
+works "2 then 1 ends when its keys run out, over a slow reading"   script -qec "stty cols 100; { sleep 4; printf 2; sleep 0.3; printf 1; sleep 1; } | env PATH='$SLOWBIN':\$PATH HERDR_STUB_STATE='$SLOWSTATE' SPOOLWAY_TEST_BACKEND=1 '$SPOOLWAY'" "$BACK"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$BACK" |
+  sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
+has "1 draws the dispatch tab again before the new reading lands" "dispatcher stopped" "$LAST"
+lacks "and not the queue tab it left" "─ [groups] ─" "$LAST"
+
 # The arrows no longer switch tabs: both of them, in either order, leave the
 # screen on the dispatch tab it opened on.
 ARROWS="$LIVE/arrows.txt"
@@ -483,7 +509,7 @@ lacks "never that one is running" "dispatcher is running" "$LAST"
 lacks "with no key row, since it closes itself" "[enter] confirm" "$LAST"
 works "the task was queued" test -e "$SPOOLWAY_PROJECT_HOME/queue/billing-export.md"
 
-# A submission that takes longer than 200 ms turns a bright white spool over
+# A submission that takes longer than 300 ms turns a bright white spool over
 # the dimmed tab, between the frame that picked the group and the queued popup.
 # A `git` in front of the real one sleeps on every call but the branch lookup
 # once the `slow` file exists, which stretches the submission past a second. The file
@@ -515,7 +541,7 @@ rm -f "$SPOOLWAY_PROJECT_HOME/pending/slow-spool.md"
 
 # Switching tabs turns the same spool over the tab being left until the next tab
 # draws its first frame. Opening the queue tab runs git, so with the slow `git`
-# above the switch from the dispatch tab takes over 200 ms. The spool is bright
+# above the switch from the dispatch tab takes over 300 ms. The spool is bright
 # white and is read only after the first frame, the dispatch tab's own, since the
 # board's lockup spells the mark too. The next tab's frame must come after the
 # last spool frame, and the key typed meanwhile is dropped, so `3` never lands.
@@ -605,6 +631,30 @@ has "and the overrides tab" "$(lit '[4] OVERRIDES')" "$ALL_TABS"
 has "and the eval tab, 5 from overrides" "$(lit '[5] EVAL')" "$ALL_TABS"
 lacks "with no JOBS label left on the strip" "JOBS" "$ALL_TABS.plain"
 has "and the eval tab" "╭─ [eval]   directories   trials " "$ALL_TABS.plain"
+
+# A tab keeps its view until spoolway quits: the eval tab is left on per task
+# and visited again, and the second visit opens on per task, not on totals.
+# Its load runs on a thread, so each key waits for the frame before it.
+EVAL_KEEP="$LIVE/eval-keep.txt"
+works "leaving the eval tab on per task and coming back ends when its keys run out" \
+  script -qec "stty cols 100 rows 30; { sleep 1.5; printf 5; sleep 2; printf t; sleep 1; printf 2; sleep 1; printf 5; sleep 3; } | '$SPOOLWAY'" "$EVAL_KEEP"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$EVAL_KEEP" |
+  sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
+has "the second visit to the eval tab draws it" "$(lit '[5] EVAL')" "$EVAL_KEEP"
+has "and opens it on per task, as it was left" " · per task " "$LAST"
+# It keeps its rows too: the second visit draws the rows the first one loaded
+# and reads nothing. Its first frame, the one after the queue tab's last, is
+# already a table under the full key line, where a visit that loads opens on
+# an empty frame keyed `[q] quit` alone. No frame of it dims the strip under
+# the loading spool.
+EVAL_BACK="$LIVE/eval-back.raw"
+awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" }
+     { plain = $0; gsub(/\033\[[0-9;]*m/, "", plain) }
+     back { print > OUT; if (!first) { print plain > FIRST; first = 1 } }
+     index(plain, "─ [groups]") { back = 1; first = 0; close(OUT); printf "" > OUT; close(FIRST); printf "" > FIRST }' \
+  OUT="$EVAL_BACK" FIRST="$LAST" "$EVAL_KEEP"
+has "coming back to the eval tab draws its rows at once" "[r] refresh" "$LAST"
+lacks "with no spool turned over them" "$(dimmed '[5] EVAL')" "$EVAL_BACK"
 
 # `3` from the dispatch tab, where the screen opens, reaches the routines tab,
 # between queue and overrides, listing the one routine under `.spoolway/routines/`.

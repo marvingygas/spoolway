@@ -11,6 +11,7 @@ mod ask;
 mod assets;
 mod browser;
 mod claim;
+mod claude_trust;
 mod cli;
 mod clock;
 mod command_step;
@@ -25,6 +26,7 @@ mod dispatch;
 mod editor;
 mod eval;
 mod fault;
+mod file_stamp;
 mod fmt;
 mod gitignore;
 mod graph;
@@ -44,6 +46,7 @@ mod pipeline_snapshot;
 mod platform;
 mod problem_log;
 mod prompt;
+mod publish;
 mod release;
 mod release_notes;
 mod reload;
@@ -68,6 +71,7 @@ mod task_template;
 mod teardown;
 mod tips;
 mod tracking;
+mod transcript_index;
 mod update;
 mod usage;
 mod version;
@@ -420,9 +424,19 @@ fn run() -> Result<()> {
             // person's own project is even readable is the thing this comment
             // already rules out for every command above; reaching this arm
             // at all must not put it back.
-            if !lenient {
-                retain::sweep_once(&repo);
-            }
+            //
+            // Bare `spoolway` is the one command that does not wait for it
+            // here: its sweep runs on a thread, so a large backlog never
+            // holds the first frame back. The thread is waited for when
+            // this arm ends, on every way out of it bar a second `ctrl-c`,
+            // which kills the process on purpose — see
+            // `retain::Background`.
+            let _sweep = retain::sweep_for_start(
+                &repo,
+                lenient,
+                matches!(command, Command::Screen),
+                retain::sweep_once,
+            );
 
             // The graph that *routes* the queue is the project's, read from
             // `repo.setup_source()` — `repo.root`, and never the checkout's,
@@ -488,6 +502,10 @@ fn run() -> Result<()> {
                     )
                 }
                 Command::Eval(args) => eval::run(&repo, args, cli.json, graph.as_ref().ok()),
+                Command::Publish => {
+                    commands::refuse_json("publish", cli.json)?;
+                    publish::run(&repo)
+                }
                 Command::Report(args) => {
                     // The one place the lane's own step is read. Everything
                     // below takes it as an argument.
@@ -527,7 +545,15 @@ fn run() -> Result<()> {
                 // dispatch, queue, jobs and eval tabs. Off a terminal no
                 // command at all never gets this far — `cli::parse` prints
                 // the grouped help instead.
-                Command::Screen => screen::shell::run(&repo, routing(&graph)?, &cwd),
+                // A `[p]` publish from the eval tab may still be running
+                // once the screen closes. Ending the process under it would
+                // leave no record and a half-written file in the team's
+                // folder, so it is waited for here.
+                Command::Screen => {
+                    let ran = screen::shell::run(&repo, routing(&graph)?, &cwd);
+                    crate::publish::wait_at_exit();
+                    ran
+                }
                 Command::Queue(QueueCommand::List) => {
                     let files = routing_for_rows(&repo, &graph)?;
                     commands::queue_list(&repo, &files, cli.json)

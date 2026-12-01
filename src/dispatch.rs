@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -458,7 +459,8 @@ pub(crate) struct LaneRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_grace_since: Option<i64>,
     /// The opening messages not yet typed into the pane, in order. Empty for
-    /// every lane but one whose step lists `skills:`.
+    /// every lane but one whose step lists `skills:`, or one that came up
+    /// `Blocked` — see `boot_prompt` — whose whole opening waits here.
     ///
     /// Each skill is a message, and each message is a whole turn: a `/name`
     /// typed while the turn before it runs is queued input that never expands
@@ -490,6 +492,15 @@ pub(crate) struct LaneRecord {
     /// for their routine, whose name is still the numbered id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     task: String,
+    /// The folder Claude was going to ask a person to trust when this lane
+    /// started, absolute — see [`crate::claude_trust`]. The board names it on
+    /// the lane's `● prompt` row. Read once at launch rather than on every
+    /// redraw, since `~/.claude.json` is large and rewritten often. Cleared
+    /// the first time the lane is seen past `Blocked`, as idle, working or
+    /// done: the dialog is answered by then, and a later prompt is some other
+    /// question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted: Option<PathBuf>,
 }
 
 impl LaneRecord {
@@ -542,6 +553,12 @@ impl LaneRecord {
         self.kept
     }
 
+    /// The folder this lane's launch found untrusted, while the lane has not
+    /// yet been seen past its trust dialog. See the field's own doc.
+    pub(crate) fn untrusted(&self) -> Option<&Path> {
+        self.untrusted.as_deref()
+    }
+
     /// When this lane started, in milliseconds: what the board's `focus` on a
     /// stopped row orders a task's open panes by. [`lanes_to_close`] orders by
     /// whole seconds, but two steps of a fast task can start within one, and
@@ -588,6 +605,7 @@ impl LaneRecord {
             opening: Vec::new(),
             verdict: None,
             task: String::new(),
+            untrusted: None,
         }
     }
 
@@ -727,6 +745,103 @@ impl PassMemory {
     pub(crate) fn at(mut self, now: Instant) -> Self {
         self.now = Some(now);
         self
+    }
+}
+
+/// Publishes this VM's ledger for the team on a timer, off the dispatcher's
+/// own thread.
+///
+/// A slow mount or a slow push can take a minute, and a pass that waited for
+/// it would stop every lane from being looked at. The publish therefore runs
+/// on a thread of its own, and a pass only asks [`PublishTimer::tick`]
+/// whether one is due. The record of how it went is written by the publish
+/// itself; see [`crate::publish::publish_recorded`].
+///
+/// A try counts from when it starts, and a failed one is not tried again
+/// early, so a folder that stays unreachable is asked once per interval and
+/// not once per pass.
+///
+/// The thread is not detached for good: dropping the timer, which every way
+/// out of the dispatcher's loop does, waits for a running publish for up to
+/// [`PublishTimer::EXIT_WAIT`]. A run whose queue is empty on its first pass
+/// would otherwise end the process under the first publish, leaving no
+/// record, a `.tmp` file in the team's folder and the run's numbers
+/// unpublished. The thread comes from [`crate::publish::spawn`], which the
+/// eval tab's `[p]` starts its publish through too.
+pub struct PublishTimer {
+    /// When the last try started; `None` before the first.
+    tried_at: Option<Instant>,
+    /// The last try, so a hung publish is not joined by a second one that
+    /// would wait on its lock.
+    running: Option<crate::publish::Background>,
+    /// How long dropping the timer waits for a running publish.
+    exit_wait: Duration,
+}
+
+impl Default for PublishTimer {
+    fn default() -> Self {
+        Self {
+            tried_at: None,
+            running: None,
+            exit_wait: Self::EXIT_WAIT,
+        }
+    }
+}
+
+impl Drop for PublishTimer {
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.wait(self.exit_wait);
+        }
+    }
+}
+
+impl PublishTimer {
+    /// How long the dispatcher waits at its exit for a publish still running.
+    const EXIT_WAIT: Duration = crate::publish::EXIT_WAIT;
+
+    /// Start `publish` on its own thread when one is due, and say whether it
+    /// did. The first try comes with the first tick, so a freshly started
+    /// dispatcher does not leave the file as old as the last run left it.
+    ///
+    /// Sharing turned off forgets the last try, so turning it on again
+    /// publishes at once instead of an interval later.
+    pub fn tick(
+        &mut self,
+        repo: &Repo,
+        now: Instant,
+        publish: impl FnOnce(Repo) + Send + 'static,
+    ) -> bool {
+        if !crate::publish::sharing_on(repo) {
+            self.tried_at = None;
+            return false;
+        }
+        if self
+            .running
+            .as_ref()
+            .is_some_and(crate::publish::Background::running)
+        {
+            return false;
+        }
+        let due = self
+            .tried_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= repo.config.shared.interval());
+        if !due {
+            return false;
+        }
+        self.tried_at = Some(now);
+        let repo = repo.clone();
+        match crate::publish::spawn(move || publish(repo)) {
+            Ok(running) => {
+                self.running = Some(running);
+                true
+            }
+            // No thread to publish on: the next interval tries again.
+            Err(_) => {
+                self.running = None;
+                false
+            }
+        }
     }
 }
 
@@ -2424,6 +2539,24 @@ impl<'a> Dispatcher<'a> {
                     if running && tasks[index].launch_landed() {
                         self.persist(&mut tasks[index])?;
                     }
+                    // A lane seen past `Blocked` has answered the dialog it
+                    // launched on, so the folder its launch found untrusted
+                    // is no longer what the board names on a later prompt.
+                    // `Unknown` is not past it: herdr reads a row with no
+                    // agent status that way, dialog still up or not, and
+                    // clearing on it would drop the folder for good.
+                    if let Some(lane) = lane
+                        && matches!(
+                            lane.status,
+                            LaneStatus::Idle | LaneStatus::Working | LaneStatus::Done
+                        )
+                        && self
+                            .lanes
+                            .get_mut(&lane.name)
+                            .is_some_and(|record| record.untrusted.take().is_some())
+                    {
+                        self.save_lanes("after a lane passed its trust dialog");
+                    }
                     match lane {
                         // A busy lane is working. There is nothing to *decide*
                         // about one until its turn ends. The
@@ -2517,7 +2650,21 @@ impl<'a> Dispatcher<'a> {
                                 .get(&lane.name)
                                 .and_then(|r| r.opening.first().cloned());
                             if let Some(next) = next {
-                                self.mux.prompt(&lane.name, &next)?;
+                                // A refusal is this lane's alone: a lane held
+                                // on a dialog is sent its whole briefing here,
+                                // and a second dialog can come up between the
+                                // lane settling and the send. Returning the
+                                // error would fail the whole pass, for every
+                                // task, on every pass after it. The message
+                                // stays on the record for the next pass.
+                                if let Err(err) = self.mux.prompt(&lane.name, &next) {
+                                    report.problems.push(format!(
+                                        "{}: could not send `{}` its next opening message, will retry: {err:#}",
+                                        tasks[index].id(),
+                                        step.id
+                                    ));
+                                    continue;
+                                }
                                 if let Some(record) = self.lanes.get_mut(&lane.name) {
                                     record.opening.remove(0);
                                 }
@@ -5466,6 +5613,7 @@ impl<'a> Dispatcher<'a> {
                             opening: started.opening,
                             verdict: None,
                             task: task.id().to_string(),
+                            untrusted: pending[i].boot.untrusted.clone(),
                         },
                     );
                     // Written now, not left for the end of the pass: the unsent
@@ -8164,6 +8312,9 @@ struct Boot {
     /// launch below is not a fresh prompt to bank — see `bank_launch`'s own
     /// call in `finish_launch_bookkeeping`.
     parked_with_session: bool,
+    /// The folder Claude will ask to trust, for a claude lane whose worktree
+    /// it has no Yes for — see [`LaneRecord::untrusted`].
+    untrusted: Option<PathBuf>,
 }
 
 impl Boot {
@@ -8371,6 +8522,26 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
     // one typed while it runs is queued input that never expands as a slash
     // command, so the rest wait on the lane record for a later pass to find
     // the lane settled — see [`LaneRecord::opening`].
+    //
+    // Nothing is typed at all into a lane that came up `Blocked`. Claude's
+    // trust dialog is one such: its cursor starts on "No", so the Enter that
+    // submits a message answers the dialog for the person, closing Claude or
+    // dropping the project's permissions. The first message is kept with the
+    // rest on the lane record instead, and the settled-lane arm of the
+    // dispatcher types it once the person has answered and the lane is at
+    // its prompt. The lane is not torn down for waiting, either: that is not
+    // a failed prompt.
+    if lane_is_blocked(mux, &boot.name) {
+        return Ok(Started {
+            name: boot.name.clone(),
+            session: boot.session.clone(),
+            model: boot.model.clone(),
+            head: boot.head.clone(),
+            note: boot.note.clone(),
+            persisted,
+            opening: boot.prompts.clone(),
+        });
+    }
     if let Err(err) = mux.prompt(&boot.name, &boot.prompts[0]) {
         let _ = mux.stop_lane(&boot.name, &boot.pane_id);
         // The one boot failure that can happen after its own stage move
@@ -8387,6 +8558,18 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
         note: boot.note.clone(),
         persisted,
         opening: boot.prompts[1..].to_vec(),
+    })
+}
+
+/// Whether the multiplexer reports the lane `name` as `Blocked` right now.
+/// A multiplexer that cannot list its lanes answers `false`: the prompt then
+/// goes as it always has, and a failure to deliver it is handled by
+/// [`boot_prompt`]'s own take-back.
+fn lane_is_blocked(mux: &dyn Mux, name: &str) -> bool {
+    mux.list_lanes().is_ok_and(|lanes| {
+        lanes
+            .iter()
+            .any(|lane| lane.name == name && lane.status == LaneStatus::Blocked)
     })
 }
 
@@ -8972,6 +9155,13 @@ fn prepare_boot(
     // the same directory it already reads and writes, not a guess at one —
     // see `crate::repo::git_dir`.
     let git_dir = crate::repo::git_dir(&worktree)?;
+    // Read once, before the lane starts, and only for claude, whose trust
+    // dialog is the one this names. The lane starts either way: the person
+    // answers the dialog in its pane, and Claude saves the Yes itself.
+    let untrusted = match profile.kind.as_str() {
+        "claude" => crate::claude_trust::untrusted_folder(&worktree),
+        _ => None,
+    };
     // The worktree's own git directory, which codex's sandbox keeps read-only
     // even inside the grant above — see `crate::repo::worktree_git_dir`.
     let worktree_git_dir = crate::repo::worktree_git_dir(&worktree)?;
@@ -9220,6 +9410,7 @@ fn prepare_boot(
         restarting,
         parked,
         parked_with_session: previous.is_some(),
+        untrusted,
     })
 }
 
@@ -9546,7 +9737,14 @@ pub(crate) fn lane_counts(
 /// Shared by the pass and by the board's footer, because the two answering
 /// differently is the same bug twice: the board said `3/5` while the dispatcher
 /// had one lane in flight and four slots free.
+///
+/// Resolving a path is a round of system calls, and the board asks once per
+/// agent-step row on every reading. So each path is resolved once and the
+/// answer kept for as long as the process lives: a task whose `worktree_path`
+/// changes is a different key and resolves again. A path that does not resolve
+/// is not kept, since its checkout may be cut a moment later.
 pub fn our_checkouts(repo: &Repo, tasks: &[Task]) -> HashSet<PathBuf> {
+    static RESOLVED: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
     let mut out = HashSet::new();
     for path in std::iter::once(repo.root.clone())
         .chain(tasks.iter().filter_map(|t| t.front.worktree_path.clone()))
@@ -9555,7 +9753,15 @@ pub fn our_checkouts(repo: &Repo, tasks: &[Task]) -> HashSet<PathBuf> {
         // backend that resolves symlinks when it reports a lane's `cwd`
         // (herdr) hands back the same directory under a different name, and
         // [`owns_cwd`] checks against whichever this set happens to hold.
-        if let Ok(canon) = path.canonical() {
+        let known = crate::file_stamp::held(&RESOLVED).get(&path).cloned();
+        let canon = known.or_else(|| {
+            #[cfg(test)]
+            crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::RESOLVED);
+            let canon = path.canonical().ok()?;
+            crate::file_stamp::held(&RESOLVED).insert(path.clone(), canon.clone());
+            Some(canon)
+        });
+        if let Some(canon) = canon {
             out.insert(canon);
         }
         out.insert(path);
@@ -9938,11 +10144,37 @@ pub(crate) fn step_started(repo: &Repo, step: &Step, task: &Task) -> bool {
 /// which is right once, before a pass overwrites the file. Done by a board on
 /// every frame, it appended the same line once a second for as long as the
 /// board stayed open, about a pass that was not running.
+///
+/// A reading asks several times — once, again for each live lane, and again
+/// for each agent-step row — so the parsed records are kept per file and read
+/// again only when its [`Stamp`](crate::file_stamp::Stamp) changes. The
+/// dispatcher rewrites the file by renaming a new one into place, which changes
+/// the inode and the change time, so a rewrite always shows on the next call.
+/// A file that does not parse is kept as the empty map under its stamp too,
+/// and read again once it is repaired.
 pub(crate) fn peek_lane_records(repo: &Repo) -> HashMap<String, LaneRecord> {
-    std::fs::read_to_string(lanes_path(repo))
+    type Cached = (crate::file_stamp::Stamp, HashMap<String, LaneRecord>);
+    static CACHE: Mutex<BTreeMap<PathBuf, Cached>> = Mutex::new(BTreeMap::new());
+    let path = lanes_path(repo);
+    let Some(stamp) = crate::file_stamp::stamp(&path) else {
+        return HashMap::new();
+    };
+    let mut cache = crate::file_stamp::held(&CACHE);
+    if let Some((seen, records)) = cache.get(&path)
+        && *seen == stamp
+    {
+        return records.clone();
+    }
+    // Stamped before it is read, so a rewrite landing in between leaves the
+    // old stamp on the new text and the next call reads it again.
+    #[cfg(test)]
+    crate::file_stamp::parsed::bump(&crate::file_stamp::parsed::LANES);
+    let records: HashMap<String, LaneRecord> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cache.insert(path, (stamp, records.clone()));
+    records
 }
 
 /// The names of the lanes whose record says they are `kept`: over, with only
@@ -10102,6 +10334,11 @@ mod tests {
         /// a freshly started session never begins its turn — the lane is up,
         /// and `Mux::prompt` still comes back an error.
         refuse_prompt: bool,
+        /// Whether a lane stands `Blocked` the moment it starts, as one does
+        /// on Claude's trust dialog.
+        blocks_on_start: bool,
+        /// The lanes `start_lane` has started under `blocks_on_start`.
+        started_blocked: Mutex<Vec<String>>,
         /// Make `agent start` refuse for this one lane's name alone, the
         /// other candidates a pass claims alongside it none the wiser — for
         /// a test that wants to see a boot failure recorded on its own lane
@@ -10244,6 +10481,8 @@ mod tests {
                 refuse_start_pane_busy: false,
                 refuse_start_mid_turn: false,
                 refuse_prompt: false,
+                blocks_on_start: false,
+                started_blocked: Mutex::new(Vec::new()),
                 refuse_start_named: None,
                 refuse_prompt_named: None,
                 refuse_split_beside: false,
@@ -10445,6 +10684,12 @@ mod tests {
             self.refuse_prompt = true;
             self
         }
+        /// A backend whose lanes stand `Blocked` the moment they start, as a
+        /// Claude lane does on its trust dialog.
+        fn blocking_on_start(mut self) -> FakeMux {
+            self.blocks_on_start = true;
+            self
+        }
         /// A backend whose `agent start` refuses for `name` alone — every
         /// other lane a pass boots alongside it starts normally.
         fn refusing_to_start_named(mut self, name: &str) -> FakeMux {
@@ -10584,7 +10829,11 @@ mod tests {
             if self.list_fails {
                 anyhow::bail!("the fake multiplexer is gone");
             }
-            Ok(self.lanes.clone())
+            let mut lanes = self.lanes.clone();
+            for name in self.started_blocked.lock().unwrap().iter() {
+                lanes.push(lane_at(Path::new("/"), name, LaneStatus::Blocked));
+            }
+            Ok(lanes)
         }
         /// Answers `Some(true)` for a lane a test has marked with
         /// `with_busy_child`, the same sturdier-than-the-screen signal a
@@ -10916,6 +11165,12 @@ mod tests {
                     "herdr agent start {} --pane {}: agent target pane {} is not an available shell",
                     spec.name, spec.pane_id, spec.pane_id
                 )));
+            }
+            if self.blocks_on_start {
+                self.started_blocked
+                    .lock()
+                    .unwrap()
+                    .push(spec.name.to_string());
             }
             Ok(())
         }
@@ -16292,10 +16547,14 @@ mod tests {
         mux.take_asked();
 
         // The lane has gone: the lane list alone shows it, and that pass
-        // looks.
+        // looks. It also relaunches the lane, and the launch reads the list
+        // once more to see whether the new lane came up blocked.
         let gone = FakeMux::new(vec![]);
         let (_, memory) = pass_remembering(&repo, &gone, memory);
-        assert_eq!(gone.take_asked(), ["list_lanes", "tabs_for_sweep"]);
+        assert_eq!(
+            gone.take_asked(),
+            ["list_lanes", "tabs_for_sweep", "list_lanes"]
+        );
 
         // A lane has started.
         let (_, memory) = pass_remembering(&repo, &mux, memory);
@@ -32728,6 +32987,194 @@ mod tests {
         assert_eq!(reload(&path).stage(), "implement");
     }
 
+    /// A lane that comes up on a dialog is not typed at: the Enter of the
+    /// opening prompt would answer the dialog for the person. The whole
+    /// opening waits on the lane record, the lane stays up, and it is sent
+    /// once the lane settles.
+    #[test]
+    fn a_lane_blocked_at_launch_is_held_its_opening_until_it_settles() {
+        let (repo, _root_guard) = fixture("prompt-held-blocked");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+        assert!(mux.did("stop").is_empty(), "{:?}", mux.calls());
+        assert_eq!(reload(&path).stage(), "implement");
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
+
+        // Still on the dialog: still nothing typed.
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("prompt").is_empty(), "{:?}", mux.calls());
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
+        assert_eq!(mux.read(name, 0).unwrap(), briefing);
+        assert!(load_lane_records(&repo)[name].opening.is_empty());
+    }
+
+    /// A claude lane started in a folder `~/.claude.json` has no Yes for
+    /// keeps that folder on its record for the board, without the file being
+    /// touched, and drops it once the lane is seen past the dialog.
+    #[test]
+    fn a_claude_lane_in_an_untrusted_folder_records_it_until_answered() {
+        let (mut repo, _root_guard) = fixture("trust-recorded");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        let written = r#"{"projects": {}}"#;
+        std::fs::write(&config, written).unwrap();
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), "implement");
+        let worktree = reload(&path).front.worktree_path.unwrap();
+        assert_eq!(
+            load_lane_records(&repo)[name].untrusted(),
+            Some(worktree.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), written);
+
+        for status in [LaneStatus::Blocked, LaneStatus::Unknown] {
+            let mux = FakeMux::new(vec![lane(&repo, name, status)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert!(
+                load_lane_records(&repo)[name].untrusted().is_some(),
+                "{status:?}"
+            );
+        }
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(load_lane_records(&repo)[name].untrusted(), None);
+    }
+
+    /// A lane whose repo `~/.claude.json` trusts records nothing, and neither
+    /// does one when the file cannot be read.
+    #[test]
+    fn a_claude_lane_in_a_trusted_or_unreadable_setup_records_nothing() {
+        let (mut repo, _root_guard) = fixture("trust-trusted");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        // Every lane in these fixtures works in this one shared checkout.
+        let root = Path::new("/tmp/spoolway-fake-worktree")
+            .canonicalize()
+            .unwrap();
+        let trusted = serde_json::json!({
+            "projects": { root.to_string_lossy(): { "hasTrustDialogAccepted": true } }
+        });
+        std::fs::write(&config, trusted.to_string()).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
+
+        let (mut repo, _root_guard) = fixture("trust-unreadable");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = home.join(".claude.json");
+        std::fs::write(&config, r#"{"projects": {"#).unwrap();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            load_lane_records(&repo)["demo · implement"].untrusted(),
+            None
+        );
+    }
+
+    /// A refusal while sending a held message must not fail the pass: the
+    /// message stays on the record, and a task queued beside it still
+    /// launches in the same pass.
+    #[test]
+    fn a_refused_held_opening_does_not_fail_the_pass() {
+        let (repo, _root_guard) = fixture("prompt-held-refused");
+        let path = add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+
+        add_task(&repo, "other", "queued");
+        let mux =
+            FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]).refusing_to_prompt_named(name);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(
+            mux.calls().iter().any(|c| c == "start other · implement"),
+            "{:?}",
+            mux.calls()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            std::slice::from_ref(&briefing)
+        );
+    }
+
+    /// Every message of the opening stays in order behind a held first one.
+    #[test]
+    fn a_held_opening_keeps_its_skills_in_order() {
+        let (repo, _root_guard) = fixture("prompt-held-skills");
+        let path = add_task(&repo, "demo", "queued");
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .get_mut("default")
+            .unwrap()
+            .steps
+            .iter_mut()
+            .find(|s| s.id == "implement")
+            .unwrap()
+            .skills = vec!["code-review".to_string()];
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+        let briefing = format!(
+            "Read {} before anything else.",
+            reload(&path).path.display()
+        );
+        assert_eq!(
+            load_lane_records(&repo)[name].opening,
+            ["/code-review".to_string(), briefing.clone()]
+        );
+        for expected in ["/code-review".to_string(), briefing] {
+            let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+            run_pass_with(&repo, &mux, &pipelines);
+            assert_eq!(mux.read(name, 0).unwrap(), expected);
+        }
+    }
+
     /// The unsent opening messages live only on the lane record, so they must
     /// survive in `lanes.json`: after the launch pass the file holds the
     /// briefing the first skill's launch left unsent. This checks the
@@ -34882,5 +35329,229 @@ exit 0"#,
         assert_eq!(lines.len(), 1, "banked once: {banked:?}");
         assert_eq!(lines[0].outcome, None, "{:?}", lines[0]);
         assert!(!lines[0].blocked, "{:?}", lines[0]);
+    }
+
+    /// Waits for the timer's publish thread to finish, so a test can read
+    /// what it did.
+    fn wait_for_publish(timer: &PublishTimer) {
+        let started = Instant::now();
+        while timer
+            .running
+            .as_ref()
+            .is_some_and(crate::publish::Background::running)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the publish thread never finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A project that shares into `dir`, publishing every `every`.
+    fn sharing_project(name: &str, every: Duration) -> (Repo, FixtureRoot) {
+        let (mut repo, guard) = fixture(name);
+        repo.config.shared.dir = "/nowhere/team".to_string();
+        repo.config.shared.publish_every = every;
+        (repo, guard)
+    }
+
+    /// With sharing off the timer never starts a publish, whatever the time.
+    ///
+    /// Fails before `PublishTimer`: nothing decided whether to publish.
+    #[test]
+    fn the_timer_never_publishes_with_sharing_off() {
+        let (repo, _guard) = sharing_project("timer-off", Duration::from_secs(60));
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for off in [
+            |r: &mut Repo| r.config.shared.enabled = false,
+            |r: &mut Repo| r.config.shared.dir = String::new(),
+        ] {
+            let mut repo = repo.clone();
+            off(&mut repo);
+            for hours in 0..3 {
+                let tries = tries.clone();
+                assert!(!timer.tick(
+                    &repo,
+                    start + Duration::from_secs(hours * 3600),
+                    move |_| {
+                        tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                ));
+            }
+        }
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A publish that fails is tried again at the next interval and not
+    /// before, and a good one after it clears the failure.
+    ///
+    /// Fails before `PublishTimer`: nothing retried, and with a retry on
+    /// every pass the middle ticks would each start a try.
+    #[test]
+    fn a_failed_publish_is_tried_once_per_interval_and_a_good_one_clears_it() {
+        let every = Duration::from_secs(600);
+        let (repo, _guard) = sharing_project("timer-interval", every);
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The fixture pins `$HOME` for this test's thread alone. The publish
+        // runs on the timer's own thread, so it is given the same home, or it
+        // would take the developer's real `~/.spoolway/publish.lock`.
+        let home = crate::platform::home_dir().unwrap();
+        let tick = |timer: &mut PublishTimer, repo: &Repo, after: Duration| {
+            let tries = tries.clone();
+            let home = home.clone();
+            let started = timer.tick(repo, start + after, move |repo| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::platform::test_home::with_home(&home, || {
+                    let _ = crate::publish::publish_recorded(&repo);
+                });
+            });
+            wait_for_publish(timer);
+            started
+        };
+
+        // The project has no `origin`, so every publish fails.
+        assert!(tick(&mut timer, &repo, Duration::ZERO));
+        let record = crate::publish::Record::read(&repo).unwrap();
+        assert!(record.failure.is_some(), "{record:?}");
+        for pass in 1..10 {
+            assert!(
+                !tick(&mut timer, &repo, Duration::from_secs(pass * 59)),
+                "a failed publish was tried again inside its interval"
+            );
+        }
+        assert!(tick(&mut timer, &repo, every));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Once the cause is fixed, the next try clears the failure.
+        repo.git(&["remote", "add", "origin", "https://github.com/acme/web"])
+            .unwrap();
+        let mut fixed = repo.clone();
+        fixed.config.shared.dir = repo.home().join("shared").display().to_string();
+        fixed.config.shared.person = "alice".to_string();
+        assert!(tick(&mut timer, &fixed, every * 2));
+        let record = crate::publish::Record::read(&repo).unwrap();
+        assert!(record.failure.is_none(), "{record:?}");
+        assert!(record.last_good.is_some(), "{record:?}");
+    }
+
+    /// A publish that never returns does not hold up a pass: the lanes are
+    /// still looked at, no second publish piles up behind the hung one, and
+    /// the timer goes on once it ends.
+    ///
+    /// Fails before `PublishTimer` ran its publish off the loop's thread: a
+    /// tick would have waited for the hung publish and this test with it.
+    #[test]
+    fn a_hung_publish_does_not_stall_the_lanes() {
+        let every = Duration::from_secs(60);
+        let (mut repo, _guard, mux) = project_with_a_running_lane("timer-hung");
+        repo.config.shared.dir = "/nowhere/team".to_string();
+        repo.config.shared.publish_every = every;
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(timer.tick(&repo, start, move |_| {
+            let _ = held.recv();
+        }));
+
+        // The publish is stuck, and a pass still settles the lane.
+        let (report, _memory) = pass_remembering(&repo, &mux, PassMemory::default());
+        assert!(report.lanes_live, "{report:?}");
+        assert_eq!(mux.take_asked(), ["list_lanes", "tabs_for_sweep"]);
+        assert!(
+            !timer.tick(&repo, start + every * 5, |_| unreachable!(
+                "a second publish"
+            )),
+            "a publish started while another was still running"
+        );
+
+        drop(release);
+        wait_for_publish(&timer);
+        assert!(timer.tick(&repo, start + every * 5, |_| {}));
+        wait_for_publish(&timer);
+    }
+
+    /// Sharing switched off and on again forgets the last try, so it
+    /// publishes at once and does not sit out the rest of the interval.
+    ///
+    /// Fails without the `tried_at = None` in `tick`: the second tick would
+    /// find the first try still inside its interval.
+    #[test]
+    fn turning_sharing_back_on_publishes_at_once() {
+        let every = Duration::from_secs(3600);
+        let (repo, _guard) = sharing_project("timer-toggle", every);
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        assert!(timer.tick(&repo, start, |_| {}));
+        wait_for_publish(&timer);
+
+        let mut off = repo.clone();
+        off.config.shared.enabled = false;
+        assert!(!timer.tick(&off, start + Duration::from_secs(10), |_| {}));
+        assert!(
+            timer.tick(&repo, start + Duration::from_secs(20), |_| {}),
+            "sharing back on waited out the old interval"
+        );
+        wait_for_publish(&timer);
+    }
+
+    /// A `publish_every` of zero does not publish after every pass: it is
+    /// read as the shortest interval, a minute.
+    ///
+    /// Fails before `SharedConfig::interval`: every tick would publish.
+    #[test]
+    fn a_zero_publish_every_is_read_as_a_minute() {
+        let (repo, _guard) = sharing_project("timer-zero", Duration::ZERO);
+        let start = Instant::now();
+        let mut timer = PublishTimer::default();
+        assert!(timer.tick(&repo, start, |_| {}));
+        wait_for_publish(&timer);
+        assert!(!timer.tick(&repo, start + Duration::from_secs(5), |_| {}));
+        assert!(timer.tick(&repo, start + Duration::from_secs(60), |_| {}));
+        wait_for_publish(&timer);
+    }
+
+    /// Dropping the timer, as every way out of the dispatcher's loop does,
+    /// waits for a publish that is still running, so the run's last publish
+    /// is not cut off with the process.
+    ///
+    /// Fails before `Drop for PublishTimer`: the drop returned at once and
+    /// the publish had not finished.
+    #[test]
+    fn leaving_the_loop_waits_for_a_running_publish() {
+        let (repo, _guard) = sharing_project("timer-exit", Duration::from_secs(60));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut timer = PublishTimer::default();
+        let done = finished.clone();
+        assert!(timer.tick(&repo, Instant::now(), move |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        drop(timer);
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "the timer was dropped under a running publish"
+        );
+    }
+
+    /// A publish that never ends does not hold the dispatcher at its exit
+    /// beyond the wait the timer is given.
+    #[test]
+    fn leaving_the_loop_does_not_wait_for_ever() {
+        let (repo, _guard) = sharing_project("timer-exit-hung", Duration::from_secs(60));
+        let mut timer = PublishTimer::default();
+        timer.exit_wait = Duration::from_millis(100);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(timer.tick(&repo, Instant::now(), move |_| {
+            let _ = held.recv();
+        }));
+        let waited = Instant::now();
+        drop(timer);
+        assert!(waited.elapsed() < Duration::from_secs(5));
+        drop(release);
     }
 }
