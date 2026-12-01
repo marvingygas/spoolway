@@ -153,7 +153,7 @@ strip, the tab's frame and its key line, so the popup is the only bright thing o
 whole strip is dim, including the open tab's label. The dim stops at the popup's border. When the popup closes, the tab draws in its own colours again.
 
 The loading spool shows that the screen is busy. It is the spoolway mark alone, six columns by
-three rows, in bright white, with no box and no text. It shows when work has been running for 200 ms.
+three rows, in bright white, with no box and no text. It shows when work has been running for 300 ms.
 The work that can show it is:
 
 | Tab | Keys |
@@ -161,7 +161,7 @@ The work that can show it is:
 | Dispatch | `enter` and the stop answers, `u`, and the board's `o`, `r` and `k` with every answer in their menus and confirms |
 | Queue and routines | `enter`, the issue question's `enter`, every item in the options menu, every save in a picker, the second stage of a trial, save as routine, every delete confirm, the routines tab's `o`, and the new-job save |
 | Overrides | `w`, saving a set value, delete, copying a prompt, saving a pipeline value, and every action in the layer menu: edit, promote, delete and set |
-| Eval | Opening the tab, `r`, the filter panel's `enter`, and `e` |
+| Eval | The first opening of the tab, a return to a read still running, `r`, the filter panel's `enter`, and `e` |
 | Any tab | A switch to another tab |
 
 Moving the cursor, `esc`, `f`, typing in a field, filter or search, and moves inside a picker
@@ -169,8 +169,8 @@ never show it. A picker that lists branches first, such as edit lands in, draws 
 spool has gone. On a tab switch, the spool stays over the tab being left until the next tab
 draws its first frame. It sits on a blank patch eight columns by five rows in the middle of the
 tab, and the rest of the tab is drawn dim behind it. It switches between the mark's two frames
-every 250 ms. Once it shows, it stays up for at least 250 ms, even when the work ends sooner.
-Work that ends within 200 ms draws nothing. A pane too small for the patch draws no spool.
+every 250 ms. It goes the moment the work ends.
+Work that ends within 300 ms draws nothing. A pane too small for the patch draws no spool.
 
 When a spool has shown, every key typed while the work ran is thrown away when the work ends, so
 a second `enter` does not land on the screen that follows. When it never showed, typed keys are
@@ -268,7 +268,7 @@ board's branch.
 | `space` | Select a group |
 | `enter` | Check the selection, queue what can be queued, and show what queued and what did not |
 | `o` | Open the options menu of the row the focused pane highlights, titled with its name |
-| `f` | Search groups by name, task id and title. The footer reads `[enter] search   [esc] cancel` while you type. `enter` keeps the search, `esc` clears it |
+| `f` | Search groups by name, task id and title. The footer reads `[enter] search   [esc] cancel` while you type. `enter` keeps the search and its `search:` row stays drawn, `esc` clears it |
 | `h` | Show or hide done groups. A queued group never appears |
 
 The options menu follows focus. Over the tasks pane it offers these items for the highlighted

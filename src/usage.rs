@@ -1298,7 +1298,7 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         return state.last;
     }
 
-    let (text, whole) = new_whole_lines(path, state.offset)?;
+    let (text, whole) = new_whole_lines(path, state.offset, None)?;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -1390,11 +1390,26 @@ impl<M: Default + 'static> PerThreadMemo<M> {
 /// newline yet, and parsing its half would drop the turn for good once the
 /// offset moved past it; the caller advances by the returned length, which
 /// ends at the last newline, so the next read starts that line over.
-fn new_whole_lines(path: &Path, offset: u64) -> Option<(String, u64)> {
-    let mut file = std::fs::File::open(path).ok()?;
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset)).ok()?;
+///
+/// `open` is a handle the caller already holds on `path`, read from instead
+/// of opening the file again — see [`open_once`].
+fn new_whole_lines(
+    path: &Path,
+    offset: u64,
+    open: Option<&mut std::fs::File>,
+) -> Option<(String, u64)> {
+    let mut opened;
+    let file = match open {
+        Some(file) => file,
+        None => {
+            note_transcript_open();
+            opened = std::fs::File::open(path).ok()?;
+            &mut opened
+        }
+    };
+    std::io::Seek::seek(file, std::io::SeekFrom::Start(offset)).ok()?;
     let mut raw = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut raw).ok()?;
+    std::io::Read::read_to_end(file, &mut raw).ok()?;
     let whole = raw
         .iter()
         .rposition(|byte| *byte == b'\n')
@@ -1699,7 +1714,18 @@ pub fn touched_at(path: &Path) -> Option<std::time::SystemTime> {
 }
 
 fn harvest_file(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice>) -> Option<Harvest> {
-    let total = read_transcript(kind, path, prices).total?;
+    harvest_file_in(kind, path, prices, None)
+}
+
+/// [`harvest_file`], reading through `open` when the caller already holds a
+/// handle on `path`.
+fn harvest_file_in(
+    kind: &str,
+    path: &Path,
+    prices: &BTreeMap<String, ModelPrice>,
+    open: Option<&mut std::fs::File>,
+) -> Option<Harvest> {
+    let total = read_transcript_in(kind, path, prices, open).total?;
     Some(settle_root(kind, path, prices, total))
 }
 
@@ -1861,6 +1887,17 @@ struct Transcript {
 /// another price, which is what `spoolway models refresh` mid-lane does to a
 /// model with no `[models]` row.
 fn read_transcript(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice>) -> Transcript {
+    read_transcript_in(kind, path, prices, None)
+}
+
+/// [`read_transcript`], reading through `open` when the caller already holds a
+/// handle on `path`.
+fn read_transcript_in(
+    kind: &str,
+    path: &Path,
+    prices: &BTreeMap<String, ModelPrice>,
+    open: Option<&mut std::fs::File>,
+) -> Transcript {
     let none = Transcript {
         total: None,
         context: 0,
@@ -1895,7 +1932,7 @@ fn read_transcript(kind: &str, path: &Path, prices: &BTreeMap<String, ModelPrice
         fold: TranscriptFold::default(),
     });
     if !(kept.offset == identity.len && kept.identity == identity) {
-        let Some((text, whole)) = new_whole_lines(path, kept.offset) else {
+        let Some((text, whole)) = new_whole_lines(path, kept.offset, open) else {
             return none;
         };
         for line in text.lines() {
@@ -2451,11 +2488,16 @@ fn session_file(kind: &str, session: &str) -> Option<PathBuf> {
 /// The same lookup, for a caller that wants to know whether the transcript has
 /// changed before paying to read it.
 ///
-/// For a kind whose transcripts share the agent's home, the first search is a
-/// directory walk over every session the agent has ever written. A found path
-/// is remembered, and later asks cost one existence check. A lane that has
-/// written nothing yet, and a kind with a home of its own, are looked up each
-/// time.
+/// For a kind whose transcripts share the agent's home, the first search
+/// looks through the transcript index and, failing that, walks every session
+/// the agent has ever written. A found path is remembered, and later asks cost
+/// one existence check. A lane that has written nothing yet, and a kind with a
+/// home of its own, are looked up each time.
+///
+/// The index holds what a sweep or an eval load has met, which can lag the
+/// disk. A session whose transcript rolled onto a newer file may be answered
+/// with the older one until the index has seen the newer, and the answer is
+/// then remembered like a walked one.
 pub fn session_path(kind: &str, session: &str) -> Option<PathBuf> {
     session_file(kind, session)
 }
@@ -2511,7 +2553,8 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
     // "no transcript" for a lane that has one elsewhere. The remembered path
     // wins for as long as it exists, so a newer file that later appears with
     // the same id is not picked up; that is the price of not walking every
-    // pass, and the walk below is `newest_matching`'s only for the first ask.
+    // pass. Only the first ask of a process looks further, in the index and
+    // then in the store.
     if let Some(path) = remembered.filter(|path| path.is_file()) {
         return Some(path);
     }
@@ -2520,10 +2563,13 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
     // because a subagent's transcript sits two levels deeper still, at
     // `<project-dir>/<parent-session>/subagents/agent-<id>.jsonl` — see
     // `dir_candidates`, which is what surfaces that id to callers in the
-    // first place.
-    let path = newest_matching(&home.join(agent.sessions_dir), |stem| {
-        format!("{stem}.jsonl").ends_with(&suffix)
-    })?;
+    // first place. The transcript index is asked first: a sweep or an eval
+    // load has usually met the file already, and a lane that is new to this
+    // process then costs a look through the index instead of the walk.
+    let root = home.join(agent.sessions_dir);
+    let matches = |stem: &str| format!("{stem}.jsonl").ends_with(&suffix);
+    let path =
+        indexed_transcript(home, &root, matches).or_else(|| newest_matching(&root, matches))?;
     // Only a found path is remembered: a lane that has not written its first
     // turn yet answers `None` and is looked for again on the next pass.
     if let Ok(mut found) = FOUND_TRANSCRIPTS.lock() {
@@ -2535,6 +2581,36 @@ fn session_file_in(home: &Path, kind_name: &str, session: &str) -> Option<PathBu
         found.insert(key, path.clone());
     }
     Some(path)
+}
+
+/// The transcript index as last read for a home, with the stamp its file had
+/// then, so [`indexed_transcript`] parses the file again only when it changed.
+static LANE_INDEX: std::sync::Mutex<
+    Option<(
+        PathBuf,
+        Option<crate::transcript_index::Stamp>,
+        crate::transcript_index::TranscriptIndex,
+    )>,
+> = std::sync::Mutex::new(None);
+
+/// The newest transcript under `root` that the transcript index holds and
+/// whose file stem `keep` accepts, if its file still exists.
+///
+/// The index is a shortcut and never an answer of its own: a miss, an
+/// unreadable file and a path that has since moved all give `None`, and the
+/// caller walks the store as it would without an index.
+fn indexed_transcript(home: &Path, root: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    let file = crate::transcript_index::file_in(home);
+    let stamp = crate::transcript_index::Stamp::of(&file)?;
+    let mut held = LANE_INDEX.lock().ok()?;
+    let fresh = held
+        .as_ref()
+        .is_some_and(|(path, at, _)| *path == file && *at == Some(stamp));
+    if !fresh {
+        let index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        *held = Some((file, Some(stamp), index));
+    }
+    held.as_ref()?.2.find(root, keep)
 }
 
 process_memo!(
@@ -2624,6 +2700,19 @@ thread_local! {
     static STORE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a sweep has opened a transcript to read it on this
+    /// thread, for the tests that hold a sweep over an unchanged store to none.
+    static TRANSCRIPT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one transcript open for [`TRANSCRIPT_OPENS`]; nothing outside tests.
+fn note_transcript_open() {
+    #[cfg(test)]
+    TRANSCRIPT_OPENS.with(|opens| opens.set(opens.get() + 1));
+}
+
 /// The shared walk under [`newest_matching`]: every
 /// `.jsonl` under `root` whose stem `keep` accepts and whose mtime is
 /// readable is handed to `visit`, in no particular order.
@@ -2659,6 +2748,34 @@ fn transcripts_matching(
     }
 }
 
+/// The transcripts under each store root, listed by one walk apiece and kept
+/// for as long as the caller holds this.
+///
+/// One eval load asks three questions of the same store: which transcript
+/// each settled lane wrote, which sessions ran in a watched directory, and
+/// where the sessions a table shows are kept. Each used to walk the store
+/// itself. Holding the listing here has all three read the one walk.
+///
+/// A transcript written after the walk is not in the listing, so it is found
+/// by the next load, as one written just after a load always was. Hold one for
+/// a single load and no longer: the listing never refreshes itself.
+#[derive(Default)]
+pub struct StoreListing {
+    roots: HashMap<PathBuf, Vec<(std::time::SystemTime, PathBuf)>>,
+}
+
+impl StoreListing {
+    /// Every `.jsonl` under `root` with its modification time, walking
+    /// `root` the first time it is asked for and never again.
+    fn under(&mut self, root: &Path) -> &[(std::time::SystemTime, PathBuf)] {
+        self.roots.entry(root.to_path_buf()).or_insert_with(|| {
+            let mut found = Vec::new();
+            transcripts_matching(root, |_| true, &mut |at, path| found.push((at, path)));
+            found
+        })
+    }
+}
+
 /// Where spoolway keeps state of its own, for the one thing that needs a
 /// directory rather than a file — see [`crate::agent::session_home`].
 ///
@@ -2675,7 +2792,7 @@ pub fn state_root() -> Option<PathBuf> {
     Some(state_root_in(&home_dir()?))
 }
 
-fn state_root_in(home: &Path) -> PathBuf {
+pub(crate) fn state_root_in(home: &Path) -> PathBuf {
     home.join(".local/state").join("spoolway")
 }
 
@@ -2875,12 +2992,45 @@ pub fn read(repo: &Repo) -> Result<Vec<Entry>> {
 }
 
 pub fn read_at(path: &Path) -> Result<Vec<Entry>> {
+    #[cfg(test)]
+    LEDGER_PARSES.with(|parses| parses.set(parses.get() + 1));
     let mut entries = Vec::new();
     match stream_entries(path, 0, |entry| entries.push(entry)) {
         Ok(_) => Ok(entries),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`read_at`] has parsed a whole ledger on this thread,
+    /// for the test that holds one eval load to a single parse.
+    static LEDGER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Store walks made so far on this thread — see [`STORE_WALKS`].
+#[cfg(test)]
+pub(crate) fn store_walks() -> usize {
+    STORE_WALKS.with(|walks| walks.get())
+}
+
+/// How many session stores a watched directory pass walks: one for each
+/// kind that keeps its transcripts in a store of its own. A load that
+/// walks each once makes this many walks, whatever asks about the store.
+#[cfg(test)]
+pub(crate) fn store_count() -> usize {
+    watched_kinds()
+        .filter_map(|adapter| adapter.accounting.as_ref())
+        .map(|accounting| accounting.sessions_dir)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// Whole-ledger parses made so far on this thread — see [`LEDGER_PARSES`].
+#[cfg(test)]
+pub(crate) fn ledger_parses() -> usize {
+    LEDGER_PARSES.with(|parses| parses.get())
 }
 
 /// Hand each entry `path` holds from byte `from` to `each`, one line at a
@@ -3941,11 +4091,47 @@ fn catch_up_settled_lane_at(
         banked_at,
         ledger,
         facts.get(session)?,
+        &mut crate::transcript_index::TranscriptIndex::default(),
+        "",
     )
+}
+
+/// Whether a bank call left the ledger holding all of `harvest`: it appended
+/// a line, or [`banked_delta`] finds nothing to add. A bank call returns
+/// `None` for both that and a failed append, and only the first may be
+/// remembered as settled — the second must be tried again.
+fn banked_or_nothing_to_bank(
+    banked: &Option<Entry>,
+    session: &str,
+    ledger: &[Entry],
+    harvest: &Harvest,
+) -> bool {
+    banked.is_some() || banked_delta(session, ledger, harvest).is_none()
+}
+
+/// Remember that nothing can be banked from `path` as it looked like `stamp`,
+/// because reading it gave no harvest: a session that never had an assistant
+/// turn, or a file with no timestamps. The answer follows from the file alone,
+/// so it holds for every ledger, and without it such a transcript would be
+/// read in full on every load.
+///
+/// A read that failed gives the same answer. The file then stays unread until
+/// its size or time moves, which is the most a failed read could be retried
+/// on anyway.
+fn remember_nothing_to_bank(
+    index: &mut crate::transcript_index::TranscriptIndex,
+    path: &Path,
+    stamp: Option<crate::transcript_index::Stamp>,
+    project: &str,
+) {
+    if let Some(stamp) = stamp {
+        index.record_settled(path, stamp, project, false);
+    }
 }
 
 /// Catch one settled lane session up to its transcript, given what the
 /// ledger already says about it.
+#[allow(clippy::too_many_arguments)]
 fn catch_up_with_facts(
     repo: &Repo,
     kind: &str,
@@ -3954,6 +4140,8 @@ fn catch_up_with_facts(
     banked_at: jiff::Timestamp,
     ledger: &[Entry],
     facts: &LaneFacts<'_>,
+    index: &mut crate::transcript_index::TranscriptIndex,
+    project: &str,
 ) -> Option<Entry> {
     // The gate: read the transcript only if it has moved since this session's
     // most recent banked line. `spoolway eval` sweeps on every invocation,
@@ -3982,12 +4170,25 @@ fn catch_up_with_facts(
         return None;
     }
 
+    // A transcript that moved after its last line but added no spend is
+    // otherwise read in full on every sweep: nothing is banked, so the gate
+    // above never advances. The stamp is the newest change of the root file
+    // and its subagents, taken before either is read.
+    let stamp = touched
+        .zip(std::fs::metadata(path).ok())
+        .and_then(|(at, meta)| crate::transcript_index::Stamp::new(meta.len(), at));
+    if let Some(stamp) = stamp
+        && index.settled(path, stamp, project, true)
+    {
+        return None;
+    }
+
     let harvest = if subagents_are_ours {
         harvest_lane_file(kind, session, path, &repo.config.models)?
     } else {
         harvest_file(kind, path, &repo.config.models)?
     };
-    bank_lane_at(
+    let banked = bank_lane_at(
         repo,
         kind,
         session,
@@ -3997,11 +4198,20 @@ fn catch_up_with_facts(
         Some(carry),
         ledger,
         &harvest,
-    )
+    );
+    if let Some(stamp) = stamp
+        && banked_or_nothing_to_bank(&banked, session, ledger, &harvest)
+    {
+        // A lane being caught up has a line in the ledger by construction.
+        index.record_settled(path, stamp, project, true);
+    }
+    banked
 }
 
 /// Catch the settled lane sessions this ledger names up to their transcripts,
-/// and return what that appended.
+/// and answer the ledger the caller goes on to use: every line it holds, the
+/// ones this sweep appended included, so the caller does not parse the file a
+/// second time.
 ///
 /// Through [`catch_up_with_facts`], one line for the turns that landed in a
 /// lane's transcript after the dispatcher tore it down. A lane
@@ -4019,9 +4229,34 @@ fn catch_up_with_facts(
 /// This project's ledger only. A `--all` read spans projects, but writing to
 /// another project's ledger from a command run here is not something a read
 /// should ever do.
-pub fn sweep(repo: &Repo) -> Vec<Entry> {
-    if in_lane() {
-        return Vec::new();
+///
+/// `listing` is the walk of the store the load shares between this sweep and
+/// its session reads. `cancelled` is asked before the lock is taken, between
+/// sessions and before each store the directory pass walks, never inside an
+/// append, so a sweep that is told to stop leaves the ledger as whole as a
+/// finished one and lets go of the lock after at most the session or the store
+/// walk it is in.
+///
+/// `None` when the caller has to read the ledger itself: the sweep was
+/// cancelled, ran in a lane, could not take the ledger lock, or could not read
+/// the ledger, and a read of its own reports why.
+pub fn sweep(
+    repo: &Repo,
+    listing: &mut StoreListing,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Entry>> {
+    sweep_inner(repo, listing, cancelled).and_then(|(_, ledger)| ledger)
+}
+
+/// The sweep itself, answering what it appended and the ledger as it stands
+/// after — see [`sweep`].
+fn sweep_inner(
+    repo: &Repo,
+    listing: &mut StoreListing,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<Entry>, Option<Vec<Entry>>)> {
+    if in_lane() || cancelled() {
+        return None;
     }
 
     // One lock and one read for the whole sweep, held across every append so
@@ -4033,9 +4268,12 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
     // prevent: the holder is running this exact catch-up, and the next
     // `eval` re-runs it.
     let Ok(_lock) = crate::lock::LedgerLock::acquire(&repo.ledger_lock_file()) else {
-        return Vec::new();
+        return None;
     };
-    let ledger = read(repo).unwrap_or_default();
+    let (ledger, readable) = match read(repo) {
+        Ok(ledger) => (ledger, true),
+        Err(_) => (Vec::new(), false),
+    };
     // The lanes a dispatcher still owns. Their spend is banked at teardown and
     // diffed against the snapshot `record_usage` read once at the top of the
     // pass, so a catch-up line appended here would be banked a second time
@@ -4075,15 +4313,20 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
             .map(|(kind_name, sessions)| {
                 (
                     kind_name,
-                    lane_session_files_in(home, kind_name, sessions.into_iter()),
+                    lane_session_files_in(home, kind_name, sessions.into_iter(), listing),
                 )
             })
             .collect(),
         None => HashMap::new(),
     };
 
+    let mut index = crate::transcript_index::TranscriptIndex::load();
+    let project = ledger_path(repo).to_string_lossy().into_owned();
     let mut appended = Vec::new();
     for (kind_name, session) in lane_sessions {
+        if cancelled() {
+            break;
+        }
         let path = match located.get(kind_name).and_then(|found| found.get(session)) {
             Some(path) => path.clone(),
             // Not found by the one walk: either the transcript is not on
@@ -4098,18 +4341,43 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
         let Some(fact) = facts.get(session) else {
             continue;
         };
+        index.mark_seen(&path);
         // Taken before the gate and the harvest read the file — see
         // [`bank_lane_at`] for why a stamp chosen after the read loses a
         // racing tail.
         let banked_at = jiff::Timestamp::now();
-        if let Some(entry) =
-            catch_up_with_facts(repo, kind_name, session, &path, banked_at, &ledger, fact)
-        {
+        if let Some(entry) = catch_up_with_facts(
+            repo, kind_name, session, &path, banked_at, &ledger, fact, &mut index, &project,
+        ) {
             appended.push(entry);
         }
     }
-    appended.extend(sweep_dirs(repo, &ledger, &live));
-    appended
+    // A sweep told to stop during the lane loop stops here, before the
+    // directory pass reads the ledger again and walks a store under the lock,
+    // work whose result nobody will use.
+    if cancelled() {
+        return None;
+    }
+    appended.extend(sweep_dirs(
+        repo, &ledger, &live, &mut index, &project, listing, cancelled,
+    ));
+    // Not saved when cancelled: `sweep_dirs` has marked a store as walked
+    // before it has seen every transcript in it, and the index forgets what a
+    // walked store did not show it.
+    if cancelled() {
+        return None;
+    }
+    index.save();
+    // What the ledger holds now is what it held at the read above plus what
+    // this sweep appended, so the caller never parses the file a second time.
+    // A line another process appended since is left to the next load, as one
+    // appended just after a load always was.
+    let ledger = readable.then(|| {
+        let mut ledger = ledger;
+        ledger.extend(appended.iter().cloned());
+        ledger
+    });
+    Some((appended, ledger))
 }
 
 /// Catch every session that ran inside a watched directory, or inside one of
@@ -4157,7 +4425,15 @@ pub fn sweep(repo: &Repo) -> Vec<Entry> {
 /// watched root even though the two populations do not overlap in the
 /// ordinary case. Banking it here would be banked a second time at teardown,
 /// against the snapshot `record_usage` already took.
-fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entry> {
+fn sweep_dirs(
+    repo: &Repo,
+    ledger: &[Entry],
+    live: &HashSet<String>,
+    index: &mut crate::transcript_index::TranscriptIndex,
+    project: &str,
+    listing: &mut StoreListing,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<Entry> {
     let Some(home) = home_dir() else {
         return Vec::new();
     };
@@ -4184,10 +4460,24 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
     // its `ts` is the mtime gate's watermark and its `dir` is reused rather
     // than re-read off the transcript every sweep.
     let mut dir_lines: BTreeMap<&str, (jiff::Timestamp, &str)> = BTreeMap::new();
+    // The sessions this ledger has any line for, which is what the index asks
+    // before it believes a transcript was banked: see
+    // [`crate::transcript_index::TranscriptIndex::settled`].
+    let mut with_lines: HashSet<&str> = HashSet::new();
+    // The tasks a lane has banked a line for, which a session in a task's
+    // worktree needs before it can be given a step. The rule is
+    // [`task_step_at`]'s own: any lane line with a readable `ts`, whether or
+    // not it names a session, since a ledger from an older release holds
+    // lane lines with none.
+    let mut lane_tasks: HashSet<&str> = HashSet::new();
     for entry in ledger {
+        if entry.is_lane() && crate::clock::parse_rfc3339(&entry.ts).is_some() {
+            lane_tasks.insert(&entry.task);
+        }
         if entry.session.is_empty() {
             continue;
         }
+        with_lines.insert(&entry.session);
         if entry.is_lane() {
             lane_sessions.insert(&entry.session);
             if entry.hand {
@@ -4214,12 +4504,26 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
 
     let mut appended = Vec::new();
     for adapter in watched_kinds() {
-        let mut candidates = dir_candidates(&home, adapter);
+        // The walk of a store is the longest stretch this pass holds the
+        // ledger lock without a session to check between.
+        if cancelled() {
+            return appended;
+        }
+        let mut candidates = dir_candidates(&home, adapter, listing);
+        // Every transcript under this store is passed to `mark_seen` below, so
+        // the index may forget the paths under it that it no longer finds.
+        if let Some(accounting) = &adapter.accounting {
+            index.mark_walked(&home.join(accounting.sessions_dir));
+        }
         // Root transcripts first, subagents after — a stable sort, so the
         // walk's own order holds within each. See this function's own doc on
         // why a subagent needs its parent classified before it.
         candidates.sort_by_key(|(_, path)| parent_of_transcript(path).is_some());
         for (session, path) in candidates {
+            if cancelled() {
+                return appended;
+            }
+            index.mark_seen(&path);
             if lane_sessions.contains(session.as_str()) || live.contains(&session) {
                 continue;
             }
@@ -4231,6 +4535,15 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
             // that landed during this harvest.
             let banked_at = jiff::Timestamp::now();
             let known = dir_lines.get(session.as_str()).copied();
+            // Taken before anything below opens the file, so a line that lands
+            // during the read leaves a stamp the next sweep sees as changed.
+            let stamp = crate::transcript_index::Stamp::of(&path);
+            let has_line = with_lines.contains(session.as_str());
+            if let Some(stamp) = stamp
+                && index.settled(&path, stamp, project, has_line)
+            {
+                continue;
+            }
             if let Some((last_banked, _)) = known {
                 let moved = touched_at(&path).is_some_and(|at| {
                     jiff::Timestamp::try_from(at).is_ok_and(|at| at >= last_banked)
@@ -4247,9 +4560,10 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
             // doc), so there is nothing new to classify here.
             if let Some((_, dir)) = known {
                 let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
-                if let Some(entry) = bank_dir_session(
+                let banked = bank_dir_session(
                     repo,
                     adapter.kind,
                     &session,
@@ -4257,9 +4571,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     banked_at,
                     ledger,
                     &harvest,
-                ) {
-                    appended.push(entry);
+                );
+                if let Some(stamp) = stamp
+                    && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                {
+                    index.record_settled(&path, stamp, project, true);
                 }
+                appended.extend(banked);
                 continue;
             }
 
@@ -4277,9 +4595,10 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 if let Some(carry) = hand_lines.get(&parent) {
                     let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models)
                     else {
+                        remember_nothing_to_bank(index, &path, stamp, project);
                         continue;
                     };
-                    if let Some(entry) = bank_lane_at(
+                    let banked = bank_lane_at(
                         repo,
                         adapter.kind,
                         &session,
@@ -4289,9 +4608,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                         Some(carry),
                         ledger,
                         &harvest,
-                    ) {
-                        appended.push(entry);
+                    );
+                    if let Some(stamp) = stamp
+                        && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                    {
+                        index.record_settled(&path, stamp, project, has_line || banked.is_some());
                     }
+                    appended.extend(banked);
                     continue;
                 }
                 if lane_sessions.contains(parent.as_str()) || live.contains(&parent) {
@@ -4299,25 +4622,57 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 }
             }
 
-            let Some(cwd) = transcript_cwd(&path) else {
-                continue;
+            // The directory a transcript ran in never changes, so the index
+            // answers it for as long as the file looks as it did when read.
+            //
+            // One handle serves the directory read and everything after it,
+            // so a transcript the index has not met is opened once even when
+            // it turns out to be a watched one that must be read in full.
+            let mut opened: Option<std::fs::File> = None;
+            let cwd = match stamp.and_then(|stamp| index.dir(&path, stamp)) {
+                Some(cwd) => cwd,
+                None => {
+                    let Some((cwd, file)) = transcript_cwd_open(&path) else {
+                        continue;
+                    };
+                    opened = Some(file);
+                    if let Some(stamp) = stamp {
+                        index.record_dir(&path, stamp, &cwd);
+                    }
+                    cwd
+                }
             };
 
             // A task's own worktree wins over every other match: its spend
             // belongs on that task's own step, not on the project row a
             // watched root or a bare `git worktree list` entry would give it.
             if let Some(task_id) = matching_task_worktree(&cwd, &task_roots) {
-                let Some(started_at) = session_span_at(&path).map(|(first, _)| first) else {
+                // No lane line has ever been banked for this task, so there
+                // is nothing yet to carry the pipeline, agent and run from —
+                // try again once the lane itself has banked at least one
+                // line. Asked before the file is opened, and nothing is
+                // remembered: the transcript will not have changed when the
+                // line lands, yet it must then be read.
+                if !lane_tasks.contains(task_id) {
+                    continue;
+                }
+                let Some(started_at) = open_once(&mut opened, &path)
+                    .and_then(session_span_in)
+                    .map(|(first, _)| first)
+                else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
                 let Some((step, carry)) = task_step_at(repo, ledger, task_id, started_at) else {
-                    // No lane line has ever been banked for this task, so
-                    // there is nothing yet to carry the pipeline, agent and
-                    // run from — try again once the lane itself has banked
-                    // at least one line.
                     continue;
                 };
-                let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+                let Some(harvest) = harvest_file_in(
+                    adapter.kind,
+                    &path,
+                    &repo.config.models,
+                    open_once(&mut opened, &path),
+                ) else {
+                    remember_nothing_to_bank(index, &path, stamp, project);
                     continue;
                 };
                 // Marked here, on the carry, since the task's own line it
@@ -4328,7 +4683,7 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     command: None,
                     ..carry.clone()
                 };
-                if let Some(entry) = bank_lane_at(
+                let banked = bank_lane_at(
                     repo,
                     adapter.kind,
                     &session,
@@ -4338,7 +4693,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                     Some(&carry),
                     ledger,
                     &harvest,
-                ) {
+                );
+                if let Some(stamp) = stamp
+                    && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+                {
+                    index.record_settled(&path, stamp, project, has_line || banked.is_some());
+                }
+                if let Some(entry) = banked {
                     hand_lines.insert(session.clone(), entry.clone());
                     appended.push(entry);
                 }
@@ -4362,10 +4723,16 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 continue;
             };
 
-            let Some(harvest) = harvest_file(adapter.kind, &path, &repo.config.models) else {
+            let Some(harvest) = harvest_file_in(
+                adapter.kind,
+                &path,
+                &repo.config.models,
+                open_once(&mut opened, &path),
+            ) else {
+                remember_nothing_to_bank(index, &path, stamp, project);
                 continue;
             };
-            if let Some(entry) = bank_dir_session(
+            let banked = bank_dir_session(
                 repo,
                 adapter.kind,
                 &session,
@@ -4373,9 +4740,13 @@ fn sweep_dirs(repo: &Repo, ledger: &[Entry], live: &HashSet<String>) -> Vec<Entr
                 banked_at,
                 ledger,
                 &harvest,
-            ) {
-                appended.push(entry);
+            );
+            if let Some(stamp) = stamp
+                && banked_or_nothing_to_bank(&banked, &session, ledger, &harvest)
+            {
+                index.record_settled(&path, stamp, project, has_line || banked.is_some());
             }
+            appended.extend(banked);
         }
     }
     appended
@@ -4559,14 +4930,18 @@ fn watched_kinds() -> impl Iterator<Item = &'static crate::agent::Adapter> {
 /// [`session_file_in`] matches by, read the other way round: there the id is
 /// known and the file is searched for, here the file is found by the walk and
 /// the id is read back out of its name.
-fn dir_candidates(home: &Path, adapter: &crate::agent::Adapter) -> Vec<(String, PathBuf)> {
+fn dir_candidates(
+    home: &Path,
+    adapter: &crate::agent::Adapter,
+    listing: &mut StoreListing,
+) -> Vec<(String, PathBuf)> {
     let Some(accounting) = &adapter.accounting else {
         return Vec::new();
     };
     let Store::Transcript(shape) = accounting.store;
     let root = home.join(accounting.sessions_dir);
     let mut found = Vec::new();
-    transcripts_matching(&root, |_| true, &mut |_, path| {
+    for (_, path) in listing.under(&root) {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let session = match shape {
             FileShape::Exact => Some(stem.into_owned()),
@@ -4574,38 +4949,62 @@ fn dir_candidates(home: &Path, adapter: &crate::agent::Adapter) -> Vec<(String, 
             FileShape::OwnHome { .. } => None,
         };
         if let Some(session) = session {
-            found.push((session, path));
+            found.push((session, path.clone()));
         }
-    });
+    }
     found
 }
 
 /// The working directory a transcript's records were written from, off the
-/// cheapest read that can answer it.
+/// cheapest read that can answer it, and the file it opened to answer it, so a
+/// caller that goes on to read the same transcript does not open it a second
+/// time.
 ///
 /// The field is carried verbatim on (nearly) every record a lane-capable kind
 /// writes, so the first line that has it is read and the rest of a
 /// transcript that can run to tens of megabytes is never touched — the same
 /// one-line cost [`last_record`] pays for a different question.
-fn transcript_cwd(path: &Path) -> Option<PathBuf> {
-    let file = std::fs::File::open(path).ok()?;
-    for line in std::io::BufRead::lines(std::io::BufReader::new(file)) {
+fn transcript_cwd_open(path: &Path) -> Option<(PathBuf, std::fs::File)> {
+    note_transcript_open();
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_until(&mut reader, b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
         // A line that will not even read as UTF-8 is skipped like any other
         // unparseable one — see [`read_transcript`]'s own `filter_map`.
         // Returning out of the whole search on the first bad byte would make
         // a transcript unbankable on every sweep for a reason indistinguishable
         // from having no `cwd` at all.
-        let Ok(line) = line else {
+        let Ok(text) = std::str::from_utf8(&line) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             continue;
         };
         if let Some(cwd) = value.get("cwd").and_then(|c| c.as_str()) {
-            return Some(PathBuf::from(cwd));
+            return Some((PathBuf::from(cwd), reader.into_inner()));
         }
     }
-    None
+}
+
+/// The handle in `opened`, opening `path` first when nothing has yet.
+///
+/// A candidate in [`sweep_dirs`] is read for its directory, then for its
+/// session span, then for its spend. Each used to open the file on its own;
+/// they now share this one handle, so a transcript costs one open however
+/// many of them it needs.
+fn open_once<'a>(
+    opened: &'a mut Option<std::fs::File>,
+    path: &Path,
+) -> Option<&'a mut std::fs::File> {
+    if opened.is_none() {
+        note_transcript_open();
+        *opened = Some(std::fs::File::open(path).ok()?);
+    }
+    opened.as_mut()
 }
 
 /// The most specific watched root `cwd` sits under, or `None` outside every
@@ -4700,31 +5099,72 @@ pub fn session_span(kind: &str, session: &str) -> Option<(jiff::Timestamp, jiff:
 }
 
 fn session_span_at(path: &Path) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+    note_transcript_open();
     span_in_raw(&std::fs::read_to_string(path).ok()?)
+}
+
+/// [`session_span_at`] through a handle the caller already holds on the file.
+fn session_span_in(file: &mut std::fs::File) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+    let mut raw = String::new();
+    std::io::Seek::seek(file, std::io::SeekFrom::Start(0)).ok()?;
+    std::io::Read::read_to_string(file, &mut raw).ok()?;
+    span_in_raw(&raw)
 }
 
 /// [`session_span_at`]'s own parse, pulled out so [`read_session`] can run it
 /// against bytes it already has in hand, rather than paying for a second
 /// `read_to_string` of the same transcript.
 fn span_in_raw(raw: &str) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
-    let mut first = None;
-    let mut last = None;
-    for line in raw.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    let mut span = SpanScan::default();
+    for value in raw.lines().filter_map(parse_line) {
+        span.feed(&value);
+    }
+    span.finish()
+}
+
+/// The first and last `timestamp` a transcript's lines carry, taken from
+/// lines parsed by the caller so one parse can feed this and
+/// [`MarkerScan`] alike.
+#[derive(Default)]
+struct SpanScan {
+    first: Option<jiff::Timestamp>,
+    last: Option<jiff::Timestamp>,
+}
+
+impl SpanScan {
+    fn feed(&mut self, value: &serde_json::Value) {
         let Some(ts) = value.get("timestamp").and_then(|t| t.as_str()) else {
-            continue;
+            return;
         };
         let Some(at) = crate::clock::parse_rfc3339(ts) else {
-            continue;
+            return;
         };
-        if first.is_none() {
-            first = Some(at);
+        if self.first.is_none() {
+            self.first = Some(at);
         }
-        last = Some(at);
+        self.last = Some(at);
     }
-    Some((first?, last?))
+
+    fn finish(self) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+        Some((self.first?, self.last?))
+    }
+}
+
+/// One transcript line as JSON, or `None` for a line that is not.
+///
+/// The one place a transcript line is parsed for a session read, so the test
+/// that holds a read to one parse per line has a single call to count.
+fn parse_line(line: &str) -> Option<serde_json::Value> {
+    #[cfg(test)]
+    LINE_PARSES.with(|parses| parses.set(parses.get() + 1));
+    serde_json::from_str(line).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many transcript lines [`parse_line`] has parsed on this thread, for
+    /// the test that holds a session read to one parse per line.
+    static LINE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Every skill a session's transcript shows loading from a folder: the
@@ -4780,25 +5220,37 @@ pub fn skill_markers(kind: &str, session: &str) -> BTreeSet<String> {
 /// against bytes it already has in hand, rather than paying for a second
 /// `read_to_string` of the same transcript.
 fn markers_in_raw(raw: &str) -> BTreeSet<String> {
-    // Claims and proofs are gathered apart and joined at the end, so a load
-    // line counts wherever it sits in the file relative to its claim.
-    let mut typed: Vec<(String, String)> = Vec::new();
-    let mut called: Vec<(String, String)> = Vec::new();
-    let mut loaded_parents: HashSet<String> = HashSet::new();
-    let mut loaded_tool_uses: HashSet<String> = HashSet::new();
-    for line in raw.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    let mut scan = MarkerScan::default();
+    for value in raw.lines().filter_map(parse_line) {
+        scan.feed(&value);
+    }
+    scan.finish()
+}
+
+/// What [`markers_in_raw`] gathers a line at a time, from lines parsed by the
+/// caller so one parse can feed this and [`SpanScan`] alike.
+///
+/// Claims and proofs are gathered apart and joined at the end, so a load
+/// line counts wherever it sits in the file relative to its claim.
+#[derive(Default)]
+struct MarkerScan {
+    typed: Vec<(String, String)>,
+    called: Vec<(String, String)>,
+    loaded_parents: HashSet<String>,
+    loaded_tool_uses: HashSet<String>,
+}
+
+impl MarkerScan {
+    fn feed(&mut self, value: &serde_json::Value) {
         let content = value.pointer("/message/content");
         let is_user = value.get("type").and_then(|t| t.as_str()) == Some("user");
         if is_user && value.get("isMeta").and_then(|m| m.as_bool()) == Some(true) {
             if loaded_from_folder(content) {
                 if let Some(parent) = value.get("parentUuid").and_then(|p| p.as_str()) {
-                    loaded_parents.insert(parent.to_string());
+                    self.loaded_parents.insert(parent.to_string());
                 }
                 if let Some(id) = value.get("sourceToolUseID").and_then(|i| i.as_str()) {
-                    loaded_tool_uses.insert(id.to_string());
+                    self.loaded_tool_uses.insert(id.to_string());
                 }
             }
         } else if is_user {
@@ -4809,7 +5261,8 @@ fn markers_in_raw(raw: &str) -> BTreeSet<String> {
                 for text in own_texts(content) {
                     command_names_in(text, &mut names);
                 }
-                typed.extend(names.into_iter().map(|n| (n, uuid.to_string())));
+                self.typed
+                    .extend(names.into_iter().map(|n| (n, uuid.to_string())));
             }
         }
         for block in content.and_then(|c| c.as_array()).into_iter().flatten() {
@@ -4822,17 +5275,22 @@ fn markers_in_raw(raw: &str) -> BTreeSet<String> {
             let skill = block.pointer("/input/skill").and_then(|s| s.as_str());
             let id = block.get("id").and_then(|i| i.as_str());
             if let (Some(skill), Some(id)) = (skill, id) {
-                called.push((skill.to_string(), id.to_string()));
+                self.called.push((skill.to_string(), id.to_string()));
             }
         }
     }
-    let typed = typed
-        .into_iter()
-        .filter(|(_, uuid)| loaded_parents.contains(uuid));
-    let called = called
-        .into_iter()
-        .filter(|(_, id)| loaded_tool_uses.contains(id));
-    typed.chain(called).map(|(name, _)| name).collect()
+
+    fn finish(self) -> BTreeSet<String> {
+        let typed = self
+            .typed
+            .into_iter()
+            .filter(|(_, uuid)| self.loaded_parents.contains(uuid));
+        let called = self
+            .called
+            .into_iter()
+            .filter(|(_, id)| self.loaded_tool_uses.contains(id));
+        typed.chain(called).map(|(name, _)| name).collect()
+    }
 }
 
 /// A user line's own text: its `content` string, or the `text` blocks of its
@@ -4910,9 +5368,13 @@ pub struct SessionRead {
 /// session whose transcript cannot be located or read comes back as
 /// [`SessionRead::default`], the same absence each of the three functions
 /// this replaces reports on its own.
-pub fn read_session(kind: &str, session: &str) -> SessionRead {
+pub fn read_session(
+    kind: &str,
+    session: &str,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
     match session_file(kind, session) {
-        Some(path) => cached_session_read_from_path(&path),
+        Some(path) => cached_session_read_from_path(&path, index),
         None => SessionRead::default(),
     }
 }
@@ -4924,6 +5386,9 @@ pub fn read_session(kind: &str, session: &str) -> SessionRead {
 /// transcripts each time, and a file that has not changed since the last
 /// call costs nothing to answer again here.
 ///
+/// Behind the cache, which is empty in a new process, sits the transcript
+/// index when the caller passes one: see [`session_read_through_index`].
+///
 /// Keyed by the resolved path rather than by `(kind, session)`: a session's
 /// path can itself change (a transcript rolled onto a fresh shard), and the
 /// old path's cached read must never stand in for the new one. A path this
@@ -4933,19 +5398,20 @@ pub fn read_session(kind: &str, session: &str) -> SessionRead {
 /// a session loses its transcript between loads.
 ///
 /// The lock is only ever held for a map lookup or a map insert, never across
-/// the read itself: `eval::load_in_background` leaves a superseded load
-/// running on its own thread rather than cancel it, so two loads can call
+/// the read itself: a superseded load is told to stop, but one already
+/// reading sessions finishes all of its session reads, so two loads can call
 /// this at once over the very same files. Holding the lock across
 /// `session_read_from_path` would make a read of one file block every other
 /// thread's lookups and reads of other files, so a superseded load would slow
-/// the newer one down file by file. A transcript whose
-/// read is already in flight on another thread can still be read twice here
-/// as the price of that: both finish with the same answer, and the second to
-/// finish simply overwrites the cache entry the first one just wrote.
-fn cached_session_read_from_path(path: &Path) -> SessionRead {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedSessionRead>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+/// the newer one down file by file. A transcript whose read is already in
+/// flight on another thread can still be read twice here as the price of
+/// that: both finish with the same answer, and the second to finish simply
+/// overwrites the cache entry the first one just wrote.
+fn cached_session_read_from_path(
+    path: &Path,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
+    let cache = SESSION_READ_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
 
     let (len_now, mtime_now) = std::fs::metadata(path)
         .map(|meta| (meta.len(), meta.modified().ok()))
@@ -4966,11 +5432,7 @@ fn cached_session_read_from_path(path: &Path) -> SessionRead {
     }
     // Read unlocked, so a slow parse on one thread never blocks every other
     // thread's cache hits — see this function's own doc comment.
-    #[cfg(test)]
-    if let Ok(mut reads) = SESSION_READS.lock() {
-        reads.push(path.to_path_buf());
-    }
-    let read = session_read_from_path(path);
+    let read = session_read_through_index(path, index);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
             path.to_path_buf(),
@@ -4984,15 +5446,71 @@ fn cached_session_read_from_path(path: &Path) -> SessionRead {
     read
 }
 
-/// Every transcript [`cached_session_read_from_path`] actually read rather
-/// than answered from its cache, in the order it read them. Test-only, so a
+/// [`session_read_from_path`], answered from the transcript index when it
+/// holds a read made of this file as it is now, and stored there after a
+/// read otherwise.
+///
+/// The parent comes off the path, so it is never stored. A transcript that
+/// cannot be read is answered empty and is not stored, so a failure that
+/// passes does not outlive itself in the index. The stamp is taken
+/// before the file is opened, so a line written during the read leaves a
+/// stored read that no longer matches and is made again next time.
+fn session_read_through_index(
+    path: &Path,
+    index: Option<&mut crate::transcript_index::TranscriptIndex>,
+) -> SessionRead {
+    let stamp = crate::transcript_index::Stamp::of(path);
+    if let (Some(index), Some(at)) = (index.as_deref(), stamp)
+        && let Some((skills, span)) = index.session_read(path, at)
+    {
+        return SessionRead {
+            parent: parent_of_transcript(path),
+            skills,
+            span,
+        };
+    }
+    #[cfg(test)]
+    if let Ok(mut reads) = SESSION_READS.lock() {
+        reads.push(path.to_path_buf());
+    }
+    let Some(read) = try_read_session(path) else {
+        return SessionRead {
+            parent: parent_of_transcript(path),
+            ..SessionRead::default()
+        };
+    };
+    if let (Some(index), Some(at)) = (index, stamp) {
+        index.record_session_read(path, at, &read.skills, read.span);
+    }
+    read
+}
+
+/// [`cached_session_read_from_path`]'s memory cache, by transcript path.
+static SESSION_READ_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<PathBuf, CachedSessionRead>>,
+> = std::sync::OnceLock::new();
+
+/// Empty [`SESSION_READ_CACHE`], which is what a new process starts with, so a
+/// test can tell what the transcript index answers on its own.
+#[cfg(test)]
+fn forget_memory_cached_reads() {
+    if let Some(cache) = SESSION_READ_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.clear();
+    }
+}
+
+/// Every transcript [`session_read_through_index`] actually read rather than
+/// answered from the memory cache or the transcript index, in the order it
+/// read them. Test-only, so a
 /// test can count its own reads exactly — by the paths under its own scratch
 /// directory — instead of timing two loads against each other while the rest
 /// of the suite competes for the same cores.
 #[cfg(test)]
 static SESSION_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// How many transcripts under `dir` [`cached_session_read_from_path`] has
+/// How many transcripts under `dir` [`session_read_through_index`] has
 /// actually read so far, in this process — see [`SESSION_READS`].
 #[cfg(test)]
 pub(crate) fn session_reads_under(dir: &Path) -> usize {
@@ -5018,20 +5536,35 @@ struct CachedSessionRead {
 /// — shared with [`read_sessions`], which resolves a whole batch of paths
 /// before reading any of them.
 fn session_read_from_path(path: &Path) -> SessionRead {
-    // `parent_of_transcript` only inspects the path's own components, so it
-    // costs nothing extra and does not depend on the file being readable.
-    let parent = parent_of_transcript(path);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return SessionRead {
-            parent,
-            ..SessionRead::default()
-        };
-    };
-    SessionRead {
-        parent,
-        skills: markers_in_raw(&raw),
-        span: span_in_raw(&raw),
+    try_read_session(path).unwrap_or_else(|| SessionRead {
+        // `parent_of_transcript` only inspects the path's own components, so
+        // it does not depend on the file being readable.
+        parent: parent_of_transcript(path),
+        ..SessionRead::default()
+    })
+}
+
+/// What the transcript at `path` holds, or `None` when it cannot be read.
+///
+/// Kept apart from the empty read of a transcript that holds nothing, so the
+/// transcript index can store the one and not the other: an unreadable file
+/// keeps its size and modification time, and a stored "nothing" would outlive
+/// the failure that caused it.
+fn try_read_session(path: &Path) -> Option<SessionRead> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    // Each line is parsed once and handed to both scans: a transcript that
+    // runs to tens of megabytes was parsed twice over before.
+    let mut markers = MarkerScan::default();
+    let mut span = SpanScan::default();
+    for value in raw.lines().filter_map(parse_line) {
+        markers.feed(&value);
+        span.feed(&value);
     }
+    Some(SessionRead {
+        parent: parent_of_transcript(path),
+        skills: markers.finish(),
+        span: span.finish(),
+    })
 }
 
 /// [`read_session`], over every one of `requests`' `(kind, session)` pairs
@@ -5044,8 +5577,12 @@ fn session_read_from_path(path: &Path) -> SessionRead {
 /// walk per *kind* and answer every session of that kind from it — see
 /// [`session_files_in`]. Grouped by kind here because the walk, and the
 /// store directory it walks, are a kind's own.
+///
+/// `listing` is the load's one walk of each store: a kind whose store it has
+/// already walked, for the sweep, is not walked again here.
 pub fn read_sessions<'a>(
     requests: impl IntoIterator<Item = (&'a str, &'a str)>,
+    listing: &mut StoreListing,
 ) -> BTreeMap<String, SessionRead> {
     let mut out = BTreeMap::new();
     let Some(home) = home_dir() else {
@@ -5055,6 +5592,14 @@ pub fn read_sessions<'a>(
     for (kind_name, session) in requests {
         by_kind.entry(kind_name).or_default().push(session);
     }
+    // Nothing asked for costs no parse of the index, which holds a line for
+    // every transcript on the machine.
+    if by_kind.is_empty() {
+        return out;
+    }
+    // Reads stored by an earlier process answer before any transcript is
+    // opened; what this call reads is stored for the next one.
+    let mut index = crate::transcript_index::TranscriptIndex::load();
     for (kind_name, sessions) in by_kind {
         // `OwnHome` has no id legible off a filename for `session_files_in`
         // to index by — see its own doc comment — so a kind of that shape
@@ -5064,19 +5609,21 @@ pub fn read_sessions<'a>(
             .is_some_and(|a| !matches!(a.store, Store::Transcript(FileShape::OwnHome { .. })));
         if !batched {
             for session in sessions {
-                out.insert(session.to_string(), read_session(kind_name, session));
+                let read = read_session(kind_name, session, Some(&mut index));
+                out.insert(session.to_string(), read);
             }
             continue;
         }
-        let paths = session_files_in(&home, kind_name, sessions.iter().copied());
+        let paths = session_files_in(&home, kind_name, sessions.iter().copied(), listing);
         for session in sessions {
             let read = match paths.get(session) {
-                Some(path) => cached_session_read_from_path(path),
+                Some(path) => cached_session_read_from_path(path, Some(&mut index)),
                 None => SessionRead::default(),
             };
             out.insert(session.to_string(), read);
         }
     }
+    index.save();
     out
 }
 
@@ -5103,6 +5650,7 @@ fn lane_session_files_in<'a>(
     home: &Path,
     kind_name: &str,
     sessions: impl Iterator<Item = &'a str>,
+    listing: &mut StoreListing,
 ) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
     let Some(accounting) = kind(kind_name) else {
@@ -5120,7 +5668,7 @@ fn lane_session_files_in<'a>(
     }
     let mut newest: BTreeMap<&str, std::time::SystemTime> = BTreeMap::new();
     let root = home.join(accounting.sessions_dir);
-    transcripts_matching(&root, |_| true, &mut |at, path| {
+    for (at, path) in listing.under(&root) {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         for (start, _) in stem.char_indices() {
             if after_underscore && !stem[..start].ends_with('_') {
@@ -5129,12 +5677,12 @@ fn lane_session_files_in<'a>(
             let Some(&session) = wanted.get(&stem[start..]) else {
                 continue;
             };
-            if newest.get(session).is_none_or(|prev| at > *prev) {
-                newest.insert(session, at);
+            if newest.get(session).is_none_or(|prev| at > prev) {
+                newest.insert(session, *at);
                 out.insert(session.to_string(), path.clone());
             }
         }
-    });
+    }
     out
 }
 
@@ -5153,6 +5701,7 @@ fn session_files_in<'a>(
     home: &Path,
     kind_name: &str,
     sessions: impl Iterator<Item = &'a str>,
+    listing: &mut StoreListing,
 ) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
     let Some(accounting) = kind(kind_name) else {
@@ -5165,25 +5714,25 @@ fn session_files_in<'a>(
     }
     let mut newest: BTreeMap<String, std::time::SystemTime> = BTreeMap::new();
     let root = home.join(accounting.sessions_dir);
-    transcripts_matching(&root, |_| true, &mut |at, path| {
+    for (at, path) in listing.under(&root) {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let session = match shape {
             FileShape::Exact => stem.into_owned(),
             FileShape::AfterUnderscore => match stem.rsplit_once('_') {
                 Some((_, id)) => id.to_string(),
-                None => return,
+                None => continue,
             },
             // Turned away by the caller before this walk starts.
-            FileShape::OwnHome { .. } => return,
+            FileShape::OwnHome { .. } => continue,
         };
         if !wanted.contains(session.as_str()) {
-            return;
+            continue;
         }
-        if newest.get(&session).is_none_or(|prev| at > *prev) {
-            newest.insert(session.clone(), at);
-            out.insert(session, path);
+        if newest.get(&session).is_none_or(|prev| at > prev) {
+            newest.insert(session.clone(), *at);
+            out.insert(session, path.clone());
         }
-    });
+    }
     out
 }
 
@@ -5199,9 +5748,14 @@ pub fn read_project(root: &Path) -> Vec<Entry> {
     let Ok(home) = crate::mux::project_home(root) else {
         return Vec::new();
     };
+    tag_project(read_at(&home.join(LEDGER_FILE)).unwrap_or_default(), root)
+}
+
+/// `entries`, a project's ledger as already read, with each line tagged with
+/// the project's name, as [`read_project`] and a load that has the ledger in
+/// hand both hand it on.
+pub fn tag_project(mut entries: Vec<Entry>, root: &Path) -> Vec<Entry> {
     let name = registry::name_of(root);
-    let path = home.join(LEDGER_FILE);
-    let mut entries = read_at(&path).unwrap_or_default();
     for entry in &mut entries {
         entry.project = name.clone();
     }
@@ -5250,6 +5804,14 @@ mod tests {
     use super::lane_env::{AMBIENT_ENV, out_of_lane};
     use super::*;
     use crate::platform::PathExt;
+
+    /// [`sweep`] with nothing to share and nothing to cancel, answering the
+    /// lines it appended rather than the ledger it leaves.
+    fn sweep_appended(repo: &Repo) -> Vec<Entry> {
+        sweep_inner(repo, &mut StoreListing::default(), &|| false)
+            .map(|(appended, _)| appended)
+            .unwrap_or_default()
+    }
 
     /// Test-only: [`last_turn`]'s size reading, taken off an already-located
     /// transcript rather than a session lookup.
@@ -6018,6 +6580,140 @@ mod tests {
             );
         }
         assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 0);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A new process starts with an empty memory cache, so what it reads
+    /// comes from the index on disk. Each pass below loads the index afresh,
+    /// the way a new process does, and the memory cache is not consulted.
+    #[test]
+    fn a_stored_session_read_spares_a_new_process_the_transcript() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a1";
+        let skilled = CLAUDE_TRANSCRIPT.to_string()
+            + &jsonl(&[
+                typed_command("u-plan", "/spoolway-plan"),
+                load_line(
+                    SkillLink::Parent("u-plan"),
+                    &from_folder("/w/spoolway/.claude/skills/spoolway-plan"),
+                ),
+            ]);
+        let home = home_with("claude", session, &skilled);
+        let path = session_file_in(&home, "claude", session).expect("not found");
+        let file = crate::transcript_index::file_in(&home);
+        let pass = || {
+            let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+            let before = session_reads_under(&home);
+            let read = session_read_through_index(&path, Some(&mut index));
+            index.save();
+            (read, session_reads_under(&home) - before)
+        };
+
+        let (first, opened) = pass();
+        assert_eq!(opened, 1, "an unseen transcript is read");
+        assert_eq!(first.skills, BTreeSet::from(["/spoolway-plan".to_string()]));
+        assert!(first.span.is_some());
+        let (second, opened) = pass();
+        assert_eq!(opened, 0, "a matching entry is not read again");
+        assert_eq!(second.span, first.span);
+        assert_eq!(second.skills, first.skills);
+        assert_eq!(second.parent, first.parent);
+
+        let mut grown = std::fs::read_to_string(&path).unwrap();
+        grown.push_str(
+            r#"{"type":"user","message":{"role":"user","content":"more"},"uuid":"z","timestamp":"2026-08-04T07:00:00.000Z"}
+"#,
+        );
+        std::fs::write(&path, grown).unwrap();
+        let (third, opened) = pass();
+        assert_eq!(opened, 1, "a changed transcript is read again");
+        assert_ne!(third.span, first.span);
+        let (fourth, opened) = pass();
+        assert_eq!(opened, 0, "and its new read replaced the stored one");
+        assert_eq!(fourth.span, third.span);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A transcript that cannot be read keeps its size and modification time,
+    /// so what is stored for it would outlive the failure. Nothing is stored,
+    /// and the next load reads it again.
+    #[test]
+    fn a_transcript_that_cannot_be_read_is_not_stored_as_empty() {
+        let dir = crate::scratch::root("usage-unreadable-read");
+        // A directory with a transcript's name has a stamp and no content.
+        let path = dir.join("unreadable.jsonl");
+        std::fs::create_dir_all(&path).unwrap();
+        let file = crate::transcript_index::file_in(&dir);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file));
+
+        let read = session_read_through_index(&path, Some(&mut index));
+        assert!(read.skills.is_empty() && read.span.is_none());
+        let at = crate::transcript_index::Stamp::of(&path).unwrap();
+        assert!(index.session_read(&path, at).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stored read made by another format version is not believed.
+    #[test]
+    fn a_stored_session_read_of_another_version_is_read_again() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a2";
+        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let path = session_file_in(&home, "claude", session).expect("not found");
+        let file = crate::transcript_index::file_in(&home);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        session_read_through_index(&path, Some(&mut index));
+        index.save();
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let old = text.replace("\"version\":1", "\"version\":0");
+        assert_ne!(old, text, "the stored read carries a version");
+        std::fs::write(&file, old).unwrap();
+
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file));
+        let before = session_reads_under(&home);
+        session_read_through_index(&path, Some(&mut index));
+        assert_eq!(session_reads_under(&home) - before, 1);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A lane the index knows is found without walking the store, an indexed
+    /// path that has since moved falls back to the walk, and a session the
+    /// index has never met is walked for.
+    #[test]
+    fn a_transcript_in_the_index_is_found_without_a_walk() {
+        let session = "0198e2c0-5555-4000-8000-0000000000a3";
+        let home = home_with("claude", session, CLAUDE_TRANSCRIPT);
+        let path = newest_matching(&home.join(".claude/projects"), |_| true).expect("no file");
+        let file = crate::transcript_index::file_in(&home);
+        let mut index = crate::transcript_index::TranscriptIndex::load_from(Some(file.clone()));
+        let at = crate::transcript_index::Stamp::of(&path).unwrap();
+        index.record_dir(&path, at, Path::new("/work"));
+        index.save();
+
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(
+            session_file_in(&home, "claude", session),
+            Some(path.clone())
+        );
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 0);
+
+        // The indexed file moves: the index's path is passed over and one walk
+        // finds it where it went.
+        let moved = home.join(".claude/projects/-elsewhere");
+        std::fs::create_dir_all(&moved).unwrap();
+        let moved = moved.join(path.file_name().unwrap());
+        std::fs::rename(&path, &moved).unwrap();
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(session_file_in(&home, "claude", session), Some(moved));
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 1);
+
+        let other = "0198e2c0-5555-4000-8000-0000000000a4";
+        let before = STORE_WALKS.with(|walks| walks.get());
+        assert_eq!(session_file_in(&home, "claude", other), None);
+        assert_eq!(STORE_WALKS.with(|walks| walks.get()) - before, 1);
 
         std::fs::remove_dir_all(&home).ok();
     }
@@ -8202,7 +8898,7 @@ mod tests {
         append(&repo, &banked).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one catch-up line");
         assert_eq!(appended[0].session, session);
         assert_eq!(appended[0].tokens.output, 500);
@@ -8210,7 +8906,8 @@ mod tests {
         assert_eq!(appended[0].pipeline, "impl_tdd");
         assert!(appended[0].is_lane());
 
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent");
 
         std::fs::remove_dir_all(&home).ok();
@@ -8274,7 +8971,7 @@ mod tests {
             let (appended, walks) = crate::platform::test_home::with_home(&home, || {
                 out_of_lane(|| {
                     let before = STORE_WALKS.with(|walks| walks.get());
-                    let appended = sweep(&repo);
+                    let appended = sweep_appended(&repo);
                     (appended, STORE_WALKS.with(|walks| walks.get()) - before)
                 })
             });
@@ -8292,6 +8989,178 @@ mod tests {
         );
     }
 
+    /// A session read parses each transcript line once, however many scans
+    /// read it. Markers and span used to parse every line each, twice over.
+    #[test]
+    fn a_session_read_parses_each_transcript_line_once() {
+        let home = crate::scratch::root("usage-parse-once");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("s.jsonl");
+        let body = (0..40)
+            .map(|n| {
+                format!(r#"{{"type":"user","uuid":"u{n}","timestamp":"2026-09-01T09:00:{n:02}Z"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\nnot json at all\n")).unwrap();
+
+        let before = LINE_PARSES.with(|parses| parses.get());
+        let read = try_read_session(&path).unwrap();
+        let parses = LINE_PARSES.with(|parses| parses.get()) - before;
+
+        assert_eq!(parses, 41, "one parse for each of the 41 lines");
+        assert!(
+            read.span.is_some(),
+            "the span still comes from the same pass"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// The ledger a sweep hands back is the file as the sweep left it: what it
+    /// read, then what it appended, so a load parses the ledger once. Compared
+    /// with a fresh read of the file, line for line.
+    #[test]
+    fn a_sweeps_ledger_is_the_file_as_the_sweep_left_it() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, _, _root_guard) = fixture("sweep-shared-ledger");
+        let home = many_lane_sessions("sweep-shared-ledger", &repo, 3, 1);
+        let before = read(&repo).unwrap().len();
+
+        let (ledger, parses, walks) = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| {
+                let (parses, walks) = (ledger_parses(), store_walks());
+                let ledger = sweep(&repo, &mut StoreListing::default(), &|| false);
+                (ledger, ledger_parses() - parses, store_walks() - walks)
+            })
+        });
+
+        let ledger = ledger.expect("the sweep ran and read the ledger");
+        let on_disk = read(&repo).unwrap();
+        assert!(on_disk.len() > before, "the sweep appended lines");
+        assert_eq!(
+            serde_json::to_value(&ledger).unwrap(),
+            serde_json::to_value(&on_disk).unwrap()
+        );
+        assert_eq!(parses, 1, "the sweep parses the ledger once");
+        assert_eq!(walks, store_count(), "the sweep walks each store once");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A sweep told to stop between sessions lets go of the ledger lock, so
+    /// the load that replaced it takes the lock and sweeps, instead of waiting
+    /// out the lock's 3 seconds and skipping its sweep.
+    ///
+    /// The old sweep is held after its first session, with the lock, until the
+    /// new one has had time to ask for it. It then banked that one session and
+    /// no more, which the new sweep shows by banking the other three: a sweep
+    /// that ignored the stop until its end would have banked all four itself.
+    #[test]
+    fn a_replaced_sweep_lets_go_of_the_ledger_lock_for_the_one_that_replaced_it() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, _, _root_guard) = fixture("sweep-replaced");
+        let home = many_lane_sessions("sweep-replaced", &repo, 4, 1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (mid_tx, mid_rx) = std::sync::mpsc::channel();
+
+        let (old, new, waited) = out_of_lane(|| {
+            std::thread::scope(|scope| {
+                // `with_home` swaps the home of the thread it runs on, so each
+                // sweep takes it up on its own thread.
+                let old = scope.spawn(|| {
+                    crate::platform::test_home::with_home(&home, || {
+                        let checks = std::cell::Cell::new(0);
+                        let cancelled = || {
+                            checks.set(checks.get() + 1);
+                            // Asked before the lock, then at the top of each
+                            // session: the third time is the second session,
+                            // with the first banked and the lock held.
+                            if checks.get() == 3 {
+                                mid_tx.send(()).unwrap();
+                                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                            }
+                            stop.load(std::sync::atomic::Ordering::SeqCst)
+                        };
+                        sweep(&repo, &mut StoreListing::default(), &cancelled)
+                    })
+                });
+
+                mid_rx.recv().unwrap();
+                let start = std::time::Instant::now();
+                let new = scope.spawn(|| {
+                    crate::platform::test_home::with_home(&home, || {
+                        sweep_inner(&repo, &mut StoreListing::default(), &|| false)
+                    })
+                });
+                // Long enough for the new sweep to be waiting on the lock.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let new = new.join().unwrap();
+                (old.join().unwrap(), new, start.elapsed())
+            })
+        });
+
+        assert!(old.is_none(), "the replaced sweep stops");
+        let (appended, ledger) = new.expect("the new sweep took the lock and ran");
+        assert!(ledger.is_some());
+        assert_eq!(
+            appended.len(),
+            3,
+            "the replaced sweep banked its first session and no more"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "the new sweep waited {waited:?}; the lock's own wait is 3 seconds"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A sweep told to stop during its lane catch-up does not go on to walk the
+    /// stores for the directory pass, which it would do under the ledger lock
+    /// for a result nobody reads.
+    #[test]
+    fn a_sweep_stopped_after_its_lane_catch_up_walks_no_store_for_the_directory_pass() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, _, _root_guard) = fixture("sweep-stopped-before-dirs");
+        let home = many_lane_sessions("sweep-stopped-before-dirs", &repo, 1, 1);
+
+        let (swept, walks) = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| {
+                let checks = std::cell::Cell::new(0);
+                // Before the lock, at the one session, then after it.
+                let cancelled = || {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 3
+                };
+                let before = store_walks();
+                let swept = sweep(&repo, &mut StoreListing::default(), &cancelled);
+                (swept, store_walks() - before)
+            })
+        });
+
+        assert!(swept.is_none());
+        assert_eq!(walks, 1, "the lane catch-up's one walk, and no more");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A sweep that is already cancelled takes no lock and appends nothing.
+    #[test]
+    fn a_cancelled_sweep_appends_nothing() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, _, _root_guard) = fixture("sweep-cancelled");
+        let home = many_lane_sessions("sweep-cancelled", &repo, 3, 1);
+        let before = read(&repo).unwrap().len();
+
+        let swept = crate::platform::test_home::with_home(&home, || {
+            out_of_lane(|| sweep(&repo, &mut StoreListing::default(), &|| true))
+        });
+
+        assert!(swept.is_none());
+        assert_eq!(read(&repo).unwrap().len(), before);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     /// The one walk finds a transcript the way the per-session lookup does: by
     /// the end of its name. A file `agent-<id>.jsonl` is the lookup's answer
     /// for `<id>`, so the sweep banks from it as it always has.
@@ -8304,7 +9173,12 @@ mod tests {
         std::fs::write(project.join("bbbb.jsonl"), "x").unwrap();
         std::fs::write(project.join("unrelated.jsonl"), "x").unwrap();
 
-        let found = lane_session_files_in(&home, "claude", ["aaaa", "bbbb", "cccc"].into_iter());
+        let found = lane_session_files_in(
+            &home,
+            "claude",
+            ["aaaa", "bbbb", "cccc"].into_iter(),
+            &mut StoreListing::default(),
+        );
         assert_eq!(
             found.get("aaaa"),
             session_file_in(&home, "claude", "aaaa").as_ref()
@@ -8331,7 +9205,12 @@ mod tests {
         std::fs::write(project.join("2026-08-04T06-14-15-743Z_aaaa.jsonl"), "x").unwrap();
         std::fs::write(project.join("x_abbbb.jsonl"), "x").unwrap();
 
-        let found = lane_session_files_in(&home, "pi", ["aaaa", "bbbb"].into_iter());
+        let found = lane_session_files_in(
+            &home,
+            "pi",
+            ["aaaa", "bbbb"].into_iter(),
+            &mut StoreListing::default(),
+        );
         assert_eq!(
             found.get("aaaa"),
             session_file_in(&home, "pi", "aaaa").as_ref()
@@ -8355,7 +9234,15 @@ mod tests {
     fn the_one_walk_leaves_out_a_kind_stored_in_a_home_per_session() {
         let session = "0198e2c0-aaaa-4000-8000-00000000000a";
         let home = home_with("codex", session, "x");
-        assert!(lane_session_files_in(&home, "codex", [session].into_iter()).is_empty());
+        assert!(
+            lane_session_files_in(
+                &home,
+                "codex",
+                [session].into_iter(),
+                &mut StoreListing::default()
+            )
+            .is_empty()
+        );
         assert!(is_own_home("codex"));
         assert!(!is_own_home("claude"));
         std::fs::remove_dir_all(&home).ok();
@@ -8398,7 +9285,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a live lane is the dispatcher's to bank"
@@ -9513,7 +10400,7 @@ mod tests {
         let home = claude_home_with("match", session, &transcript_in(&root, &[("", 42)]));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -9544,7 +10431,7 @@ mod tests {
         let home = claude_home_with("no-match", session, &transcript_in(&elsewhere, &[("", 42)]));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(appended.is_empty(), "cwd never entered a watched root");
         assert!(read(&repo).unwrap().is_empty());
 
@@ -9565,7 +10452,7 @@ mod tests {
         let home = claude_home_with("no-cwd", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(appended.is_empty(), "no cwd to match against");
 
         std::fs::remove_dir_all(&home).ok();
@@ -9590,7 +10477,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         assert_eq!(
-            transcript_cwd(&path),
+            transcript_cwd_open(&path).map(|(cwd, _)| cwd),
             Some(PathBuf::from("/home/someone/work")),
             "the bad line must cost only itself"
         );
@@ -9627,7 +10514,7 @@ mod tests {
         append(&repo, &lane).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a lane session must never gain a directory line"
@@ -9659,7 +10546,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a live lane with no ledger line yet must still be left for record_usage"
@@ -9679,12 +10566,14 @@ mod tests {
         let session = "0198e2c0-5555-4000-8000-00000000d005";
         let home = claude_home_with("delta", session, &transcript_in(&root, &[("", 42)]));
 
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].tokens.output, 42);
 
         // Nothing new: a second sweep appends nothing at all.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent with nothing new on disk");
 
         // Turns landed after the first sweep.
@@ -9693,7 +10582,8 @@ mod tests {
             .join(format!("{session}.jsonl"));
         std::fs::write(&path, transcript_in(&root, &[("", 42), ("", 17)])).unwrap();
 
-        let second = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let second =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(second.len(), 1, "only the delta");
         assert_eq!(second[0].tokens.output, 17);
 
@@ -9720,7 +10610,8 @@ mod tests {
         let session = "0198e2c0-6666-4000-8000-00000000d006";
         let home = claude_home_with("mtime-gate", session, &transcript_in(&root, &[("", 42)]));
 
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1);
 
         // The clock on disk sits before the line just banked, even though the
@@ -9734,7 +10625,8 @@ mod tests {
             std::time::SystemTime::now() - std::time::Duration::from_secs(120),
         );
 
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "the gate must not even parse the file");
         let total: u64 = read(&repo)
             .unwrap()
@@ -9743,6 +10635,323 @@ mod tests {
             .map(|e| e.tokens.output)
             .sum();
         assert_eq!(total, 42, "the un-gated write past the mtime is not seen");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A claude home of `projects` project folders holding `per_project`
+    /// transcripts each, and the transcript paths of the first folder, which
+    /// is the one that ran in `watched`. Every other folder ran somewhere
+    /// spoolway does not watch.
+    fn many_directory_sessions(
+        name: &str,
+        watched: &Path,
+        projects: usize,
+        per_project: usize,
+    ) -> (crate::scratch::ScratchRoot, Vec<PathBuf>) {
+        let home = crate::scratch::root(&format!("dir-sweep-{name}"));
+        let mut watched_paths = Vec::new();
+        for project in 0..projects {
+            let folder = home.join(format!(".claude/projects/-work-proj-{project:03}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let cwd = match project {
+                0 => watched.to_path_buf(),
+                _ => PathBuf::from(format!("/nowhere/proj-{project:03}")),
+            };
+            for n in 0..per_project {
+                let path = folder.join(format!("s{project:03}-{n:03}.jsonl"));
+                std::fs::write(&path, transcript_in(&cwd, &[("", 42)])).unwrap();
+                if project == 0 {
+                    watched_paths.push(path);
+                }
+            }
+        }
+        (home, watched_paths)
+    }
+
+    fn opens_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = TRANSCRIPT_OPENS.with(|opens| opens.get());
+        let out = f();
+        (out, TRANSCRIPT_OPENS.with(|opens| opens.get()) - before)
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched and none banked, a first load with no index opens each
+    /// transcript once. A watched one is opened once although it is read for
+    /// its directory and then in full.
+    #[test]
+    fn the_first_load_with_no_index_opens_each_transcript_once() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-first");
+        let (home, _) = many_directory_sessions("index-first", &root, 200, 25);
+
+        let (appended, opens) = crate::platform::test_home::with_home(&home, || {
+            opens_during(|| out_of_lane(|| sweep_appended(&repo)))
+        });
+        assert_eq!(appended.len(), 25, "the watched transcripts are banked");
+        assert_eq!(opens, 5000, "one open for each of the 5,000 transcripts");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched, the first load with no index opens each unwatched transcript
+    /// once, and the next load with nothing changed opens none. A watched
+    /// transcript that grew is read again and its new spend is banked, and one
+    /// that moved without new spend is read once and then left alone.
+    #[test]
+    fn an_unchanged_transcript_is_never_opened_again() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-store");
+        let (home, watched) = many_directory_sessions("index-store", &root, 200, 25);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
+            })
+        };
+        let index_file = home.join(".local/state/spoolway/transcript-index");
+
+        // The watched folder is banked once, as a project that has swept before
+        // would have it; then the index goes, as it is on a first visit.
+        let (banked, _) = sweep_here();
+        assert_eq!(banked.len(), 25, "every watched transcript banked");
+        assert!(index_file.is_file(), "the sweep wrote the index");
+        std::fs::remove_file(&index_file).unwrap();
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 4975, "each unwatched transcript opened once");
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "nothing changed, so nothing is opened");
+
+        // A transcript that grows is read on the next load, and only it.
+        let grown = &watched[0];
+        std::fs::write(grown, transcript_in(&root, &[("", 42), ("", 7)])).unwrap();
+        let (appended, opens) = sweep_here();
+        assert_eq!(appended.len(), 1, "the new spend is banked");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0);
+
+        // One that moved with no new spend is read once, then left alone.
+        let touched = &watched[1];
+        crate::scratch::set_mtime(
+            touched,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+        );
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "a read that found nothing is remembered");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// On a store of 5,000 transcripts in 200 project folders, one of them
+    /// watched, the first load of the watched sessions' reads opens each of
+    /// the 25 once. A new process, which starts with an empty memory cache,
+    /// opens none of them, and one that grew since is read again and answers
+    /// with its new read from then on.
+    #[test]
+    fn a_new_process_reads_no_watched_transcript_the_index_holds() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-reads");
+        let (home, watched) = many_directory_sessions("index-reads", &root, 200, 25);
+        let sessions: Vec<String> = watched
+            .iter()
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let load = || {
+            crate::platform::test_home::with_home(&home, || {
+                let before = session_reads_under(&home);
+                let reads = read_sessions(
+                    sessions.iter().map(|s| ("claude", s.as_str())),
+                    &mut StoreListing::default(),
+                );
+                (reads, session_reads_under(&home) - before)
+            })
+        };
+        crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
+
+        let (first, opened) = load();
+        assert_eq!(opened, 25, "each watched transcript is read once");
+        forget_memory_cached_reads();
+        let (second, opened) = load();
+        assert_eq!(opened, 0, "a new process reads none the index holds");
+        for session in &sessions {
+            assert_eq!(second[session].span, first[session].span);
+            assert_eq!(second[session].skills, first[session].skills);
+        }
+
+        std::fs::write(&watched[0], transcript_in(&root, &[("", 42), ("", 7)])).unwrap();
+        forget_memory_cached_reads();
+        let (third, opened) = load();
+        assert_eq!(opened, 1, "only the changed transcript is read again");
+        forget_memory_cached_reads();
+        let (fourth, opened) = load();
+        assert_eq!(opened, 0, "its new read replaced the stored one");
+        assert_eq!(fourth[&sessions[0]].skills, third[&sessions[0]].skills);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A corrupt index reads as empty, so eval banks and shows what it does
+    /// with none, and the sweep writes a good one back.
+    #[test]
+    fn a_corrupt_index_changes_nothing_but_the_work() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-corrupt");
+        let session = "0198e2c0-7777-4000-8000-00000000d007";
+        let home = claude_home_with("index-corrupt", session, &transcript_in(&root, &[("", 42)]));
+        let index_file = home.join(".local/state/spoolway/transcript-index");
+        std::fs::create_dir_all(index_file.parent().unwrap()).unwrap();
+        std::fs::write(&index_file, "{ not json").unwrap();
+
+        let appended =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
+        assert_eq!(appended.len(), 1, "banked as it is with no index");
+        assert_eq!(appended[0].tokens.output, 42);
+        let text = std::fs::read_to_string(&index_file).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A watched transcript with no assistant turn has nothing to bank. It is
+    /// opened on the load that finds it and then left alone, as any other
+    /// unchanged transcript is.
+    #[test]
+    fn a_watched_transcript_with_no_turns_is_not_opened_again() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-no-turns");
+        let session = "0198e2c0-8888-4000-8000-00000000d008";
+        let prompt_only = format!(
+            "{}\n",
+            serde_json::json!({"type": "user", "cwd": root.to_string_lossy(),
+                "message": {"role": "user", "content": "hello"}})
+        );
+        let home = claude_home_with("index-no-turns", session, &prompt_only);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
+            })
+        };
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty(), "no turns, nothing to bank");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "a file that gave nothing is remembered");
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A ledger deleted and set up again at the same path banks what the old
+    /// one had, even though the index remembers the transcript as banked.
+    #[test]
+    fn a_recreated_ledger_banks_what_the_index_remembers_as_settled() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-new-ledger");
+        let session = "0198e2c0-8888-4000-8000-00000000d009";
+        let home = claude_home_with(
+            "index-new-ledger",
+            session,
+            &transcript_in(&root, &[("", 42)]),
+        );
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)))
+        };
+
+        assert_eq!(sweep_here().len(), 1, "banked the first time");
+        assert!(sweep_here().is_empty(), "and settled");
+
+        std::fs::remove_file(ledger_path(&repo)).unwrap();
+        let again = sweep_here();
+        assert_eq!(again.len(), 1, "the new ledger is given the spend again");
+        assert_eq!(again[0].tokens.output, 42);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A session in a task's worktree that no lane has banked a line for yet
+    /// is not opened on each load, and is banked once a lane line lands even
+    /// though the transcript has not changed since.
+    #[test]
+    fn a_session_waiting_for_its_tasks_first_line_is_banked_when_it_lands() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-waiting");
+        let worktree = root.join("nonexistent-task-worktree");
+        write_task(&repo.queue_dir(), "wt-task", "review", &worktree);
+        let session = "0198e2c0-8888-4000-8000-00000000d00a";
+        let lines = hand_session_record(&worktree, "2026-08-04T07:00:00.000Z", 42);
+        let home = claude_home_with("index-waiting", session, &lines);
+        let sweep_here = || {
+            crate::platform::test_home::with_home(&home, || {
+                opens_during(|| out_of_lane(|| sweep_appended(&repo)))
+            })
+        };
+
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty(), "no lane line to carry it yet");
+        assert_eq!(opens, 1);
+        let (appended, opens) = sweep_here();
+        assert!(appended.is_empty());
+        assert_eq!(opens, 0, "waiting costs no read");
+
+        let lane = Entry {
+            ts: "2026-08-04T06:00:00+00:00".into(),
+            task: "wt-task".into(),
+            step: "implement".into(),
+            pipeline: "default".into(),
+            agent: "claude".into(),
+            kind: "claude".into(),
+            session: "sL".into(),
+            run: Some("r1".into()),
+            ..plain_entry()
+        };
+        append(&repo, &lane).unwrap();
+        let (appended, _) = sweep_here();
+        assert_eq!(appended.len(), 1, "banked once its task has a line");
+        assert_eq!(appended[0].tokens.output, 42);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A task whose only lane line carries no session, as an older release
+    /// wrote them, still gives a session in its worktree a step to be banked
+    /// on.
+    #[test]
+    fn a_session_less_lane_line_still_lets_its_tasks_worktree_session_bank() {
+        let _ambient = AMBIENT_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (repo, root, _root_guard) = dir_fixture("index-anonymous-lane");
+        let worktree = root.join("nonexistent-task-worktree");
+        write_task(&repo.queue_dir(), "wt-task", "review", &worktree);
+        let lane = Entry {
+            ts: "2026-08-04T06:00:00+00:00".into(),
+            task: "wt-task".into(),
+            step: "implement".into(),
+            pipeline: "default".into(),
+            agent: "claude".into(),
+            kind: "claude".into(),
+            session: String::new(),
+            ..plain_entry()
+        };
+        append(&repo, &lane).unwrap();
+        let session = "0198e2c0-8888-4000-8000-00000000d00c";
+        let lines = hand_session_record(&worktree, "2026-08-04T07:00:00.000Z", 42);
+        let home = claude_home_with("index-anonymous-lane", session, &lines);
+
+        let appended =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
+        assert_eq!(appended.len(), 1, "banked on the task's step");
+        assert_eq!(appended[0].task, "wt-task");
+        assert_eq!(appended[0].tokens.output, 42);
 
         std::fs::remove_dir_all(&home).ok();
     }
@@ -9835,8 +11044,9 @@ mod tests {
         )
         .unwrap();
 
-        let appended =
-            crate::platform::test_home::with_home(&scratch_root, || out_of_lane(|| sweep(&repo)));
+        let appended = crate::platform::test_home::with_home(&scratch_root, || {
+            out_of_lane(|| sweep_appended(&repo))
+        });
         assert_eq!(appended.len(), 1);
         assert_eq!(appended[0].session, session, "the id after the underscore");
         assert_eq!(appended[0].tokens.output, 9);
@@ -9917,7 +11127,7 @@ mod tests {
         let home = claude_home_with("task-worktree", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         let banked = &appended[0];
         assert_eq!(banked.task, "wt-task");
@@ -9938,7 +11148,8 @@ mod tests {
 
         // Swept again: already carries a lane line, so it is never banked a
         // second time, as a lane line or as a directory line.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent across repeated sweeps");
         let count = read(&repo)
             .unwrap()
@@ -10002,7 +11213,7 @@ mod tests {
         let home = claude_home_with("task-worktree-mid-step", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         let banked = &appended[0];
         assert_eq!(banked.task, "wt-task2");
@@ -10063,7 +11274,7 @@ mod tests {
         let home = claude_home_with("task-worktree-paused", session, &lines);
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         assert_eq!(appended[0].step, "review", "the step it was held from");
         assert_eq!(appended[0].run.as_deref(), Some("r4"));
@@ -10104,7 +11315,8 @@ mod tests {
             parent,
             &hand_session_record(&worktree, "2026-08-04T05:00:00.000Z", 3),
         );
-        let first = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let first =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(first.len(), 1, "the hand session alone");
         assert!(first[0].hand);
 
@@ -10120,7 +11332,8 @@ mod tests {
         )
         .unwrap();
 
-        let second = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let second =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(second.len(), 1, "the subagent, and nothing else");
         let banked = &second[0];
         assert_eq!(banked.session, subagent);
@@ -10130,7 +11343,8 @@ mod tests {
         assert_eq!(banked.tokens.output, 21);
         assert!(banked.hand && banked.is_lane() && banked.outcome.is_none());
 
-        let third = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let third =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(third.is_empty(), "idempotent across repeated sweeps");
 
         std::fs::remove_dir_all(&home).ok();
@@ -10183,7 +11397,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 2, "the parent and its subagent");
         assert!(appended.iter().all(|e| e.step == "implement" && e.hand));
 
@@ -10229,7 +11443,7 @@ mod tests {
         );
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -10242,7 +11456,8 @@ mod tests {
 
         // Swept again: already carries a directory line for this session, so
         // it is diffed rather than banked a second time.
-        let again = crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+        let again =
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(again.is_empty(), "idempotent across repeated sweeps");
         let count = read(&repo)
             .unwrap()
@@ -10282,7 +11497,7 @@ mod tests {
         .unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert_eq!(appended.len(), 1, "one directory line");
         assert_eq!(appended[0].session, session);
         assert_eq!(
@@ -10307,7 +11522,7 @@ mod tests {
         let home = claude_home_with("dir-sweep-tiered", session, &tiered_transcript_in(&root));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
 
         assert_eq!(appended.len(), 1, "one directory line");
         assert!(!appended[0].is_lane());
@@ -10346,7 +11561,7 @@ mod tests {
         let home = claude_home_with("wt-sweep-tiered", session, &tiered_transcript_in(&worktree));
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
 
         assert_eq!(appended.len(), 1, "one banked line for the hand session");
         assert_eq!(appended[0].task, "wt-tiered");
@@ -10397,7 +11612,7 @@ mod tests {
         std::fs::write(dir.join(format!("{subagent_id}.jsonl")), &lines).unwrap();
 
         let appended =
-            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep(&repo)));
+            crate::platform::test_home::with_home(&home, || out_of_lane(|| sweep_appended(&repo)));
         assert!(
             appended.is_empty(),
             "a lane's own subagent is never banked as a hand session"
@@ -10907,11 +12122,14 @@ mod tests {
         .unwrap();
 
         crate::platform::test_home::with_home(&root, || {
-            let batched = read_sessions([
-                ("claude", claude_session),
-                ("claude", subagent),
-                ("pi", pi_session),
-            ]);
+            let batched = read_sessions(
+                [
+                    ("claude", claude_session),
+                    ("claude", subagent),
+                    ("pi", pi_session),
+                ],
+                &mut StoreListing::default(),
+            );
 
             for (kind, session) in [
                 ("claude", claude_session),
@@ -10993,7 +12211,7 @@ mod tests {
         );
 
         let span = crate::platform::test_home::with_home(&root, || {
-            read_sessions([("claude", session)])
+            read_sessions([("claude", session)], &mut StoreListing::default())
                 .get(session)
                 .and_then(|r| r.span)
                 .expect("a span")
@@ -11020,8 +12238,8 @@ mod tests {
 
         let (batched, direct) = crate::platform::test_home::with_home(&home, || {
             (
-                read_sessions([("codex", session)]),
-                read_session("codex", session),
+                read_sessions([("codex", session)], &mut StoreListing::default()),
+                read_session("codex", session, None),
             )
         });
         let one = batched.get(session).expect("codex session missing");
@@ -11044,7 +12262,10 @@ mod tests {
         let home = crate::scratch::root("read-sessions-missing");
         std::fs::create_dir_all(&home).unwrap();
         let batched = crate::platform::test_home::with_home(&home, || {
-            read_sessions([("claude", "no-such-session")])
+            read_sessions(
+                [("claude", "no-such-session")],
+                &mut StoreListing::default(),
+            )
         });
         let one = batched
             .get("no-such-session")

@@ -492,7 +492,9 @@ enum View {
     },
 }
 
-/// The pipeline section while the tab is open. Built fresh on every visit.
+/// The pipeline section while the tab is open. Built fresh on every visit, then
+/// opened on the cursor and search the tab kept from the last one — see
+/// [`super::View`].
 pub(super) struct PipelineSection {
     pipelines: Vec<PipelineRows>,
     /// Why the list is empty or shows the tracked values, drawn at the top
@@ -500,9 +502,9 @@ pub(super) struct PipelineSection {
     pub(super) stale: Option<String>,
     view: View,
     /// Which field the cursor is on, among the ones the search leaves.
-    cursor: usize,
+    pub(super) cursor: usize,
     /// The field list's search query, kept after `enter` leaves the row.
-    filter: String,
+    pub(super) filter: String,
 }
 
 impl PipelineSection {
@@ -830,8 +832,12 @@ impl PipelineSection {
     /// many steps the layer already sets it on.
     fn field_lines(&self, rows: Option<usize>, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
+        // A search left in place keeps its row without the cursor, as the
+        // picking list's does.
         if matches!(self.view, View::Search) {
             lines.push(format!("search: {}▏", self.filter));
+        } else if !self.filter.is_empty() {
+            lines.push(format!("search: {}", self.filter));
         }
         lines.push(String::new());
         let fields = self.fields();

@@ -28,6 +28,14 @@
 //! inside its filters or its popups, keep its own meaning without this
 //! module knowing what any of them are.
 //!
+//! Each tab hands back how it was left as well: its search, filters, sort,
+//! cursor and section, kept here until the screen quits and handed to it on
+//! the next visit, so it opens the way it was left. Only those values are
+//! kept, but for the eval tab's. Every other tab reads its rows again on
+//! every visit, and its readers live and end inside the visit. The eval tab
+//! keeps its rows and a load still running too, and reads the ledger again
+//! only on `r` or its filter panel — see [`crate::eval::Kept`].
+//!
 //! The screen opens with nothing to say about the project's setup. A note
 //! printed ahead of it would be wiped by the first frame before anybody could
 //! read it, so `main` silences every config, override and workspace note for
@@ -457,6 +465,15 @@ fn host(
     // once above.
     let mut board = crate::status::Board::hosted();
     let mut dispatch = DispatchTab::default();
+    // How each other tab was last left: its search, filters, sort, cursor
+    // and section, kept until the screen quits so a visit opens the way the
+    // last one ended. Only view values, but for eval's: each other tab still
+    // reads its rows again on every visit, and starts and stops its own
+    // readers inside the visit. Eval keeps its rows and a load in flight.
+    let mut queue = crate::commands::QueueView::default();
+    let mut routines = crate::commands::RoutinesView::default();
+    let mut overrides = super::overrides::View::default();
+    let mut eval = crate::eval::Kept::default();
     let mut tab = Tab::Dispatch;
     let tabs = tabs_for(repo);
     // Read once, when the screen opens, as `repo`'s config was: the row names
@@ -492,19 +509,33 @@ fn host(
                     input,
                     out,
                 ),
-                Tab::Queue => {
-                    crate::commands::queue_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Queue => crate::commands::queue_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut queue,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Its routine folders are read again on every visit, so a
                 // routine saved with save as routine on the queue tab is
                 // already listed.
-                Tab::Routines => {
-                    crate::commands::routines_tab(repo, pipelines, cwd, &mut writer, input, out)
-                }
+                Tab::Routines => crate::commands::routines_tab(
+                    repo,
+                    pipelines,
+                    cwd,
+                    &mut routines,
+                    &mut writer,
+                    input,
+                    out,
+                ),
                 // Read again on every visit, so a key set from the CLI while
                 // another tab was open is already listed with its value.
-                Tab::Overrides => super::overrides::tab(repo, &mut writer, input, out),
-                Tab::Eval => crate::eval::tab(repo, pipelines, &mut writer, input, out),
+                Tab::Overrides => {
+                    super::overrides::tab(repo, &mut overrides, &mut writer, input, out)
+                }
+                Tab::Eval => crate::eval::tab(repo, pipelines, &mut eval, &mut writer, input, out),
             })?
         };
         // A caught `ctrl-c` ends every tab's own wait with `None` — see
@@ -2721,6 +2752,93 @@ mod tests {
         );
         let frames = drive_host(&repo, "4\x1b[C4");
         assert_eq!(frames.last().unwrap(), moved);
+    }
+
+    /// Two pending groups, `alpha` and `beta`, one task each.
+    fn fixture_with_two_groups(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
+        let (repo, root_guard) = crate::status::testutil::fixture(name);
+        for group in ["alpha", "beta"] {
+            std::fs::write(
+                repo.pending_dir().join(format!("{group}-1.md")),
+                format!(
+                    "---\nid: {group}-1\ntitle: {group}-1\npipeline: default\ngroup: {group}\n\
+                     ---\nbody\n"
+                ),
+            )
+            .unwrap();
+        }
+        (repo, root_guard)
+    }
+
+    // A search left on the queue tab is still there on the way back: the
+    // list is as narrow as it was, and the search row says why.
+    #[test]
+    fn the_queue_tab_keeps_its_search_across_a_visit_to_another_tab() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-search");
+        let left = drive_host(&repo, "fbeta\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("> [ ] beta"), "{left}");
+        assert!(!left.contains("alpha"), "{left}");
+
+        let frames = drive_host(&repo, "fbeta\r32");
+        let back = frames.last().unwrap();
+        assert!(back.contains("[2] QUEUE"), "{back}");
+        assert!(back.contains("search: beta "), "{back}");
+        assert!(back.contains("> [ ] beta"), "{back}");
+        assert!(!back.contains("alpha"), "{back}");
+    }
+
+    // The queue tab's cursor and its focus are where they were left: on the
+    // second group, in the tasks pane.
+    #[test]
+    fn the_queue_tab_keeps_its_cursor_and_focus_across_a_visit() {
+        let (repo, _root_guard) = fixture_with_two_groups("shell-keep-queue-cursor");
+        let left = drive_host(&repo, "\x1b[B\x1b[C");
+        let left = left.last().unwrap().clone();
+        let frames = drive_host(&repo, "\x1b[B\x1b[C52");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The routines tab's cursor is where it was left, on the second routine.
+    #[test]
+    fn the_routines_tab_keeps_its_cursor_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-routines");
+        for name in ["daily", "nightly"] {
+            let task = repo.routines_dir().join(name).join(format!("{name}.md"));
+            std::fs::create_dir_all(task.parent().unwrap()).unwrap();
+            std::fs::write(
+                &task,
+                format!("---\nid: {name}\ngroup: {name}\npipeline: default\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let left = drive_host(&repo, "3\x1b[B");
+        let left = left.last().unwrap().clone();
+        assert!(left.contains("> [ ] nightly"), "{left}");
+        let frames = drive_host(&repo, "3\x1b[B23");
+        assert_eq!(frames.last().unwrap(), &left);
+    }
+
+    // The overrides tab opens on the section it was left on, with that
+    // section's search still narrowing its list and drawn above it.
+    #[test]
+    fn the_overrides_tab_keeps_its_section_and_search_across_a_visit() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-keep-overrides");
+        let left = drive_host(&repo, "4fdispatch\r");
+        let left = left.last().unwrap();
+        assert!(left.contains("search: dispatch "), "{left}");
+        let frames = drive_host(&repo, "4fdispatch\r24");
+        assert_eq!(frames.last().unwrap(), left);
+
+        let left = drive_host(&repo, "4\x1b[C");
+        let left = left.last().unwrap();
+        let frames = drive_host(&repo, "4\x1b[C24");
+        let back = frames.last().unwrap();
+        assert!(
+            back.contains("─ config   [pipeline]   prompts   active (0) ─"),
+            "{back}"
+        );
+        assert_eq!(back, left);
     }
 
     #[test]

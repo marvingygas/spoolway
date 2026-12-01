@@ -293,6 +293,16 @@ queue before it draws. Each time you come back to it, it draws the reading it la
 and starts a fresh one, which replaces the rows when it lands. Until then the rows can be up to
 one reading old. Leaving the queue or routines tab does not wait for a reading still running.
 
+A tab keeps its view until spoolway quits. Coming back to any tab shows its search, filters,
+sort, cursor, section, and the eval tab's totals or per-task view as they were left. Every
+tab but eval reads its rows again on every visit, so a change made from the command line shows.
+The eval tab keeps the rows of its last read until `r` or the filter panel, as
+[Comparing pipelines](eval.md) describes. A cursor past the end of a list that came back
+shorter moves to its last row. The queue tab's
+cursor follows its group, so it stays on that group when another group above it leaves the list.
+A search that narrows a list keeps its `search:` row drawn, so a row it hides is accounted for.
+Ticked rows and gates are not kept. Nothing of this is saved to disk.
+
 `enter` over a running dispatcher stops it at once when no agent lane or command step is
 running and no task is on `queued`. Scheduled jobs do not count. When at least one agent lane
 or command step is running, `enter` opens the stop popup instead:
@@ -585,7 +595,7 @@ panels are drawn this way, and so is the pause panel on a command step.
 `u` writes the same reload request as `spoolway dispatch reload` and waits for the dispatcher's
 answer. See [Reloading](#reloading). The loading spool turns over the dimmed board while the
 reload is asked, the same as for every other key that does work. It shows only once the wait
-passes 200 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
+passes 300 ms, so a dispatcher that answers sooner goes straight to the answer. Keys typed while
 the spool shows are thrown away. A dispatcher in the middle of a pass answers only once that pass
 ends, so the spool can turn for some seconds.
 
@@ -1075,9 +1085,10 @@ checked-in file to override. Its strip numbers `DISPATCH`, `QUEUE`, `ROUTINES` a
 to `4`, and `4` opens eval.
 
 The tab has four sections, named in its list box's title. The open one is bracketed. The tab
-always opens on config. `→` moves the brackets one section right, wrapping from active back to
-config, and `←` moves them one section left, wrapping from config to active. They move the
-section only while the section is at rest. They do nothing inside a search row or a popup.
+opens on config the first time, and on the section it was left on after that. `→` moves the
+brackets one section right, wrapping from active back to config, and `←` moves them one section
+left, wrapping from config to active. They move the section only while the section is at rest.
+They do nothing inside a search row or a popup.
 
 ```
 ╭─ [config]   pipeline   prompts   active (2) ─────────────────────────────────╮
@@ -1142,7 +1153,8 @@ The options menu is titled with the key. It offers `delete override` when the la
 
 While the `search:` row is open the key line reads `[enter] search   [esc] cancel`. What is
 typed narrows the list to the keys whose dotted name or shown value holds it, so `not set` finds
-exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. A search that
+exactly the dimmed keys. `enter` keeps the results, and `esc` clears the search. After `enter`, the `search:` row stays at
+the top of the list while the search narrows it. A search that
 leaves no key leaves nothing for `enter` or `o` to open, so the key line drops
 `[enter] set value` and `[o] options` until a key matches again. A list taller than
 the screen keeps the cursor's row in view, and its last row says how many keys are out of sight,
@@ -1222,6 +1234,7 @@ number of steps it is set on. Only the pipelines in the repo's `.spoolway/` are 
 ```
 
 `↑` and `↓` move the cursor, and `f` opens a `search:` row that narrows the list by field name.
+After `enter`, the `search:` row stays at the top of the list while the search narrows it.
 A search that leaves no field drops `[enter] select` and `[o] options` from the key line until a
 field matches again, since neither has a field to act on.
 `w` opens the overrides folder.
@@ -1347,7 +1360,8 @@ layer already holds a copy of reads `overridden`.
 ```
 
 `↑` and `↓` move the cursor. `f` opens a `search:` row that narrows the list to the prompts whose
-name holds what is typed, and `overridden` finds the prompts the layer holds. A search that leaves
+name holds what is typed, and `overridden` finds the prompts the layer holds. After `enter`, the
+`search:` row stays at the top of the list while the search narrows it. A search that leaves
 no prompt drops `[enter] override` from the key line until a prompt matches again.
 
 A prompt override replaces the whole `PROMPT.md`, so the tab has no field for it and starts no

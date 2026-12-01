@@ -478,7 +478,7 @@ not queued
 because a live copy could be hiding in it. The popup names each such file and its reason.
 
 The tab reads the routine folders again each time you switch to it, so a routine saved with
-`save as routine` a moment ago is already listed. It starts each visit fresh, with nothing ticked.
+`save as routine` a moment ago is already listed. Nothing is ticked when you come back to it.
 
 Every queued copy gets a fresh id, so a routine can run again. The id is the lowest `<id>-N` that no queue file, archive file, `task/<id>-N` branch or routine name holds. A `depends_on` on a sibling in
 the same batch is rewritten to the sibling's new id. The saved files are never changed.

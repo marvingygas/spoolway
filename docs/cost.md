@@ -1,6 +1,6 @@
 ---
 domain: cost
-covers: ["src/usage.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
+covers: ["src/usage.rs", "src/transcript_index.rs", "src/spend.rs", "src/models.rs", "assets/model-prices.json", "src/clock.rs"]
 ---
 
 # Cost accounting
@@ -51,7 +51,7 @@ the check that sees the lane finished, so a lane of a few seconds can show up to
 A transcript can grow after the lane is torn down. Every `spoolway eval` reads settled sessions
 again and appends one line for the turns that arrived later. That line carries no `outcome`.
 Lanes still running are left alone. One read walks the transcript store of
-claude and pi once, however many sessions the ledger names. codex sessions are looked up one
+claude and pi once, and parses the ledger once, however many sessions the ledger names. codex sessions are looked up one
 at a time.
 
 A lane banked more than once still counts as one lane. `spoolway eval`
@@ -111,6 +111,31 @@ subagent on its own. See [The directory table](eval.md#the-directory-table).
 
 codex sessions are not swept. Its session store records no working directory, so there is
 nothing to match against a watched root.
+
+### The transcript index
+
+The sweep remembers what it learns about each transcript in `~/.local/state/spoolway/transcript-index`.
+For each transcript path it keeps the directory the session ran in, and the size and modification
+time the file had when it was last read. An unchanged transcript is not opened again. A transcript
+outside every watched directory is opened once on the machine, by whichever project reads it
+first. One inside a watched directory is opened once by each project that watches it.
+
+The index also keeps the skills and the time span that `spoolway eval` shows for a session. A new
+`spoolway eval` process reads these from the index, so it opens no transcript that is unchanged
+since the last read. A skill read stored by a build that finds skills differently is read again.
+A transcript that cannot be read is not stored.
+
+When spoolway looks for the transcript of a session id, it checks the index first. If the index
+holds a file for that id, spoolway uses it without walking the transcript store. If that file has
+moved, spoolway walks the store.
+
+A transcript counts as unchanged only while its size and modification time match the index. A
+transcript that grew is read again. One that shrank or was replaced is read from the start.
+
+The index is only a shortcut. If the file is missing or damaged, spoolway reads the transcripts
+and writes a fresh one. If a project's ledger is deleted and set up again, its transcripts are
+read again and banked into the new ledger. Entries for transcripts that are no longer on disk are
+dropped.
 
 ### Worktree spend
 
