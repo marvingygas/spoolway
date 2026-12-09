@@ -118,6 +118,9 @@ than the tab is cut at its right edge. Every extra strip row comes off each tab'
 Inside the eval tab's filter panel and any popup drawn over a tab, `←` and `→` keep their own
 meaning instead.
 
+A key no screen uses, such as `Delete`, `Home` or `End`, is not read as `esc` and types no
+character into a search or text box.
+
 All text the screen draws is lowercase. That covers tab-body labels, key lines, popup titles
 and sentences, and the details panes. These capitals are allowed:
 
