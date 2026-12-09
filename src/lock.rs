@@ -1559,61 +1559,82 @@ mod tests {
         );
     }
 
-    /// Rounds of [`stale_lock_has_one_taker`]. The blind removal this guards
-    /// against double-held a lock in a large share of 100 rounds of eight
-    /// waiters, so a few rounds of four still fail it, in seconds not minutes.
-    const ROUNDS: usize = 15;
+    /// Rounds each group of [`stale_lock_has_one_taker`] runs, and how many
+    /// groups run at once, each on a lock file of its own. The blind removal
+    /// this guards against double-held a lock in about one round in four, so
+    /// fifty rounds of four waiters fail it in every run, where fifteen in a
+    /// row let a lock type slip through one run in four. Groups run side by
+    /// side because a round waits on the lock's own poll interval (50ms for
+    /// the publish lock), so fifty rounds in a row would take seconds.
+    const ROUNDS: usize = 5;
+    const GROUPS: usize = 10;
 
     /// Four waiters find the same crashed holder's lock file and each tries to
     /// take over. However many judge it stale, only one may hold the lock at a
-    /// time: `acquire` is run on fresh crashed locks for `ROUNDS` rounds and
-    /// the number of holders inside the lock at once is counted.
+    /// time: `acquire` is run on fresh crashed locks for `ROUNDS` rounds in
+    /// each of `GROUPS` groups, and the number of holders inside the lock at
+    /// once is counted.
     fn stale_lock_has_one_taker<T: Send + 'static>(
         name: &str,
         file: &str,
         acquire: impl Fn(&Path) -> Result<T> + Send + Sync + 'static,
     ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
         let (path, _guard) = scratch(name);
-        let path = path.with_file_name(file);
-        let acquire = std::sync::Arc::new(acquire);
-        let waiters = 4;
-        let overlaps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for _ in 0..ROUNDS {
-            let _ = std::fs::remove_file(&path);
-            // Pid 0 is never a live process: the file a crashed holder leaves.
-            std::fs::write(&path, "0\n").unwrap();
-            // And a claim file left beside it by an earlier reaper that
-            // crashed, which must not matter.
-            let mut claim = path.as_os_str().to_owned();
-            claim.push(".reap");
-            std::fs::write(claim, "0\n").unwrap();
-            let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(waiters));
-            let handles: Vec<_> = (0..waiters)
-                .map(|_| {
-                    let (path, acquire) = (path.clone(), acquire.clone());
-                    let (inside, overlaps) = (inside.clone(), overlaps.clone());
-                    let barrier = barrier.clone();
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        if let Ok(held) = acquire(&path) {
-                            let before = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            if before > 0 {
-                                overlaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            std::thread::sleep(Duration::from_millis(2));
-                            inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                            drop(held);
+        let dir = path.parent().unwrap().to_path_buf();
+        let acquire = Arc::new(acquire);
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let groups: Vec<_> = (0..GROUPS)
+            .map(|group| {
+                let path = dir.join(format!("group-{group}")).join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let (acquire, overlaps) = (acquire.clone(), overlaps.clone());
+                std::thread::spawn(move || {
+                    let waiters = 4;
+                    for _ in 0..ROUNDS {
+                        let _ = std::fs::remove_file(&path);
+                        // Pid 0 is never a live process: the file a crashed
+                        // holder leaves.
+                        std::fs::write(&path, "0\n").unwrap();
+                        // And a claim file left beside it by an earlier
+                        // reaper that crashed, which must not matter.
+                        let mut claim = path.as_os_str().to_owned();
+                        claim.push(".reap");
+                        std::fs::write(claim, "0\n").unwrap();
+                        let inside = Arc::new(AtomicUsize::new(0));
+                        let barrier = Arc::new(std::sync::Barrier::new(waiters));
+                        let handles: Vec<_> = (0..waiters)
+                            .map(|_| {
+                                let (path, acquire) = (path.clone(), acquire.clone());
+                                let (inside, overlaps) = (inside.clone(), overlaps.clone());
+                                let barrier = barrier.clone();
+                                std::thread::spawn(move || {
+                                    barrier.wait();
+                                    if let Ok(held) = acquire(&path) {
+                                        if inside.fetch_add(1, SeqCst) > 0 {
+                                            overlaps.fetch_add(1, SeqCst);
+                                        }
+                                        std::thread::sleep(Duration::from_millis(2));
+                                        inside.fetch_sub(1, SeqCst);
+                                        drop(held);
+                                    }
+                                })
+                            })
+                            .collect();
+                        for handle in handles {
+                            handle.join().unwrap();
                         }
-                    })
+                    }
                 })
-                .collect();
-            for handle in handles {
-                handle.join().unwrap();
-            }
+            })
+            .collect();
+        for group in groups {
+            group.join().unwrap();
         }
         assert_eq!(
-            overlaps.load(std::sync::atomic::Ordering::SeqCst),
+            overlaps.load(SeqCst),
             0,
             "two waiters held the lock at the same moment after judging one crashed holder's file stale"
         );
