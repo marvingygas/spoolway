@@ -358,6 +358,62 @@ fn a_git_folder_commits_the_task_folder_and_nothing_else() {
     assert!(tree.contains("tasks/b.md"), "{tree}");
 }
 
+/// A later task that reuses a swept id leaves both records in the share: the
+/// older one under `<id>.<date>.md`, dated by its last Status Log line, and the
+/// new one under the plain name. A rewrite of the same run is no new task, a
+/// second reuse on one date takes `-2` rather than overwrite, and in a git
+/// clone the commit holds every name.
+#[test]
+fn a_reused_task_id_keeps_the_older_shared_copy_under_a_dated_name() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    let task = |run: &str, day: &str| {
+        format!("---\nid: eval\nrun: {run}\n---\n\n## Status Log\n- {day} 20:49 → done: x\n")
+    };
+    let (first, second, third) = (
+        task("r1", "2026-11-30"),
+        task("r2", "2026-11-30"),
+        task("r3", "2026-12-03"),
+    );
+    let archive = project.archive().join("eval.md");
+    let shared = |name: &str| {
+        let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+        let path = tree
+            .lines()
+            .find(|l| l.ends_with(&format!("tasks/{name}")))?
+            .to_string();
+        Some(git_at(&bare, &["show", &format!("main:{path}")]))
+    };
+    let held = |text: &str| Some(text.trim_end().to_string());
+
+    fs::write(&archive, &first).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.md"), held(&first));
+
+    // The sweep deletes the task and a new one takes the id.
+    fs::write(&archive, &second).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30.md"), held(&first));
+    assert_eq!(shared("eval.md"), held(&second));
+
+    // The same run rewritten is the same task: no dated copy of it.
+    fs::write(&archive, format!("{second}- 2026-11-30 21:00 note\n")).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30-2.md"), None);
+
+    // Another reuse whose older copy has the taken date: nothing is lost.
+    fs::write(&archive, &third).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30.md"), held(&first));
+    assert!(
+        shared("eval.2026-11-30-2.md").is_some_and(|text| text.contains("run: r2")),
+        "the second record is kept under -2"
+    );
+    assert_eq!(shared("eval.md"), held(&third));
+}
+
 /// A task file this VM cannot read fails the publish, names the file, and is
 /// kept as the last failure for doctor.
 #[cfg(unix)]

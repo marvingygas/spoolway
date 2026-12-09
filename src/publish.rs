@@ -20,6 +20,8 @@
 //! only grows: a task the sweep deleted here stays in the share. A file is
 //! written only when the shared copy is missing or differs, so a publish with
 //! nothing new touches no task file and, in a git clone, makes no commit.
+//! When a later task reuses an id whose old copy is shared, the old copy is
+//! renamed `<id>.<YYYY-MM-DD>.md` first, so both records stay.
 //!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
 //! prefix of the machine id, so two VMs cloned from one image still get a
@@ -210,7 +212,8 @@ fn publish(repo: &Repo) -> Result<Outcome> {
 /// publish with nothing new writes nothing, which on a slow mount saves the
 /// time and in a git clone saves a commit every hour. Nothing is ever removed
 /// from `dest`: the local archive sweep frees this VM, and the team keeps the
-/// record. Only `.md` files are taken, which leaves `index.jsonl` behind.
+/// record. A copy of an older task that a new task's id reuses is renamed
+/// beside it, not removed. Only `.md` files are taken, which leaves `index.jsonl` behind.
 ///
 /// The sweep may delete a file between the listing and the read, so one that
 /// is gone is skipped. Any other read error names the file and fails the
@@ -254,6 +257,9 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
             Err(err) => return Err(err).with_context(|| unreadable_task(&from)),
         };
         let to = dest.join(entry.file_name());
+        if let Some(older) = reused_id_copy(&to, &bytes) {
+            keep_older_copy(&to, &older, shared)?;
+        }
         // The length is asked first, so a copy of another size is replaced
         // without reading it from the share, which can be a slow mount. Only a
         // missing copy is new: one that exists but cannot be read is replaced
@@ -283,6 +289,80 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
         held,
         added,
     })
+}
+
+/// The shared copy at `to`, when it is an older task that reused this id: it
+/// exists and its `run:` differs from the `run:` of the local `bytes`.
+///
+/// The sweep deletes a finished task, so a later task can take its id. Both
+/// carry a `run:` in their front matter, and two runs of one id carry
+/// different ones. A copy with the same `run:` is the same task rewritten, and
+/// is brought in line by the plain overwrite. A file with no `run:` on either
+/// side cannot be told apart, so it is treated as the same task too: renaming
+/// it would keep one rewritten task twice.
+fn reused_id_copy(to: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    let held = std::fs::read(to).ok()?;
+    let (theirs, ours) = (task_run(&held)?, task_run(bytes)?);
+    (theirs != ours).then_some(held)
+}
+
+/// The `run:` value in a task file's front matter.
+fn task_run(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    lines
+        .take_while(|line| *line != "---")
+        .find_map(|line| line.strip_prefix("run:"))
+        .map(|run| run.trim().trim_matches(['\'', '"']).to_string())
+        .filter(|run| !run.is_empty())
+}
+
+/// Rename the older task at `to` to `<id>.<YYYY-MM-DD>.md` beside it, so the
+/// plain name is free for the task that reuses the id. The contents are not
+/// touched. A taken dated name is never overwritten: `-2`, `-3` and so on go
+/// before `.md` until one is free, since an id reused twice in one day would
+/// otherwise lose the middle record.
+fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
+    let date = last_dated_line(older).unwrap_or_else(|| {
+        // The Status Log has no dated line, so the file's own modification
+        // date is the nearest thing to when the task finished.
+        std::fs::metadata(to)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| jiff::Timestamp::try_from(time).ok())
+            .map(|ts| {
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .date()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "undated".to_string())
+    });
+    let id = to.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = to.parent().context("the file path has no folder")?;
+    let mut kept = dir.join(format!("{id}.{date}.md"));
+    let mut n = 2;
+    while kept.exists() {
+        kept = dir.join(format!("{id}.{date}-{n}.md"));
+        n += 1;
+    }
+    std::fs::rename(to, &kept)
+        .with_context(|| format!("renaming {} to {}", to.display(), kept.display()))
+        .context(NotWritable(shared.to_path_buf()))
+}
+
+/// The date of the last dated line in a task's `## Status Log`, such as
+/// `- 2026-11-30 20:49 → done: …`.
+fn last_dated_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let (_, log) = text.split_once("## Status Log")?;
+    let dated = regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").ok()?;
+    log.lines()
+        .filter_map(|line| dated.captures(line))
+        .last()
+        .map(|caps| caps[1].to_string())
 }
 
 /// The error for a finished task file, or the archive folder, this VM cannot

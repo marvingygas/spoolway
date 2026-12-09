@@ -381,7 +381,10 @@ like the CSV, so lane text, review findings and absolute paths leave the VM too:
 Sharing turns this on, with no key of its own, and the first publish after the upgrade copies the
 whole archive. A task file is written only when the shared copy is missing or differs, so a publish
 with nothing new writes none. The shared copy only grows: a task the local archive sweep deletes
-stays in the share. `archive/index.jsonl` is not copied.
+stays in the share. When a later task reuses that id, its run differs, and the publish first renames
+the older copy to `<id>.<YYYY-MM-DD>.md`, dated by the last dated line of its Status Log, then copies
+the new task to `<id>.md`. A taken dated name gets `-2`, `-3` and so on, and nothing is overwritten.
+`archive/index.jsonl` is not copied.
 
 A publish writes `<file>.tmp` and renames it over the old file, so a reader never sees half a
 file. A project with no `origin` remote is not published. When the shared folder is a git clone,
