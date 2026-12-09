@@ -319,16 +319,26 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
     })
 }
 
-/// Add every line of the problem log at `local` that the shared log at `dest`
-/// does not hold to the end of `dest`, and say what `dest` holds after. `None`
-/// when there is no local log, since there is nothing to add and no shared log
-/// is made for it.
+/// Add every entry of the problem log at `local` that the shared log at `dest`
+/// does not hold to the end of `dest`, and say how many lines `dest` holds
+/// after and how many this added. `None` when there is no local log, since
+/// there is nothing to add and no shared log is made for it.
 ///
-/// A line is new when `dest` lacks that exact line, so two lines with one time
-/// are both taken and a clock that moved back loses none. `dest` is never
+/// An entry is new when `dest` lacks that exact text, so two entries with one
+/// time are both taken and a clock that moved back loses none. `dest` is never
 /// rebuilt from `local`: the local trim drops old lines, and the team keeps
-/// them. A publish that finds no new line writes nothing, which in a git clone
-/// means no commit.
+/// them. A publish that finds no new entry writes nothing, which in a git
+/// clone means no commit.
+///
+/// An entry is one line that starts with a time, and every line after it that
+/// does not. A message can hold newlines, such as git's stderr, and a
+/// continuation line like `hint: ...` repeats across entries, so entries are
+/// compared whole. Lines before the first timed one are the tail of an entry
+/// the local trim dropped, which `dest` already holds, so they are left out.
+///
+/// A final piece with no newline is a line another process is still writing,
+/// or one the local trim has half rewritten. It is left for the next publish,
+/// since `dest` never loses a line and would keep the fragment for ever.
 ///
 /// The new file is written whole beside the old one and renamed over it, so a
 /// crash leaves no torn last line. A `dest` that cannot be read fails the
@@ -373,39 +383,68 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Prob
             });
         }
     };
-    let lines_of = |bytes: &[u8]| -> Vec<Vec<u8>> {
-        let mut lines: Vec<Vec<u8>> = bytes.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
-        // Text ending in a newline leaves one empty piece after the last line.
-        if lines.last().is_some_and(Vec::is_empty) {
-            lines.pop();
-        }
-        lines
-    };
-    let mut held = lines_of(&kept);
-    let mut known: std::collections::HashSet<Vec<u8>> = held.iter().cloned().collect();
-    let mut fresh = Vec::new();
-    for line in lines_of(&local_bytes) {
-        if known.insert(line.clone()) {
-            fresh.push(line);
+    let mut known: std::collections::HashSet<&[u8]> =
+        log_entries(&kept, true).into_iter().collect();
+    let mut added = 0;
+    let mut text = Vec::new();
+    for entry in log_entries(&local_bytes, false) {
+        if known.insert(entry) {
+            added += entry.iter().filter(|b| **b == b'\n').count();
+            text.extend_from_slice(entry);
         }
     }
-    if !fresh.is_empty() {
-        // A file that ends without a newline is closed before lines follow it.
+    let mut held = kept.iter().filter(|b| **b == b'\n').count();
+    if !kept.is_empty() && !kept.ends_with(b"\n") {
+        held += 1;
+    }
+    if added > 0 {
+        // A shared file that ends without a newline is closed before the new
+        // entries follow it, or the first would be glued onto its last line.
         if !kept.is_empty() && !kept.ends_with(b"\n") {
             kept.push(b'\n');
         }
-        for line in &fresh {
-            kept.extend_from_slice(line);
-            kept.push(b'\n');
-        }
+        kept.extend_from_slice(&text);
         write_file(dest, &kept, shared)?;
-        held.extend(fresh.iter().cloned());
+        held += added;
     }
     Ok(Some(Problems {
         path: dest.to_path_buf(),
-        held: held.len(),
-        added: fresh.len(),
+        held,
+        added,
     }))
+}
+
+/// Split a problem log into its entries, each with its newlines. See
+/// [`copy_problems`] for what one is. With `torn` set, a final piece with no
+/// newline is kept as the last line of the last entry, as it is in a file this
+/// module wrote whole; without it the piece is dropped.
+fn log_entries(bytes: &[u8], torn: bool) -> Vec<&[u8]> {
+    let timed = |line: &[u8]| {
+        let Some(at) = line.windows(2).position(|pair| pair == b"  ") else {
+            return false;
+        };
+        std::str::from_utf8(&line[..at])
+            .is_ok_and(|time| crate::clock::parse_rfc3339(time).is_some())
+    };
+    let mut entries = Vec::new();
+    let mut start = None;
+    let mut at = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if !torn && !line.ends_with(b"\n") {
+            break;
+        }
+        if timed(line) {
+            if let Some(from) = start {
+                entries.push(&bytes[from..at]);
+            }
+            start = Some(at);
+        }
+        at += line.len();
+    }
+    if let Some(from) = start {
+        entries.push(&bytes[from..at]);
+    }
+    entries
 }
 
 /// Whether the shared copy `held` is an older task whose id the local file
@@ -1728,6 +1767,122 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["r.csv"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An entry holds the lines after its timed one, so a continuation line
+    /// that repeats across entries is kept with each, and an entry already
+    /// shared is not added again.
+    #[test]
+    fn a_continuation_line_is_kept_with_its_entry() {
+        let dir = crate::scratch::root("publish-problems-entries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("share").join("problems.log");
+        let first = "2026-11-01T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
+        let second = "2026-11-02T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
+        std::fs::write(&local, first).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (3, 3));
+        std::fs::write(&local, format!("{first}{second}")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (6, 3));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{first}{second}")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A last line with no newline is still being written, so it is left for
+    /// the next publish and does not stay in the share as a fragment.
+    #[test]
+    fn a_line_still_being_written_waits_for_the_next_publish() {
+        let dir = crate::scratch::root("publish-problems-torn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let whole = "2026-11-01T10:00:00+00:00  whole\n";
+        let torn = "2026-11-02T10:00:00+00:00  half writ";
+        std::fs::write(&local, format!("{whole}{torn}")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (1, 1));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), whole);
+        std::fs::write(&local, format!("{whole}{torn}ten\n")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{whole}{torn}ten\n")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A shared log that ends without a newline is closed before a new entry
+    /// follows it, so the entry is not glued onto its last line.
+    #[test]
+    fn a_shared_log_without_a_final_newline_is_closed_first() {
+        let dir = crate::scratch::root("publish-problems-close");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let old = "2026-11-01T10:00:00+00:00  old";
+        let new = "2026-11-02T10:00:00+00:00  new\n";
+        std::fs::write(&dest, old).unwrap();
+        std::fs::write(&local, new).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{old}\n{new}")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `problems.log.tmp` a crash left is removed even when nothing is
+    /// added, or `git add` of the repo folder would push the half file.
+    #[test]
+    fn a_stale_problems_tmp_is_removed() {
+        let dir = crate::scratch::root("publish-problems-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let line = "2026-11-01T10:00:00+00:00  one\n";
+        std::fs::write(&local, line).unwrap();
+        std::fs::write(&dest, line).unwrap();
+        std::fs::write(dir.join("problems.log.tmp"), "half").unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (1, 0));
+        assert!(!dir.join("problems.log.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A shared log that exists but cannot be read fails the publish and is
+    /// left as it was, rather than being replaced by the local log and losing
+    /// the lines the local trim dropped.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_shared_log_fails_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::scratch::root("publish-problems-unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        std::fs::write(&local, "2026-11-02T10:00:00+00:00  new\n").unwrap();
+        std::fs::write(&dest, "2026-11-01T10:00:00+00:00  old\n").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A superuser reads through any mode, so there is nothing to refuse.
+        let refused = std::fs::read(&dest).is_err();
+        let result = copy_problems(&local, &dest, &dir);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if refused {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("shared problem log"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&dest).unwrap(),
+                "2026-11-01T10:00:00+00:00  old\n"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
