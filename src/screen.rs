@@ -49,10 +49,11 @@ pub(crate) enum Key {
 }
 
 /// How long [`read_escape`] waits for a second byte before deciding a lone
-/// `Esc` was the whole thing. Long enough that a real `\x1b[X` sequence,
-/// whose bytes a terminal sends back to back, is never mistaken for two
-/// separate keys; short enough that nobody perceives the wait after an
-/// actual Escape press.
+/// `Esc` was the whole thing, and how long [`read_utf8_tail`] waits for each
+/// continuation byte of a multi-byte character. Long enough that a real
+/// `\x1b[X` sequence, whose bytes a terminal sends back to back, is never
+/// mistaken for two separate keys; short enough that nobody perceives the wait
+/// after an actual Escape press.
 const ESCAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A reader that can say whether its next byte is already there, so
@@ -462,8 +463,50 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
         0x7f => Key::Backspace,
+        c @ (0xc2..=0xf4) => read_utf8_tail(input, c),
         c => Key::Char(c as char),
     })
+}
+
+/// The rest of a multi-byte UTF-8 character whose first byte `lead` has
+/// already been read, as one `Key::Char`. Without this each byte of `ä` came
+/// back as its own Latin-1 key and a text box showed `Ã¤`.
+///
+/// Each continuation byte is waited for with [`PollableRead::byte_pending`]
+/// rather than a plain read, for the reason [`read_escape`] gives: a first
+/// byte whose followers never arrive must not freeze the screen. A character
+/// that is cut short, or whose followers are not continuation bytes, reads as
+/// U+FFFD. Reading stops at the first byte that is not a continuation byte.
+/// That one byte is consumed with the broken character, because the reader
+/// cannot look at a byte without taking it, but nothing after it is touched.
+///
+/// Only `0xC2..=0xF4` reach here, the bytes that can start a valid character.
+/// `0xC0`, `0xC1` and `0xF5` upward can never start one, and a lone
+/// `0x80..=0xBF` continuation byte starts nothing, so `read_key` keeps
+/// decoding those as it always did.
+fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
+    let len = match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    let mut bytes = vec![lead];
+    while bytes.len() < len {
+        let mut byte = [0u8; 1];
+        if !input.byte_pending(ESCAPE_TIMEOUT) || input.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        if byte[0] & 0xc0 != 0x80 {
+            // Not a continuation byte: the character is broken here, and
+            // reading on would swallow keys that were never part of it.
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    let decoded = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.chars().next());
+    Key::Char(decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
 /// The rest of a `\x1b[X` arrow sequence, or a `\x1b[N~` page sequence, once
@@ -2710,6 +2753,76 @@ mod tests {
             read_key(&mut input),
             Some(Key::Down),
             "a burst \\x1b[B must decode as Down, not a bare Esc with the rest dropped"
+        );
+    }
+
+    /// A character outside ASCII arrives as one key, whatever its width in
+    /// bytes: two for `ä`, three for `€`, four for `🙂`. A text box then
+    /// shows what was typed, not one stray character per byte.
+    #[test]
+    fn a_multi_byte_utf8_character_is_read_as_one_key() {
+        for c in ['ä', '€', '🙂'] {
+            let mut input = keys(&c.to_string());
+            assert_eq!(
+                read_key(&mut input),
+                Some(Key::Char(c)),
+                "{c:?} ({} bytes) must be one key",
+                c.len_utf8()
+            );
+            assert_eq!(read_key(&mut input), None, "{c:?} must leave no extra keys");
+        }
+    }
+
+    /// A multi-byte character in the middle of typing does not disturb the
+    /// keys around it.
+    #[test]
+    fn a_multi_byte_utf8_character_between_ascii_keys_leaves_them_intact() {
+        let mut input = keys("a€b");
+        assert_eq!(read_key(&mut input), Some(Key::Char('a')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('€')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte followed by bytes that are not continuation bytes breaks
+    /// only the one character and the byte that broke it: the keys after
+    /// that are still read.
+    #[test]
+    fn a_stray_utf8_first_byte_does_not_swallow_the_keys_after_it() {
+        let mut input = std::io::Cursor::new(vec![0xE2, b'a', b'b']);
+        assert_eq!(
+            read_key(&mut input),
+            Some(Key::Char(char::REPLACEMENT_CHARACTER))
+        );
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte of a multi-byte character whose continuation bytes never
+    /// arrive does not block the screen: the read returns a key anyway.
+    #[test]
+    fn a_utf8_first_byte_with_no_continuation_does_not_block_the_screen() {
+        use std::os::unix::io::FromRawFd;
+        let (read_end, write_end) = pipe();
+        // SAFETY: `read_end` is a pipe read fd this test owns and hands off
+        // to `File`, which becomes responsible for closing it.
+        let mut input = PipeRead(unsafe { std::fs::File::from_raw_fd(read_end) });
+        // SAFETY: `write_end` is this test's own live pipe fd, kept open so
+        // the reader sees a quiet terminal rather than end of input.
+        unsafe {
+            libc::write(write_end, [0xE2u8].as_ptr().cast(), 1);
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let key = read_key(&mut input);
+            let _ = tx.send(key);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        close(write_end);
+        reader.join().unwrap();
+
+        assert!(
+            matches!(got, Ok(Some(Key::Char(_)))),
+            "a lone first byte must still come back as a key, got {got:?}"
         );
     }
 
