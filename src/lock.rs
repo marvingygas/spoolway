@@ -960,52 +960,38 @@ impl Drop for LaneAliasLock {
 /// A bare `remove_file` is wrong when two waiters judge the same crashed
 /// holder's file stale. The first deletes it and links its own lock. The
 /// second, still acting on its old read, deletes that fresh lock and links
-/// its own, and both go on holding the lock. So a waiter first takes a claim
-/// file beside the lock, with `link_into_place`, which only one waiter can
-/// make at a time. It then reads `path` again and deletes it only if it
-/// still holds the text it judged. Only a claim holder deletes, and the file
-/// cannot change while it is stale, so a waiter that arrives late finds
-/// either a different file, which it leaves, or the claim gone and the
-/// text different.
+/// its own, and both go on holding the lock. So a waiter first takes an
+/// exclusive `flock` on a claim file beside the lock, reads `path` again,
+/// and deletes it only if it still holds the text it judged. Only the claim
+/// holder deletes, and the file cannot change while it is stale, so a waiter
+/// that arrives late finds a different file and leaves it.
 ///
-/// A waiter that loses the claim waits for the winner to finish, which takes
-/// microseconds, and returns. The caller's next link attempt then meets the
-/// winner's or a later waiter's fresh lock, or links a free path. A claim
-/// whose owner crashed is removed and the call returns, so the next pass
-/// claims it afresh; two waiters removing one such claim can still both
-/// reap, which needs a second crash inside this function's few instructions.
+/// The claim is an operating-system lock rather than another pid file
+/// because a pid-file claim has the same problem one level down: a claim a
+/// crashed reaper left behind must be removed by someone, and two waiters
+/// removing it can both go on to reap. The kernel drops a `flock` when its
+/// holder dies, so there is nothing stale to judge. The claim file itself is
+/// never deleted, since deleting it would let two waiters lock two different
+/// files of one name. It is empty, and only this function opens it. The
+/// critical section is one read and one unlink, so the wait is short.
 fn reap_stale(path: &Path, judged: &str) -> Result<()> {
     let mut claim_name = path.as_os_str().to_owned();
     claim_name.push(".reap");
     let claim = PathBuf::from(claim_name);
-    let pid = std::process::id();
-    let contents = format!("{pid}\n{}\n", started_at(pid).unwrap_or_default());
-    match link_into_place(&claim, &contents) {
-        Ok(true) => {
-            let still_stale = std::fs::read_to_string(path).is_ok_and(|raw| raw == judged);
-            if still_stale {
-                let _ = std::fs::remove_file(path);
-            }
-            let _ = std::fs::remove_file(&claim);
-            Ok(())
-        }
-        Ok(false) => {
-            // Bounded, so a claimer that is alive but stuck cannot hold a
-            // waiter here past its own deadline.
-            for _ in 0..200 {
-                match Lock::holder_if_present(&claim)? {
-                    None => return Ok(()),
-                    Some((Some(_), _)) => std::thread::sleep(Duration::from_millis(1)),
-                    Some((None, _)) => {
-                        let _ = std::fs::remove_file(&claim);
-                        return Ok(());
-                    }
-                }
-            }
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("writing {}", claim.display())),
+    let guard = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&claim)
+        .with_context(|| format!("opening {}", claim.display()))?;
+    guard
+        .lock()
+        .with_context(|| format!("locking {}", claim.display()))?;
+    if std::fs::read_to_string(path).is_ok_and(|raw| raw == judged) {
+        let _ = std::fs::remove_file(path);
     }
+    // Dropping `guard` releases the claim.
+    Ok(())
 }
 
 /// Puts `contents` at `path`, but only if nothing is there yet — `true` on
@@ -1525,6 +1511,10 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             // Pid 0 is never a live process: the file a crashed holder leaves.
             std::fs::write(&path, "0\n").unwrap();
+            // And the claim file a crashed reaper would have left beside it.
+            let mut claim = path.as_os_str().to_owned();
+            claim.push(".reap");
+            std::fs::write(claim, "0\n").unwrap();
             let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(waiters));
             let handles: Vec<_> = (0..waiters)
@@ -1568,15 +1558,15 @@ mod tests {
         assert_eq!(Lock::holder(&path).unwrap(), Some(std::process::id()));
     }
 
-    /// A claim left by a reaper that crashed must not wedge the lock: the next
-    /// acquire clears it, and the one after takes over the stale lock.
+    /// A claim file a reaper that crashed left behind must not stop the very
+    /// next acquire from taking over the stale lock.
     #[test]
     fn a_crashed_reapers_claim_does_not_wedge_the_lock() {
         let (path, _dir) = scratch("dead-claim");
         std::fs::write(&path, "0\n").unwrap();
         std::fs::write(path.with_file_name("dispatch.pid.reap"), "0\n").unwrap();
-        let taken = (0..3).any(|_| Lock::acquire(&path, false, None).is_ok());
-        assert!(taken, "a dead reaper's claim kept the stale lock in place");
+        Lock::acquire(&path, false, None)
+            .expect("a dead reaper's claim kept the stale lock in place");
     }
 
     /// However many waiters judge a crashed dispatcher's lock stale, at most one holds it.
