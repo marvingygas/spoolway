@@ -364,7 +364,7 @@ fn a_git_folder_commits_the_task_folder_and_nothing_else() {
 #[test]
 fn an_unreadable_task_file_fails_the_publish_and_names_it() {
     use std::os::unix::fs::PermissionsExt;
-    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    let project = Project::new(Some("https://github.com/acme/webshop"));
     project.bank_ledger();
     project.ok(&[
         "config",
@@ -402,7 +402,7 @@ fn an_unreadable_task_file_fails_the_publish_and_names_it() {
 #[test]
 fn a_stale_tmp_that_cannot_be_removed_fails_the_publish() {
     use std::os::unix::fs::PermissionsExt;
-    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    let project = Project::new(Some("https://github.com/acme/webshop"));
     project.bank_ledger();
     project.ok(&[
         "config",
