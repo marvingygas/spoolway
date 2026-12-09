@@ -334,11 +334,14 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
 /// does not. A message can hold newlines, such as git's stderr, and a
 /// continuation line like `hint: ...` repeats across entries, so entries are
 /// compared whole. Lines before the first timed one are the tail of an entry
-/// the local trim dropped, which `dest` already holds, so they are left out.
+/// the local trim dropped. Its first line is gone, so they are left out.
 ///
-/// A final piece with no newline is a line another process is still writing,
-/// or one the local trim has half rewritten. It is left for the next publish,
-/// since `dest` never loses a line and would keep the fragment for ever.
+/// The local log is read while lanes append to it and while the local trim
+/// rewrites it, and `dest` never loses a line, so a half-read entry would stay
+/// in the share for ever and the whole one would follow it. The log is used
+/// only when two reads agree ([`settled`]); a log that keeps changing adds
+/// nothing this time and is tried again at the next publish. A final piece
+/// with no newline is a line still being written and is left the same way.
 ///
 /// The new file is written whole beside the old one and renamed over it, so a
 /// crash leaves no torn last line. A `dest` that cannot be read fails the
@@ -357,8 +360,11 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Prob
                 .context(NotWritable(shared.to_path_buf()));
         }
     }
-    let local_bytes = match std::fs::read(local) {
-        Ok(bytes) => bytes,
+    let local_bytes = match settled(|| {
+        std::thread::sleep(SETTLE_PAUSE);
+        std::fs::read(local)
+    }) {
+        Ok(bytes) => bytes.unwrap_or_default(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err).with_context(|| {
@@ -412,6 +418,25 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Prob
         held,
         added,
     }))
+}
+
+/// How long to wait before each read of the local problem log, so that two
+/// reads straddle a write in progress instead of both landing inside it.
+const SETTLE_PAUSE: Duration = Duration::from_millis(50);
+
+/// How many times [`settled`] reads twice before it gives up.
+const SETTLE_TRIES: usize = 3;
+
+/// The bytes `read` returns twice in a row, or `None` when [`SETTLE_TRIES`]
+/// pairs of reads each differ, which means a writer is still at work.
+fn settled(mut read: impl FnMut() -> std::io::Result<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
+    for _ in 0..SETTLE_TRIES {
+        let first = read()?;
+        if first == read()? {
+            return Ok(Some(first));
+        }
+    }
+    Ok(None)
 }
 
 /// Split a problem log into its entries, each with its newlines. See
@@ -1884,6 +1909,21 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A log that changes between every pair of reads is not used, and one
+    /// that holds still is, however many reads it took to settle.
+    #[test]
+    fn a_log_is_used_only_when_two_reads_agree() {
+        let mut n = 0;
+        let moving = settled(|| {
+            n += 1;
+            Ok(vec![n])
+        });
+        assert_eq!(moving.unwrap(), None);
+        let mut reads = vec![vec![1], vec![2], vec![2], vec![2]].into_iter();
+        let steady = settled(|| Ok(reads.next().unwrap()));
+        assert_eq!(steady.unwrap(), Some(vec![2]));
     }
 
     #[test]
