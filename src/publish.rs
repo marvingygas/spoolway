@@ -361,7 +361,7 @@ fn last_dated_line(bytes: &[u8]) -> Option<String> {
     let dated = regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").ok()?;
     log.lines()
         .filter_map(|line| dated.captures(line))
-        .last()
+        .next_back()
         .map(|caps| caps[1].to_string())
 }
 
