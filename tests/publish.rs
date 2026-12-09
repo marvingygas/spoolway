@@ -396,6 +396,60 @@ fn an_unreadable_task_file_fails_the_publish_and_names_it() {
     assert!(note.contains("locked.md"), "{note}");
 }
 
+/// A leftover `<id>.md.tmp` the publish cannot remove fails it with the shared
+/// folder named, so a half-written file is never committed unseen.
+#[cfg(unix)]
+#[test]
+fn a_stale_tmp_that_cannot_be_removed_fails_the_publish() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+    project.ok(&["publish"]);
+    let tasks = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.ends_with("a.md"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    fs::write(tasks.join("x.md.tmp"), "half").unwrap();
+    fs::set_permissions(&tasks, fs::Permissions::from_mode(0o555)).unwrap();
+    // A superuser writes through any mode, so there is nothing to refuse.
+    let refused = fs::write(tasks.join("probe"), "").is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&tasks, fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let shared = project.shared.display().to_string();
+    assert!(
+        stderr.contains(&format!("cannot write into {shared}")),
+        "{stderr}"
+    );
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!("{shared} cannot be written to")),
+        "{note}"
+    );
+}
+
 /// A clone whose `.gitignore` holds `*.md` still receives the task files,
 /// since the publish adds its own folder by path with force.
 #[test]
