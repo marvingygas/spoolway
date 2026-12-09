@@ -2756,6 +2756,46 @@ mod tests {
         );
     }
 
+    /// A key the screens give no meaning to is read whole. Delete, Home and
+    /// End, in both the `ESC [` and the `ESC O` forms a terminal may send,
+    /// never reach a screen as `Esc` (which would back out of it) or as the
+    /// typed characters left over from the sequence (`~`, `H`, `F`). The
+    /// key that follows is still read as its own key.
+    #[test]
+    fn an_unknown_key_sequence_is_read_whole_and_reaches_no_screen_as_esc_or_text() {
+        for (name, sequence) in [
+            ("Delete", "\x1b[3~"),
+            ("Home", "\x1b[H"),
+            ("Home", "\x1bOH"),
+            ("End", "\x1b[F"),
+            ("End", "\x1bOF"),
+        ] {
+            let mut input = keys(&format!("{sequence}x"));
+            let mut read = Vec::new();
+            while let Some(key) = read_key(&mut input) {
+                read.push(key);
+            }
+            assert!(
+                !read.contains(&Key::Esc),
+                "{name} {sequence:?} must not read as Esc: {read:?}"
+            );
+            let typed: Vec<_> = read
+                .iter()
+                .filter(|key| matches!(key, Key::Char(_)))
+                .collect();
+            assert_eq!(
+                typed,
+                [&Key::Char('x')],
+                "{name} {sequence:?} must leave only the following 'x' as typed text: {read:?}"
+            );
+            assert_eq!(
+                read.last(),
+                Some(&Key::Char('x')),
+                "{name} {sequence:?} must leave the following key readable: {read:?}"
+            );
+        }
+    }
+
     /// A character outside ASCII arrives as one key, whatever its width in
     /// bytes: two for `ä`, three for `€`, four for `🙂`. A text box then
     /// shows what was typed, not one stray character per byte.
