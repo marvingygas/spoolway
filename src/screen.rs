@@ -49,10 +49,11 @@ pub(crate) enum Key {
 }
 
 /// How long [`read_escape`] waits for a second byte before deciding a lone
-/// `Esc` was the whole thing. Long enough that a real `\x1b[X` sequence,
-/// whose bytes a terminal sends back to back, is never mistaken for two
-/// separate keys; short enough that nobody perceives the wait after an
-/// actual Escape press.
+/// `Esc` was the whole thing, and how long [`read_utf8_tail`] waits for each
+/// continuation byte of a multi-byte character. Long enough that a real
+/// `\x1b[X` sequence, whose bytes a terminal sends back to back, is never
+/// mistaken for two separate keys; short enough that nobody perceives the wait
+/// after an actual Escape press.
 const ESCAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A reader that can say whether its next byte is already there, so
@@ -475,8 +476,14 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
 /// rather than a plain read, for the reason [`read_escape`] gives: a first
 /// byte whose followers never arrive must not freeze the screen. A character
 /// that is cut short, or whose followers are not continuation bytes, reads as
-/// U+FFFD. The byte that broke it is consumed with it, because the reader
-/// cannot look at a byte without taking it.
+/// U+FFFD. Reading stops at the first byte that is not a continuation byte.
+/// That one byte is consumed with the broken character, because the reader
+/// cannot look at a byte without taking it, but nothing after it is touched.
+///
+/// Only `0xC2..=0xF4` reach here, the bytes that can start a valid character.
+/// `0xC0`, `0xC1` and `0xF5` upward can never start one, and a lone
+/// `0x80..=0xBF` continuation byte starts nothing, so `read_key` keeps
+/// decoding those as it always did.
 fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
     let len = match lead {
         0xc2..=0xdf => 2,
@@ -487,6 +494,11 @@ fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
     while bytes.len() < len {
         let mut byte = [0u8; 1];
         if !input.byte_pending(ESCAPE_TIMEOUT) || input.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        if byte[0] & 0xc0 != 0x80 {
+            // Not a continuation byte: the character is broken here, and
+            // reading on would swallow keys that were never part of it.
             break;
         }
         bytes.push(byte[0]);
@@ -2768,6 +2780,19 @@ mod tests {
         let mut input = keys("a€b");
         assert_eq!(read_key(&mut input), Some(Key::Char('a')));
         assert_eq!(read_key(&mut input), Some(Key::Char('€')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte followed by bytes that are not continuation bytes breaks
+    /// only the one character and the byte that broke it: the keys after
+    /// that are still read.
+    #[test]
+    fn a_stray_utf8_first_byte_does_not_swallow_the_keys_after_it() {
+        let mut input = std::io::Cursor::new(vec![0xE2, b'a', b'b']);
+        assert_eq!(
+            read_key(&mut input),
+            Some(Key::Char(char::REPLACEMENT_CHARACTER))
+        );
         assert_eq!(read_key(&mut input), Some(Key::Char('b')));
     }
 
