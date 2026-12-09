@@ -1157,7 +1157,8 @@ The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](
 for what the rows hold. The rows come from the ledger alone. Beside it, every `archive/<id>.md` of
 the project is copied as written to `<dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md`, so lane
 text and absolute paths reach the share. The first publish after an upgrade copies the whole
-archive. A task the local sweep deletes stays in the share.
+archive. A task the local sweep deletes stays in the share. A later task that reuses its id leaves
+both records: the older one is renamed `<id>.<YYYY-MM-DD>.md`.
 
 | Case | What happens |
 |---|---|
