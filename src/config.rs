@@ -338,8 +338,8 @@ pub struct Config {
     /// field order is `config.toml`'s section order (see [`Config::render`]),
     /// so this is declared here rather than after every open-ended table.
     pub issue_tracking: IssueTrackingConfig,
-    /// Where this VM publishes its ledger as CSV for the rest of a team to
-    /// read. See [`SharedConfig`] and [`crate::publish`].
+    /// Where this VM publishes its ledger as CSV, and its finished task
+    /// files, for the rest of a team to read. See [`SharedConfig`] and [`crate::publish`].
     pub shared: SharedConfig,
     /// Agent profiles, referenced by name from a pipeline step's `agent:`.
     pub agents: BTreeMap<String, AgentProfile>,
@@ -454,9 +454,9 @@ impl Default for IssueTrackingConfig {
     }
 }
 
-/// `[shared]`: publishing this VM's ledger as CSV into a folder a team
-/// shares. Nothing is published until `dir` is set, so a project that never
-/// names it behaves exactly as before.
+/// `[shared]`: publishing this VM's ledger as CSV, and its finished task
+/// files, into a folder a team shares. Nothing is published until `dir` is set,
+/// so a project that never names it behaves exactly as before.
 ///
 /// The tracked config says where the folder is and how often to publish, once
 /// for everyone. A person's overrides layer then changes only what is theirs:

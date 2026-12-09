@@ -189,9 +189,11 @@ That pass also asks herdr for workspaces, panes and tabs.
 
 ### Publishing for a team
 
-When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV. The first
-publish happens when the dispatcher starts, and then one happens every `publish_every`, which is
-one hour by default. With sharing off, the dispatcher never publishes.
+When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV, and copies
+its finished task files and its problem log, as written, into a folder beside it. Those files carry
+lane text and absolute paths. The shared problem log only gains lines. The first publish happens when the dispatcher starts, and then one happens every
+`publish_every`, which is one hour by default. The first publish after an upgrade copies the whole
+archive. With sharing off, the dispatcher never publishes.
 
 The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
 pass. A publish that is still running when the next interval comes is not joined by a second one.

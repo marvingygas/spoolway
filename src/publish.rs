@@ -1,4 +1,5 @@
-//! Publish this VM's ledger as one CSV file into a folder a team shares.
+//! Publish this VM's ledger as one CSV file, and its finished task files beside
+//! it, into a folder a team shares.
 //!
 //! The ledger (`usage.jsonl`) lives on the VM that wrote it, and no line says
 //! who that was. A team that wants its spend, pass rate and time side by side
@@ -7,11 +8,27 @@
 //! can publish into the same folder with no merging and no locking between
 //! them. Whoever reads the folder needs no spoolway.
 //!
-//! The only input is the ledger. Nothing here reads a transcript, a prompt or
-//! a chat message, so none can reach the file. The columns are `person`,
-//! `host` and `project`, then every key any ledger line holds, with a nested
-//! object such as `tokens` spread over `tokens_input`, `tokens_output` and so
-//! on. A line that lacks a key leaves that cell empty.
+//! The CSV is made from the ledger alone. The columns are `person`, `host`
+//! and `project`, then every key any ledger line holds, with a nested object
+//! such as `tokens` spread over `tokens_input`, `tokens_output` and so on. A
+//! line that lacks a key leaves that cell empty.
+//!
+//! Beside the CSV, every finished task file in the project's `archive/` is
+//! copied as written into `<repo>/tasks/`, so the Status Log, the review
+//! findings and the Blocker the lanes wrote reach the team after a local sweep
+//! has deleted them. Those files hold lane text and absolute paths. The copy
+//! only grows: a task the sweep deleted here stays in the share. A file is
+//! written only when the shared copy is missing or differs, so a publish with
+//! nothing new touches no task file and, in a git clone, makes no commit.
+//! When a later task reuses an id whose old copy is shared, the old copy is
+//! renamed `<id>.<YYYY-MM-DD>.md` first, so both records stay.
+//!
+//! The project's problem log is copied beside the task folder as
+//! `<repo>/problems.log`. The local log is trimmed to the retention window, so
+//! the shared copy is only ever appended to: a line it does not hold yet is
+//! added in the local order, and a line the local trim has dropped stays. A
+//! publish with no new line writes nothing, and a project with no problem log
+//! makes no shared one.
 //!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
 //! prefix of the machine id, so two VMs cloned from one image still get a
@@ -19,8 +36,8 @@
 //! every clone of a repo names it the same way.
 //!
 //! When the shared folder is itself a git clone, the publish also commits its own
-//! file, pulls with rebase and pushes. Each VM writes only its own file, so
-//! the pulls of different VMs never meet in one file.
+//! CSV and `<repo>/` folder, pulls with rebase and pushes. Each VM writes only
+//! its own paths, so the pulls of different VMs never meet in one file.
 //!
 //! A running dispatcher publishes on a timer, with nobody watching its
 //! output, so a failure there would leave the team reading old numbers
@@ -97,13 +114,39 @@ const ID_LEN: usize = 4;
 pub enum Outcome {
     /// Sharing is off, for the reason given. Nothing was written.
     Off(String),
-    /// The file now at `path` holds `rows` ledger lines. `pushed` names the
-    /// remote it was pushed to, when the shared folder is a git checkout.
+    /// The file now at `path` holds `rows` ledger lines, and `tasks` says what
+    /// the task folder beside it holds. `pushed` names the remote it was
+    /// pushed to, when the shared folder is a git checkout. `problems` is
+    /// `None` when the project has no problem log.
     Wrote {
         path: PathBuf,
         rows: usize,
+        tasks: Tasks,
+        problems: Option<Problems>,
         pushed: Option<String>,
     },
+}
+
+/// The task folder a publish copies finished task files into.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tasks {
+    /// `<repo>/tasks/` beside the CSV.
+    pub dir: PathBuf,
+    /// How many task files the folder holds, from every earlier publish too.
+    pub held: usize,
+    /// How many of them this publish put there for the first time.
+    pub added: usize,
+}
+
+/// The problem log a publish copies beside the task folder.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Problems {
+    /// `<repo>/problems.log`.
+    pub path: PathBuf,
+    /// How many lines the shared log holds, from every earlier publish too.
+    pub held: usize,
+    /// How many of them this publish added.
+    pub added: usize,
 }
 
 /// Why this project publishes nothing, or `None` when sharing is on.
@@ -126,7 +169,7 @@ fn off_reason(repo: &Repo) -> Option<String> {
     None
 }
 
-/// Publish this project's ledger. The caller has checked [`off_reason`] and
+/// Publish this project's ledger and finished task files. The caller has checked [`off_reason`] and
 /// holds the VM's publish lock.
 fn publish(repo: &Repo) -> Result<Outcome> {
     let shared = &repo.config.shared;
@@ -162,18 +205,361 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     // CSV under two folders.
     let host = host_name(&home);
 
-    let path = dir
-        .join(path_safe(&person)?)
-        .join(&host)
-        .join(format!("{}.csv", path_safe(&repo_name)?));
+    let repo_name = path_safe(&repo_name)?;
+    let vm_dir = dir.join(path_safe(&person)?).join(&host);
+    let path = vm_dir.join(format!("{repo_name}.csv"));
+    let repo_dir = vm_dir.join(&repo_name);
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
+    let tasks = copy_tasks(&repo.archive_dir(), &repo_dir.join("tasks"), &dir)?;
+    let problems = copy_problems(
+        &crate::problem_log::path(repo),
+        &repo_dir.join("problems.log"),
+        &dir,
+    )?;
     // Still under the lock: a second publish on this VM must not commit
     // between the first one's write and its push.
-    let pushed = share_by_git(&dir, &path)?;
-    Ok(Outcome::Wrote { path, rows, pushed })
+    let pushed = share_by_git(&dir, &[&path, &repo_dir])?;
+    Ok(Outcome::Wrote {
+        path,
+        rows,
+        tasks,
+        problems,
+        pushed,
+    })
+}
+
+/// Copy every `<id>.md` in `archive` into `dest`, byte for byte, and say what
+/// `dest` holds after.
+///
+/// A file is written only when `dest` lacks it or holds other bytes, so a
+/// publish with nothing new writes nothing, which on a slow mount saves the
+/// time and in a git clone saves a commit every hour. Nothing is ever removed
+/// from `dest`: the local archive sweep frees this VM, and the team keeps the
+/// record. A copy of an older task that a new task's id reuses is renamed
+/// beside it, not removed. Only `.md` files are taken, which leaves
+/// `index.jsonl` behind.
+///
+/// The sweep may delete a file between the listing and the read, so one that
+/// is gone is skipped. Any other read error names the file and fails the
+/// publish. `dest` is made with the first file, so a project with no finished
+/// task leaves no empty folder for git to ignore.
+fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
+    let mut added = 0;
+    // A crash between a task file's write and its rename leaves `<id>.md.tmp`
+    // here, and in a git clone `git add` of this folder would send it to the
+    // team. The publish lock means no other publish on this VM is writing one.
+    // A removal that fails is an error, since the half file would be pushed.
+    for stale in std::fs::read_dir(dest).into_iter().flatten().flatten() {
+        if stale.path().to_string_lossy().ends_with(".md.tmp") {
+            match std::fs::remove_file(stale.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("removing {}", stale.path().display()))
+                        .context(NotWritable(shared.to_path_buf()));
+                }
+            }
+        }
+    }
+    let listed = match std::fs::read_dir(archive) {
+        Ok(listed) => listed.collect::<Vec<_>>(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err).with_context(|| unreadable_task(archive)),
+    };
+    for entry in listed {
+        let entry = entry.with_context(|| unreadable_task(archive))?;
+        let from = entry.path();
+        if from.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let bytes = match std::fs::read(&from) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // A name that is not a file, such as a folder called `x.md`.
+            Err(_) if from.is_dir() => continue,
+            Err(err) => return Err(err).with_context(|| unreadable_task(&from)),
+        };
+        let to = dest.join(entry.file_name());
+        // The shared copy is read once, whole, since its `run:` decides
+        // whether it is an older task that the local file's id has come back
+        // to, and the same bytes then decide whether it needs writing. Only a
+        // missing copy is new: one that exists but cannot be read is replaced
+        // and still counts as held.
+        let held = std::fs::read(&to);
+        let mut missing = matches!(&held, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        match &held {
+            Ok(held) if is_reused_id(held, &bytes) => {
+                keep_older_copy(&to, held, shared)?;
+                // The plain name is free now, so the local file is new there.
+                missing = true;
+            }
+            Ok(held) if *held == bytes => continue,
+            _ => {}
+        }
+        if missing {
+            added += 1;
+        }
+        write_file(&to, &bytes, shared)?;
+    }
+    let held = match std::fs::read_dir(dest) {
+        Ok(listed) => listed
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+            .count(),
+        Err(_) => 0,
+    };
+    Ok(Tasks {
+        dir: dest.to_path_buf(),
+        held,
+        added,
+    })
+}
+
+/// Add every entry of the problem log at `local` that the shared log at `dest`
+/// does not hold to the end of `dest`, and say how many lines `dest` holds
+/// after and how many this added. `None` when there is no local log, since
+/// there is nothing to add and no shared log is made for it.
+///
+/// An entry is new when `dest` lacks that exact text, so two entries with one
+/// time are both taken and a clock that moved back loses none. `dest` is never
+/// rebuilt from `local`: the local trim drops old lines, and the team keeps
+/// them. A publish that finds no new entry writes nothing, which in a git
+/// clone means no commit.
+///
+/// An entry is one line that starts with a time, and every line after it that
+/// does not. A message can hold newlines, such as git's stderr, and a
+/// continuation line like `hint: ...` repeats across entries, so entries are
+/// compared whole. Lines before the first timed one are the tail of an entry
+/// the local trim dropped. Its first line is gone, so they are left out.
+///
+/// The local log is read while lanes append to it and while the local trim
+/// rewrites it, and `dest` never loses a line, so a half-read entry would stay
+/// in the share for ever and the whole one would follow it. The log is used
+/// only when two reads agree ([`settled`]); a log that keeps changing adds
+/// nothing this time and is tried again at the next publish. A final piece
+/// with no newline is a line still being written and is left the same way.
+///
+/// The new file is written whole beside the old one and renamed over it, so a
+/// crash leaves no torn last line. A `dest` that cannot be read fails the
+/// publish, since replacing it with the local log would lose its older lines.
+fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Problems>> {
+    // A crash between the write and the rename leaves `problems.log.tmp`, and
+    // in a git clone `git add` of the repo folder would send it to the team.
+    let mut stale = dest.as_os_str().to_owned();
+    stale.push(".tmp");
+    match std::fs::remove_file(&stale) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing {}", Path::new(&stale).display()))
+                .context(NotWritable(shared.to_path_buf()));
+        }
+    }
+    let local_bytes = match settled(|| {
+        std::thread::sleep(SETTLE_PAUSE);
+        std::fs::read(local)
+    }) {
+        Ok(bytes) => bytes.unwrap_or_default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "reading the problem log {}. Make it readable, or move it away, and run \
+                     `spoolway publish` again",
+                    local.display()
+                )
+            });
+        }
+    };
+    let mut kept = match std::fs::read(dest) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "reading the shared problem log {}. Make it readable, or move it away, and \
+                     run `spoolway publish` again",
+                    dest.display()
+                )
+            });
+        }
+    };
+    let mut known: std::collections::HashSet<&[u8]> =
+        log_entries(&kept, true).into_iter().collect();
+    let mut added = 0;
+    let mut text = Vec::new();
+    for entry in log_entries(&local_bytes, false) {
+        if known.insert(entry) {
+            added += entry.iter().filter(|b| **b == b'\n').count();
+            text.extend_from_slice(entry);
+        }
+    }
+    let mut held = kept.iter().filter(|b| **b == b'\n').count();
+    if !kept.is_empty() && !kept.ends_with(b"\n") {
+        held += 1;
+    }
+    if added > 0 {
+        // A shared file that ends without a newline is closed before the new
+        // entries follow it, or the first would be glued onto its last line.
+        if !kept.is_empty() && !kept.ends_with(b"\n") {
+            kept.push(b'\n');
+        }
+        kept.extend_from_slice(&text);
+        write_file(dest, &kept, shared)?;
+        held += added;
+    }
+    Ok(Some(Problems {
+        path: dest.to_path_buf(),
+        held,
+        added,
+    }))
+}
+
+/// How long to wait before each read of the local problem log, so that two
+/// reads straddle a write in progress instead of both landing inside it.
+const SETTLE_PAUSE: Duration = Duration::from_millis(50);
+
+/// How many times [`settled`] reads twice before it gives up.
+const SETTLE_TRIES: usize = 3;
+
+/// The bytes `read` returns twice in a row, or `None` when [`SETTLE_TRIES`]
+/// pairs of reads each differ, which means a writer is still at work.
+fn settled(mut read: impl FnMut() -> std::io::Result<Vec<u8>>) -> std::io::Result<Option<Vec<u8>>> {
+    for _ in 0..SETTLE_TRIES {
+        let first = read()?;
+        if first == read()? {
+            return Ok(Some(first));
+        }
+    }
+    Ok(None)
+}
+
+/// Split a problem log into its entries, each with its newlines. See
+/// [`copy_problems`] for what one is. With `torn` set, a final piece with no
+/// newline is kept as the last line of the last entry, as it is in a file this
+/// module wrote whole; without it the piece is dropped.
+fn log_entries(bytes: &[u8], torn: bool) -> Vec<&[u8]> {
+    let timed = |line: &[u8]| {
+        let Some(at) = line.windows(2).position(|pair| pair == b"  ") else {
+            return false;
+        };
+        std::str::from_utf8(&line[..at])
+            .is_ok_and(|time| crate::clock::parse_rfc3339(time).is_some())
+    };
+    let mut entries = Vec::new();
+    let mut start = None;
+    let mut at = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if !torn && !line.ends_with(b"\n") {
+            break;
+        }
+        if timed(line) {
+            if let Some(from) = start {
+                entries.push(&bytes[from..at]);
+            }
+            start = Some(at);
+        }
+        at += line.len();
+    }
+    if let Some(from) = start {
+        entries.push(&bytes[from..at]);
+    }
+    entries
+}
+
+/// Whether the shared copy `held` is an older task whose id the local file
+/// `bytes` has come back to: both carry a `run:` and the two differ.
+///
+/// The sweep deletes a finished task, so a later task can take its id. Both
+/// carry a `run:` in their front matter, and two runs of one id carry
+/// different ones. A copy with the same `run:` is the same task rewritten, and
+/// is brought in line by the plain overwrite. A file with no `run:` on either
+/// side cannot be told apart, so it is treated as the same task too: renaming
+/// it would keep one rewritten task twice.
+fn is_reused_id(held: &[u8], bytes: &[u8]) -> bool {
+    matches!((task_run(held), task_run(bytes)), (Some(theirs), Some(ours)) if theirs != ours)
+}
+
+/// The `run:` value in a task file's front matter, read the way every other
+/// reader of a task reads it, so a byte order mark or a trailing comment does
+/// not make two copies of one task look different.
+fn task_run(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct RunOnly {
+        run: Option<String>,
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let (yaml, _) = crate::task::split_fence(&text).ok()?;
+    let front: RunOnly = serde_norway::from_str(yaml).ok()?;
+    front.run.filter(|run| !run.trim().is_empty())
+}
+
+/// Rename the older task at `to` to `<id>.<YYYY-MM-DD>.md` beside it, so the
+/// plain name is free for the task that reuses the id. The contents are not
+/// touched. A taken dated name is never overwritten: `-2`, `-3` and so on go
+/// before `.md` until one is free, since an id reused twice in one day would
+/// otherwise lose the middle record.
+fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
+    let date = last_dated_line(older).unwrap_or_else(|| {
+        // The Status Log has no dated line, or the file does not read as a
+        // task, so the file's own modification date is the nearest thing to
+        // when the task finished. A file system
+        // that reports no modification time leaves the literal `undated`,
+        // which is a safe name: the `-2`, `-3` suffix below still keeps two
+        // undated copies of one id apart.
+        std::fs::metadata(to)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| jiff::Timestamp::try_from(time).ok())
+            .map(|ts| {
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .date()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "undated".to_string())
+    });
+    let id = to.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = to.parent().context("the file path has no folder")?;
+    let mut kept = dir.join(format!("{id}.{date}.md"));
+    let mut n = 2;
+    while kept.exists() {
+        kept = dir.join(format!("{id}.{date}-{n}.md"));
+        n += 1;
+    }
+    std::fs::rename(to, &kept)
+        .with_context(|| format!("renaming {} to {}", to.display(), kept.display()))
+        .context(NotWritable(shared.to_path_buf()))
+}
+
+/// The date of the last dated line in a task's `## Status Log` section, such
+/// as `- 2026-11-30 20:49 → done: …`. A dated line under a later section, such
+/// as a `## Blocker` that quotes a log, does not count. None when the file
+/// does not read as a task.
+fn last_dated_line(bytes: &[u8]) -> Option<String> {
+    static DATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").expect("a constant pattern")
+    });
+    let text = String::from_utf8_lossy(bytes);
+    let task = crate::task::Task::parse(PathBuf::new(), &text).ok()?;
+    task.section("## Status Log")?
+        .lines()
+        .filter_map(|line| DATED.captures(line))
+        .next_back()
+        .map(|caps| caps[1].to_string())
+}
+
+/// The error for a finished task file, or the archive folder, this VM cannot
+/// read.
+fn unreadable_task(path: &Path) -> String {
+    format!(
+        "reading {}. Check that this VM can read it, then run `spoolway publish` again",
+        path.display()
+    )
 }
 
 /// `raw` as an absolute path. `~` and `~/` stand for `home`.
@@ -506,25 +892,26 @@ impl std::fmt::Display for NotWritable {
     }
 }
 
-/// Put `csv` at `path` so no reader ever sees half of it: write
-/// `<path>.tmp`, then rename it over `path`.
+/// Put `bytes` at `path` so no reader ever sees half of it: write
+/// `<path>.tmp`, then rename it over `path`. The CSV, every task file and the
+/// problem log go through here.
 ///
 /// `shared` is named in the error, since it is the thing a person has to fix
 /// when the folder is not mounted or not writable. A failure to make the folder
 /// and a failure to write into it, such as a share mounted read-only, both
 /// carry [`NotWritable`] for that reason.
-fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
-    let parent = path.parent().context("the CSV path has no folder")?;
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>, shared: &Path) -> Result<()> {
+    let parent = path.parent().context("the file path has no folder")?;
     std::fs::create_dir_all(parent).with_context(|| NotWritable(shared.to_path_buf()))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     // Synced before the rename: a power loss after the rename but before the
-    // data reached the disk would leave an empty CSV at `path`, and a sync
+    // data reached the disk would leave an empty file at `path`, and a sync
     // client would spread it to the team.
     let written = std::fs::File::create(&tmp)
         .and_then(|mut file| {
-            std::io::Write::write_all(&mut file, csv.as_bytes())?;
+            std::io::Write::write_all(&mut file, bytes.as_ref())?;
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&tmp, path));
@@ -620,7 +1007,7 @@ fn scrub_userinfo(text: &str) -> String {
     USERINFO.replace_all(text, "$1").into_owned()
 }
 
-/// When `shared` is itself a git clone, commit this VM's file in it, pull and
+/// When `shared` is itself a git clone, commit this VM's `paths` in it, pull and
 /// push, and return the remote's URL. In any other folder, return `None` and
 /// touch nothing.
 ///
@@ -629,15 +1016,15 @@ fn scrub_userinfo(text: &str) -> String {
 /// the project itself, is a plain folder: committing there would push that
 /// repo's unpushed commits and rewrite them with the rebase.
 ///
-/// Only `path` is named to `git add` and `git commit`, so a file the person
+/// Only `paths` are named to `git add` and `git commit`, so a file the person
 /// left changed in the clone is never committed. Each VM writes only its own
-/// file, so the rebase pull has nothing to merge. `--autostash` lets that
+/// paths, so the rebase pull has nothing to merge. `--autostash` lets that
 /// pull run while such a file is still changed.
 ///
 /// A push that fails is pulled and pushed once more, since another VM may
 /// have pushed in between. A second failure is an error that names both. A
 /// pull that fails is not retried: it is put back as it was and reported.
-fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
+fn share_by_git(shared: &Path, paths: &[&Path]) -> Result<Option<String>> {
     let top = git_in(shared, &["rev-parse", "--show-toplevel"])?;
     if !top.success || !same_folder(Path::new(&top.stdout), shared) {
         return Ok(None);
@@ -664,26 +1051,44 @@ fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
             )
         },
     )?);
-    let relative = path.strip_prefix(shared).unwrap_or(path);
-    let file = relative.to_string_lossy();
-    git_ok(shared, &["add", "--", &file])?;
-    // Nothing staged for this file means the CSV is as last published, so no
-    // empty commit is made.
-    let unchanged = git_in(shared, &["diff", "--cached", "--quiet", "--", &file])?.success;
+    // A folder that was never made, as when no task is finished, is not named:
+    // `git add` refuses a path that matches nothing.
+    let named: Vec<String> = paths
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| {
+            path.strip_prefix(shared)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let pathspec: Vec<&str> = ["--"]
+        .into_iter()
+        .chain(named.iter().map(String::as_str))
+        .collect();
+    // `-f`: a clone whose `.gitignore` holds `*.md` would otherwise skip every
+    // task file, exit 0, and leave the publish saying it copied tasks the team
+    // never receives. Only the named CSV and `<repo>/` folder are forced.
+    git_ok(shared, &[&["add", "-f"], &pathspec[..]].concat())?;
+    // Nothing staged under these paths means the CSV and the task files are
+    // as last published, so no empty commit is made.
+    let unchanged = git_in(
+        shared,
+        &[&["diff", "--cached", "--quiet"], &pathspec[..]].concat(),
+    )?
+    .success;
     if !unchanged {
-        let name = path
+        let name = paths[0]
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         git_ok(
             shared,
             &[
-                "commit",
-                "-q",
-                "-m",
-                &format!("publish {name}"),
-                "--",
-                &file,
-            ],
+                &["commit", "-q", "-m", &format!("publish {name}")][..],
+                &pathspec[..],
+            ]
+            .concat(),
         )?;
     }
     pull(shared, &branch)?;
@@ -1159,9 +1564,31 @@ pub fn wait_at_exit() {
 pub fn run(repo: &Repo) -> Result<()> {
     match publish_recorded(repo)? {
         Outcome::Off(why) => println!("not publishing: {why}"),
-        Outcome::Wrote { path, rows, pushed } => {
+        Outcome::Wrote {
+            path,
+            rows,
+            tasks,
+            problems,
+            pushed,
+        } => {
             let noun = if rows == 1 { "row" } else { "rows" };
             println!("wrote   {}  {} {noun}", path.display(), thousands(rows));
+            let noun = if tasks.held == 1 { "task" } else { "tasks" };
+            println!(
+                "wrote   {}/  {} {noun}, {} new",
+                tasks.dir.display(),
+                thousands(tasks.held),
+                thousands(tasks.added)
+            );
+            if let Some(problems) = problems {
+                let noun = if problems.held == 1 { "line" } else { "lines" };
+                println!(
+                    "wrote   {}  {} {noun}, {} new",
+                    problems.path.display(),
+                    thousands(problems.held),
+                    thousands(problems.added)
+                );
+            }
             if let Some(remote) = pushed {
                 println!("pushed  {remote}");
             }
@@ -1366,6 +1793,137 @@ mod tests {
             .collect();
         assert_eq!(names, ["r.csv"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An entry holds the lines after its timed one, so a continuation line
+    /// that repeats across entries is kept with each, and an entry already
+    /// shared is not added again.
+    #[test]
+    fn a_continuation_line_is_kept_with_its_entry() {
+        let dir = crate::scratch::root("publish-problems-entries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("share").join("problems.log");
+        let first = "2026-11-01T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
+        let second = "2026-11-02T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
+        std::fs::write(&local, first).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (3, 3));
+        std::fs::write(&local, format!("{first}{second}")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (6, 3));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{first}{second}")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A last line with no newline is still being written, so it is left for
+    /// the next publish and does not stay in the share as a fragment.
+    #[test]
+    fn a_line_still_being_written_waits_for_the_next_publish() {
+        let dir = crate::scratch::root("publish-problems-torn");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let whole = "2026-11-01T10:00:00+00:00  whole\n";
+        let torn = "2026-11-02T10:00:00+00:00  half writ";
+        std::fs::write(&local, format!("{whole}{torn}")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (1, 1));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), whole);
+        std::fs::write(&local, format!("{whole}{torn}ten\n")).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{whole}{torn}ten\n")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A shared log that ends without a newline is closed before a new entry
+    /// follows it, so the entry is not glued onto its last line.
+    #[test]
+    fn a_shared_log_without_a_final_newline_is_closed_first() {
+        let dir = crate::scratch::root("publish-problems-close");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let old = "2026-11-01T10:00:00+00:00  old";
+        let new = "2026-11-02T10:00:00+00:00  new\n";
+        std::fs::write(&dest, old).unwrap();
+        std::fs::write(&local, new).unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (2, 1));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            format!("{old}\n{new}")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A `problems.log.tmp` a crash left is removed even when nothing is
+    /// added, or `git add` of the repo folder would push the half file.
+    #[test]
+    fn a_stale_problems_tmp_is_removed() {
+        let dir = crate::scratch::root("publish-problems-tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        let line = "2026-11-01T10:00:00+00:00  one\n";
+        std::fs::write(&local, line).unwrap();
+        std::fs::write(&dest, line).unwrap();
+        std::fs::write(dir.join("problems.log.tmp"), "half").unwrap();
+        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        assert_eq!((got.held, got.added), (1, 0));
+        assert!(!dir.join("problems.log.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A shared log that exists but cannot be read fails the publish and is
+    /// left as it was, rather than being replaced by the local log and losing
+    /// the lines the local trim dropped.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_shared_log_fails_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::scratch::root("publish-problems-unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local.log");
+        let dest = dir.join("problems.log");
+        std::fs::write(&local, "2026-11-02T10:00:00+00:00  new\n").unwrap();
+        std::fs::write(&dest, "2026-11-01T10:00:00+00:00  old\n").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A superuser reads through any mode, so there is nothing to refuse.
+        let refused = std::fs::read(&dest).is_err();
+        let result = copy_problems(&local, &dest, &dir);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if refused {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("shared problem log"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&dest).unwrap(),
+                "2026-11-01T10:00:00+00:00  old\n"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A log that changes between every pair of reads is not used, and one
+    /// that holds still is, however many reads it took to settle.
+    #[test]
+    fn a_log_is_used_only_when_two_reads_agree() {
+        let mut n = 0;
+        let moving = settled(|| {
+            n += 1;
+            Ok(vec![n])
+        });
+        assert_eq!(moving.unwrap(), None);
+        let mut reads = vec![vec![1], vec![2], vec![2], vec![2]].into_iter();
+        let steady = settled(|| Ok(reads.next().unwrap()));
+        assert_eq!(steady.unwrap(), Some(vec![2]));
     }
 
     #[test]

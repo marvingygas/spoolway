@@ -529,13 +529,14 @@ impl Drop for LedgerLock {
 /// A short-lived advisory lock that lets one publish per VM run at a time.
 ///
 /// `spoolway publish` by hand and the dispatcher's timer can start while
-/// another publish is still writing the same CSV. Both would write the
-/// same `<file>.tmp` and the loser's rename would find it gone. The second
-/// publish waits here instead, and by the time it holds the lock the first
-/// has renamed its file into place, so the second writes a fresh copy over it.
+/// another publish is still writing the same CSV or task files. Both would
+/// write the same `<file>.tmp` and the loser's rename would find it gone. The
+/// second publish waits here instead, and by the time it holds the lock the
+/// first has renamed its files into place, so the second finds them done.
 ///
 /// One lock per VM rather than per project: it lives in the user's own
-/// `~/.spoolway/`, and every publish on the machine is short.
+/// `~/.spoolway/`, and a steady-state publish is short. The one long publish
+/// is the first after an upgrade, which copies the whole archive.
 ///
 /// The same `link_into_place` + [`Lock::holder`] machinery [`LedgerLock`]
 /// uses, and a crashed holder's file is reaped on the next try. `acquire`
@@ -545,9 +546,13 @@ pub struct PublishLock {
 }
 
 impl PublishLock {
-    /// How long a live holder is waited out. Writing one CSV is quick, so a
-    /// holder past this has stalled, most likely on a share that stopped
-    /// answering, and waiting longer would only stack up behind it.
+    /// How long a live holder is waited out. A publish that has copied its
+    /// task files before is quick: it writes the CSV and rewrites no task
+    /// file. So a holder past this has stalled, most likely on a
+    /// share that stopped answering, and waiting longer would only stack up
+    /// behind it. The first publish after an upgrade can outlast it on a slow
+    /// mount. A publish started meanwhile fails with the message below, and
+    /// the next one succeeds, as the files copied by then are skipped.
     const WAIT: Duration = Duration::from_secs(30);
 
     pub fn acquire(path: &Path) -> Result<PublishLock> {

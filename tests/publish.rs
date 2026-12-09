@@ -73,7 +73,10 @@ impl Project {
             // fixture origin is a GitHub repository that does not exist, so
             // GitHub asks for a username, and from a terminal, as a gate in
             // a pane has, git would wait on `/dev/tty` for ever.
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // A task file's date is read in the local zone, so a test that
+            // names a date must not depend on the machine's.
+            .env("TZ", "UTC");
         // A test run from inside a lane inherits that lane's identity.
         for (key, _) in std::env::vars() {
             if key.starts_with("SPOOLWAY_") && key != "SPOOLWAY_SKIP_VERSION_CHECK" {
@@ -102,6 +105,18 @@ impl Project {
             .find(|p| p.is_dir())
             .expect("init made a project home");
         fs::write(home.join("usage.jsonl"), LEDGER).unwrap();
+    }
+
+    /// The folder the project keeps finished task files in, made if absent.
+    fn archive(&self) -> PathBuf {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("init made a project home");
+        let archive = home.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        archive
     }
 
     fn bank_ledger_with(&self, ledger: &str) {
@@ -165,7 +180,14 @@ fn publishes_one_csv_per_vm_and_repo() {
         host.rsplit_once('-').is_some_and(|(_, id)| id.len() == 4),
         "<hostname>-<id>: {host}"
     );
-    assert_eq!(said, format!("wrote   {}  3 rows\n", path.display()));
+    assert_eq!(
+        said,
+        format!(
+            "wrote   {}  3 rows\nwrote   {}/tasks/  0 tasks, 0 new\n",
+            path.display(),
+            path.with_extension("").display()
+        )
+    );
 
     let csv = fs::read_to_string(path).unwrap();
     let mut lines = csv.lines();
@@ -203,6 +225,481 @@ fn publishes_one_csv_per_vm_and_repo() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(beside.len(), 1, "{beside:?}");
+}
+
+/// Every `<id>.md` in the archive lands byte for byte in `<repo>/tasks/` beside
+/// the CSV, `index.jsonl` stays behind, a changed task is copied again, a
+/// task swept from the archive stays in the share, and the printed line
+/// counts what the folder holds and what this publish added.
+#[test]
+fn finished_tasks_are_copied_beside_the_csv_and_only_grow() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.person=alice"]);
+    let archive = project.archive();
+    // Not valid UTF-8 and with no final newline: copied as written.
+    let odd: &[u8] = b"---\nid: b\n---\n\xff\xfe no newline";
+    fs::write(archive.join("a.md"), "## Status Log\n- done\n").unwrap();
+    fs::write(archive.join("b.md"), odd).unwrap();
+    fs::write(archive.join("index.jsonl"), "{}\n").unwrap();
+
+    let said = project.ok(&["publish"]);
+
+    let csv = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "csv"));
+    let csv = csv.expect("the CSV is written");
+    let folder = csv.with_extension("");
+    let tasks = folder.join("tasks");
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert_eq!(
+        lines[1],
+        format!("wrote   {}/  2 tasks, 2 new", tasks.display())
+    );
+    assert_eq!(fs::read(tasks.join("b.md")).unwrap(), odd);
+    assert_eq!(
+        fs::read_to_string(tasks.join("a.md")).unwrap(),
+        "## Status Log\n- done\n"
+    );
+    let mut every: Vec<String> = project
+        .csvs()
+        .iter()
+        .map(|p| {
+            p.strip_prefix(csv.parent().unwrap())
+                .unwrap()
+                .display()
+                .to_string()
+        })
+        .collect();
+    every.sort();
+    let csv_name = csv.file_name().unwrap().to_string_lossy().into_owned();
+    let (a, b) = (
+        format!(
+            "{}/tasks/a.md",
+            folder.file_name().unwrap().to_string_lossy()
+        ),
+        format!(
+            "{}/tasks/b.md",
+            folder.file_name().unwrap().to_string_lossy()
+        ),
+    );
+    assert_eq!(every, vec![csv_name, a, b], "no index, no .tmp");
+
+    // Nothing new: nothing is written, and a leftover `.tmp` from a crashed
+    // publish is cleared so a git clone never commits it.
+    fs::write(tasks.join("c.md.tmp"), "half").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
+    assert!(!tasks.join("c.md.tmp").exists());
+    // A changed local file is copied again.
+    fs::write(archive.join("a.md"), "## Status Log\n- done\n- again\n").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
+    assert_eq!(
+        fs::read_to_string(tasks.join("a.md")).unwrap(),
+        "## Status Log\n- done\n- again\n"
+    );
+
+    // The sweep deletes a task here, and the share keeps it unchanged.
+    fs::remove_file(archive.join("b.md")).unwrap();
+    fs::write(archive.join("c.md"), "c").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  3 tasks, 1 new\n"), "{said}");
+    assert_eq!(fs::read(tasks.join("b.md")).unwrap(), odd);
+}
+
+/// In a git clone the publish commits the CSV and this VM's folder by path:
+/// a file changed elsewhere in the clone stays uncommitted, and a publish
+/// with nothing new makes no commit.
+#[test]
+fn a_git_folder_commits_the_task_folder_and_nothing_else() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "mine").unwrap();
+    git_at(&clone, &["add", "notes.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "left changed").unwrap();
+    fs::write(clone.join("scratch.txt"), "untracked").unwrap();
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+
+    project.ok(&["publish"]);
+
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        tree.lines()
+            .any(|l| l.ends_with("github.com-acme-webshop/tasks/a.md")),
+        "{tree}"
+    );
+    assert!(!tree.contains("scratch.txt"), "{tree}");
+    assert_eq!(git_at(&bare, &["show", "main:notes.txt"]), "mine");
+    let status = git_at(&clone, &["status", "--porcelain"]);
+    assert!(
+        status.contains("notes.txt") && status.contains("scratch.txt"),
+        "{status}"
+    );
+    let commits = git_at(&bare, &["rev-list", "--count", "main"]);
+    assert_eq!(commits, "2");
+
+    // Nothing new: no commit. A new task: one more.
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+    fs::write(project.archive().join("b.md"), "task b\n").unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "3");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("tasks/b.md"), "{tree}");
+}
+
+/// The problem log is appended to `<repo>/problems.log`: a line the local trim
+/// has dropped stays in the share, two lines with one time are both taken, a
+/// publish with nothing new writes nothing and makes no commit, and a project
+/// that never had a problem makes no shared log and prints no line for it.
+#[test]
+fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+
+    let said = project.ok(&["publish"]);
+    assert!(!said.contains("problems.log"), "{said}");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(!tree.contains("problems.log"), "{tree}");
+
+    let home = fs::read_dir(project.base.join("home/.spoolway"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
+        .expect("init made a project home");
+    let log = home.parent().unwrap().join("logs").join(format!(
+        "{}.log",
+        home.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let old = "2026-11-01T10:00:00+00:00  old problem";
+    let same = "2026-11-02T10:00:00+00:00  first";
+    let twin = "2026-11-02T10:00:00+00:00  second";
+    fs::write(&log, format!("{old}\n{same}\n")).unwrap();
+
+    let said = project.ok(&["publish"]);
+    let shared = clone
+        .join("alice")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let copy = shared.join("github.com-acme-webshop/problems.log");
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{old}\n{same}\n")
+    );
+    let printed: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        printed[2],
+        format!("wrote   {}  2 lines, 2 new", copy.display()),
+        "{said}"
+    );
+    assert!(printed[3].starts_with("pushed  "), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // Nothing new: the file is left alone and no commit is made.
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("problems.log  2 lines, 0 new\n"), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // The local trim drops the old line and a new problem shares a time with
+    // the one before it. The share keeps the old line and gains the new one.
+    fs::write(&log, format!("{same}\n{twin}\n")).unwrap();
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{old}\n{same}\n{twin}\n")
+    );
+    assert!(said.contains("problems.log  3 lines, 1 new\n"), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "3");
+    assert_eq!(
+        git_at(
+            &bare,
+            &[
+                "show",
+                &format!(
+                    "main:alice/{}/github.com-acme-webshop/problems.log",
+                    shared.file_name().unwrap().to_string_lossy()
+                )
+            ]
+        ),
+        format!("{old}\n{same}\n{twin}")
+    );
+}
+
+/// A later task that reuses a swept id leaves both records in the share: the
+/// older one under `<id>.<date>.md`, dated by its last Status Log line, and the
+/// new one under the plain name. A rewrite of the same run is no new task, a
+/// second reuse on one date takes `-2` rather than overwrite, and in a git
+/// clone the commit holds every name.
+#[test]
+fn a_reused_task_id_keeps_the_older_shared_copy_under_a_dated_name() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    let task = |run: &str, day: &str| {
+        format!(
+            "---\nid: eval\ntitle: t\nstage: done\nrun: {run}\n---\n\n## Status Log\n- {day} 20:49 → done: x\n"
+        )
+    };
+    let (first, second, third) = (
+        task("r1", "2026-11-30"),
+        task("r2", "2026-11-30"),
+        task("r3", "2026-12-03"),
+    );
+    let archive = project.archive().join("eval.md");
+    let shared = |name: &str| {
+        let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+        let path = tree
+            .lines()
+            .find(|l| l.ends_with(&format!("tasks/{name}")))?
+            .to_string();
+        Some(git_at(&bare, &["show", &format!("main:{path}")]))
+    };
+    let held = |text: &str| Some(text.trim_end().to_string());
+
+    fs::write(&archive, &first).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.md"), held(&first));
+
+    // The sweep deletes the task and a new one takes the id.
+    fs::write(&archive, &second).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30.md"), held(&first));
+    assert_eq!(shared("eval.md"), held(&second));
+
+    // The same run rewritten is the same task: no dated copy of it.
+    fs::write(&archive, format!("{second}- 2026-11-30 21:00 note\n")).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30-2.md"), None);
+
+    // Another reuse whose older copy has the taken date: nothing is lost.
+    fs::write(&archive, &third).unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(shared("eval.2026-11-30.md"), held(&first));
+    assert!(
+        shared("eval.2026-11-30-2.md").is_some_and(|text| text.contains("run: r2")),
+        "the second record is kept under -2"
+    );
+    assert_eq!(shared("eval.md"), held(&third));
+}
+
+/// An older shared copy with no dated Status Log line is dated by its file's
+/// modification time, a dated line under a later section does not count, a
+/// pair with no `run:` is one rewritten task and leaves no dated copy, and a
+/// byte order mark on the new file does not hide its `run:`.
+#[test]
+fn a_reused_id_is_dated_by_the_status_log_then_the_file_time() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.person=alice"]);
+    let archive = project.archive();
+    let task = |run: &str, log: &str| {
+        format!("---\nid: x\ntitle: t\nstage: done\nrun: {run}\n---\n\n{log}\n")
+    };
+
+    // No dated line: the shared file's own time, set here to a known day.
+    fs::write(archive.join("x.md"), task("r1", "## Status Log\n- no date")).unwrap();
+    project.ok(&["publish"]);
+    let csv = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "csv"));
+    let tasks = csv.unwrap().with_extension("").join("tasks");
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_042_400);
+    fs::File::options()
+        .write(true)
+        .open(tasks.join("x.md"))
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    // A byte order mark on the new file must not hide its `run:`.
+    fs::write(
+        archive.join("x.md"),
+        format!(
+            "\u{feff}{}",
+            task("r2", "## Status Log\n- 2026-12-01 09:00 → done")
+        ),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(
+        fs::read_to_string(tasks.join("x.2023-11-15.md")).is_ok_and(|t| t.contains("run: r1")),
+        "{:?}",
+        fs::read_dir(&tasks).unwrap().collect::<Vec<_>>()
+    );
+
+    // A dated line under a later section is not the Status Log's last line.
+    fs::write(
+        archive.join("x.md"),
+        task(
+            "r3",
+            "## Status Log\n- 2026-12-02 09:00 → done\n\n## Blocker\n- 2027-01-01 00:00 quoted",
+        ),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    fs::write(
+        archive.join("x.md"),
+        task("r4", "## Status Log\n- 2026-12-03 09:00 → done"),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(tasks.join("x.2026-12-02.md").exists());
+    assert!(!tasks.join("x.2027-01-01.md").exists());
+
+    // No `run:` on either side: the same task rewritten, nothing renamed.
+    fs::write(
+        archive.join("y.md"),
+        "## Status Log\n- 2026-12-01 09:00 a\n",
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    fs::write(
+        archive.join("y.md"),
+        "## Status Log\n- 2026-12-02 09:00 b\n",
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(tasks.join("y.md").exists());
+    assert!(!tasks.join("y.2026-12-01.md").exists());
+}
+
+/// A task file this VM cannot read fails the publish, names the file, and is
+/// kept as the last failure for doctor.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_task_file_fails_the_publish_and_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    let locked = project.archive().join("locked.md");
+    fs::write(&locked, "secret").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // A superuser reads through any mode, so there is nothing to refuse.
+    let refused = fs::read(&locked).is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("locked.md"), "{stderr}");
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(note.contains("locked.md"), "{note}");
+}
+
+/// A leftover `<id>.md.tmp` the publish cannot remove fails it with the shared
+/// folder named, so a half-written file is never committed unseen.
+#[cfg(unix)]
+#[test]
+fn a_stale_tmp_that_cannot_be_removed_fails_the_publish() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+    project.ok(&["publish"]);
+    let tasks = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.ends_with("a.md"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    fs::write(tasks.join("x.md.tmp"), "half").unwrap();
+    fs::set_permissions(&tasks, fs::Permissions::from_mode(0o555)).unwrap();
+    // A superuser writes through any mode, so there is nothing to refuse.
+    let refused = fs::write(tasks.join("probe"), "").is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&tasks, fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    let shared = project.shared.display().to_string();
+    assert!(
+        stderr.contains(&format!("cannot write into {shared}")),
+        "{stderr}"
+    );
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(
+        note.contains(&format!("{shared} cannot be written to")),
+        "{note}"
+    );
+}
+
+/// A clone whose `.gitignore` holds `*.md` still receives the task files,
+/// since the publish adds its own folder by path with force.
+#[test]
+fn an_ignore_rule_does_not_keep_task_files_out_of_the_clone() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join(".gitignore"), "*.md\n").unwrap();
+    git_at(&clone, &["add", ".gitignore"]);
+    git_at(&clone, &["commit", "-q", "-m", "ignore"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+
+    project.ok(&["publish"]);
+
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("tasks/a.md"), "{tree}");
 }
 
 /// `--json` has no meaning for `publish`, so it is refused rather than
@@ -385,9 +882,10 @@ fn a_git_folder_is_committed_pulled_and_pushed() {
 
     let said = project.ok(&["publish"]);
     let lines: Vec<&str> = said.lines().collect();
-    assert_eq!(lines.len(), 2, "{said}");
+    assert_eq!(lines.len(), 3, "{said}");
     assert!(lines[0].starts_with("wrote   "), "{said}");
-    assert_eq!(lines[1], format!("pushed  {}", bare.display()));
+    assert!(lines[1].ends_with("/tasks/  0 tasks, 0 new"), "{said}");
+    assert_eq!(lines[2], format!("pushed  {}", bare.display()));
     let after_first = git_at(&bare, &["rev-list", "--count", "main"]);
     assert_eq!(after_first, "2");
     let committed = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);

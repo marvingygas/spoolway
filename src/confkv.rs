@@ -196,14 +196,14 @@ pub const REFERENCE: &[Reference] = &[
     Reference {
         key: "shared.dir",
         values: "folder, or blank",
-        sentence: "The folder every VM publishes its ledger into as CSV, absolute or starting \
-                    with ~. Blank = publish nothing.",
+        sentence: "The folder every VM publishes its ledger into as CSV, with its finished task \
+                    files beside it, absolute or starting with ~. Blank = publish nothing.",
     },
     Reference {
         key: "shared.publish_every",
         values: "time, e.g. 1h",
-        sentence: "How often a running dispatcher publishes this VM's CSV. Less than 1m \
-                    is read as 1m.",
+        sentence: "How often a running dispatcher publishes this VM's CSV and task files. \
+                    Less than 1m is read as 1m.",
     },
     Reference {
         key: "shared.person",

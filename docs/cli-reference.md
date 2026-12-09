@@ -1130,28 +1130,40 @@ See [Comparing pipelines](eval.md).
 
 ### `spoolway publish`
 
-Write this VM's whole ledger as one CSV file into the shared folder named by
-[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+Write this VM's whole ledger as one CSV file, and copy its finished task files and problem log, into the shared
+folder named by [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ```
 spoolway publish
 ```
 
-It prints the file and the number of rows:
+It prints the file and the number of rows, then the task folder, how many task files it holds and
+how many this publish added, then the problem log, how many lines it holds and how many are new.
+A project with no problem log prints no third line:
 
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 ```
 
 When the shared folder is a git clone, it also prints the remote it pushed to:
 
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 pushed  git@github.com:acme/spoolway-shared.git
 ```
 
 The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](cost.md#published-as-csv)
-for what the rows hold. Only the ledger is read, so no transcript or message text can reach the file.
+for what the rows hold. The rows come from the ledger alone. Beside it, every `archive/<id>.md` of
+the project is copied as written to `<dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md`, so lane
+text and absolute paths reach the share. The first publish after an upgrade copies the whole
+archive. A task the local sweep deletes stays in the share. A later task that reuses its id leaves
+both records: the older one is renamed `<id>.<YYYY-MM-DD>.md`. The project's problem log is copied
+as written to `<repo>/problems.log`, and the shared copy only gains lines: a publish adds every
+local line it does not hold, in the local order, and a line the local trim drops stays.
 
 | Case | What happens |
 |---|---|
@@ -1160,7 +1172,7 @@ for what the rows hold. Only the ledger is read, so no transcript or message tex
 | `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
 | `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
 | The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
-| The shared folder is the top level of a git clone | The command commits this VM's file alone, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when the file did not change. |
+| The shared folder is the top level of a git clone | The command commits this VM's CSV and `<repo>/` folder alone, by path, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when none of them changed. |
 | A push to `origin` fails | The command pulls and pushes once more. A second failure exits with an error that holds git's message. |
 | The pull stops on a conflict | The pull is aborted and the command exits with an error that says so. |
 | A change the person left in the clone conflicts with a pulled commit | The change stays in git's stash. The command exits before pushing, with an error that names the file and the commands that bring the change back. |

@@ -61,6 +61,28 @@ package. On Windows, install the Linux package under WSL:
 wsl npm install -g spoolway
 ```
 
+## After 0.20.0
+
+Nothing needs running. A VM that shares its ledger today copies its finished task files too,
+with no setting changed.
+
+- Wherever `[shared]` is on, `spoolway publish`, the dispatcher's timer and the eval tab's `[p]`
+  copy every `archive/<id>.md` of the project, as written, into
+  `<dir>/<person>/<hostname>-<id>/<repo>/tasks/` beside the CSV. The first publish after the
+  upgrade copies the whole archive. Task files hold the lane text of the Status Log, the Handoff
+  and the Blocker, and absolute paths, so they are readable by everyone who reads the shared
+  folder. Set `enabled = false` under `[shared]`, or blank `dir`, to publish nothing.
+- The shared copy only grows. A task the local archive sweep deletes stays in the share.
+- `spoolway publish` prints a second `wrote` line for the task folder, with how many task files it
+  holds and how many this publish added. A script that expects one `wrote` line before `pushed`
+  reads two.
+- The same publish copies the project's problem log as written to `<repo>/problems.log` beside the
+  task folder. The shared copy only gains lines, so a line the local trim drops stays in the share.
+  `spoolway publish` prints a third `wrote` line for it, with how many lines it holds and how many
+  this publish added, when the project has a problem log.
+- In a git clone, the publish commits this VM's CSV and `<repo>/` folder by path, and nothing
+  else.
+
 ## 0.19.0 to 0.20.0
 
 Run `spoolway sync` in each project and commit what it writes. It adds `dispatch.add_dirs = []`
