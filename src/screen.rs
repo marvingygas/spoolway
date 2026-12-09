@@ -2713,6 +2713,63 @@ mod tests {
         );
     }
 
+    /// A character outside ASCII arrives as one key, whatever its width in
+    /// bytes: two for `ä`, three for `€`, four for `🙂`. A text box then
+    /// shows what was typed, not one stray character per byte.
+    #[test]
+    fn a_multi_byte_utf8_character_is_read_as_one_key() {
+        for c in ['ä', '€', '🙂'] {
+            let mut input = keys(&c.to_string());
+            assert_eq!(
+                read_key(&mut input),
+                Some(Key::Char(c)),
+                "{c:?} ({} bytes) must be one key",
+                c.len_utf8()
+            );
+            assert_eq!(read_key(&mut input), None, "{c:?} must leave no extra keys");
+        }
+    }
+
+    /// A multi-byte character in the middle of typing does not disturb the
+    /// keys around it.
+    #[test]
+    fn a_multi_byte_utf8_character_between_ascii_keys_leaves_them_intact() {
+        let mut input = keys("a€b");
+        assert_eq!(read_key(&mut input), Some(Key::Char('a')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('€')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte of a multi-byte character whose continuation bytes never
+    /// arrive does not block the screen: the read returns a key anyway.
+    #[test]
+    fn a_utf8_first_byte_with_no_continuation_does_not_block_the_screen() {
+        use std::os::unix::io::FromRawFd;
+        let (read_end, write_end) = pipe();
+        // SAFETY: `read_end` is a pipe read fd this test owns and hands off
+        // to `File`, which becomes responsible for closing it.
+        let mut input = PipeRead(unsafe { std::fs::File::from_raw_fd(read_end) });
+        // SAFETY: `write_end` is this test's own live pipe fd, kept open so
+        // the reader sees a quiet terminal rather than end of input.
+        unsafe {
+            libc::write(write_end, [0xE2u8].as_ptr().cast(), 1);
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let key = read_key(&mut input);
+            let _ = tx.send(key);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        close(write_end);
+        reader.join().unwrap();
+
+        assert!(
+            matches!(got, Ok(Some(Key::Char(_)))),
+            "a lone first byte must still come back as a key, got {got:?}"
+        );
+    }
+
     #[test]
     fn poll_ready_answers_each_fd_independently() {
         let (read_a, write_a) = pipe();
