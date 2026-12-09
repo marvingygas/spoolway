@@ -387,10 +387,11 @@ dated line of its Status Log, and copies the new task to `<id>.md`. A taken date
 `-3` and so on, so nothing is overwritten. A renamed copy is not touched again.
 `archive/index.jsonl` is not copied.
 
-The project's problem log is copied as written, line by line, to `<repo>/problems.log` beside the
+The project's problem log is copied as written to `<repo>/problems.log` beside the
 task folder. The shared copy only gains lines: a publish adds every local line the copy does not
 already hold, in the local order, and the local trim of old lines never removes one from the share.
-A project with no problem log makes no shared one. The failed command logs are not copied.
+A line still being written waits for the next publish. A project with no problem log makes no
+shared one. The failed command logs are not copied.
 
 A publish writes `<file>.tmp` and renames it over the old file, so a reader never sees half a
 file. A project with no `origin` remote is not published. When the shared folder is a git clone,
