@@ -217,6 +217,14 @@ fn publish(repo: &Repo) -> Result<Outcome> {
 /// task leaves no empty folder for git to ignore.
 fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
     let mut added = 0;
+    // A crash between a task file's write and its rename leaves `<id>.md.tmp`
+    // here, and in a git clone `git add` of this folder would send it to the
+    // team. The publish lock means no other publish on this VM is writing one.
+    for stale in std::fs::read_dir(dest).into_iter().flatten().flatten() {
+        if stale.path().to_string_lossy().ends_with(".md.tmp") {
+            let _ = std::fs::remove_file(stale.path());
+        }
+    }
     let listed = match std::fs::read_dir(archive) {
         Ok(listed) => listed.collect::<Vec<_>>(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),

@@ -290,9 +290,13 @@ fn finished_tasks_are_copied_beside_the_csv_and_only_grow() {
     );
     assert_eq!(every, vec![csv_name, a, b], "no index, no .tmp");
 
-    // Nothing new: nothing is written, and a changed local file is.
+    // Nothing new: nothing is written, and a leftover `.tmp` from a crashed
+    // publish is cleared so a git clone never commits it.
+    fs::write(tasks.join("c.md.tmp"), "half").unwrap();
     let said = project.ok(&["publish"]);
     assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
+    assert!(!tasks.join("c.md.tmp").exists());
+    // A changed local file is copied again.
     fs::write(archive.join("a.md"), "## Status Log\n- done\n- again\n").unwrap();
     let said = project.ok(&["publish"]);
     assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
