@@ -361,8 +361,9 @@ impl TaskLock {
 
     /// Take the lock, waiting out a live holder up to [`TaskLock::WAIT`] and
     /// reaping a crashed holder's file on the way. Returns `Err` when a live
-    /// process still holds it after the wait, as a [`TaskLockHeld`] so a
-    /// caller can tell that apart from failing to write the lock at all.
+    /// process still holds it after the wait, or still holds the claim for
+    /// clearing a crashed holder's file, as a [`TaskLockHeld`] so a caller
+    /// can tell that apart from failing to write the lock at all.
     /// What that means is the caller's. The dispatcher treats it as "not
     /// serialised this time, proceed unlocked", because failing a whole pass
     /// for one contended task file is the worse outcome. `save_new_tasks` in
@@ -395,7 +396,7 @@ impl TaskLock {
                         if std::time::Instant::now() >= deadline {
                             return Err(TaskLockHeld {
                                 path: path.to_path_buf(),
-                                pid,
+                                pid: Some(pid),
                             }
                             .into());
                         }
@@ -404,8 +405,20 @@ impl TaskLock {
                     // Stale — a file is there but nothing alive holds it.
                     // Clear and retry. Two waiters can both judge the same
                     // crashed holder's file stale, so `reap_stale` lets only
-                    // one of them delete it.
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    // one of them delete it. A reaper stopped inside it
+                    // reaches the caller as busy, like a live holder.
+                    Some((None, raw)) => {
+                        if let Err(e) = reap_stale(path, &raw, deadline) {
+                            return Err(match e.downcast_ref::<ReapBusy>() {
+                                Some(_) => TaskLockHeld {
+                                    path: path.to_path_buf(),
+                                    pid: None,
+                                }
+                                .into(),
+                                None => e,
+                            });
+                        }
+                    }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -420,18 +433,28 @@ impl TaskLock {
 #[derive(Debug)]
 pub struct TaskLockHeld {
     path: PathBuf,
-    pid: u32,
+    /// `None` when the lock file is stale and the process in the way holds
+    /// only the claim in [`reap_stale`], whose pid is not recorded.
+    pid: Option<u32>,
 }
 
 impl std::fmt::Display for TaskLockHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "task lock at {} is still held by pid {} after {:?}",
-            self.path.display(),
-            self.pid,
-            TaskLock::WAIT
-        )
+        match self.pid {
+            Some(pid) => write!(
+                f,
+                "task lock at {} is still held by pid {pid} after {:?}",
+                self.path.display(),
+                TaskLock::WAIT
+            ),
+            None => write!(
+                f,
+                "task lock at {} is still held by a process clearing a stale lock \
+                 after {:?}",
+                self.path.display(),
+                TaskLock::WAIT
+            ),
+        }
     }
 }
 
@@ -961,6 +984,27 @@ impl Drop for LaneAliasLock {
     }
 }
 
+/// What [`reap_stale`] fails with when another process holds the claim until
+/// the deadline. A type of its own so [`TaskLock::acquire`] can report it as
+/// busy, the same as a live holder, and not as a failure to write.
+#[derive(Debug)]
+struct ReapBusy {
+    claim: PathBuf,
+}
+
+impl std::fmt::Display for ReapBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another process has held {} for too long while clearing a stale \
+             lock, and may be stopped. resume or stop it, then run this again.",
+            self.claim.display()
+        )
+    }
+}
+
+impl std::error::Error for ReapBusy {}
+
 /// Deletes the stale lock file at `path`, whose text a waiter read as
 /// `judged`, for at most one of the waiters that judged it.
 ///
@@ -1000,11 +1044,7 @@ fn reap_stale(path: &Path, judged: &str, deadline: std::time::Instant) -> Result
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    bail!(
-                        "another process has held {} for too long while clearing a stale \
-                         lock, and may be stopped. resume or stop it, then run this again.",
-                        claim.display()
-                    );
+                    return Err(ReapBusy { claim }.into());
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1608,6 +1648,22 @@ mod tests {
             path.exists(),
             "a waiter that never got the claim deleted the lock"
         );
+    }
+
+    /// A task lock whose stale file is blocked by a stopped reaper reaches the
+    /// caller as [`TaskLockHeld`], which the job and queue callers tell apart
+    /// from a lock that could not be written.
+    #[test]
+    fn a_stopped_reaper_reaches_task_lock_callers_as_busy() {
+        let (path, _dir) = scratch("stopped-reaper-busy");
+        let path = path.with_file_name("task.lock");
+        std::fs::write(&path, "0\n").unwrap();
+        let mut claim = path.as_os_str().to_owned();
+        claim.push(".reap");
+        let stopped = std::fs::File::create(claim).unwrap();
+        stopped.lock().unwrap();
+        let err = TaskLock::acquire(&path).err().expect("the claim is held");
+        assert!(err.downcast_ref::<TaskLockHeld>().is_some(), "{err}");
     }
 
     /// A claim file a reaper that crashed left behind, with whatever stray
