@@ -370,7 +370,9 @@ fn a_reused_task_id_keeps_the_older_shared_copy_under_a_dated_name() {
     let (bare, clone) = shared_clone(&project, "mine");
     publish_into(&project, &clone);
     let task = |run: &str, day: &str| {
-        format!("---\nid: eval\nrun: {run}\n---\n\n## Status Log\n- {day} 20:49 → done: x\n")
+        format!(
+            "---\nid: eval\ntitle: t\nstage: done\nrun: {run}\n---\n\n## Status Log\n- {day} 20:49 → done: x\n"
+        )
     };
     let (first, second, third) = (
         task("r1", "2026-11-30"),
@@ -412,6 +414,93 @@ fn a_reused_task_id_keeps_the_older_shared_copy_under_a_dated_name() {
         "the second record is kept under -2"
     );
     assert_eq!(shared("eval.md"), held(&third));
+}
+
+/// An older shared copy with no dated Status Log line is dated by its file's
+/// modification time, a dated line under a later section does not count, a
+/// pair with no `run:` is one rewritten task and leaves no dated copy, and a
+/// byte order mark on the new file does not hide its `run:`.
+#[test]
+fn a_reused_id_is_dated_by_the_status_log_then_the_file_time() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.person=alice"]);
+    let archive = project.archive();
+    let task = |run: &str, log: &str| {
+        format!("---\nid: x\ntitle: t\nstage: done\nrun: {run}\n---\n\n{log}\n")
+    };
+
+    // No dated line: the shared file's own time, set here to a known day.
+    fs::write(archive.join("x.md"), task("r1", "## Status Log\n- no date")).unwrap();
+    project.ok(&["publish"]);
+    let csv = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "csv"));
+    let tasks = csv.unwrap().with_extension("").join("tasks");
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_042_400);
+    fs::File::options()
+        .write(true)
+        .open(tasks.join("x.md"))
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    // A byte order mark on the new file must not hide its `run:`.
+    fs::write(
+        archive.join("x.md"),
+        format!(
+            "\u{feff}{}",
+            task("r2", "## Status Log\n- 2026-12-01 09:00 → done")
+        ),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(
+        fs::read_to_string(tasks.join("x.2023-11-15.md")).is_ok_and(|t| t.contains("run: r1")),
+        "{:?}",
+        fs::read_dir(&tasks).unwrap().collect::<Vec<_>>()
+    );
+
+    // A dated line under a later section is not the Status Log's last line.
+    fs::write(
+        archive.join("x.md"),
+        task(
+            "r3",
+            "## Status Log\n- 2026-12-02 09:00 → done\n\n## Blocker\n- 2027-01-01 00:00 quoted",
+        ),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    fs::write(
+        archive.join("x.md"),
+        task("r4", "## Status Log\n- 2026-12-03 09:00 → done"),
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(tasks.join("x.2026-12-02.md").exists());
+    assert!(!tasks.join("x.2027-01-01.md").exists());
+
+    // No `run:` on either side: the same task rewritten, nothing renamed.
+    fs::write(
+        archive.join("y.md"),
+        "## Status Log\n- 2026-12-01 09:00 a\n",
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    fs::write(
+        archive.join("y.md"),
+        "## Status Log\n- 2026-12-02 09:00 b\n",
+    )
+    .unwrap();
+    project.ok(&["publish"]);
+    assert!(tasks.join("y.md").exists());
+    assert!(!tasks.join("y.2026-12-01.md").exists());
 }
 
 /// A task file this VM cannot read fails the publish, names the file, and is

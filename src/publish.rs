@@ -257,22 +257,23 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
             Err(err) => return Err(err).with_context(|| unreadable_task(&from)),
         };
         let to = dest.join(entry.file_name());
-        if let Some(older) = reused_id_copy(&to, &bytes) {
-            keep_older_copy(&to, &older, shared)?;
-        }
-        // The length is asked first, so a copy of another size is replaced
-        // without reading it from the share, which can be a slow mount. Only a
+        // The shared copy is read once, whole, since its `run:` decides
+        // whether it is an older task that the local file's id has come back
+        // to, and the same bytes then decide whether it needs writing. Only a
         // missing copy is new: one that exists but cannot be read is replaced
         // and still counts as held.
-        let state = std::fs::metadata(&to);
-        let same = state
-            .as_ref()
-            .is_ok_and(|meta| meta.len() == bytes.len() as u64)
-            && std::fs::read(&to).is_ok_and(|held| held == bytes);
-        if same {
-            continue;
+        let held = std::fs::read(&to);
+        let mut missing = matches!(&held, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        match &held {
+            Ok(held) if is_reused_id(held, &bytes) => {
+                keep_older_copy(&to, held, shared)?;
+                // The plain name is free now, so the local file is new there.
+                missing = true;
+            }
+            Ok(held) if *held == bytes => continue,
+            _ => {}
         }
-        if matches!(&state, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+        if missing {
             added += 1;
         }
         write_file(&to, &bytes, shared)?;
@@ -291,8 +292,8 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
     })
 }
 
-/// The shared copy at `to`, when it is an older task that reused this id: it
-/// exists and its `run:` differs from the `run:` of the local `bytes`.
+/// Whether the shared copy `held` is an older task whose id the local file
+/// `bytes` has come back to: both carry a `run:` and the two differ.
 ///
 /// The sweep deletes a finished task, so a later task can take its id. Both
 /// carry a `run:` in their front matter, and two runs of one id carry
@@ -300,24 +301,22 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
 /// is brought in line by the plain overwrite. A file with no `run:` on either
 /// side cannot be told apart, so it is treated as the same task too: renaming
 /// it would keep one rewritten task twice.
-fn reused_id_copy(to: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
-    let held = std::fs::read(to).ok()?;
-    let (theirs, ours) = (task_run(&held)?, task_run(bytes)?);
-    (theirs != ours).then_some(held)
+fn is_reused_id(held: &[u8], bytes: &[u8]) -> bool {
+    matches!((task_run(held), task_run(bytes)), (Some(theirs), Some(ours)) if theirs != ours)
 }
 
-/// The `run:` value in a task file's front matter.
+/// The `run:` value in a task file's front matter, read the way every other
+/// reader of a task reads it, so a byte order mark or a trailing comment does
+/// not make two copies of one task look different.
 fn task_run(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines = text.lines();
-    if lines.next()? != "---" {
-        return None;
+    #[derive(Deserialize)]
+    struct RunOnly {
+        run: Option<String>,
     }
-    lines
-        .take_while(|line| *line != "---")
-        .find_map(|line| line.strip_prefix("run:"))
-        .map(|run| run.trim().trim_matches(['\'', '"']).to_string())
-        .filter(|run| !run.is_empty())
+    let text = String::from_utf8_lossy(bytes);
+    let (yaml, _) = crate::task::split_fence(&text).ok()?;
+    let front: RunOnly = serde_norway::from_str(yaml).ok()?;
+    front.run.filter(|run| !run.trim().is_empty())
 }
 
 /// Rename the older task at `to` to `<id>.<YYYY-MM-DD>.md` beside it, so the
@@ -328,7 +327,10 @@ fn task_run(bytes: &[u8]) -> Option<String> {
 fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
     let date = last_dated_line(older).unwrap_or_else(|| {
         // The Status Log has no dated line, so the file's own modification
-        // date is the nearest thing to when the task finished.
+        // date is the nearest thing to when the task finished. A file system
+        // that reports no modification time leaves the literal `undated`,
+        // which is a safe name: the `-2`, `-3` suffix below still keeps two
+        // undated copies of one id apart.
         std::fs::metadata(to)
             .and_then(|meta| meta.modified())
             .ok()
@@ -353,14 +355,18 @@ fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
         .context(NotWritable(shared.to_path_buf()))
 }
 
-/// The date of the last dated line in a task's `## Status Log`, such as
-/// `- 2026-11-30 20:49 → done: …`.
+/// The date of the last dated line in a task's `## Status Log` section, such
+/// as `- 2026-11-30 20:49 → done: …`. A dated line under a later section, such
+/// as a `## Blocker` that quotes a log, does not count.
 fn last_dated_line(bytes: &[u8]) -> Option<String> {
+    static DATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").expect("a constant pattern")
+    });
     let text = String::from_utf8_lossy(bytes);
-    let (_, log) = text.split_once("## Status Log")?;
-    let dated = regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").ok()?;
-    log.lines()
-        .filter_map(|line| dated.captures(line))
+    let task = crate::task::Task::parse(PathBuf::new(), &text).ok()?;
+    task.section("## Status Log")?
+        .lines()
+        .filter_map(|line| DATED.captures(line))
         .next_back()
         .map(|caps| caps[1].to_string())
 }
