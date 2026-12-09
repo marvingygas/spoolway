@@ -52,9 +52,9 @@ pub(crate) enum Key {
     Char(char),
 }
 
-/// How long [`read_escape`] waits for a second byte before deciding a lone
-/// `Esc` was the whole thing, and how long [`read_utf8_tail`] waits for each
-/// continuation byte of a multi-byte character. Long enough that a real
+/// How long [`read_escape`] waits for each byte after an escape, and
+/// [`read_utf8_tail`] for each continuation byte of a multi-byte character,
+/// before deciding the key has ended. Long enough that a real
 /// `\x1b[X` sequence, whose bytes a terminal sends back to back, is never
 /// mistaken for two separate keys; short enough that nobody perceives the wait
 /// after an actual Escape press.
@@ -504,16 +504,15 @@ fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
     };
     let mut bytes = vec![lead];
     while bytes.len() < len {
-        let mut byte = [0u8; 1];
-        if !input.byte_pending(ESCAPE_TIMEOUT) || input.read(&mut byte).unwrap_or(0) == 0 {
+        let Some(byte) = read_pending_byte(input) else {
             break;
-        }
-        if byte[0] & 0xc0 != 0x80 {
+        };
+        if byte & 0xc0 != 0x80 {
             // Not a continuation byte: the character is broken here, and
             // reading on would swallow keys that were never part of it.
             break;
         }
-        bytes.push(byte[0]);
+        bytes.push(byte);
     }
     let decoded = std::str::from_utf8(&bytes)
         .ok()
@@ -2862,6 +2861,22 @@ mod tests {
         let mut input = keys("\x1b[3~");
         assert_eq!(read_key(&mut input), Some(Key::Unknown));
         assert_eq!(read_key(&mut input), None);
+    }
+
+    /// A sequence that stops part-way is still one key. With parameters read
+    /// (`ESC [ 3`, a Delete cut short) it is unknown, so its digit is not
+    /// typed. With nothing after the bracket or the `O` it is a bare `Esc`, as
+    /// it was before unknown keys were read whole.
+    #[test]
+    fn a_cut_short_escape_sequence_is_unknown_or_a_bare_esc() {
+        let mut input = keys("\x1b[3");
+        assert_eq!(read_key(&mut input), Some(Key::Unknown));
+        assert_eq!(read_key(&mut input), None);
+        for sequence in ["\x1b[", "\x1bO"] {
+            let mut input = keys(sequence);
+            assert_eq!(read_key(&mut input), Some(Key::Esc), "{sequence:?}");
+            assert_eq!(read_key(&mut input), None, "{sequence:?}");
+        }
     }
 
     /// A character outside ASCII arrives as one key, whatever its width in
