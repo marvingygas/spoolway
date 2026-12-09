@@ -462,8 +462,39 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
         0x7f => Key::Backspace,
+        c @ (0xc2..=0xf4) => read_utf8_tail(input, c),
         c => Key::Char(c as char),
     })
+}
+
+/// The rest of a multi-byte UTF-8 character whose first byte `lead` has
+/// already been read, as one `Key::Char`. Without this each byte of `ä` came
+/// back as its own Latin-1 key and a text box showed `Ã¤`.
+///
+/// Each continuation byte is waited for with [`PollableRead::byte_pending`]
+/// rather than a plain read, for the reason [`read_escape`] gives: a first
+/// byte whose followers never arrive must not freeze the screen. A character
+/// that is cut short, or whose followers are not continuation bytes, reads as
+/// U+FFFD. The byte that broke it is consumed with it, because the reader
+/// cannot look at a byte without taking it.
+fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
+    let len = match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    let mut bytes = vec![lead];
+    while bytes.len() < len {
+        let mut byte = [0u8; 1];
+        if !input.byte_pending(ESCAPE_TIMEOUT) || input.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    let decoded = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.chars().next());
+    Key::Char(decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
 /// The rest of a `\x1b[X` arrow sequence, or a `\x1b[N~` page sequence, once
