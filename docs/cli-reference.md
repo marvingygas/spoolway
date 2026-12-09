@@ -1130,7 +1130,7 @@ See [Comparing pipelines](eval.md).
 
 ### `spoolway publish`
 
-Write this VM's whole ledger as one CSV file, and copy its finished task files, into the shared
+Write this VM's whole ledger as one CSV file, and copy its finished task files and problem log, into the shared
 folder named by [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ```
@@ -1138,11 +1138,13 @@ spoolway publish
 ```
 
 It prints the file and the number of rows, then the task folder, how many task files it holds and
-how many this publish added:
+how many this publish added, then the problem log, how many lines it holds and how many are new.
+A project with no problem log prints no third line:
 
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 ```
 
 When the shared folder is a git clone, it also prints the remote it pushed to:
@@ -1150,6 +1152,7 @@ When the shared folder is a git clone, it also prints the remote it pushed to:
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 pushed  git@github.com:acme/spoolway-shared.git
 ```
 
@@ -1158,7 +1161,9 @@ for what the rows hold. The rows come from the ledger alone. Beside it, every `a
 the project is copied as written to `<dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md`, so lane
 text and absolute paths reach the share. The first publish after an upgrade copies the whole
 archive. A task the local sweep deletes stays in the share. A later task that reuses its id leaves
-both records: the older one is renamed `<id>.<YYYY-MM-DD>.md`.
+both records: the older one is renamed `<id>.<YYYY-MM-DD>.md`. The project's problem log is copied
+as written to `<repo>/problems.log`, and the shared copy only gains lines: a publish adds every
+local line it does not hold, in the local order, and a line the local trim drops stays.
 
 | Case | What happens |
 |---|---|

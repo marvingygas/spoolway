@@ -361,6 +361,90 @@ fn a_git_folder_commits_the_task_folder_and_nothing_else() {
     assert!(tree.contains("tasks/b.md"), "{tree}");
 }
 
+/// The problem log is appended to `<repo>/problems.log`: a line the local trim
+/// has dropped stays in the share, two lines with one time are both taken, a
+/// publish with nothing new writes nothing and makes no commit, and a project
+/// that never had a problem makes no shared log and prints no line for it.
+#[test]
+fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+
+    let said = project.ok(&["publish"]);
+    assert!(!said.contains("problems.log"), "{said}");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(!tree.contains("problems.log"), "{tree}");
+
+    let home = fs::read_dir(project.base.join("home/.spoolway"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
+        .expect("init made a project home");
+    let log = home.parent().unwrap().join("logs").join(format!(
+        "{}.log",
+        home.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let old = "2026-11-01T10:00:00+00:00  old problem";
+    let same = "2026-11-02T10:00:00+00:00  first";
+    let twin = "2026-11-02T10:00:00+00:00  second";
+    fs::write(&log, format!("{old}\n{same}\n")).unwrap();
+
+    let said = project.ok(&["publish"]);
+    let shared = clone
+        .join("alice")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let copy = shared.join("github.com-acme-webshop/problems.log");
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{old}\n{same}\n")
+    );
+    let printed: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        printed[2],
+        format!("wrote   {}  2 lines, 2 new", copy.display()),
+        "{said}"
+    );
+    assert!(printed[3].starts_with("pushed  "), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // Nothing new: the file is left alone and no commit is made.
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("problems.log  2 lines, 0 new\n"), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+
+    // The local trim drops the old line and a new problem shares a time with
+    // the one before it. The share keeps the old line and gains the new one.
+    fs::write(&log, format!("{same}\n{twin}\n")).unwrap();
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{old}\n{same}\n{twin}\n")
+    );
+    assert!(said.contains("problems.log  3 lines, 1 new\n"), "{said}");
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "3");
+    assert_eq!(
+        git_at(
+            &bare,
+            &[
+                "show",
+                &format!(
+                    "main:alice/{}/github.com-acme-webshop/problems.log",
+                    shared.file_name().unwrap().to_string_lossy()
+                )
+            ]
+        ),
+        format!("{old}\n{same}\n{twin}")
+    );
+}
+
 /// A later task that reuses a swept id leaves both records in the share: the
 /// older one under `<id>.<date>.md`, dated by its last Status Log line, and the
 /// new one under the plain name. A rewrite of the same run is no new task, a

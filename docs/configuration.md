@@ -992,8 +992,10 @@ Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM runn
 writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
 in a spreadsheet, with no spoolway installed. Beside the CSV, each publish also copies the
 project's finished task files as written, with the lane text and absolute paths they hold, into
-`<repo>/tasks/`. There is no key for that: wherever sharing is on, the copy happens, and the first
-publish after an upgrade copies the whole archive. See [Published as CSV](cost.md#published-as-csv).
+`<repo>/tasks/`. It copies the project's problem log as written to `<repo>/problems.log` beside
+them, and that copy only gains lines: a line the local trim drops stays. There is no key for
+either: wherever sharing is on, the copy happens, and the first publish after an upgrade copies the
+whole archive. See [Published as CSV](cost.md#published-as-csv).
 
 Put `dir` and `publish_every` in the tracked config, so the whole repo shares once. Each person's
 [overrides layer](#the-overrides-layer) then holds only what is theirs. The folder sits at a

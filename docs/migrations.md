@@ -76,6 +76,10 @@ with no setting changed.
 - `spoolway publish` prints a second `wrote` line for the task folder, with how many task files it
   holds and how many this publish added. A script that expects one `wrote` line before `pushed`
   reads two.
+- The same publish copies the project's problem log as written to `<repo>/problems.log` beside the
+  task folder. The shared copy only gains lines, so a line the local trim drops stays in the share.
+  `spoolway publish` prints a third `wrote` line for it, with how many lines it holds and how many
+  this publish added, when the project has a problem log.
 - In a git clone, the publish commits this VM's CSV and `<repo>/` folder by path, and nothing
   else.
 

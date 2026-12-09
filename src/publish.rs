@@ -23,6 +23,13 @@
 //! When a later task reuses an id whose old copy is shared, the old copy is
 //! renamed `<id>.<YYYY-MM-DD>.md` first, so both records stay.
 //!
+//! The project's problem log is copied beside the task folder as
+//! `<repo>/problems.log`. The local log is trimmed to the retention window, so
+//! the shared copy is only ever appended to: a line it does not hold yet is
+//! added in the local order, and a line the local trim has dropped stays. A
+//! publish with no new line writes nothing, and a project with no problem log
+//! makes no shared one.
+//!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
 //! prefix of the machine id, so two VMs cloned from one image still get a
 //! folder each, and `<repo>` is the `origin` URL folded into a file name, so
@@ -109,11 +116,13 @@ pub enum Outcome {
     Off(String),
     /// The file now at `path` holds `rows` ledger lines, and `tasks` says what
     /// the task folder beside it holds. `pushed` names the remote it was
-    /// pushed to, when the shared folder is a git checkout.
+    /// pushed to, when the shared folder is a git checkout. `problems` is
+    /// `None` when the project has no problem log.
     Wrote {
         path: PathBuf,
         rows: usize,
         tasks: Tasks,
+        problems: Option<Problems>,
         pushed: Option<String>,
     },
 }
@@ -126,6 +135,17 @@ pub struct Tasks {
     /// How many task files the folder holds, from every earlier publish too.
     pub held: usize,
     /// How many of them this publish put there for the first time.
+    pub added: usize,
+}
+
+/// The problem log a publish copies beside the task folder.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Problems {
+    /// `<repo>/problems.log`.
+    pub path: PathBuf,
+    /// How many lines the shared log holds, from every earlier publish too.
+    pub held: usize,
+    /// How many of them this publish added.
     pub added: usize,
 }
 
@@ -194,6 +214,11 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
     let tasks = copy_tasks(&repo.archive_dir(), &repo_dir.join("tasks"), &dir)?;
+    let problems = copy_problems(
+        &crate::problem_log::path(repo),
+        &repo_dir.join("problems.log"),
+        &dir,
+    )?;
     // Still under the lock: a second publish on this VM must not commit
     // between the first one's write and its push.
     let pushed = share_by_git(&dir, &[&path, &repo_dir])?;
@@ -201,6 +226,7 @@ fn publish(repo: &Repo) -> Result<Outcome> {
         path,
         rows,
         tasks,
+        problems,
         pushed,
     })
 }
@@ -291,6 +317,95 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
         held,
         added,
     })
+}
+
+/// Add every line of the problem log at `local` that the shared log at `dest`
+/// does not hold to the end of `dest`, and say what `dest` holds after. `None`
+/// when there is no local log, since there is nothing to add and no shared log
+/// is made for it.
+///
+/// A line is new when `dest` lacks that exact line, so two lines with one time
+/// are both taken and a clock that moved back loses none. `dest` is never
+/// rebuilt from `local`: the local trim drops old lines, and the team keeps
+/// them. A publish that finds no new line writes nothing, which in a git clone
+/// means no commit.
+///
+/// The new file is written whole beside the old one and renamed over it, so a
+/// crash leaves no torn last line. A `dest` that cannot be read fails the
+/// publish, since replacing it with the local log would lose its older lines.
+fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Problems>> {
+    // A crash between the write and the rename leaves `problems.log.tmp`, and
+    // in a git clone `git add` of the repo folder would send it to the team.
+    let mut stale = dest.as_os_str().to_owned();
+    stale.push(".tmp");
+    match std::fs::remove_file(&stale) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("removing {}", Path::new(&stale).display()))
+                .context(NotWritable(shared.to_path_buf()));
+        }
+    }
+    let local_bytes = match std::fs::read(local) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "reading the problem log {}. Make it readable, or move it away, and run \
+                     `spoolway publish` again",
+                    local.display()
+                )
+            });
+        }
+    };
+    let mut kept = match std::fs::read(dest) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "reading the shared problem log {}. Make it readable, or move it away, and \
+                     run `spoolway publish` again",
+                    dest.display()
+                )
+            });
+        }
+    };
+    let lines_of = |bytes: &[u8]| -> Vec<Vec<u8>> {
+        let mut lines: Vec<Vec<u8>> = bytes.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+        // Text ending in a newline leaves one empty piece after the last line.
+        if lines.last().is_some_and(Vec::is_empty) {
+            lines.pop();
+        }
+        lines
+    };
+    let mut held = lines_of(&kept);
+    let mut known: std::collections::HashSet<Vec<u8>> = held.iter().cloned().collect();
+    let mut fresh = Vec::new();
+    for line in lines_of(&local_bytes) {
+        if known.insert(line.clone()) {
+            fresh.push(line);
+        }
+    }
+    if !fresh.is_empty() {
+        // A file that ends without a newline is closed before lines follow it.
+        if !kept.is_empty() && !kept.ends_with(b"\n") {
+            kept.push(b'\n');
+        }
+        for line in &fresh {
+            kept.extend_from_slice(line);
+            kept.push(b'\n');
+        }
+        write_file(dest, &kept, shared)?;
+        held.extend(fresh.iter().cloned());
+    }
+    Ok(Some(Problems {
+        path: dest.to_path_buf(),
+        held: held.len(),
+        added: fresh.len(),
+    }))
 }
 
 /// Whether the shared copy `held` is an older task whose id the local file
@@ -714,8 +829,8 @@ impl std::fmt::Display for NotWritable {
 }
 
 /// Put `bytes` at `path` so no reader ever sees half of it: write
-/// `<path>.tmp`, then rename it over `path`. The CSV and every task file go
-/// through here.
+/// `<path>.tmp`, then rename it over `path`. The CSV, every task file and the
+/// problem log go through here.
 ///
 /// `shared` is named in the error, since it is the thing a person has to fix
 /// when the folder is not mounted or not writable. A failure to make the folder
@@ -1389,6 +1504,7 @@ pub fn run(repo: &Repo) -> Result<()> {
             path,
             rows,
             tasks,
+            problems,
             pushed,
         } => {
             let noun = if rows == 1 { "row" } else { "rows" };
@@ -1400,6 +1516,15 @@ pub fn run(repo: &Repo) -> Result<()> {
                 thousands(tasks.held),
                 thousands(tasks.added)
             );
+            if let Some(problems) = problems {
+                let noun = if problems.held == 1 { "line" } else { "lines" };
+                println!(
+                    "wrote   {}  {} {noun}, {} new",
+                    problems.path.display(),
+                    thousands(problems.held),
+                    thousands(problems.added)
+                );
+            }
             if let Some(remote) = pushed {
                 println!("pushed  {remote}");
             }
