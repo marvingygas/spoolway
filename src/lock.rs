@@ -167,17 +167,17 @@ impl Lock {
                         started,
                     });
                 }
-                Ok(false) => match Lock::holder(path)? {
-                    Some(pid) => {
+                Ok(false) => match Lock::holder_if_present(path)? {
+                    // Released between our link and our read: link again.
+                    None => {}
+                    Some((Some(pid), _)) => {
                         return Err(HeldBy { pid }.into());
                     }
-                    // Stale: nothing alive holds it. Best effort — if the
-                    // removal itself loses a race to someone else clearing
-                    // the same stale file, the retry below still lands on a
-                    // fresh link either way.
-                    None => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    // Stale: nothing alive holds it. `reap_stale` clears it
+                    // only for the one waiter that wins the right to, so the
+                    // retry below never lands on a fresh link another waiter
+                    // made after judging the same file.
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -287,21 +287,22 @@ impl Lock {
     /// is running. The second line pins the answer to *that* process: a start
     /// time, which no reuse of the number can reproduce.
     pub fn holder(path: &Path) -> Result<Option<u32>> {
-        Ok(Self::holder_if_present(path)?.flatten())
+        Ok(Self::holder_if_present(path)?.and_then(|(holder, _)| holder))
     }
 
     /// [`Lock::holder`], but telling a file that is gone (`None`) from a file
-    /// that is there and names no live holder (`Some(None)`). A waiter needs
-    /// the difference: a gone file means the holder just released, so the next
+    /// that is there and names no live holder (`Some((None, raw))`), with the
+    /// `raw` text that was judged so [`reap_stale`] can delete exactly that
+    /// file and no other. A waiter needs the difference: a gone file means the holder just released, so the next
     /// link attempt may succeed, whereas deleting a path it merely failed to
     /// read could delete a lock someone else linked in the meantime.
-    fn holder_if_present(path: &Path) -> Result<Option<Option<u32>>> {
+    fn holder_if_present(path: &Path) -> Result<Option<(Option<u32>, String)>> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Some(Self::judge(&raw)))
+        Ok(Some((Self::judge(&raw), raw)))
     }
 
     /// The live pid a lock file's contents name, if any; see [`Lock::holder`].
@@ -383,7 +384,7 @@ impl TaskLock {
                     // A live holder: wait a moment and try again, up to the
                     // deadline, then return `Err` for the caller to decide
                     // on (see `acquire`'s own doc).
-                    Some(Some(pid)) => {
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             return Err(TaskLockHeld {
                                 path: path.to_path_buf(),
@@ -394,13 +395,10 @@ impl TaskLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     // Stale — a file is there but nothing alive holds it.
-                    // Clear and retry. Two waiters can still both judge the
-                    // same crashed holder's file stale and the slower one
-                    // delete the faster one's fresh link; that needs a crash
-                    // first, so it is left.
-                    Some(None) => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    // Clear and retry. Two waiters can both judge the same
+                    // crashed holder's file stale, so `reap_stale` lets only
+                    // one of them delete it.
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -494,8 +492,11 @@ impl LedgerLock {
                         path: path.to_path_buf(),
                     });
                 }
-                Ok(false) => match Lock::holder(path)? {
-                    Some(pid) => {
+                Ok(false) => match Lock::holder_if_present(path)? {
+                    // Released between our link and our read: link again, remove
+                    // nothing.
+                    None => {}
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "ledger lock at {} is still held by pid {pid} after {:?}",
@@ -505,9 +506,7 @@ impl LedgerLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    None => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -575,8 +574,11 @@ impl PublishLock {
                         path: path.to_path_buf(),
                     });
                 }
-                Ok(false) => match Lock::holder(path)? {
-                    Some(pid) => {
+                Ok(false) => match Lock::holder_if_present(path)? {
+                    // Released between our link and our read: link again, remove
+                    // nothing.
+                    None => {}
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "another publish (pid {pid}) has held {} for {:?}; wait for it \
@@ -587,9 +589,7 @@ impl PublishLock {
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    None => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => {
                     return Err(e).with_context(|| {
@@ -670,8 +670,11 @@ impl ArchiveIndexLock {
                         path: path.to_path_buf(),
                     });
                 }
-                Ok(false) => match Lock::holder(path)? {
-                    Some(pid) => {
+                Ok(false) => match Lock::holder_if_present(path)? {
+                    // Released between our link and our read: link again, remove
+                    // nothing.
+                    None => {}
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "archive index lock at {} is still held by pid {pid} after {wait:?}",
@@ -680,9 +683,7 @@ impl ArchiveIndexLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    None => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -757,7 +758,7 @@ impl WorkspaceLock {
                     // into that gap, and deleting it would let two joins
                     // write `project.toml` at once and lose an entry.
                     None => {}
-                    Some(Some(pid)) => {
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "workspace lock at {} is still held by pid {pid} after {:?}",
@@ -767,9 +768,7 @@ impl WorkspaceLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Some(None) => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -843,7 +842,7 @@ impl EditLock {
                     // deleting it would admit two holders at once, which is
                     // the lost update this lock exists to stop.
                     None => {}
-                    Some(Some(pid)) => {
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "another `spoolway` command (pid {pid}) has held the edit lock at \
@@ -856,9 +855,7 @@ impl EditLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     // Stale: a file is there but nothing alive holds it.
-                    Some(None) => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -925,7 +922,7 @@ impl LaneAliasLock {
                     // deleting it would admit two holders at once, which is
                     // the lost record this lock exists to stop.
                     None => {}
-                    Some(Some(pid)) => {
+                    Some((Some(pid), _)) => {
                         if std::time::Instant::now() >= deadline {
                             bail!(
                                 "another `spoolway` process (pid {pid}) has held the lane alias \
@@ -938,9 +935,7 @@ impl LaneAliasLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     // Stale: a file is there but nothing alive holds it.
-                    Some(None) => {
-                        let _ = std::fs::remove_file(path);
-                    }
+                    Some((None, raw)) => reap_stale(path, &raw)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -956,6 +951,60 @@ impl Drop for LaneAliasLock {
         {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Deletes the stale lock file at `path`, whose text a waiter read as
+/// `judged`, for at most one of the waiters that judged it.
+///
+/// A bare `remove_file` is wrong when two waiters judge the same crashed
+/// holder's file stale. The first deletes it and links its own lock. The
+/// second, still acting on its old read, deletes that fresh lock and links
+/// its own, and both go on holding the lock. So a waiter first takes a claim
+/// file beside the lock, with `link_into_place`, which only one waiter can
+/// make at a time. It then reads `path` again and deletes it only if it
+/// still holds the text it judged. Only a claim holder deletes, and the file
+/// cannot change while it is stale, so a waiter that arrives late finds
+/// either a different file, which it leaves, or the claim gone and the
+/// text different.
+///
+/// A waiter that loses the claim waits for the winner to finish, which takes
+/// microseconds, and returns. The caller's next link attempt then meets the
+/// winner's or a later waiter's fresh lock, or links a free path. A claim
+/// whose owner crashed is removed and the call returns, so the next pass
+/// claims it afresh; two waiters removing one such claim can still both
+/// reap, which needs a second crash inside this function's few instructions.
+fn reap_stale(path: &Path, judged: &str) -> Result<()> {
+    let mut claim_name = path.as_os_str().to_owned();
+    claim_name.push(".reap");
+    let claim = PathBuf::from(claim_name);
+    let pid = std::process::id();
+    let contents = format!("{pid}\n{}\n", started_at(pid).unwrap_or_default());
+    match link_into_place(&claim, &contents) {
+        Ok(true) => {
+            let still_stale = std::fs::read_to_string(path).is_ok_and(|raw| raw == judged);
+            if still_stale {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_file(&claim);
+            Ok(())
+        }
+        Ok(false) => {
+            // Bounded, so a claimer that is alive but stuck cannot hold a
+            // waiter here past its own deadline.
+            for _ in 0..200 {
+                match Lock::holder_if_present(&claim)? {
+                    None => return Ok(()),
+                    Some((Some(_), _)) => std::thread::sleep(Duration::from_millis(1)),
+                    Some((None, _)) => {
+                        let _ = std::fs::remove_file(&claim);
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("writing {}", claim.display())),
     }
 }
 
@@ -1506,6 +1555,28 @@ mod tests {
             0,
             "two waiters held the lock at the same moment after judging one crashed holder's file stale"
         );
+    }
+
+    /// A waiter whose read of a stale file is out of date, because another
+    /// waiter has since linked a live lock, must leave that lock in place.
+    #[test]
+    fn a_late_reaper_leaves_a_live_holders_lock_in_place() {
+        let (path, _dir) = scratch("late-reaper");
+        let held = Lock::acquire(&path, false, None).unwrap();
+        reap_stale(&path, "0\n").unwrap();
+        assert!(held.still_held());
+        assert_eq!(Lock::holder(&path).unwrap(), Some(std::process::id()));
+    }
+
+    /// A claim left by a reaper that crashed must not wedge the lock: the next
+    /// acquire clears it, and the one after takes over the stale lock.
+    #[test]
+    fn a_crashed_reapers_claim_does_not_wedge_the_lock() {
+        let (path, _dir) = scratch("dead-claim");
+        std::fs::write(&path, "0\n").unwrap();
+        std::fs::write(path.with_file_name("dispatch.pid.reap"), "0\n").unwrap();
+        let taken = (0..3).any(|_| Lock::acquire(&path, false, None).is_ok());
+        assert!(taken, "a dead reaper's claim kept the stale lock in place");
     }
 
     /// However many waiters judge a crashed dispatcher's lock stale, at most one holds it.
