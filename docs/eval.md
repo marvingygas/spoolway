@@ -85,7 +85,8 @@ When [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team) is set
 gains `[p] publish` before `[q] quit`. `[p]` publishes this VM's CSV at once, and copies its finished task files as written, with their
 lane text and absolute paths, beside it. The first publish after an upgrade copies the whole
 archive. It is the same publish `spoolway publish` runs. The publish runs in the background, so
-the other keys keep working while it does. Quitting while it runs waits up to 30 seconds for it to finish, and says so.
+the other keys keep working while it does. Quitting while it runs waits up to 30 seconds for it to
+finish, and says so.
 
 ```
 [a] ascending   [d] descending   [t] per task   [f] filters   [e] export   [r] refresh   [p] publish   [q] quit

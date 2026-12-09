@@ -983,8 +983,8 @@ publish_every = "1h"
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dir` | blank | The shared folder, absolute or `~`-relative. Blank means nothing is published. |
-| `publish_every` | `1h` | How often a running dispatcher publishes. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
+| `dir` | blank | The shared folder for the CSV and the finished task files, absolute or `~`-relative. Blank means nothing is published. |
+| `publish_every` | `1h` | How often a running dispatcher publishes the CSV and the task files. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
 | `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
 | `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
 
@@ -1010,12 +1010,13 @@ dir = "~/Sync/team-spoolway"
 
 A team can share the folder as a git repository. Each person clones it and sets `dir` to the
 clone. spoolway never clones it. When `dir` is the top level of a git clone, a publish also
-commits this VM's CSV and `<repo>/` folder, pulls with rebase and pushes the current branch to `origin`. A `dir` that
-is only a folder inside some other checkout is written to and nothing more, so a home directory
-kept in git is never pushed.
+commits this VM's CSV and `<repo>/` folder, pulls with rebase and pushes the current branch to
+`origin`. A `dir` that is only a folder inside some other checkout is written to and nothing more,
+so a home directory kept in git is never pushed.
 
-Only that one file is staged and committed, so other files changed in the clone are never
-committed. A change the person had staged is left unstaged after a publish, with its content kept.
+Only the CSV and the `<repo>/` folder are staged and committed, so other files changed in the clone
+are never committed. They are staged even when the clone's `.gitignore` names `*.md`. A change the person had staged is
+left unstaged after a publish, with its content kept.
 A change that conflicts with a commit pulled in stays in git's stash. The publish stops before
 pushing, and the error names the file and the commands that bring the change back.
 
