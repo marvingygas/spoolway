@@ -107,6 +107,27 @@ The run moves no task and stops no lane before it exits. A dispatcher that holds
 carries the running lanes on. Do not delete `dispatch.pid` while a dispatcher runs. A lock left
 by a process that no longer exists is cleared on the next start.
 
+### A lock left by a crashed process
+
+Every spoolway lock is a file that names the process holding it. When that process has crashed,
+the next process that needs the lock deletes the file and takes the lock. When several processes
+wait for the same crashed holder's lock, exactly one of them takes it.
+
+To do this, each process clears a dead holder's lock under a second file named `<lock>.reap`,
+next to the lock. The `.reap` file is empty. It stays in place after the lock is cleared, and
+nothing reads it. For the lock that stamps a checkout's id, it is `.git/spoolway-id.lock.reap`.
+
+If a process stays stopped while it clears a dead lock, for example under `ctrl-z` or a
+debugger, other processes wait for it up to their lock's usual wait. Then they give up with this
+message:
+
+```
+another process has held <lock>.reap for too long while clearing a stale lock, and may be stopped. resume or stop it, then run this again.
+```
+
+A task lock reports the same case as `still held by a process clearing a stale lock`. The
+dispatcher handles it like a task lock that a live process still holds.
+
 ## What a pass does
 
 A pass reads two things: each task file's stage, and the list of live lanes. Before it reads the
