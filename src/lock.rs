@@ -1457,4 +1457,114 @@ mod tests {
             "a dead holder is cleared immediately, not waited out"
         );
     }
+
+    /// Eight waiters find the same crashed holder's lock file and each tries to
+    /// take over. However many judge it stale, only one may hold the lock at a
+    /// time: `acquire` is run on `rounds` fresh crashed locks and the number
+    /// of holders inside the lock at once is counted.
+    fn stale_lock_has_one_taker<T: Send + 'static>(
+        name: &str,
+        file: &str,
+        acquire: impl Fn(&Path) -> Result<T> + Send + Sync + 'static,
+    ) {
+        let (path, _guard) = scratch(name);
+        let path = path.with_file_name(file);
+        let acquire = std::sync::Arc::new(acquire);
+        let waiters = 8;
+        let overlaps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..100 {
+            let _ = std::fs::remove_file(&path);
+            // Pid 0 is never a live process: the file a crashed holder leaves.
+            std::fs::write(&path, "0\n").unwrap();
+            let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(waiters));
+            let handles: Vec<_> = (0..waiters)
+                .map(|_| {
+                    let (path, acquire) = (path.clone(), acquire.clone());
+                    let (inside, overlaps) = (inside.clone(), overlaps.clone());
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        if let Ok(held) = acquire(&path) {
+                            let before = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if before > 0 {
+                                overlaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                            inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            drop(held);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
+        assert_eq!(
+            overlaps.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "two waiters held the lock at the same moment after judging one crashed holder's file stale"
+        );
+    }
+
+    /// However many waiters judge a crashed dispatcher's lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_dispatchers_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-lock", LOCK_FILE, |p| {
+            Lock::acquire(p, false, None)
+        });
+    }
+
+    /// However many waiters judge a crashed task lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_task_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-task", "demo.lock", TaskLock::acquire);
+    }
+
+    /// However many waiters judge a crashed ledger lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_ledger_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-ledger", "ledger.lock", |p| {
+            LedgerLock::acquire(p)
+        });
+    }
+
+    /// However many waiters judge a crashed publish lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_publish_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-publish", "publish.lock", |p| {
+            PublishLock::acquire(p)
+        });
+    }
+
+    /// However many waiters judge a crashed archive index lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_archive_index_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-archive", "index.lock", |p| {
+            ArchiveIndexLock::acquire(p, ArchiveIndexLock::READ_WAIT)
+        });
+    }
+
+    /// However many waiters judge a crashed workspace lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_workspace_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-workspace", "workspace.lock", |p| {
+            WorkspaceLock::acquire(p)
+        });
+    }
+
+    /// However many waiters judge a crashed edit lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_edit_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-edit", "edit.lock", EditLock::acquire);
+    }
+
+    /// However many waiters judge a crashed lane alias lock stale, at most one holds it.
+    #[test]
+    fn a_crashed_lane_alias_lock_is_taken_over_by_only_one_waiter() {
+        stale_lock_has_one_taker("stale-race-alias", "alias.lock", |p| {
+            LaneAliasLock::acquire(p)
+        });
+    }
 }
