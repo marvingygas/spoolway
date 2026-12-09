@@ -104,6 +104,18 @@ impl Project {
         fs::write(home.join("usage.jsonl"), LEDGER).unwrap();
     }
 
+    /// The folder the project keeps finished task files in, made if absent.
+    fn archive(&self) -> PathBuf {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .expect("init made a project home");
+        let archive = home.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        archive
+    }
+
     fn bank_ledger_with(&self, ledger: &str) {
         let home = fs::read_dir(self.base.join("home/.spoolway"))
             .unwrap()
@@ -165,7 +177,14 @@ fn publishes_one_csv_per_vm_and_repo() {
         host.rsplit_once('-').is_some_and(|(_, id)| id.len() == 4),
         "<hostname>-<id>: {host}"
     );
-    assert_eq!(said, format!("wrote   {}  3 rows\n", path.display()));
+    assert_eq!(
+        said,
+        format!(
+            "wrote   {}  3 rows\nwrote   {}/tasks/  0 tasks, 0 new\n",
+            path.display(),
+            path.with_extension("").display()
+        )
+    );
 
     let csv = fs::read_to_string(path).unwrap();
     let mut lines = csv.lines();
@@ -203,6 +222,136 @@ fn publishes_one_csv_per_vm_and_repo() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(beside.len(), 1, "{beside:?}");
+}
+
+/// Every `<id>.md` in the archive lands byte for byte in `<repo>/tasks/` beside
+/// the CSV, `index.jsonl` stays behind, a changed task is copied again, a
+/// task swept from the archive stays in the share, and the printed line
+/// counts what the folder holds and what this publish added.
+#[test]
+fn finished_tasks_are_copied_beside_the_csv_and_only_grow() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "override", "--set", "shared.person=alice"]);
+    let archive = project.archive();
+    // Not valid UTF-8 and with no final newline: copied as written.
+    let odd: &[u8] = b"---\nid: b\n---\n\xff\xfe no newline";
+    fs::write(archive.join("a.md"), "## Status Log\n- done\n").unwrap();
+    fs::write(archive.join("b.md"), odd).unwrap();
+    fs::write(archive.join("index.jsonl"), "{}\n").unwrap();
+
+    let said = project.ok(&["publish"]);
+
+    let csv = project
+        .csvs()
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "csv"));
+    let csv = csv.expect("the CSV is written");
+    let folder = csv.with_extension("");
+    let tasks = folder.join("tasks");
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert_eq!(
+        lines[1],
+        format!("wrote   {}/  2 tasks, 2 new", tasks.display())
+    );
+    assert_eq!(fs::read(tasks.join("b.md")).unwrap(), odd);
+    assert_eq!(
+        fs::read_to_string(tasks.join("a.md")).unwrap(),
+        "## Status Log\n- done\n"
+    );
+    let mut every: Vec<String> = project
+        .csvs()
+        .iter()
+        .map(|p| {
+            p.strip_prefix(csv.parent().unwrap())
+                .unwrap()
+                .display()
+                .to_string()
+        })
+        .collect();
+    every.sort();
+    let csv_name = csv.file_name().unwrap().to_string_lossy().into_owned();
+    let (a, b) = (
+        format!(
+            "{}/tasks/a.md",
+            folder.file_name().unwrap().to_string_lossy()
+        ),
+        format!(
+            "{}/tasks/b.md",
+            folder.file_name().unwrap().to_string_lossy()
+        ),
+    );
+    assert_eq!(every, vec![csv_name, a, b], "no index, no .tmp");
+
+    // Nothing new: nothing is written, and a changed local file is.
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
+    fs::write(archive.join("a.md"), "## Status Log\n- done\n- again\n").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  2 tasks, 0 new\n"), "{said}");
+    assert_eq!(
+        fs::read_to_string(tasks.join("a.md")).unwrap(),
+        "## Status Log\n- done\n- again\n"
+    );
+
+    // The sweep deletes a task here, and the share keeps it unchanged.
+    fs::remove_file(archive.join("b.md")).unwrap();
+    fs::write(archive.join("c.md"), "c").unwrap();
+    let said = project.ok(&["publish"]);
+    assert!(said.contains("/  3 tasks, 1 new\n"), "{said}");
+    assert_eq!(fs::read(tasks.join("b.md")).unwrap(), odd);
+}
+
+/// In a git clone the publish commits the CSV and this VM's folder by path:
+/// a file changed elsewhere in the clone stays uncommitted, and a publish
+/// with nothing new makes no commit.
+#[test]
+fn a_git_folder_commits_the_task_folder_and_nothing_else() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join("notes.txt"), "mine").unwrap();
+    git_at(&clone, &["add", "notes.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "notes"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(clone.join("notes.txt"), "left changed").unwrap();
+    fs::write(clone.join("scratch.txt"), "untracked").unwrap();
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+
+    project.ok(&["publish"]);
+
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(
+        tree.lines()
+            .any(|l| l.ends_with("github.com-acme-webshop/tasks/a.md")),
+        "{tree}"
+    );
+    assert!(!tree.contains("scratch.txt"), "{tree}");
+    assert_eq!(git_at(&bare, &["show", "main:notes.txt"]), "mine");
+    let status = git_at(&clone, &["status", "--porcelain"]);
+    assert!(
+        status.contains("notes.txt") && status.contains("scratch.txt"),
+        "{status}"
+    );
+    let commits = git_at(&bare, &["rev-list", "--count", "main"]);
+    assert_eq!(commits, "2");
+
+    // Nothing new: no commit. A new task: one more.
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
+    fs::write(project.archive().join("b.md"), "task b\n").unwrap();
+    project.ok(&["publish"]);
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "3");
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("tasks/b.md"), "{tree}");
 }
 
 /// `--json` has no meaning for `publish`, so it is refused rather than
@@ -385,9 +534,10 @@ fn a_git_folder_is_committed_pulled_and_pushed() {
 
     let said = project.ok(&["publish"]);
     let lines: Vec<&str> = said.lines().collect();
-    assert_eq!(lines.len(), 2, "{said}");
+    assert_eq!(lines.len(), 3, "{said}");
     assert!(lines[0].starts_with("wrote   "), "{said}");
-    assert_eq!(lines[1], format!("pushed  {}", bare.display()));
+    assert!(lines[1].ends_with("/tasks/  0 tasks, 0 new"), "{said}");
+    assert_eq!(lines[2], format!("pushed  {}", bare.display()));
     let after_first = git_at(&bare, &["rev-list", "--count", "main"]);
     assert_eq!(after_first, "2");
     let committed = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);

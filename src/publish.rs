@@ -7,11 +7,18 @@
 //! can publish into the same folder with no merging and no locking between
 //! them. Whoever reads the folder needs no spoolway.
 //!
-//! The only input is the ledger. Nothing here reads a transcript, a prompt or
-//! a chat message, so none can reach the file. The columns are `person`,
-//! `host` and `project`, then every key any ledger line holds, with a nested
-//! object such as `tokens` spread over `tokens_input`, `tokens_output` and so
-//! on. A line that lacks a key leaves that cell empty.
+//! The CSV is made from the ledger alone. The columns are `person`, `host`
+//! and `project`, then every key any ledger line holds, with a nested object
+//! such as `tokens` spread over `tokens_input`, `tokens_output` and so on. A
+//! line that lacks a key leaves that cell empty.
+//!
+//! Beside the CSV, every finished task file in the project's `archive/` is
+//! copied as written into `<repo>/tasks/`, so the Status Log, the review
+//! findings and the Blocker the lanes wrote reach the team after a local sweep
+//! has deleted them. Those files hold lane text and absolute paths. The copy
+//! only grows: a task the sweep deleted here stays in the share. A file is
+//! written only when the shared copy is missing or differs, so a publish with
+//! nothing new touches no task file and, in a git clone, makes no commit.
 //!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
 //! prefix of the machine id, so two VMs cloned from one image still get a
@@ -19,8 +26,8 @@
 //! every clone of a repo names it the same way.
 //!
 //! When the shared folder is itself a git clone, the publish also commits its own
-//! file, pulls with rebase and pushes. Each VM writes only its own file, so
-//! the pulls of different VMs never meet in one file.
+//! CSV and `<repo>/` folder, pulls with rebase and pushes. Each VM writes only
+//! its own paths, so the pulls of different VMs never meet in one file.
 //!
 //! A running dispatcher publishes on a timer, with nobody watching its
 //! output, so a failure there would leave the team reading old numbers
@@ -97,13 +104,26 @@ const ID_LEN: usize = 4;
 pub enum Outcome {
     /// Sharing is off, for the reason given. Nothing was written.
     Off(String),
-    /// The file now at `path` holds `rows` ledger lines. `pushed` names the
-    /// remote it was pushed to, when the shared folder is a git checkout.
+    /// The file now at `path` holds `rows` ledger lines, and `tasks` says what
+    /// the task folder beside it holds. `pushed` names the remote it was
+    /// pushed to, when the shared folder is a git checkout.
     Wrote {
         path: PathBuf,
         rows: usize,
+        tasks: Tasks,
         pushed: Option<String>,
     },
+}
+
+/// The task folder a publish copies finished task files into.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tasks {
+    /// `<repo>/tasks/` beside the CSV.
+    pub dir: PathBuf,
+    /// How many task files the folder holds, from every earlier publish too.
+    pub held: usize,
+    /// How many of them this publish put there for the first time.
+    pub added: usize,
 }
 
 /// Why this project publishes nothing, or `None` when sharing is on.
@@ -162,18 +182,90 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     // CSV under two folders.
     let host = host_name(&home);
 
-    let path = dir
-        .join(path_safe(&person)?)
-        .join(&host)
-        .join(format!("{}.csv", path_safe(&repo_name)?));
+    let repo_name = path_safe(&repo_name)?;
+    let vm_dir = dir.join(path_safe(&person)?).join(&host);
+    let path = vm_dir.join(format!("{repo_name}.csv"));
+    let repo_dir = vm_dir.join(&repo_name);
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
+    let tasks = copy_tasks(&repo.archive_dir(), &repo_dir.join("tasks"), &dir)?;
     // Still under the lock: a second publish on this VM must not commit
     // between the first one's write and its push.
-    let pushed = share_by_git(&dir, &path)?;
-    Ok(Outcome::Wrote { path, rows, pushed })
+    let pushed = share_by_git(&dir, &[&path, &repo_dir])?;
+    Ok(Outcome::Wrote {
+        path,
+        rows,
+        tasks,
+        pushed,
+    })
+}
+
+/// Copy every `<id>.md` in `archive` into `dest`, byte for byte, and say what
+/// `dest` holds after.
+///
+/// A file is written only when `dest` lacks it or holds other bytes, so a
+/// publish with nothing new writes nothing, which on a slow mount saves the
+/// time and in a git clone saves a commit every hour. Nothing is ever removed
+/// from `dest`: the local archive sweep frees this VM, and the team keeps the
+/// record. Only `.md` files are taken, which leaves `index.jsonl` behind.
+///
+/// The sweep may delete a file between the listing and the read, so one that
+/// is gone is skipped. Any other read error names the file and fails the
+/// publish. `dest` is made with the first file, so a project with no finished
+/// task leaves no empty folder for git to ignore.
+fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
+    let mut added = 0;
+    let listed = match std::fs::read_dir(archive) {
+        Ok(listed) => listed.collect::<Vec<_>>(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err).with_context(|| unreadable_task(archive)),
+    };
+    for entry in listed {
+        let entry = entry.with_context(|| unreadable_task(archive))?;
+        let from = entry.path();
+        if from.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let bytes = match std::fs::read(&from) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // A name that is not a file, such as a folder called `x.md`.
+            Err(_) if from.is_dir() => continue,
+            Err(err) => return Err(err).with_context(|| unreadable_task(&from)),
+        };
+        let to = dest.join(entry.file_name());
+        let held = std::fs::read(&to);
+        if held.as_ref().is_ok_and(|held| *held == bytes) {
+            continue;
+        }
+        if held.is_err() {
+            added += 1;
+        }
+        write_file(&to, &bytes, shared)?;
+    }
+    let held = match std::fs::read_dir(dest) {
+        Ok(listed) => listed
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+            .count(),
+        Err(_) => 0,
+    };
+    Ok(Tasks {
+        dir: dest.to_path_buf(),
+        held,
+        added,
+    })
+}
+
+/// The error for a finished task file, or the archive folder, this VM cannot
+/// read.
+fn unreadable_task(path: &Path) -> String {
+    format!(
+        "reading {}. Check that this VM can read it, then run `spoolway publish` again",
+        path.display()
+    )
 }
 
 /// `raw` as an absolute path. `~` and `~/` stand for `home`.
@@ -506,25 +598,26 @@ impl std::fmt::Display for NotWritable {
     }
 }
 
-/// Put `csv` at `path` so no reader ever sees half of it: write
-/// `<path>.tmp`, then rename it over `path`.
+/// Put `bytes` at `path` so no reader ever sees half of it: write
+/// `<path>.tmp`, then rename it over `path`. The CSV and every task file go
+/// through here.
 ///
 /// `shared` is named in the error, since it is the thing a person has to fix
 /// when the folder is not mounted or not writable. A failure to make the folder
 /// and a failure to write into it, such as a share mounted read-only, both
 /// carry [`NotWritable`] for that reason.
-fn write_file(path: &Path, csv: &str, shared: &Path) -> Result<()> {
-    let parent = path.parent().context("the CSV path has no folder")?;
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>, shared: &Path) -> Result<()> {
+    let parent = path.parent().context("the file path has no folder")?;
     std::fs::create_dir_all(parent).with_context(|| NotWritable(shared.to_path_buf()))?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     // Synced before the rename: a power loss after the rename but before the
-    // data reached the disk would leave an empty CSV at `path`, and a sync
+    // data reached the disk would leave an empty file at `path`, and a sync
     // client would spread it to the team.
     let written = std::fs::File::create(&tmp)
         .and_then(|mut file| {
-            std::io::Write::write_all(&mut file, csv.as_bytes())?;
+            std::io::Write::write_all(&mut file, bytes.as_ref())?;
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&tmp, path));
@@ -620,7 +713,7 @@ fn scrub_userinfo(text: &str) -> String {
     USERINFO.replace_all(text, "$1").into_owned()
 }
 
-/// When `shared` is itself a git clone, commit this VM's file in it, pull and
+/// When `shared` is itself a git clone, commit this VM's `paths` in it, pull and
 /// push, and return the remote's URL. In any other folder, return `None` and
 /// touch nothing.
 ///
@@ -629,15 +722,15 @@ fn scrub_userinfo(text: &str) -> String {
 /// the project itself, is a plain folder: committing there would push that
 /// repo's unpushed commits and rewrite them with the rebase.
 ///
-/// Only `path` is named to `git add` and `git commit`, so a file the person
+/// Only `paths` are named to `git add` and `git commit`, so a file the person
 /// left changed in the clone is never committed. Each VM writes only its own
-/// file, so the rebase pull has nothing to merge. `--autostash` lets that
+/// paths, so the rebase pull has nothing to merge. `--autostash` lets that
 /// pull run while such a file is still changed.
 ///
 /// A push that fails is pulled and pushed once more, since another VM may
 /// have pushed in between. A second failure is an error that names both. A
 /// pull that fails is not retried: it is put back as it was and reported.
-fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
+fn share_by_git(shared: &Path, paths: &[&Path]) -> Result<Option<String>> {
     let top = git_in(shared, &["rev-parse", "--show-toplevel"])?;
     if !top.success || !same_folder(Path::new(&top.stdout), shared) {
         return Ok(None);
@@ -664,26 +757,41 @@ fn share_by_git(shared: &Path, path: &Path) -> Result<Option<String>> {
             )
         },
     )?);
-    let relative = path.strip_prefix(shared).unwrap_or(path);
-    let file = relative.to_string_lossy();
-    git_ok(shared, &["add", "--", &file])?;
-    // Nothing staged for this file means the CSV is as last published, so no
-    // empty commit is made.
-    let unchanged = git_in(shared, &["diff", "--cached", "--quiet", "--", &file])?.success;
+    // A folder that was never made, as when no task is finished, is not named:
+    // `git add` refuses a path that matches nothing.
+    let named: Vec<String> = paths
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| {
+            path.strip_prefix(shared)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let pathspec: Vec<&str> = ["--"]
+        .into_iter()
+        .chain(named.iter().map(String::as_str))
+        .collect();
+    git_ok(shared, &[&["add"], &pathspec[..]].concat())?;
+    // Nothing staged under these paths means the CSV and the task files are
+    // as last published, so no empty commit is made.
+    let unchanged = git_in(
+        shared,
+        &[&["diff", "--cached", "--quiet"], &pathspec[..]].concat(),
+    )?
+    .success;
     if !unchanged {
-        let name = path
+        let name = paths[0]
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         git_ok(
             shared,
             &[
-                "commit",
-                "-q",
-                "-m",
-                &format!("publish {name}"),
-                "--",
-                &file,
-            ],
+                &["commit", "-q", "-m", &format!("publish {name}")][..],
+                &pathspec[..],
+            ]
+            .concat(),
         )?;
     }
     pull(shared, &branch)?;
@@ -1159,9 +1267,21 @@ pub fn wait_at_exit() {
 pub fn run(repo: &Repo) -> Result<()> {
     match publish_recorded(repo)? {
         Outcome::Off(why) => println!("not publishing: {why}"),
-        Outcome::Wrote { path, rows, pushed } => {
+        Outcome::Wrote {
+            path,
+            rows,
+            tasks,
+            pushed,
+        } => {
             let noun = if rows == 1 { "row" } else { "rows" };
             println!("wrote   {}  {} {noun}", path.display(), thousands(rows));
+            let noun = if tasks.held == 1 { "task" } else { "tasks" };
+            println!(
+                "wrote   {}/  {} {noun}, {} new",
+                tasks.dir.display(),
+                thousands(tasks.held),
+                thousands(tasks.added)
+            );
             if let Some(remote) = pushed {
                 println!("pushed  {remote}");
             }

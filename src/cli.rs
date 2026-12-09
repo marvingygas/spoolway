@@ -113,12 +113,15 @@ pub enum Command {
     /// Read the lane ledger: by group, task, pipeline, step or version.
     Eval(EvalArgs),
 
-    /// Write this VM's ledger as one CSV file into the shared folder.
+    /// Write this VM's ledger as one CSV file, and its finished task files, into the shared folder.
     #[command(long_about = "Writes the whole ledger, one row per line, to \
             `<dir>/<person>/<hostname>-<id>/<repo>.csv` under `[shared] dir`, so a team can \
             read everyone's spend, pass rate and time in a spreadsheet without spoolway.\n\n\
-            Only ledger data is written, never a transcript or a message. Each VM writes a \
-            file of its own, so VMs can publish into one folder without meeting. A project \
+            Every finished task file in the project's archive is copied as written into \
+            `<dir>/<person>/<hostname>-<id>/<repo>/tasks/`, with the lane text and absolute \
+            paths it holds. The first publish copies the whole archive, and a task the local \
+            sweep deletes stays in the share. Each VM writes paths of its own, so VMs can \
+            publish into one folder without meeting. A project \
             with no `origin` remote is not published. With `[shared] dir` blank or `enabled = \
             false`, nothing is written.")]
     Publish,

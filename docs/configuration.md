@@ -990,7 +990,10 @@ publish_every = "1h"
 
 Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM running spoolway then
 writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
-in a spreadsheet, with no spoolway installed. See [Published as CSV](cost.md#published-as-csv).
+in a spreadsheet, with no spoolway installed. Beside the CSV, each publish also copies the
+project's finished task files as written, with the lane text and absolute paths they hold, into
+`<repo>/tasks/`. There is no key for that: wherever sharing is on, the copy happens, and the first
+publish after an upgrade copies the whole archive. See [Published as CSV](cost.md#published-as-csv).
 
 Put `dir` and `publish_every` in the tracked config, so the whole repo shares once. Each person's
 [overrides layer](#the-overrides-layer) then holds only what is theirs. The folder sits at a
@@ -1007,7 +1010,7 @@ dir = "~/Sync/team-spoolway"
 
 A team can share the folder as a git repository. Each person clones it and sets `dir` to the
 clone. spoolway never clones it. When `dir` is the top level of a git clone, a publish also
-commits this VM's file, pulls with rebase and pushes the current branch to `origin`. A `dir` that
+commits this VM's CSV and `<repo>/` folder, pulls with rebase and pushes the current branch to `origin`. A `dir` that
 is only a folder inside some other checkout is written to and nothing more, so a home directory
 kept in git is never pushed.
 

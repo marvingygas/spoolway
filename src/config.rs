@@ -454,8 +454,8 @@ impl Default for IssueTrackingConfig {
     }
 }
 
-/// `[shared]`: publishing this VM's ledger as CSV into a folder a team
-/// shares. Nothing is published until `dir` is set, so a project that never
+/// `[shared]`: publishing this VM's ledger as CSV, and its finished task
+/// files, into a folder a team shares. Nothing is published until `dir` is set, so a project that never
 /// names it behaves exactly as before.
 ///
 /// The tracked config says where the folder is and how often to publish, once

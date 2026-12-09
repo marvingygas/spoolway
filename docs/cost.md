@@ -370,11 +370,23 @@ The columns `ts`, `task`, `plan`, `step`, `pipeline`, `version`, `pipeline_versi
 columns, `cost_usd`, `reported_usd`, `blocked` and `complexity` come first when the ledger has them. Any other key follows, in the order the
 ledger first shows it.
 
-Only `usage.jsonl` is read. The file holds names, ids, counts, costs and paths, never a prompt, a
-reply or a message. A publish writes `<file>.tmp` and renames it over the old file, so a reader
-never sees half a file. A project with no `origin` remote is not published. When the shared folder
-is a git clone, the publish also commits and pushes the file. See
-[`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
+The CSV is read from `usage.jsonl` alone, and holds names, ids, counts, costs and paths. Beside
+it, every finished task file in the project's `archive/` is copied as written into a folder named
+like the CSV, so lane text, review findings and absolute paths leave the VM too:
+
+```
+<dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md
+```
+
+Sharing turns this on, with no key of its own, and the first publish after the upgrade copies the
+whole archive. A task file is written only when the shared copy is missing or differs, so a publish
+with nothing new writes none. The shared copy only grows: a task the local archive sweep deletes
+stays in the share. `archive/index.jsonl` is not copied.
+
+A publish writes `<file>.tmp` and renames it over the old file, so a reader never sees half a
+file. A project with no `origin` remote is not published. When the shared folder is a git clone,
+the publish also commits this VM's CSV and `<repo>/` folder, by path and nothing else in the clone,
+and pushes them. See [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## One ledger per project
 

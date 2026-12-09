@@ -82,8 +82,8 @@ and that frame is drawn before the next key is read.
 ### Publishing from the tab
 
 When [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team) is set, the key line
-gains `[p] publish` before `[q] quit`. `[p]` publishes this VM's CSV at once, the same publish
-`spoolway publish` runs. The publish runs in the background, so the other keys keep working
+gains `[p] publish` before `[q] quit`. `[p]` publishes this VM's CSV at once, and copies its finished task files as written, with their
+lane text and absolute paths, beside it. It is the same publish `spoolway publish` runs. The publish runs in the background, so the other keys keep working
 while it does. Quitting while it runs waits up to 30 seconds for it to finish, and says so.
 
 ```

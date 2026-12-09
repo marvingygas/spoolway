@@ -189,7 +189,8 @@ That pass also asks herdr for workspaces, panes and tabs.
 
 ### Publishing for a team
 
-When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV. The first
+When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV, and copies its finished task files, as
+written, into a folder beside it. The first
 publish happens when the dispatcher starts, and then one happens every `publish_every`, which is
 one hour by default. With sharing off, the dispatcher never publishes.
 
