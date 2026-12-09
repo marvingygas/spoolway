@@ -213,7 +213,8 @@ fn publish(repo: &Repo) -> Result<Outcome> {
 /// time and in a git clone saves a commit every hour. Nothing is ever removed
 /// from `dest`: the local archive sweep frees this VM, and the team keeps the
 /// record. A copy of an older task that a new task's id reuses is renamed
-/// beside it, not removed. Only `.md` files are taken, which leaves `index.jsonl` behind.
+/// beside it, not removed. Only `.md` files are taken, which leaves
+/// `index.jsonl` behind.
 ///
 /// The sweep may delete a file between the listing and the read, so one that
 /// is gone is skipped. Any other read error names the file and fails the
