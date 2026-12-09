@@ -1,4 +1,5 @@
-//! Publish this VM's ledger as one CSV file into a folder a team shares.
+//! Publish this VM's ledger as one CSV file, and its finished task files beside
+//! it, into a folder a team shares.
 //!
 //! The ledger (`usage.jsonl`) lives on the VM that wrote it, and no line says
 //! who that was. A team that wants its spend, pass rate and time side by side
@@ -146,7 +147,7 @@ fn off_reason(repo: &Repo) -> Option<String> {
     None
 }
 
-/// Publish this project's ledger. The caller has checked [`off_reason`] and
+/// Publish this project's ledger and finished task files. The caller has checked [`off_reason`] and
 /// holds the VM's publish lock.
 fn publish(repo: &Repo) -> Result<Outcome> {
     let shared = &repo.config.shared;
@@ -220,9 +221,18 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
     // A crash between a task file's write and its rename leaves `<id>.md.tmp`
     // here, and in a git clone `git add` of this folder would send it to the
     // team. The publish lock means no other publish on this VM is writing one.
+    // A removal that fails is an error, since the half file would be pushed.
     for stale in std::fs::read_dir(dest).into_iter().flatten().flatten() {
         if stale.path().to_string_lossy().ends_with(".md.tmp") {
-            let _ = std::fs::remove_file(stale.path());
+            match std::fs::remove_file(stale.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("removing {}", stale.path().display()))
+                        .context(NotWritable(shared.to_path_buf()));
+                }
+            }
         }
     }
     let listed = match std::fs::read_dir(archive) {
@@ -244,11 +254,19 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
             Err(err) => return Err(err).with_context(|| unreadable_task(&from)),
         };
         let to = dest.join(entry.file_name());
-        let held = std::fs::read(&to);
-        if held.as_ref().is_ok_and(|held| *held == bytes) {
+        // The length is asked first, so a copy of another size is replaced
+        // without reading it from the share, which can be a slow mount. Only a
+        // missing copy is new: one that exists but cannot be read is replaced
+        // and still counts as held.
+        let state = std::fs::metadata(&to);
+        let same = state
+            .as_ref()
+            .is_ok_and(|meta| meta.len() == bytes.len() as u64)
+            && std::fs::read(&to).is_ok_and(|held| held == bytes);
+        if same {
             continue;
         }
-        if held.is_err() {
+        if matches!(&state, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
             added += 1;
         }
         write_file(&to, &bytes, shared)?;
@@ -781,7 +799,10 @@ fn share_by_git(shared: &Path, paths: &[&Path]) -> Result<Option<String>> {
         .into_iter()
         .chain(named.iter().map(String::as_str))
         .collect();
-    git_ok(shared, &[&["add"], &pathspec[..]].concat())?;
+    // `-f`: a clone whose `.gitignore` holds `*.md` would otherwise skip every
+    // task file, exit 0, and leave the publish saying it copied tasks the team
+    // never receives. Only the named CSV and `<repo>/` folder are forced.
+    git_ok(shared, &[&["add", "-f"], &pathspec[..]].concat())?;
     // Nothing staged under these paths means the CSV and the task files are
     // as last published, so no empty commit is made.
     let unchanged = git_in(

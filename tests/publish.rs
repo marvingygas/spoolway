@@ -358,6 +358,64 @@ fn a_git_folder_commits_the_task_folder_and_nothing_else() {
     assert!(tree.contains("tasks/b.md"), "{tree}");
 }
 
+/// A task file this VM cannot read fails the publish, names the file, and is
+/// kept as the last failure for doctor.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_task_file_fails_the_publish_and_names_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    let locked = project.archive().join("locked.md");
+    fs::write(&locked, "secret").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // A superuser reads through any mode, so there is nothing to refuse.
+    let refused = fs::read(&locked).is_err();
+
+    let failed = project.spoolway(&["publish"]);
+    let said = doctor(&project);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    if !refused {
+        return;
+    }
+
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("locked.md"), "{stderr}");
+    let note = said
+        .lines()
+        .find(|line| line.contains("shared publish failed at"))
+        .unwrap_or_else(|| panic!("no failure note: {said}"));
+    assert!(note.contains("locked.md"), "{note}");
+}
+
+/// A clone whose `.gitignore` holds `*.md` still receives the task files,
+/// since the publish adds its own folder by path with force.
+#[test]
+fn an_ignore_rule_does_not_keep_task_files_out_of_the_clone() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    let (bare, clone) = shared_clone(&project, "mine");
+    publish_into(&project, &clone);
+    fs::write(clone.join(".gitignore"), "*.md\n").unwrap();
+    git_at(&clone, &["add", ".gitignore"]);
+    git_at(&clone, &["commit", "-q", "-m", "ignore"]);
+    git_at(&clone, &["push", "-q", "origin", "main"]);
+    fs::write(project.archive().join("a.md"), "task a\n").unwrap();
+
+    project.ok(&["publish"]);
+
+    let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains("tasks/a.md"), "{tree}");
+}
+
 /// `--json` has no meaning for `publish`, so it is refused rather than
 /// answered with text a script cannot parse.
 #[test]

@@ -202,8 +202,8 @@ pub const REFERENCE: &[Reference] = &[
     Reference {
         key: "shared.publish_every",
         values: "time, e.g. 1h",
-        sentence: "How often a running dispatcher publishes this VM's CSV. Less than 1m \
-                    is read as 1m.",
+        sentence: "How often a running dispatcher publishes this VM's CSV and task files. \
+                    Less than 1m is read as 1m.",
     },
     Reference {
         key: "shared.person",

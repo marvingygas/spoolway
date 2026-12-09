@@ -371,7 +371,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // What the multiplexer was last asked, carried across the dispatchers
     // built one per pass — see `crate::dispatch::PassMemory`.
     let mut pass_memory = crate::dispatch::PassMemory::default();
-    // Publishes this VM's CSV for the team every `[shared] publish_every`;
+    // Publishes this VM's CSV and finished task files for the team every `[shared] publish_every`;
     // see `crate::dispatch::PublishTimer`. A failure is written to the
     // publish record for `spoolway doctor` and never stops the run.
     let mut publish_timer = crate::dispatch::PublishTimer::default();
