@@ -45,6 +45,10 @@ pub(crate) enum Key {
     /// character without a mode that reads literal characters mistaking it
     /// for one typed on purpose.
     Backspace,
+    /// A key the screens have no meaning for, such as Delete, Home or End,
+    /// read whole so none of its bytes arrive as typed text. A screen that
+    /// matches keys exhaustively should treat it as no key at all.
+    Unknown,
     Char(char),
 }
 
@@ -462,9 +466,11 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
         0x1b => match read_escape(input) {
             Escape::Key(key) => key,
             Escape::Lone => Key::Esc,
-            // An unknown key is skipped, and the next key read in its place:
-            // `None` is reserved for the end of input.
-            Escape::Unknown => return read_key(input),
+            // Reported rather than skipped. Reading on for the next key here
+            // would block with no bound, and a live screen only calls
+            // `read_key` once a byte is ready, so it would stop refreshing
+            // until another key was pressed. `None` stays the end of input.
+            Escape::Unknown => Key::Unknown,
         },
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
@@ -2844,6 +2850,18 @@ mod tests {
                 "{name} {sequence:?} must leave the following key readable: {read:?}"
             );
         }
+    }
+
+    /// An unknown key comes back as a key of its own, not as a wait for the
+    /// next one. A live screen calls `read_key` only once a byte is ready, so
+    /// reading on past Delete would stop its refresh until another key was
+    /// pressed. The input here ends right after the sequence, so a reader that
+    /// skipped it would return `None` instead.
+    #[test]
+    fn an_unknown_key_sequence_returns_without_waiting_for_the_next_key() {
+        let mut input = keys("\x1b[3~");
+        assert_eq!(read_key(&mut input), Some(Key::Unknown));
+        assert_eq!(read_key(&mut input), None);
     }
 
     /// A character outside ASCII arrives as one key, whatever its width in
