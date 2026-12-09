@@ -327,8 +327,9 @@ fn task_run(bytes: &[u8]) -> Option<String> {
 /// otherwise lose the middle record.
 fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
     let date = last_dated_line(older).unwrap_or_else(|| {
-        // The Status Log has no dated line, so the file's own modification
-        // date is the nearest thing to when the task finished. A file system
+        // The Status Log has no dated line, or the file does not read as a
+        // task, so the file's own modification date is the nearest thing to
+        // when the task finished. A file system
         // that reports no modification time leaves the literal `undated`,
         // which is a safe name: the `-2`, `-3` suffix below still keeps two
         // undated copies of one id apart.
@@ -358,7 +359,8 @@ fn keep_older_copy(to: &Path, older: &[u8], shared: &Path) -> Result<()> {
 
 /// The date of the last dated line in a task's `## Status Log` section, such
 /// as `- 2026-11-30 20:49 → done: …`. A dated line under a later section, such
-/// as a `## Blocker` that quotes a log, does not count.
+/// as a `## Blocker` that quotes a log, does not count. None when the file
+/// does not read as a task.
 fn last_dated_line(bytes: &[u8]) -> Option<String> {
     static DATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^- (\d{4}-\d{2}-\d{2}) ").expect("a constant pattern")

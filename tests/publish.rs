@@ -73,7 +73,10 @@ impl Project {
             // fixture origin is a GitHub repository that does not exist, so
             // GitHub asks for a username, and from a terminal, as a gate in
             // a pane has, git would wait on `/dev/tty` for ever.
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // A task file's date is read in the local zone, so a test that
+            // names a date must not depend on the machine's.
+            .env("TZ", "UTC");
         // A test run from inside a lane inherits that lane's identity.
         for (key, _) in std::env::vars() {
             if key.starts_with("SPOOLWAY_") && key != "SPOOLWAY_SKIP_VERSION_CHECK" {
