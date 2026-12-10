@@ -538,14 +538,52 @@ fn keep_command_log_at(
 }
 
 /// Trims a project's log to the last `housekeeping.retention_days` days, and
-/// leaves it whole when that is `0`. Called once, at the start of a run —
-/// never on a write, so a pass that hits a dozen problems is a dozen appends,
-/// not a dozen rewrites of everything already there.
+/// leaves it whole when that is `0`. Called by the retention sweep in
+/// `src/retain.rs` at the start of every command, and once a day by a
+/// running dispatcher through [`DailyTrim`] — never on a write, so a pass
+/// that hits a dozen problems is a dozen appends, not a dozen rewrites of
+/// everything already there.
 ///
 /// A write that fails is swallowed: a run that could not tidy its own
 /// postmortem is not a run that should stop for it.
 pub fn open(repo: &Repo) {
     let _ = trim(&path(repo), repo.config.housekeeping.retention_days);
+}
+
+/// The trim a running dispatcher owes once a day.
+///
+/// The start sweep trims the log once per process, and a dispatcher can run
+/// for weeks, so without this its log would keep every line it wrote until it
+/// stopped. The dispatcher's loop asks [`DailyTrim::tick`] beside its publish
+/// timer after each pass, never from inside a lane's step, so a large log
+/// slows one gap between passes and no lane.
+pub struct DailyTrim {
+    /// When the log was last trimmed, or the run started.
+    last: std::time::Instant,
+}
+
+impl DailyTrim {
+    /// How long a dispatcher goes between two trims. A day matches the unit
+    /// the window is set in, so no line outlives it by more than a day.
+    pub const EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+    /// A timer whose first trim is due a day after `now`: the start sweep
+    /// has just trimmed the log for this process.
+    pub fn new(now: std::time::Instant) -> Self {
+        DailyTrim { last: now }
+    }
+
+    /// Trims `repo`'s log when a day has passed since the last trim, and
+    /// says whether it did. `repo` is the run's live one, so a window
+    /// reloaded mid-run is the one used.
+    pub fn tick(&mut self, repo: &Repo, now: std::time::Instant) -> bool {
+        if now.saturating_duration_since(self.last) < Self::EVERY {
+            return false;
+        }
+        self.last = now;
+        open(repo);
+        true
+    }
 }
 
 /// Appends one problem, timestamped now. Swallowed the same way [`open`] is
@@ -584,48 +622,116 @@ fn write_line(path: &Path, problem: &Problem) -> Result<()> {
     Ok(())
 }
 
-/// Drops every line whose own timestamp is more than `days` old, leaving
-/// everything else byte for byte — including a line whose timestamp cannot be
-/// parsed, which is kept rather than guessed away: a parser a future version
-/// gets wrong must never be what deletes someone's history.
+/// How many times [`trim`] starts again when the log changed under it.
+/// A log that changes this often in a row is trimmed at the next call
+/// instead.
+const TRIM_TRIES: usize = 3;
+
+/// Drops every entry whose own timestamp is more than `days` old, leaving
+/// everything else byte for byte.
+///
+/// An entry is a line that starts with a timestamp and every line under it
+/// that does not, such as the second line of a message an older version
+/// wrote across two lines. Such a line has no time of its own, so it goes
+/// with the entry above it; judged alone it would never age out. Lines above
+/// the first timestamp belong to no entry and are kept rather than guessed
+/// away: a parser a future version gets wrong must never be what deletes
+/// someone's history.
 ///
 /// `0` days is a no-op: it means keep everything, the same as for every other
 /// retention key, and must never read as a window of nothing that wipes the
 /// log. A no-op, not an error, when there is nothing to trim yet.
+///
+/// Another process may append while this runs, and a plain rewrite would
+/// lose that line. So the kept lines go to a temp file, the log is read again
+/// just before the rename, and the trim starts over when it changed. The
+/// temp file is named the way [`crate::task::sweep_stale_tmp`] sweeps, which
+/// runs first, so a trim killed before its rename leaves nothing for good.
 fn trim(path: &Path, days: u64) -> Result<()> {
+    trim_with(path, days, |_| {})
+}
+
+/// [`trim`], calling `between` after each temp file is written and before the
+/// log is read again, so a test can append where another process would.
+fn trim_with(path: &Path, days: u64, mut between: impl FnMut(&Path)) -> Result<()> {
     if days == 0 {
         return Ok(());
     }
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
-    };
     // Saturating: `days` has no upper bound, and an overflow must fall toward
     // keeping lines, not toward a cutoff in the future that drops them all.
     let window = i64::try_from(days)
         .unwrap_or(i64::MAX)
         .saturating_mul(24 * 3600);
     let cutoff = jiff::Timestamp::now().as_second().saturating_sub(window);
-    let lines: Vec<&str> = raw.lines().collect();
-    let kept: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| match line.split_once("  ") {
-            Some((ts, _)) => {
-                crate::clock::parse_rfc3339(ts).is_none_or(|parsed| parsed.as_second() >= cutoff)
-            }
-            None => true,
-        })
-        .collect();
-    if kept.len() == lines.len() {
-        return Ok(());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::task::sweep_stale_tmp(parent);
+    for _ in 0..TRIM_TRIES {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        };
+        let Some(out) = trimmed(&raw, cutoff) else {
+            return Ok(());
+        };
+        // Numbered per process, not per attempt: the bare `spoolway` sweep
+        // runs on a thread of its own, so two trims in one process can
+        // overlap.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.{}-{call}.tmp",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("problems"),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, out).with_context(|| format!("trimming {}", path.display()))?;
+        between(path);
+        let now = std::fs::read_to_string(path).unwrap_or_default();
+        if now != raw {
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        return std::fs::rename(&tmp, path).with_context(|| format!("trimming {}", path.display()));
+    }
+    Ok(())
+}
+
+/// What `raw` holds once every entry timed before `cutoff`, in seconds, is
+/// dropped, or `None` when nothing is. See [`trim`] for what an entry is.
+fn trimmed(raw: &str, cutoff: i64) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut dropping = false;
+    let mut dropped = false;
+    for line in raw.lines() {
+        if let Some(at) = line_time(line) {
+            dropping = at < cutoff;
+        }
+        if dropping {
+            dropped = true;
+        } else {
+            kept.push(line);
+        }
+    }
+    if !dropped {
+        return None;
     }
     let mut out = kept.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(path, out).with_context(|| format!("trimming {}", path.display()))
+    Some(out)
+}
+
+/// The time a line starts with, in seconds, or `None` for a line that does
+/// not start with one.
+fn line_time(line: &str) -> Option<i64> {
+    let (ts, _) = line.split_once("  ")?;
+    crate::clock::parse_rfc3339(ts).map(|parsed| parsed.as_second())
 }
 
 #[cfg(test)]
@@ -741,6 +847,98 @@ mod tests {
         assert!(!after.contains("just past the edge"), "{after}");
         assert!(after.contains("still recent"), "{after}");
         assert!(after.contains("kept, unreadable"), "{after}");
+    }
+
+    /// A line with no timestamp of its own goes with the entry above it: the
+    /// old entry's second line is dropped with it, the fresh entry's is
+    /// kept, and a line above the first timestamp, which no entry owns, is
+    /// kept.
+    #[test]
+    fn trim_drops_a_whole_entry_with_its_untimed_lines() {
+        let dir = crate::scratch::root("problem-log-entries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.log");
+        let now = jiff::ZonedDateTime::now();
+        let old = crate::clock::rfc3339_local(&(&now - jiff::SignedDuration::from_hours(24 * 45)));
+        let fresh = crate::clock::rfc3339_local(&(&now - jiff::SignedDuration::from_hours(24)));
+        std::fs::write(
+            &path,
+            format!(
+                "orphan above every entry\n{old}  old entry\nhint: old second line\n\
+                 {fresh}  fresh entry\nhint: fresh second line\n"
+            ),
+        )
+        .unwrap();
+
+        trim(&path, 30).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("orphan above every entry\n{fresh}  fresh entry\nhint: fresh second line\n")
+        );
+    }
+
+    /// A line appended between the temp file's write and the rename is not
+    /// lost: the trim sees the log changed and starts again from it.
+    #[test]
+    fn trim_starts_again_when_a_line_lands_under_it() {
+        let dir = crate::scratch::root("problem-log-race");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.log");
+        let now = jiff::ZonedDateTime::now();
+        let old = crate::clock::rfc3339_local(&(&now - jiff::SignedDuration::from_hours(24 * 45)));
+        let fresh = crate::clock::rfc3339_local(&now);
+        std::fs::write(&path, format!("{old}  old\n")).unwrap();
+
+        let mut calls = 0;
+        trim_with(&path, 30, |log| {
+            calls += 1;
+            if calls == 1 {
+                let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+                file.write_all(format!("{fresh}  landed mid-trim\n").as_bytes())
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        assert_eq!(calls, 2, "the trim did not start again");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{fresh}  landed mid-trim\n")
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A running dispatcher's timer trims nothing before a day has passed
+    /// since the start, then trims once, and waits another day.
+    #[test]
+    fn the_daily_trim_runs_once_a_day() {
+        let (mut repo, base) = kept_fixture("problem-log-daily");
+        repo.config.housekeeping.retention_days = 30;
+        let old = crate::clock::rfc3339_local(
+            &(&jiff::ZonedDateTime::now() - jiff::SignedDuration::from_hours(24 * 45)),
+        );
+        let log = path(&repo);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let mut timer = DailyTrim::new(start);
+
+        std::fs::write(&log, format!("{old}  old\n")).unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(!timer.tick(&repo, start + 23 * hour));
+        assert!(std::fs::read_to_string(&log).unwrap().contains("old"));
+
+        assert!(timer.tick(&repo, start + DailyTrim::EVERY));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+
+        assert!(!timer.tick(&repo, start + DailyTrim::EVERY + 23 * hour));
+        assert!(timer.tick(&repo, start + 2 * DailyTrim::EVERY));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// `0` keeps every line, however old, and a longer window keeps what a
