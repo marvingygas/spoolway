@@ -1264,7 +1264,7 @@ fn worktree_recut(task: &str, why: Option<&str>) -> Problem {
 /// The `route.sent-back` line for a task an unattended run sent back to
 /// `target` because nobody staffs `blocked`, with the `reason` it was stopped
 /// for. The step is the one it stopped on.
-fn sent_back(task: &str, step: &str, target: &str, reason: &str) -> Problem {
+pub(crate) fn sent_back(task: &str, step: &str, target: &str, reason: &str) -> Problem {
     Problem::new(
         Kind::RouteSentBack,
         format!(
@@ -13725,6 +13725,105 @@ mod tests {
         assert!(has_branch(&repo, "task/demo"), "the branch is still there");
         repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
             .ok();
+    }
+
+    /// The orphan sweep is the only thing that frees a finished task's retained
+    /// branch, so a branch git refuses to delete there is a `git.branch-left`
+    /// naming its owner and the branch, not a silent leftover.
+    #[test]
+    fn the_orphan_sweep_logs_a_branch_it_cannot_delete() {
+        let (repo, _root_guard) = fixture("sweep-branch-left");
+        repo.git(&["branch", "task/gone"]).unwrap();
+        let elsewhere = crate::scratch::root("dispatch-sweep-branch-left-wt");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "task/gone",
+        ])
+        .unwrap();
+        // Archived: no `<id>.md` in the queue, but the archive still records
+        // the branch, which is how the sweep finds its owner.
+        let path = add_task_with(&repo, "gone", "done", |f| {
+            f.branch = Some("task/gone".into());
+        });
+        let task = reload(&path);
+        let archived = repo.archive_dir().join(format!("{}.md", task.id()));
+        std::fs::create_dir_all(repo.archive_dir()).unwrap();
+        std::fs::rename(&path, &archived).unwrap();
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        let mut report = Report::default();
+        dispatcher.sweep_orphaned_branches(&[], &mut report);
+
+        let left = lines_of(&report, Kind::GitBranchLeft);
+        assert_eq!(left.len(), 1, "{:?}", report.problems);
+        assert!(
+            left[0].contains(" task=gone branch=task/gone "),
+            "{}",
+            left[0]
+        );
+        assert!(has_branch(&repo, "task/gone"), "the branch is still there");
+        repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
+            .ok();
+    }
+
+    /// A trial arm whose branch `tear_down_checkout` kept for a sibling is
+    /// deleted by the discard itself, so a refusal there is a
+    /// `git.branch-left`. A branch already gone is not trouble and logs
+    /// nothing.
+    #[test]
+    fn a_trial_discard_logs_a_branch_it_cannot_delete_and_not_one_already_gone() {
+        let (repo, _root_guard) = fixture("discard-branch-left");
+        repo.git(&["branch", "task/arm"]).unwrap();
+        let elsewhere = crate::scratch::root("dispatch-discard-branch-left-wt");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "task/arm",
+        ])
+        .unwrap();
+        let path = add_task_with(&repo, "arm", "implement", |f| {
+            f.branch = Some("task/arm".into());
+        });
+        // A sibling still queued off the arm's branch, which is why
+        // `tear_down_checkout` keeps the branch and the discard deletes it.
+        add_task_with(&repo, "sibling", "queued", |f| {
+            f.depends_on = vec!["arm".into()];
+        });
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        let mut report = Report::default();
+        dispatcher.discard_arm(&mut reload(&path), &[], &mut report);
+
+        let left = lines_of(&report, Kind::GitBranchLeft);
+        assert_eq!(left.len(), 1, "{:?}", report.problems);
+        assert!(
+            left[0].contains(" task=arm branch=task/arm "),
+            "{}",
+            left[0]
+        );
+        assert!(has_branch(&repo, "task/arm"), "the branch is still there");
+
+        repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
+            .unwrap();
+        repo.git(&["branch", "-D", "task/arm"]).unwrap();
+        let mut again = Report::default();
+        dispatcher.discard_arm(&mut reload(&path), &[], &mut again);
+        assert!(
+            lines_of(&again, Kind::GitBranchLeft).is_empty(),
+            "{:?}",
+            again.problems
+        );
     }
 
     /// A task waiting in `pending/` — unqueued to be redone — is cut from its

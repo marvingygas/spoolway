@@ -380,6 +380,21 @@ pub fn report(
     for problem in &loop_spent {
         crate::problem_log::append(repo, problem);
     }
+    // The lane's own `--block` in an unattended run with nobody on `blocked`
+    // is sent back the same way the dispatcher sends a stopped lane back, and
+    // is logged under the same kind. Written after the save for the same
+    // reason: a report that failed to save has sent nothing back.
+    if let Some(target) = &resumed {
+        crate::problem_log::append(
+            repo,
+            &crate::dispatch::sent_back(
+                &id,
+                &current,
+                target,
+                &format!("`{current}` reported `{outcome}`"),
+            ),
+        );
+    }
 
     // Printed only now the task file is on disk: a note about a commit that
     // was made, next to a save that then failed, would be a lie in the log
@@ -8113,6 +8128,43 @@ mod tests {
             task.rounds_via("review", "implement"),
             1,
             "nobody decided this loop deserved another go, so its one spent round stands"
+        );
+    }
+
+    /// A lane's own `--block` in an unattended run with nobody on `blocked` is
+    /// answered by sending the task back to its step. The problem log says so
+    /// as a `route.sent-back` naming the task and the step it stopped on, the
+    /// same line the dispatcher writes for a lane it stopped itself.
+    #[test]
+    fn a_lane_block_the_run_answers_itself_logs_route_sent_back() {
+        let (repo, _root_guard) = unattended_fixture("unattended-sent-back-logged");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "stuck", &[]);
+
+        let mut pipelines = Pipelines::builtin();
+        for pipeline in pipelines.pipelines.values_mut() {
+            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
+        }
+        let mut task = queued(&repo, "stuck");
+        task.set_stage("review", None);
+        task.save().unwrap();
+
+        report_outcome(&repo, &pipelines, "stuck", Outcome::Block);
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("route.sent-back"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains(" task=stuck step=review ")
+                && lines[0].contains("went back to `review`"),
+            "{}",
+            lines[0]
         );
     }
 
