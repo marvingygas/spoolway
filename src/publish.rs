@@ -1,10 +1,10 @@
-//! Publish this VM's ledger as one CSV file, and its finished task files beside
+//! Publish this host's ledger as one CSV file, and its finished task files beside
 //! it, into a folder a team shares.
 //!
-//! The ledger (`usage.jsonl`) lives on the VM that wrote it, and no line says
+//! The ledger (`usage.jsonl`) lives on the host that wrote it, and no line says
 //! who that was. A team that wants its spend, pass rate and time side by side
 //! has no way to read them together. This module turns the whole ledger into
-//! one CSV per VM and repo, at a path no other VM writes, so any number of VMs
+//! one CSV per host and repo, at a path no other host writes, so any number of hosts
 //! can publish into the same folder with no merging and no locking between
 //! them. Whoever reads the folder needs no spoolway.
 //!
@@ -31,13 +31,13 @@
 //! makes no shared one.
 //!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
-//! prefix of the machine id, so two VMs cloned from one image still get a
+//! prefix of the machine id, so two hosts cloned from one image still get a
 //! folder each, and `<repo>` is the `origin` URL folded into a file name, so
 //! every clone of a repo names it the same way.
 //!
 //! When the shared folder is itself a git clone, the publish also commits its own
-//! CSV and `<repo>/` folder, pulls with rebase and pushes. Each VM writes only
-//! its own paths, so the pulls of different VMs never meet in one file.
+//! CSV and `<repo>/` folder, pulls with rebase and pushes. Each host writes only
+//! its own paths, so the pulls of different hosts never meet in one file.
 //!
 //! A running dispatcher publishes on a timer, with nobody watching its
 //! output, so a failure there would leave the team reading old numbers
@@ -104,8 +104,8 @@ const PREFERRED: [&str; 29] = [
     "complexity",
 ];
 
-/// How many characters of the machine id name a VM in its folder. Four is what
-/// keeps the folder name readable, and a collision needs two VMs of one
+/// How many characters of the machine id name a host in its folder. Four is what
+/// keeps the folder name readable, and a collision needs two hosts of one
 /// person with one hostname to share them as well.
 const ID_LEN: usize = 4;
 
@@ -157,7 +157,7 @@ pub struct Problems {
 fn off_reason(repo: &Repo) -> Option<String> {
     let shared = &repo.config.shared;
     if !shared.enabled {
-        return Some("`enabled = false` under [shared] stops this VM publishing".to_string());
+        return Some("`enabled = false` under [shared] stops this host publishing".to_string());
     }
     if shared.dir.trim().is_empty() {
         return Some(
@@ -170,7 +170,7 @@ fn off_reason(repo: &Repo) -> Option<String> {
 }
 
 /// Publish this project's ledger and finished task files. The caller has checked [`off_reason`] and
-/// holds the VM's publish lock.
+/// holds the host's publish lock.
 fn publish(repo: &Repo) -> Result<Outcome> {
     let shared = &repo.config.shared;
     let home = home_dir().context(
@@ -206,9 +206,9 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     let host = host_name(&home);
 
     let repo_name = path_safe(&repo_name)?;
-    let vm_dir = dir.join(path_safe(&person)?).join(&host);
-    let path = vm_dir.join(format!("{repo_name}.csv"));
-    let repo_dir = vm_dir.join(&repo_name);
+    let host_dir = dir.join(path_safe(&person)?).join(&host);
+    let path = host_dir.join(format!("{repo_name}.csv"));
+    let repo_dir = host_dir.join(&repo_name);
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
@@ -219,7 +219,7 @@ fn publish(repo: &Repo) -> Result<Outcome> {
         &repo_dir.join("problems.log"),
         &dir,
     )?;
-    // Still under the lock: a second publish on this VM must not commit
+    // Still under the lock: a second publish on this host must not commit
     // between the first one's write and its push.
     let pushed = share_by_git(&dir, &[&path, &repo_dir])?;
     Ok(Outcome::Wrote {
@@ -237,7 +237,7 @@ fn publish(repo: &Repo) -> Result<Outcome> {
 /// A file is written only when `dest` lacks it or holds other bytes, so a
 /// publish with nothing new writes nothing, which on a slow mount saves the
 /// time and in a git clone saves a commit every hour. Nothing is ever removed
-/// from `dest`: the local archive sweep frees this VM, and the team keeps the
+/// from `dest`: the local archive sweep frees this host, and the team keeps the
 /// record. A copy of an older task that a new task's id reuses is renamed
 /// beside it, not removed. Only `.md` files are taken, which leaves
 /// `index.jsonl` behind.
@@ -250,7 +250,7 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
     let mut added = 0;
     // A crash between a task file's write and its rename leaves `<id>.md.tmp`
     // here, and in a git clone `git add` of this folder would send it to the
-    // team. The publish lock means no other publish on this VM is writing one.
+    // team. The publish lock means no other publish on this host is writing one.
     // A removal that fails is an error, since the half file would be pushed.
     for stale in std::fs::read_dir(dest).into_iter().flatten().flatten() {
         if stale.path().to_string_lossy().ends_with(".md.tmp") {
@@ -553,11 +553,11 @@ fn last_dated_line(bytes: &[u8]) -> Option<String> {
         .map(|caps| caps[1].to_string())
 }
 
-/// The error for a finished task file, or the archive folder, this VM cannot
+/// The error for a finished task file, or the archive folder, this host cannot
 /// read.
 fn unreadable_task(path: &Path) -> String {
     format!(
-        "reading {}. Check that this VM can read it, then run `spoolway publish` again",
+        "reading {}. Check that this host can read it, then run `spoolway publish` again",
         path.display()
     )
 }
@@ -679,7 +679,7 @@ fn path_safe(name: &str) -> Result<String> {
     Ok(safe)
 }
 
-/// `<hostname>-<id>`: this VM's folder under the person's.
+/// `<hostname>-<id>`: this host's folder under the person's.
 fn host_name(home: &Path) -> String {
     // The kernel's own answer first: a minimal container or an Arch base has
     // no `hostname` program, and bash does not export `$HOSTNAME`, so asking
@@ -709,7 +709,7 @@ fn host_name(home: &Path) -> String {
         &home.join(".spoolway").join("machine-id"),
     );
     // A hostname that cannot be a folder name falls back to a fixed word
-    // rather than failing the publish: the id still keeps the VM apart.
+    // rather than failing the publish: the id still keeps the host apart.
     let hostname = path_safe(&hostname).unwrap_or_else(|_| "host".to_string());
     format!("{hostname}-{id}")
 }
@@ -719,7 +719,7 @@ fn host_name(home: &Path) -> String {
 /// `/etc/machine-id` where the machine has one. macOS has none, and a
 /// container may not either, so the fallback is an id made once and kept in
 /// `fallback`, which stays the same on every later publish. Without that, a
-/// VM that changed its id would leave its old file behind as if it were a
+/// host that changed its id would leave its old file behind as if it were a
 /// second machine.
 fn machine_id(source: &Path, fallback: &Path) -> String {
     let short = |text: &str| {
@@ -770,7 +770,7 @@ fn read_ledger(path: &Path) -> Result<Vec<Map<String, Value>>> {
         Err(err) => {
             return Err(err).with_context(|| {
                 format!(
-                    "reading {}. Check that this VM can read it, then run `spoolway publish` \
+                    "reading {}. Check that this host can read it, then run `spoolway publish` \
                      again",
                     path.display()
                 )
@@ -875,7 +875,7 @@ fn render(
 }
 
 /// The shared folder could not be made, or refused the file: a folder that is
-/// not mounted, a read-only share, or a folder this VM may not write. A type
+/// not mounted, a read-only share, or a folder this host may not write. A type
 /// of its own, so that [`failure_of`] can tell this failure, which has one
 /// known fix, from the others, whose own messages say what to do.
 #[derive(Debug)]
@@ -886,7 +886,7 @@ impl std::fmt::Display for NotWritable {
         write!(
             f,
             "cannot write into {}. Mount the shared folder, or set `dir` under [shared] to \
-             one this VM can write",
+             one this host can write",
             self.0.display()
         )
     }
@@ -962,7 +962,7 @@ fn git_in(dir: &Path, args: &[&str]) -> Result<GitRun> {
         }
         crate::mux::GitWithin::TimedOut => bail!(
             "`git {shown}` in {} did not finish within {} seconds and was stopped. Check that \
-             this VM can reach `origin`, then run `spoolway publish` again",
+             this host can reach `origin`, then run `spoolway publish` again",
             dir.display(),
             GIT_LIMIT.as_secs()
         ),
@@ -1007,7 +1007,7 @@ fn scrub_userinfo(text: &str) -> String {
     USERINFO.replace_all(text, "$1").into_owned()
 }
 
-/// When `shared` is itself a git clone, commit this VM's `paths` in it, pull and
+/// When `shared` is itself a git clone, commit this host's `paths` in it, pull and
 /// push, and return the remote's URL. In any other folder, return `None` and
 /// touch nothing.
 ///
@@ -1017,11 +1017,11 @@ fn scrub_userinfo(text: &str) -> String {
 /// repo's unpushed commits and rewrite them with the rebase.
 ///
 /// Only `paths` are named to `git add` and `git commit`, so a file the person
-/// left changed in the clone is never committed. Each VM writes only its own
+/// left changed in the clone is never committed. Each host writes only its own
 /// paths, so the rebase pull has nothing to merge. `--autostash` lets that
 /// pull run while such a file is still changed.
 ///
-/// A push that fails is pulled and pushed once more, since another VM may
+/// A push that fails is pulled and pushed once more, since another host may
 /// have pushed in between. A second failure is an error that names both. A
 /// pull that fails is not retried: it is put back as it was and reported.
 fn share_by_git(shared: &Path, paths: &[&Path]) -> Result<Option<String>> {
@@ -1100,7 +1100,7 @@ fn share_by_git(shared: &Path, paths: &[&Path]) -> Result<Option<String>> {
             // cause.
             bail!(
                 "the push was refused twice (first: {first}; second: {second}). Check that this \
-                 VM can push to {remote}, then run `spoolway publish` again"
+                 host can push to {remote}, then run `spoolway publish` again"
             );
         }
     }
@@ -1131,7 +1131,7 @@ fn pull(shared: &Path, branch: &str) -> Result<()> {
         // branch, which is told apart from one that did not answer.
         false if listed.status.ends_with(": 2") => return Ok(()),
         false => bail!(
-            "cannot reach `origin` from {}: {}. Check that the remote is up and this VM can \
+            "cannot reach `origin` from {}: {}. Check that the remote is up and this host can \
              read it, then run `spoolway publish` again",
             shared.display(),
             listed.stderr
@@ -1304,7 +1304,7 @@ impl Record {
 /// problem that has since been fixed. A sharing-off answer leaves the record
 /// as it is: nothing was tried.
 ///
-/// The record is read and written under the same one-per-VM lock as the
+/// The record is read and written under the same one-per-host lock as the
 /// publish. Without that, the timer's publish and one run from a shell could
 /// each read the record, and the one that finished first would have its
 /// result written over by the other's older answer.
@@ -1313,7 +1313,7 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
         return Ok(Outcome::Off(why));
     }
     let now = crate::clock::rfc3339(jiff::Timestamp::now());
-    // One publish per VM at a time: two would write the same `<file>.tmp` at
+    // One publish per host at a time: two would write the same `<file>.tmp` at
     // once and could splice their bytes, and the slower rename would find the
     // `.tmp` already gone. Without a home directory there is nothing to lock
     // under, and `publish` says so itself.
@@ -1662,7 +1662,7 @@ mod tests {
 {"ts":"t2","kind":"command","command":{"id":"c1","exit":0},"wall_s":3}
 {"ts":"t3","kind":"pi","dir":"/home/a, b/src","hand":true}"#,
         );
-        let (csv, rows) = render("alice", "vm-1a2b", "github.com/acme/webshop", &ledger);
+        let (csv, rows) = render("alice", "host-1a2b", "github.com/acme/webshop", &ledger);
         assert_eq!(rows, 3);
         let mut it = csv.lines();
         assert_eq!(
@@ -1672,15 +1672,15 @@ mod tests {
         );
         assert_eq!(
             it.next().unwrap(),
-            "alice,vm-1a2b,github.com/acme/webshop,t1,a,implement,claude,pass,,,5,7,1.5,,,"
+            "alice,host-1a2b,github.com/acme/webshop,t1,a,implement,claude,pass,,,5,7,1.5,,,"
         );
         assert_eq!(
             it.next().unwrap(),
-            "alice,vm-1a2b,github.com/acme/webshop,t2,,,command,,,3,,,,c1,0,"
+            "alice,host-1a2b,github.com/acme/webshop,t2,,,command,,,3,,,,c1,0,"
         );
         assert_eq!(
             it.next().unwrap(),
-            "alice,vm-1a2b,github.com/acme/webshop,t3,,,pi,,\"/home/a, b/src\",,,,,,,true"
+            "alice,host-1a2b,github.com/acme/webshop,t3,,,pi,,\"/home/a, b/src\",,,,,,,true"
         );
     }
 

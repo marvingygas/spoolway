@@ -986,9 +986,9 @@ publish_every = "1h"
 | `dir` | blank | The shared folder for the CSV and the finished task files, absolute or `~`-relative. Blank means nothing is published. |
 | `publish_every` | `1h` | How often a running dispatcher publishes the CSV and the task files. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
 | `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
-| `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
+| `enabled` | `true` | `false` stops this host publishing, whatever `dir` says. |
 
-Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM running spoolway then
+Sharing is on only when `dir` is set and `enabled` is not `false`. Every host running spoolway then
 writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
 in a spreadsheet, with no spoolway installed. Beside the CSV, each publish also copies the
 project's finished task files as written, with the lane text and absolute paths they hold, into
@@ -999,7 +999,7 @@ whole archive. See [Published as CSV](cost.md#published-as-csv).
 
 Put `dir` and `publish_every` in the tracked config, so the whole repo shares once. Each person's
 [overrides layer](#the-overrides-layer) then holds only what is theirs. The folder sits at a
-different path on each VM, so a person sets their own `dir`. They can set `person` too, and
+different path on each host, so a person sets their own `dir`. They can set `person` too, and
 `enabled = false` to opt out:
 
 ```toml
@@ -1012,7 +1012,7 @@ dir = "~/Sync/team-spoolway"
 
 A team can share the folder as a git repository. Each person clones it and sets `dir` to the
 clone. spoolway never clones it. When `dir` is the top level of a git clone, a publish also
-commits this VM's CSV and `<repo>/` folder, pulls with rebase and pushes the current branch to
+commits this host's CSV and `<repo>/` folder, pulls with rebase and pushes the current branch to
 `origin`. A `dir` that is only a folder inside some other checkout is written to and nothing more,
 so a home directory kept in git is never pushed.
 
