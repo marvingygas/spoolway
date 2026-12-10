@@ -983,17 +983,15 @@ pub fn stop_stray_opens(repo: &Repo, problems: &mut Vec<Problem>) {
         .map(|(_, task)| task)
         .collect();
     for (task, ran) in crate::tracking::stop_overdue_strays(repo, &waited_on) {
+        let after = crate::tracking::minutes(ran);
+        let said = format!(
+            "was still running after {after} and was stopped — nothing was queued for it. run \
+             `spoolway queue add` again, or let the job that fired it run again, to open it."
+        );
         problems.push(
-            Problem::new(
-                Kind::JobOpenStopped,
-                format!(
-                    "the open hook for `{task}` was still running after {} and was stopped — \
-                     nothing was queued for it. run `spoolway queue add` again, or let the job \
-                     that fired it run again, to open it.",
-                    crate::tracking::minutes(ran),
-                ),
-            )
-            .task_named(&task),
+            Problem::new(Kind::JobOpenStopped, format!("the open hook {said}"))
+                .task(&task)
+                .shown(format!("the open hook for `{task}` {said}")),
         );
     }
 }
@@ -2995,7 +2993,11 @@ mod tests {
         assert_eq!(state("young-1"), crate::command_step::RunState::Running);
         assert_eq!(state("audit-1"), crate::command_step::RunState::Running);
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("`stray-1`") && problems[0].contains("queue add"));
+        assert!(
+            problems[0].to_string().contains("`stray-1`")
+                && problems[0].line().contains(" task=stray-1  ")
+                && problems[0].contains("queue add")
+        );
         for id in ["young-1", "audit-1"] {
             runs.stop(&crate::command_step::Runs::key("open", id));
         }

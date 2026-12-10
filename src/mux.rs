@@ -2627,7 +2627,10 @@ impl Mux for Herdr {
             PromptOutcome::Stalled => {
                 // The lane's own name, not the wire spelling: this reaches a
                 // person, and a person addresses a lane as `<task> · <step>`.
-                bail!("herdr agent prompt {lane}: submission stalled even after Enter")
+                Err(crate::problem_log::LaneError::error(
+                    lane,
+                    format!("herdr agent prompt {lane}: submission stalled even after Enter"),
+                ))
             }
             PromptOutcome::Failed(err) => Err(err),
         }

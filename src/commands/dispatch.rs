@@ -391,10 +391,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         // the dispatcher that owns them.
         if !lock.still_held() {
             let line = crate::lock::lost_line(&repo.lock_file());
-            crate::problem_log::append(
-                repo,
-                &Problem::new(Kind::LockLost, line.as_str()).pid(std::process::id()),
-            );
+            crate::problem_log::append(repo, &crate::lock::lost_problem(&repo.lock_file()));
             match args.screen {
                 true => eprintln!("{line}"),
                 false => println!("  ! {line}"),
@@ -485,8 +482,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
             // A failed pass must not kill the loop: a transient herdr hiccup or
             // a half-written task file should cost one pass, not the run.
             Err(err) => {
-                let failure = Problem::new(Kind::PassFailed, format!("{err:#}"));
-                crate::problem_log::append(repo, &failure);
+                crate::problem_log::append(repo, &crate::problem_log::pass_failed(&err));
                 println!("  ! pass failed: {err:#}");
             }
         }

@@ -1146,14 +1146,15 @@ fn refired_note(id: &str, event: &str, kills: u32) -> String {
 
 /// The problem for a hook [`crate::tracking::fire`] could not start at all.
 fn hook_not_started(id: &str, err: &anyhow::Error) -> Problem {
+    let label = crate::commands::HOOK_FAILURE_LABEL;
     Problem::new(
         Kind::HookNotStarted,
-        format!(
-            "{}: the hook for {id} could not start ({err:#}).",
-            crate::commands::HOOK_FAILURE_LABEL
-        ),
+        format!("{label}: the hook could not start ({err:#})."),
     )
-    .task_named(id)
+    .task(id)
+    .shown(format!(
+        "{label}: the hook for {id} could not start ({err:#})."
+    ))
 }
 
 /// The reason a hook run ended after [`crate::tracking::LIFECYCLE_TIMEOUT`],
@@ -1749,7 +1750,7 @@ impl<'a> Dispatcher<'a> {
                         .lost_dependency_problems_of(t.id())
                         .into_iter()
                         .map(|sentence| {
-                            Problem::new(Kind::TaskLostDependency, sentence).task_named(t.id())
+                            Problem::new(Kind::TaskLostDependency, sentence).task(t.id())
                         })
                 }),
         );
@@ -2020,7 +2021,7 @@ impl<'a> Dispatcher<'a> {
             if let Some((reason, fix)) = base_problem(self.repo, &tasks[index], &mut remote_cache) {
                 report.problems.push(
                     Problem::new(Kind::TaskBaseConflict, format!("{reason} — {fix}"))
-                        .task_named(tasks[index].id()),
+                        .task(tasks[index].id()),
                 );
                 continue;
             }
@@ -2084,12 +2085,17 @@ impl<'a> Dispatcher<'a> {
                         Problem::new(
                             Kind::TaskStepUndefined,
                             format!(
-                                "sitting on `{stage}`, which pipeline `{}` does not define",
+                                "sitting on a step that pipeline `{}` does not define",
                                 pipeline.name
                             ),
                         )
                         .task(tasks[index].id())
-                        .step(&stage),
+                        .step(&stage)
+                        .shown(format!(
+                            "{}: sitting on `{stage}`, which pipeline `{}` does not define",
+                            tasks[index].id(),
+                            pipeline.name
+                        )),
                     );
                     continue 'tasks;
                 };
@@ -2318,13 +2324,17 @@ impl<'a> Dispatcher<'a> {
                                     Problem::new(
                                         Kind::LaneStopFailed,
                                         format!(
-                                            "could not stop the lane of `{}`, which is a command \
-                                             step now, so the command is not started: {err:#}",
-                                            step.id
+                                            "could not stop the lane left from when this step was \
+                                             an agent step, so the command is not started: {err:#}"
                                         ),
                                     )
                                     .task(&id)
-                                    .step(&step.id),
+                                    .step(&step.id)
+                                    .shown(format!(
+                                        "{id}: could not stop the lane of `{}`, which is a command \
+                                         step now, so the command is not started: {err:#}",
+                                        step.id
+                                    )),
                                 );
                                 continue;
                             }
@@ -2705,13 +2715,18 @@ impl<'a> Dispatcher<'a> {
                                     report.problems.push(
                                         Problem::new(
                                             Kind::LanePromptFailed,
-                                            format!(
-                                                "could not send `{}` its next opening message, will retry: {err:#}",
-                                                step.id
+                            format!(
+                                                "could not send its next opening message, will retry: {err:#}"
                                             ),
                                         )
                                         .task(tasks[index].id())
-                                        .step(&step.id),
+                                        .step(&step.id)
+                                        .shown(format!(
+                                            "{}: could not send `{}` its next opening message, \
+                                             will retry: {err:#}",
+                                            tasks[index].id(),
+                                            step.id
+                                        )),
                                     );
                                     continue;
                                 }
@@ -2865,13 +2880,15 @@ impl<'a> Dispatcher<'a> {
             if (stage == crate::pipeline::BLOCKED || stage == crate::pipeline::PAUSED)
                 && crate::tracking::stop_if_overdue(self.repo, task, stage).is_some()
             {
+                let whole = untracked_event_line(task.id(), stage, &timeout_reason());
                 report.problems.push(
                     Problem::new(
                         Kind::HookStopped,
-                        untracked_event_line(task.id(), stage, &timeout_reason()),
+                        whole.replacen(&format!("the issue for {}", task.id()), "its issue", 1),
                     )
-                    .task_named(task.id())
-                    .step(stage),
+                    .task(task.id())
+                    .field("event", stage)
+                    .shown(whole),
                 );
             }
         }
@@ -3246,18 +3263,22 @@ impl<'a> Dispatcher<'a> {
         // held task printed `nothing to do`. Said once, on the pass that
         // stops it, the way `pause_for_missing_start_branch` says its own.
         report.moved = true;
-        report.problems.push(
-            Problem::new(
-                Kind::HookStopped,
-                format!(
-                    "{}: {} log: {}",
-                    crate::commands::HOOK_FAILURE_LABEL,
-                    crate::tracking::stopped_sentence(task.id(), stage, reason),
-                    crate::repo::shorten_home(&log_path),
-                ),
+        let stopped = crate::tracking::stopped_sentence(task.id(), stage, reason);
+        let said = |sentence: &str| {
+            format!(
+                "{}: {sentence} log: {}",
+                crate::commands::HOOK_FAILURE_LABEL,
+                crate::repo::shorten_home(&log_path),
             )
-            .task_named(task.id())
-            .step(stage),
+        };
+        let without_task = stopped
+            .strip_prefix(&format!("{} ", task.id()))
+            .unwrap_or(&stopped);
+        report.problems.push(
+            Problem::new(Kind::HookStopped, said(without_task))
+                .task(task.id())
+                .field("event", stage)
+                .shown(said(&stopped)),
         );
         Ok(())
     }
@@ -3716,8 +3737,7 @@ impl<'a> Dispatcher<'a> {
                 report.problems.push(
                     Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
                         .task(task_id)
-                        .step(step_id)
-                        .field("lane", &lane.name),
+                        .step(step_id),
                 );
                 return false;
             }
@@ -3797,8 +3817,7 @@ impl<'a> Dispatcher<'a> {
             report.problems.push(
                 Problem::new(Kind::LaneFocusFailed, format!("{err:#}"))
                     .task(task_id)
-                    .step(step_id)
-                    .field("lane", &lane.name),
+                    .step(step_id),
             );
         }
         let stage = task.map(|t| t.stage()).unwrap_or(crate::pipeline::BLOCKED);
@@ -5461,7 +5480,8 @@ impl<'a> Dispatcher<'a> {
                             Ok(()) => early.closed.push(old.clone()),
                             Err(err) => report.problems.push(
                                 Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
-                                    .field("lane", &boot.name),
+                                    .task(task.id())
+                                    .step(&step.id),
                             ),
                         }
                     }
@@ -5868,10 +5888,15 @@ impl<'a> Dispatcher<'a> {
                     report.problems.push(
                         Problem::new(
                             Kind::RouteLoopUnchecked,
-                            format!("`{}`'s loop limit was not checked: {err:#}", step.id),
+                            format!("the loop limit was not checked: {err:#}"),
                         )
                         .task(task.id())
-                        .step(&step.id),
+                        .step(&step.id)
+                        .shown(format!(
+                            "{}: `{}`'s loop limit was not checked: {err:#}",
+                            task.id(),
+                            step.id
+                        )),
                     );
                     destination
                 }
@@ -6124,10 +6149,7 @@ impl<'a> Dispatcher<'a> {
                                         self.repo,
                                         &Problem::new(
                                             Kind::CommandLogUnkept,
-                                            format!(
-                                                "could not keep the log of `{}`: {err:#}",
-                                                step.id
-                                            ),
+                                            format!("could not keep the log of the run: {err:#}"),
                                         )
                                         .task(&id)
                                         .step(&step.id),
@@ -7045,7 +7067,7 @@ impl<'a> Dispatcher<'a> {
                         Problem::new(
                             Kind::CommandUnbanked,
                             format!(
-                                "could not save the Status Log line for background `{step_id}`: \
+                                "could not save the Status Log line for the background run: \
                                  {err:#}"
                             ),
                         )
@@ -7063,10 +7085,8 @@ impl<'a> Dispatcher<'a> {
             report.problems.push(
                 Problem::new(
                     Kind::CommandUnbanked,
-                    format!(
-                        "wrote the Status Log line for background `{step_id}` but could not bank \
-                         the run to the usage ledger, so the next pass will write it again"
-                    ),
+                    "wrote the Status Log line for the background run but could not bank \
+                     the run to the usage ledger, so the next pass will write it again",
                 )
                 .task(task.id())
                 .step(step_id),
@@ -9460,9 +9480,11 @@ fn prepare_boot(
     for old in &before {
         match close_limit_pane(mux, tabs, old) {
             Ok(()) => early.closed.push(old.clone()),
-            Err(err) => early
-                .problems
-                .push(Problem::new(Kind::LaneStopFailed, format!("{err:#}")).field("lane", &name)),
+            Err(err) => early.problems.push(
+                Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                    .task(task.id())
+                    .step(&step.id),
+            ),
         }
     }
     let (pane_id, replaced) = match fresh_pane {
@@ -15457,7 +15479,7 @@ mod tests {
         let held: Vec<_> = report
             .problems
             .iter()
-            .filter(|p| p.contains("`stranded`"))
+            .filter(|p| p.to_string().contains("`stranded`"))
             .collect();
         assert_eq!(held.len(), 1, "{:?}", report.problems);
         assert!(held[0].contains("`retired` is gone"), "{}", held[0]);
@@ -25809,10 +25831,9 @@ mod tests {
         for _ in 0..2 {
             let report = run_pass(&repo, &mux);
             assert!(
-                report
-                    .problems
-                    .iter()
-                    .any(|p| p.contains("`leaf` depends on `d1`, which is not a task")),
+                report.problems.iter().any(|p| p
+                    .to_string()
+                    .contains("`leaf` depends on `d1`, which is not a task")),
                 "problems: {:?}",
                 report.problems
             );
@@ -27557,9 +27578,10 @@ mod tests {
         let report = run_pass(&repo, &mux);
 
         assert!(
-            report.problems.iter().any(|p| p.sentence()
+            report.problems.iter().any(|p| p.to_string()
                 == "task `held` is based on `elsewhere` but depends on `first`, which is based \
-                    on `work` — a chain has one base. set `base:` in held to `work`."),
+                    on `work` — a chain has one base. set `base:` in held to `work`."
+                && p.sentence().starts_with("is based on `elsewhere`")),
             "{:?}",
             report.problems
         );
@@ -31406,7 +31428,7 @@ mod tests {
         let problems = reap();
         assert!(
             problems.iter().any(|p| p.to_string().contains("demo")
-                && p.contains("`implement`")
+                && p.line().contains(" step=implement  ")
                 && p.contains("usage ledger")),
             "{problems:?}"
         );
@@ -35017,7 +35039,10 @@ exit 0"#,
         let problem = report
             .problems
             .iter()
-            .find(|p| p.contains("demo stopped because its issue could not be marked as queued"))
+            .find(|p| {
+                p.to_string()
+                    .contains("demo stopped because its issue could not be marked as queued")
+            })
             .unwrap_or_else(|| panic!("no problem line: {:?}", report.problems));
         assert!(
             problem.contains("(the hook ran longer than 10m and was stopped)")
@@ -35064,7 +35089,7 @@ exit 0"#,
         let report = run_pass(&repo, &mux);
 
         assert!(
-            report.problems.iter().any(|p| p.contains(
+            report.problems.iter().any(|p| p.to_string().contains(
                 "the issue for demo was not updated when it was paused \
                      (the hook ran longer than 10m and was stopped). the task is fine."
             ) && !p.contains("issue_tracking")),
@@ -35100,9 +35125,14 @@ exit 0"#,
     #[test]
     fn hook_lines_that_are_not_stops_read_in_plain_words() {
         let err = anyhow::anyhow!("no such file");
+        let not_started = hook_not_started("demo", &err);
         assert_eq!(
-            hook_not_started("demo", &err).sentence(),
+            not_started.to_string(),
             "issue tracker: the hook for demo could not start (no such file)."
+        );
+        assert_eq!(
+            not_started.sentence(),
+            "issue tracker: the hook could not start (no such file)."
         );
         let reason = timeout_reason();
         assert_eq!(
@@ -35142,8 +35172,12 @@ exit 0"#,
         }
         assert_eq!(reload(&path).stage(), crate::pipeline::HOOK_FAILED);
         assert!(
-            problems.iter().any(|p| p.sentence().starts_with(
+            problems.iter().any(|p| p.to_string().starts_with(
                 "issue tracker: demo stopped because its issue could not be marked as \
+                     queued (error connecting to api.github.com). fix that, then run \
+                     `spoolway resume demo`. log: "
+            ) && p.sentence().starts_with(
+                "issue tracker: stopped because its issue could not be marked as \
                      queued (error connecting to api.github.com). fix that, then run \
                      `spoolway resume demo`. log: "
             ) && p.sentence().ends_with("queued.log")

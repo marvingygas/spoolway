@@ -406,7 +406,7 @@ task_doc "$LIVE/problem-log.md" problem-log "$BODY" "group: problem-log"
 must "problem-log queues" "$SPOOLWAY" queue add --from "$LIVE/problem-log.md"
 # A stage no pipeline defines is the cheapest real problem to manufacture:
 # `Dispatcher::pass` hits it on the very first pass, with nothing else to set
-# up first — the "sitting on `stage`, which pipeline ... does not define" arm
+# up first — the "sitting on a step that pipeline ... does not define" arm
 # in `src/dispatch.rs`.
 sed -i 's/^stage: .*/stage: not-a-real-step/' "$SPOOLWAY_PROJECT_HOME/queue/problem-log.md"
 

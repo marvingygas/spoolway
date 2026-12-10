@@ -83,7 +83,7 @@ kinds! {
     PassFailed => "pass.failed", Event,
         "A pass returned an error. The loop goes on to the next pass.";
     TaskUnparsable => "task.unparsable", Condition,
-        "A queue file did not parse, or repeated another file's id, and was skipped.";
+        "A queue file did not parse and was skipped.";
     TaskDuplicateId => "task.duplicate-id", Condition,
         "A queue file repeats the id of another queue file, and was skipped.";
     TaskLostDependency => "task.lost-dependency", Condition,
@@ -149,7 +149,7 @@ kinds! {
     LaneAliasesKept => "lane-aliases.kept", Event,
         "A task's herdr lane names could not be removed from `lane_aliases.json`.";
     TeardownStopFailed => "teardown.stop-failed", Event,
-        "A worktree cut or hook run could not be stopped before cleanup.";
+        "A task's worktree cut could not be stopped before its cleanup or unqueue.";
     ResumeFailed => "resume.failed", Event,
         "A task a stopping dispatcher parked could not be resumed at the next start.";
     UnqueueSkipped => "unqueue.skipped", Event,
@@ -175,9 +175,10 @@ kinds! {
 /// the sentence a person reads.
 ///
 /// The same value is printed on the dispatcher's stdout through [`Display`],
-/// which leads with the task id the way those lines always have. The fields
-/// are what moved out of the sentence, so the sentence alone does not
-/// repeat them.
+/// which leads with the task id the way those lines always have. A field
+/// carries what it names, so [`Problem::task`] and [`Problem::step`] take a
+/// leading mention of it off the sentence, and the stdout line keeps the
+/// sentence whole.
 ///
 /// [`Display`]: std::fmt::Display
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,11 +186,10 @@ pub struct Problem {
     kind: Kind,
     fields: Vec<(&'static str, String)>,
     sentence: String,
-    /// Whether the sentence already names the task, so [`Display`] does not
-    /// lead with it again.
-    ///
-    /// [`Display`]: std::fmt::Display
-    names_task: bool,
+    /// The whole line the dispatcher's stdout prints, when it is not
+    /// `<task>: <sentence>`: the sentence as it was before a field took a
+    /// mention out of it, or a wording shared with `spoolway doctor`.
+    shown: Option<String>,
 }
 
 impl Problem {
@@ -198,23 +198,50 @@ impl Problem {
             kind,
             fields: Vec::new(),
             sentence: sentence.into(),
-            names_task: false,
+            shown: None,
         }
     }
 
+    /// Adds `task=<id>`, and takes a leading mention of the task off the
+    /// sentence: `<id>: `, `task `<id>` ` or `<id> `. The line then says
+    /// the task once, in its field.
     pub fn task(self, id: impl std::fmt::Display) -> Self {
-        self.field("task", id)
+        let id = id.to_string();
+        let prefixes = [
+            format!("{id}: "),
+            format!("task `{id}` "),
+            format!("`{id}` "),
+            format!("{id} "),
+        ];
+        self.without_prefix(&prefixes).field("task", id)
     }
 
-    /// [`Problem::task`], for a sentence that already names the task in its
-    /// own words, such as one shared with `spoolway doctor`.
-    pub fn task_named(mut self, id: impl std::fmt::Display) -> Self {
-        self.names_task = true;
-        self.field("task", id)
-    }
-
+    /// Adds `step=<id>`, and takes a leading mention of the step off the
+    /// sentence: `` `<id>` `` or ``step `<id>` ``.
     pub fn step(self, id: impl std::fmt::Display) -> Self {
-        self.field("step", id)
+        let id = id.to_string();
+        let prefixes = [format!("`{id}` "), format!("step `{id}` ")];
+        self.without_prefix(&prefixes).field("step", id)
+    }
+
+    /// The whole line the dispatcher's stdout prints for this problem, for
+    /// a sentence that names the task or step in the middle, where no prefix
+    /// can come off. The log keeps the sentence given to [`Problem::new`].
+    pub fn shown(mut self, text: impl Into<String>) -> Self {
+        self.shown = Some(text.into());
+        self
+    }
+
+    fn without_prefix(mut self, prefixes: &[String]) -> Self {
+        let rest = prefixes
+            .iter()
+            .find_map(|prefix| self.sentence.strip_prefix(prefix.as_str()))
+            .map(str::to_string);
+        if let Some(rest) = rest {
+            let whole = std::mem::replace(&mut self.sentence, rest);
+            self.shown.get_or_insert(whole);
+        }
+        self
     }
 
     pub fn pid(self, pid: u32) -> Self {
@@ -269,10 +296,66 @@ impl Problem {
 
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.task_id().filter(|_| !self.names_task) {
-            Some(task) => write!(f, "{task}: {}", self.sentence),
-            None => f.write_str(&self.sentence),
+        match (&self.shown, self.task_id()) {
+            (Some(shown), _) => f.write_str(shown),
+            (None, Some(task)) => write!(f, "{task}: {}", self.sentence),
+            (None, None) => f.write_str(&self.sentence),
         }
+    }
+}
+
+/// An error raised for one lane, so a pass that fails on it can log which
+/// task and step it was. Its text is the whole message, lane name included,
+/// the way it always read on screen.
+#[derive(Debug)]
+pub struct LaneError {
+    task: String,
+    step: String,
+    message: String,
+}
+
+impl LaneError {
+    /// The error for `lane`, named `<task> · <step>`, saying `message`. A
+    /// name that is not in that shape gives a plain error, since there is
+    /// no task or step to carry.
+    pub fn error(lane: &str, message: String) -> anyhow::Error {
+        match lane.split_once(crate::mux::LANE_NAME_SEPARATOR) {
+            Some((task, step)) => anyhow::Error::new(LaneError {
+                task: task.to_string(),
+                step: step.to_string(),
+                message,
+            }),
+            None => anyhow::anyhow!(message),
+        }
+    }
+}
+
+impl std::fmt::Display for LaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LaneError {}
+
+/// The entry for a pass that returned `err`. An error that came from one
+/// lane carries its task and step as fields, and the sentence drops the
+/// lane's name, which they now say.
+pub fn pass_failed(err: &anyhow::Error) -> Problem {
+    let said = format!("{err:#}");
+    match err.downcast_ref::<LaneError>() {
+        Some(lane) => {
+            let name = format!(
+                " {}{}{}",
+                lane.task,
+                crate::mux::LANE_NAME_SEPARATOR,
+                lane.step
+            );
+            Problem::new(Kind::PassFailed, said.replacen(&name, "", 1))
+                .task(&lane.task)
+                .step(&lane.step)
+        }
+        None => Problem::new(Kind::PassFailed, said),
     }
 }
 
@@ -742,6 +825,61 @@ mod tests {
         assert_eq!(written.split(' ').nth(2), Some("launch.failed"));
     }
 
+    /// A field takes its mention off the front of the sentence, so the line
+    /// names the task and step once, and the dispatcher's own output keeps
+    /// the sentence whole.
+    #[test]
+    fn a_field_takes_its_leading_mention_off_the_sentence() {
+        let task = Problem::new(Kind::TeardownStopFailed, "demo: the cut is stopped.").task("demo");
+        assert_eq!(task.sentence(), "the cut is stopped.");
+        assert_eq!(task.to_string(), "demo: the cut is stopped.");
+
+        let held =
+            Problem::new(Kind::PipelineUnresolved, "task `demo` is held — fix it").task("demo");
+        assert_eq!(held.sentence(), "is held — fix it");
+        assert_eq!(held.to_string(), "task `demo` is held — fix it");
+
+        let step = Problem::new(Kind::LaunchFailed, "`implement` could not start")
+            .task("demo")
+            .step("implement");
+        assert_eq!(step.sentence(), "could not start");
+
+        let far = Problem::new(Kind::StepNoRun, "names no run")
+            .task("demo")
+            .step("implement");
+        assert_eq!(far.sentence(), "names no run");
+        assert_eq!(far.to_string(), "demo: names no run");
+    }
+
+    /// A pass error raised for one lane carries its task and step as fields
+    /// and drops the lane's name from the sentence; any other error does not.
+    #[test]
+    fn a_pass_error_for_one_lane_carries_its_task_and_step() {
+        let lane = "demo \u{b7} review-spec";
+        let err = LaneError::error(
+            lane,
+            format!("herdr agent prompt {lane}: submission stalled even after Enter"),
+        );
+        assert_eq!(
+            pass_failed(&err).line(),
+            format!(
+                "pass.failed  v={} task=demo step=review-spec  herdr agent prompt: submission \
+                 stalled even after Enter",
+                crate::release::current()
+            )
+        );
+        let wrapped = err.context("pass");
+        assert_eq!(
+            pass_failed(&wrapped).sentence(),
+            "pass: herdr agent prompt: submission stalled even after Enter"
+        );
+        let plain = anyhow::anyhow!("boom");
+        assert_eq!(
+            pass_failed(&plain).line(),
+            format!("pass.failed  v={}  boom", crate::release::current())
+        );
+    }
+
     /// A newline in a sentence becomes ` / `, so one problem is one line and
     /// every line starts with its own timestamp.
     #[test]
@@ -781,9 +919,9 @@ mod tests {
     }
 
     /// The task's id leads the text a person reads on stdout, as it always
-    /// has, unless the sentence already says it.
+    /// has, unless `shown` gives the whole text.
     #[test]
-    fn display_leads_with_the_task_unless_the_sentence_names_it() {
+    fn display_leads_with_the_task_unless_shown_gives_the_text() {
         assert_eq!(
             Problem::new(Kind::StepNoRun, "no run")
                 .task("demo")
@@ -791,10 +929,11 @@ mod tests {
             "demo: no run"
         );
         assert_eq!(
-            Problem::new(Kind::HookStopped, "demo stopped")
-                .task_named("demo")
+            Problem::new(Kind::HookStopped, "its issue was not updated")
+                .task("demo")
+                .shown("the issue for demo was not updated")
                 .to_string(),
-            "demo stopped"
+            "the issue for demo was not updated"
         );
         assert_eq!(Problem::new(Kind::PassFailed, "boom").to_string(), "boom");
     }

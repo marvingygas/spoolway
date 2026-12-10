@@ -30,7 +30,7 @@ For example:
 
 ```
 2026-12-09T15:16:00.085811863+01:00  dispatcher.stopped  v=0.20.0 pid=616  stopped: asked by the board, which was quitting; the board left before it exited
-2026-11-30T02:57:17.850711619+01:00  launch.failed  v=0.20.0 task=eval-one-walk-per-load step=review-spec  `review-spec` could not be started: pane `w1:p2` never reached its prompt after 1m00s
+2026-11-30T02:57:17.850711619+01:00  launch.failed  v=0.20.0 task=eval-one-walk-per-load step=review-spec  could not be started: pane `w1:p2` never reached its prompt after 1m00s
 ```
 
 The dispatcher prints the same problems on its own output. There the task's id leads the sentence,
@@ -60,7 +60,7 @@ does.
 
 | Kind | Type | Written when |
 |---|---|---|
-| `task.unparsable` | condition | A queue file did not parse, or repeated another file's id, and was skipped. |
+| `task.unparsable` | condition | A queue file did not parse and was skipped. |
 | `task.duplicate-id` | condition | A queue file repeats the id of another queue file, and was skipped. |
 | `task.lost-dependency` | condition | A queued task depends on an id that is not a task. |
 | `task.no-base` | condition | A queued task has no `base:`. |
@@ -102,7 +102,7 @@ does.
 | `teardown.retry` | event | A finished task's worktree could not be removed, so cleanup runs again next pass. |
 | `archive.index-stale` | event | The archive index was not updated, so its next read rebuilds it. |
 | `lane-aliases.kept` | event | A task's herdr lane names could not be removed from `lane_aliases.json`. |
-| `teardown.stop-failed` | event | A worktree cut or hook run could not be stopped before cleanup. |
+| `teardown.stop-failed` | event | A task's worktree cut could not be stopped before its cleanup or unqueue. |
 | `resume.failed` | event | A task a stopping dispatcher parked could not be resumed at the next start. |
 | `unqueue.skipped` | event | The board did not unqueue a task because a newer draft is already pending. |
 
