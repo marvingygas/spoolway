@@ -217,11 +217,17 @@ fn publish(repo: &Repo) -> Result<Outcome> {
 
     // Before the first write: a refused publish must leave the share, and in a
     // git clone the history, exactly as it found them.
-    claim(repo, &path, &repo_dir, &repo_name, &home)?;
+    let noted = claim(repo, &path, &repo_dir, &repo_name, &home)?;
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
+    // Only now that the CSV is in the share. A publish that failed on an
+    // unmounted share must not take a path from the checkout that holds it:
+    // the path looks free until the share is back.
+    if let Some(claims) = noted {
+        write_claims(&home, &claims)?;
+    }
     let tasks = copy_tasks(&repo.archive_dir(), &repo_dir.join("tasks"), &dir)?;
     let problems = copy_problems(
         &crate::problem_log::path(repo),
@@ -261,9 +267,9 @@ struct Claims {
 
 /// A second checkout of one repository tried to publish to a path another
 /// one writes. A type of its own, so that [`failure_of`] can keep its cause and
-/// its fix apart.
+/// its fix apart, and `main` can print it with the `error:` prefix.
 #[derive(Debug)]
-struct SecondCheckout {
+pub struct SecondCheckout {
     /// The checkout that already publishes there.
     other: PathBuf,
     /// The repository, as the file name spells it.
@@ -302,8 +308,8 @@ impl std::fmt::Display for SecondCheckout {
 
 impl std::error::Error for SecondCheckout {}
 
-/// Decide whether this checkout may write the shared `csv`, and note it as the
-/// writer when it may.
+/// Decide whether this checkout may write the shared `csv`. The answer is the
+/// claims to write once it has, or `None` when the note already names it.
 ///
 /// Two checkouts of one repository on one host name the same CSV and the same
 /// `<repo>/` folder, and each publish rewrites the CSV whole from its own
@@ -321,8 +327,14 @@ impl std::error::Error for SecondCheckout {}
 ///
 /// The caller holds the host's publish lock, which is what makes the read and
 /// the write one step: two publishes cannot each find a path free.
-fn claim(repo: &Repo, csv: &Path, repo_dir: &Path, repo_name: &str, home: &Path) -> Result<()> {
-    let file = home.join(".spoolway").join(CLAIMS_FILE);
+fn claim(
+    repo: &Repo,
+    csv: &Path,
+    repo_dir: &Path,
+    repo_name: &str,
+    home: &Path,
+) -> Result<Option<Claims>> {
+    let file = claims_file(home);
     let mut claims = match std::fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str::<Claims>(&text).map_err(|err| err.to_string()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Claims::default()),
@@ -343,7 +355,7 @@ fn claim(repo: &Repo, csv: &Path, repo_dir: &Path, repo_name: &str, home: &Path)
         checkout: repo.root.clone(),
     };
     match claims.claims.get(csv) {
-        Some(held) if *held == mine => return Ok(()),
+        Some(held) if *held == mine => return Ok(None),
         Some(held) if held.home != mine.home && (csv.exists() || repo_dir.exists()) => {
             return Err(SecondCheckout {
                 other: held.checkout.clone(),
@@ -356,7 +368,18 @@ fn claim(repo: &Repo, csv: &Path, repo_dir: &Path, repo_name: &str, home: &Path)
         _ => {}
     }
     claims.claims.insert(csv.to_path_buf(), mine);
-    let text = serde_json::to_string_pretty(&claims).context("writing the shared claims")?;
+    Ok(Some(claims))
+}
+
+/// Where the host keeps its claims.
+fn claims_file(home: &Path) -> PathBuf {
+    home.join(".spoolway").join(CLAIMS_FILE)
+}
+
+/// Put `claims` in the host's claims file, whole or not at all.
+fn write_claims(home: &Path, claims: &Claims) -> Result<()> {
+    let file = claims_file(home);
+    let text = serde_json::to_string_pretty(claims).context("writing the shared claims")?;
     crate::task::write_atomic(&file, text + "\n")
         .with_context(|| format!("writing {}", file.display()))
 }

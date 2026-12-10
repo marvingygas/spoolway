@@ -1407,8 +1407,8 @@ fn a_second_checkout_is_refused_before_it_writes() {
         .join(" ");
     let folder = csv.with_extension("");
     assert!(
-        said.contains(&format!(
-            "{} already publishes github.com-acme-webshop from this host, and two checkouts of \
+        said.starts_with(&format!(
+            "error: {} already publishes github.com-acme-webshop from this host, and two checkouts of \
              one repository on one host are not supported. Nothing was written. Turn sharing \
              off here with `spoolway config override --set shared.enabled=false`, or move {} \
              and {}/ out of the share, then run `spoolway publish`.",
@@ -1516,4 +1516,34 @@ fn a_refused_publish_in_a_git_share_makes_no_commit() {
     assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), commits);
     assert_eq!(git_at(&clone, &["rev-parse", "HEAD"]), head);
     assert_eq!(git_at(&clone, &["status", "--porcelain"]), "");
+}
+
+/// A publish that fails on an unmounted share does not take the path from the
+/// checkout that holds it: the path looks free only because the files are not
+/// there to see, and the first checkout is refused no differently after the
+/// share is back.
+#[test]
+fn a_failed_publish_does_not_take_a_path() {
+    let first = sharing_project();
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    let before = share_contents(&first);
+    let claims = first.base.join("home/.spoolway/shared-claims.json");
+    let noted = fs::read_to_string(&claims).unwrap();
+
+    // A file where the share's folder should be: nothing can be made there.
+    let away = first.base.join("shared-away");
+    fs::rename(&first.shared, &away).unwrap();
+    fs::write(&first.shared, "not a folder").unwrap();
+    let out = first.spoolway_in(&second, &["publish"]);
+    fs::remove_file(&first.shared).unwrap();
+    fs::rename(&away, &first.shared).unwrap();
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("already publishes"));
+
+    assert_eq!(fs::read_to_string(&claims).unwrap(), noted);
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
+    assert_eq!(share_contents(&first), before);
+    assert!(first.spoolway(&["publish"]).status.success());
 }
