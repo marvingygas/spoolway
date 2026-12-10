@@ -45,6 +45,7 @@ The fields are:
 | The model | `model=` |
 | The usage limit's window | `window=` |
 | How many reminders a lane needed | `reminders=` |
+| Which launch attempt failed | `attempt=` |
 | The exit code of a headless turn | `code=` |
 | How long a condition lasted | `lasted=` |
 | How many passes saw a condition | `passes=` |
