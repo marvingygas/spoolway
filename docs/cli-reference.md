@@ -1182,7 +1182,8 @@ local line it does not hold, in the local order, and a line the local trim drops
 
 Two checkouts of one repository on one host would write the same CSV and replace each other's rows. So
 the host notes which project home, and which checkout, wrote each CSV path, in
-`~/.spoolway/shared-claims.json`. A publish from another project home is refused before it writes anything,
+`~/.spoolway/shared-claims.json`. The path is the CSV's real path, so a symlink or `..` that reaches one
+folder by two names counts as one path. Two mounts of one folder count as two. A publish from another project home is refused before it writes anything,
 for as long as the CSV or the `<repo>/` folder is still in the share. A path with no note goes to the
 first checkout that publishes to it, which includes every share published before the note existed. The
 note does not change when its checkout turns sharing off, points `[shared] dir` elsewhere or is
