@@ -558,6 +558,10 @@ between the four parts. The kind comes from a fixed list, so logs can be counted
 fields are `key=value` pairs that name the task, step or process the line is about. The page
 [The problem log](problem-log.md) gives the full shape and lists every kind.
 
+A problem that lasts across passes is written once when it starts and once when it ends. The
+dispatcher keeps the open ones in `problems-open.json` in the project home, so a restart does not
+write them again.
+
 ```
 2026-12-09T15:16:00.085811863+01:00  dispatcher.stopped  v=0.20.0 pid=70211  stopped: asked by the board, which was quitting; the board left before it exited
 ```
