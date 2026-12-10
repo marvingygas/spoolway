@@ -344,12 +344,15 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
 /// An entry is one line that starts with a time, and every line after it that
 /// does not. A message can hold newlines, such as git's stderr, and a
 /// continuation line like `hint: ...` repeats across entries, so entries are
-/// compared whole. Lines before the first timed one are the tail of an entry
-/// the local trim dropped. Its first line is gone, so they are left out.
+/// compared whole. Lines of the local log before the first timed one belong
+/// to no entry, such as the tail an older release's trim left when it dropped
+/// only an entry's first line, so they are left out. Such lines in `dest` are
+/// kept, since they have no time to age them by.
 ///
 /// The local log is read while lanes append to it and while the local trim
-/// rewrites it, and `dest` never loses a line, so a half-read entry would stay
-/// in the share for ever and the whole one would follow it. The log is used
+/// rewrites it, and `dest` loses a line only once it is older than `days`, so
+/// a half-read entry would stay in the share for months and the whole one
+/// would follow it. The log is used
 /// only when two reads agree ([`settled`]); a log that keeps changing adds
 /// nothing this time and is tried again at the next publish. A final piece
 /// with no newline is a line still being written and is left the same way.
@@ -387,7 +390,7 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path, days: u64) -> Result<
             });
         }
     };
-    let mut kept = match std::fs::read(dest) {
+    let kept = match std::fs::read(dest) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => {
@@ -1635,7 +1638,11 @@ pub fn run(repo: &Repo) -> Result<()> {
                 // inside the window prints the line it always has.
                 let dropped = match problems.dropped {
                     0 => String::new(),
-                    n => format!(", {} older than {} days dropped", thousands(n), problems.days),
+                    n => format!(
+                        ", {} older than {} days dropped",
+                        thousands(n),
+                        problems.days
+                    ),
                 };
                 println!(
                     "wrote   {}  {} {noun}, {} new{dropped}",

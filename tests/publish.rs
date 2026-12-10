@@ -395,7 +395,10 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
 
     let log = project.problem_log();
     // Inside the local window, which every command's sweep trims to.
-    let old = format!("{}  git.branch-kept  v=0.20.0 task=a  old problem", days_ago(3));
+    let old = format!(
+        "{}  git.branch-kept  v=0.20.0 task=a  old problem",
+        days_ago(3)
+    );
     let same = format!("{}  git.branch-kept  v=0.20.0 task=b  first", days_ago(2));
     let twin = format!("{}  git.branch-kept  v=0.20.0 task=b  second", days_ago(2));
     fs::write(&log, format!("{old}\n{same}\n")).unwrap();
@@ -468,7 +471,10 @@ fn the_share_drops_entries_older_than_its_window_and_never_takes_them_back() {
         "{}  git.branch-kept  v=0.20.0 task=a  ancient\nhint: its second line\n",
         days_ago(200)
     );
-    let recent = format!("{}  git.branch-kept  v=0.20.0 task=b  recent\n", days_ago(1));
+    let recent = format!(
+        "{}  git.branch-kept  v=0.20.0 task=b  recent\n",
+        days_ago(1)
+    );
     fs::write(&log, &recent).unwrap();
     let said = project.ok(&["publish"]);
     let copy = project

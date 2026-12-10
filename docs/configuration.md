@@ -987,13 +987,14 @@ publish_every = "1h"
 | `publish_every` | `1h` | How often a running dispatcher publishes the CSV and the task files. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
 | `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
 | `enabled` | `true` | `false` stops this VM publishing, whatever `dir` says. |
+| `retention_days` | `180` | Days a line stays in this VM's shared `problems.log`. A publish drops older lines and never copies an older local line back. `0` keeps every line, and doctor warns. |
 
 Sharing is on only when `dir` is set and `enabled` is not `false`. Every VM running spoolway then
 writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
 in a spreadsheet, with no spoolway installed. Beside the CSV, each publish also copies the
 project's finished task files as written, with the lane text and absolute paths they hold, into
 `<repo>/tasks/`. It copies the project's problem log as written to `<repo>/problems.log` beside
-them, and that copy only gains lines: a line the local trim drops stays. There is no key for
+them. That copy keeps a line the local trim drops, until it is older than `retention_days`. There is no key for
 either: wherever sharing is on, the copy happens, and the first publish after an upgrade copies the
 whole archive. See [Published as CSV](cost.md#published-as-csv).
 
