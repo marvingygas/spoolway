@@ -2287,6 +2287,8 @@ The failure counts toward the launch-failure ceiling described under [Restarts, 
 escalation](#restarts-laps-and-escalation). A dispatcher that is killed while it waits leaves
 the fetch running.
 
+A failed or stopped fetch opens `git.fetch-failed` in the [problem log](problem-log.md). The next fetch of that base that works clears it.
+
 Before a pass cuts that worktree, it asks `origin` whether the base exists there, with `git ls-remote
 --heads origin <base>`. The dispatcher waits at most 10 seconds for the answer, then stops the
 command and the transport it started. A task whose base is not a local branch and whose `origin`

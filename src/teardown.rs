@@ -85,6 +85,23 @@ pub(crate) struct OffBranch {
     pub(crate) reason: String,
 }
 
+/// The `git.branch-left` line for a task branch cleanup found, decided to
+/// delete, and could not. Only a delete that runs once git has confirmed
+/// the branch exists is reported, by `show-ref` or by the listing the orphan
+/// sweep walks: a branch that is already gone is not trouble. The branch
+/// stays until a person deletes it, so the sentence says the command.
+pub(crate) fn branch_left(task: &str, branch: &str, err: &anyhow::Error) -> Problem {
+    Problem::new(
+        Kind::GitBranchLeft,
+        format!(
+            "could not delete branch `{branch}`, so it stays: {err:#}. to remove it, run \
+             `git branch -D {branch}`"
+        ),
+    )
+    .task(task)
+    .field("branch", branch)
+}
+
 /// The branch `task`'s worktree is meant to be on.
 fn task_branch(task: &Task) -> String {
     task.front
@@ -554,7 +571,7 @@ impl<'a> Dispatcher<'a> {
         // lets a branch retained for *its* sake, earlier in the chain, be
         // freed the moment it turns out nothing needs it any more.
         let remaining = self.repo.tasks().unwrap_or_default();
-        self.sweep_orphaned_branches(&remaining);
+        self.sweep_orphaned_branches(&remaining, report);
 
         report
             .actions
@@ -927,7 +944,9 @@ impl<'a> Dispatcher<'a> {
                     return false;
                 }
             } else if task.front.trial.is_some() {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+                if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                    report.problems.push(branch_left(task.id(), &branch, &e));
+                }
             } else if let Some(why) = self.branch_keep_reason(&branch, task.front.base.as_deref()) {
                 report.problems.push(
                     Problem::new(
@@ -936,8 +955,8 @@ impl<'a> Dispatcher<'a> {
                     )
                     .task(task.id()),
                 );
-            } else {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+            } else if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                report.problems.push(branch_left(task.id(), &branch, &e));
             }
         }
         true
@@ -1134,7 +1153,7 @@ impl<'a> Dispatcher<'a> {
     /// the work it holds. Once it is pushed — or, with no remote, once its
     /// base branch contains it — this is what frees it; nothing re-visits an
     /// archived task's own cleanup to do it there.
-    fn sweep_orphaned_branches(&mut self, tasks: &[Task]) {
+    pub(super) fn sweep_orphaned_branches(&mut self, tasks: &[Task], report: &mut Report) {
         let Ok(listing) = self.repo.git(&[
             "for-each-ref",
             "--format=%(refname:short)",
@@ -1182,7 +1201,12 @@ impl<'a> Dispatcher<'a> {
             {
                 continue;
             }
-            let _ = self.repo.git(&["branch", "-D", branch]);
+            // The listing above just named this branch, so a refusal here is
+            // git's and not a branch already gone. This delete is the only
+            // thing that ever frees it, so a refusal is said.
+            if let Err(e) = self.repo.git(&["branch", "-D", branch]) {
+                report.problems.push(branch_left(id, branch, &e));
+            }
         }
     }
 
@@ -1510,7 +1534,7 @@ impl<'a> Dispatcher<'a> {
     /// reclaimed. `record_usage` diffs against what the ledger already holds,
     /// so a dispatcher that banks the same lane later still writes nothing
     /// twice.
-    fn discard_arm(&mut self, task: &mut Task, lanes: &[Lane], report: &mut Report) {
+    pub(super) fn discard_arm(&mut self, task: &mut Task, lanes: &[Lane], report: &mut Report) {
         let pipeline = self
             .pipelines
             .for_task(task)
@@ -1581,10 +1605,34 @@ impl<'a> Dispatcher<'a> {
         // else will free it either: `sweep_orphaned_branches` finds a
         // branch's owner by reading the task that recorded it, and a discard
         // has just removed that task. So the arm's own branch goes here, directly.
-        // A second delete of one `tear_down_checkout` already took is a git
-        // failure and nothing more.
+        // A branch `tear_down_checkout` already took is gone, and deleting it
+        // again would be a git failure and nothing more, so only a branch
+        // that still exists is deleted, and only its refusal is said.
         if let Some(branch) = task.front.branch.clone().filter(|_| !task.front.borrowed) {
-            let _ = self.repo.git(&["branch", "-D", &branch]);
+            let still_there = self
+                .repo
+                .git(&[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .is_ok();
+            // `tear_down_checkout` deletes a trial arm's branch itself when no
+            // sibling holds it, and says so when git refuses. Trying again
+            // would be refused the same way and say it twice.
+            let said = report.problems.iter().any(|p| {
+                p.kind() == Kind::GitBranchLeft
+                    && p.fields()
+                        .iter()
+                        .any(|(k, v)| k == "branch" && *v == branch)
+            });
+            if still_there
+                && !said
+                && let Err(e) = self.repo.git(&["branch", "-D", &branch])
+            {
+                report.problems.push(branch_left(task.id(), &branch, &e));
+            }
         }
 
         runs.reclaim_task(task.id());
@@ -1860,6 +1908,14 @@ pub fn discard_trial(
     println!("  read      spoolway eval --by task --trial {trial}");
     for problem in &report.problems {
         eprintln!("  {problem}");
+    }
+    // No dispatcher pass is carrying this report, so nothing else writes it to
+    // the problem log. The branch a discard could not delete is the one trouble
+    // that outlives the command, so it goes there too.
+    for problem in &report.problems {
+        if problem.kind() == Kind::GitBranchLeft {
+            crate::problem_log::append(repo, problem);
+        }
     }
     Ok(())
 }

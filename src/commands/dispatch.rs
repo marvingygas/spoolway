@@ -330,6 +330,8 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // moment a pass finds nothing to move, so the count only ever measures
     // one unbroken streak, never the run's total.
     let mut consecutive_working: u32 = 0;
+    // Whether the queue is cycling: see [`crate::dispatch::cycling`].
+    let mut cycling = false;
 
     // Whatever the last stop interrupted — the dispatch tab's stop popup,
     // `interrupt them now` — goes back to work before the first pass, so
@@ -427,11 +429,16 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 println!("  ! {problem}");
             }
         }
-        // The config conditions are opened by a reload, which nothing repeats
-        // while they hold, so each pass counts itself against them here.
+        // The config conditions are opened by a reload, and a failed fetch by
+        // a cut, which nothing repeats while they hold, so each pass counts
+        // itself against them here.
         crate::problem_open::count_open(
             repo,
-            &[Kind::ConfigReloadFailed, Kind::ConfigRecordFailed],
+            &[
+                Kind::ConfigReloadFailed,
+                Kind::ConfigRecordFailed,
+                Kind::GitFetchFailed,
+            ],
         );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
             .with_memory(std::mem::take(&mut pass_memory));
@@ -452,8 +459,12 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         });
         daily_trim.tick(&live, std::time::Instant::now());
         match outcome {
-            Ok(report) => {
+            Ok(mut report) => {
                 worked = skip_wait(&report, consecutive_working);
+                cycling = crate::dispatch::cycling(&report, consecutive_working, cycling);
+                if cycling {
+                    report.problems.push(crate::dispatch::cycling_problem());
+                }
                 // The ceiling drains rather than kills: the run is over, but not
                 // until whatever is mid-turn has had its chance to report. A
                 // lane torn down halfway spent its tokens and produced nothing.
@@ -497,6 +508,13 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 println!("  ! pass failed: {err:#}");
             }
         }
+
+        // Closed first, so a failure this pass just recorded is not opened
+        // and closed in the same breath.
+        close_unfetched_bases(repo);
+        // Taken after the pass whether or not it succeeded, since a cut that
+        // ran before an error still fetched.
+        settle_fetches(repo, crate::mux::take_fetches());
 
         // Spent, and nothing left running to spend more. The queue keeps its
         // place: every task is where its last lane left it, and the next run
@@ -1730,6 +1748,48 @@ fn check_task_bases(repo: &Repo, tasks: &[Task]) -> Result<()> {
     Ok(())
 }
 
+/// Opens or closes `git.fetch-failed` for each base a cut fetched: a failure
+/// opens it for its base, and the next success of that base closes it.
+fn settle_fetches(repo: &Repo, fetches: Vec<(String, Option<Problem>)>) {
+    for (base, failed) in fetches {
+        match failed {
+            Some(problem) => crate::problem_open::raise(repo, &problem),
+            None => crate::problem_open::clear(
+                repo,
+                Kind::GitFetchFailed,
+                &[("base".to_string(), base)],
+            ),
+        }
+    }
+}
+
+/// Closes a `git.fetch-failed` whose base no queued task will cut from. Only
+/// a later fetch of the same base closes the condition, and nothing fetches a
+/// base again once its tasks are gone: the queue emptied while the machine was
+/// offline, the task was unqueued, or the branch it started from was merged
+/// and deleted. Left open, the condition would count passes for good.
+///
+/// A base counts as wanted when a queued task names it as its `base:` or
+/// `starts_from:`, or as the branch or base of a dependency. That is more than
+/// one cut fetches, which only delays closing a condition and never closes one
+/// a cut could still raise or clear. When the queue cannot be read nothing is
+/// closed.
+fn close_unfetched_bases(repo: &Repo) {
+    crate::problem_open::clear_unwanted(repo, Kind::GitFetchFailed, "base", || {
+        let tasks = repo.tasks().ok()?;
+        let mut wanted = std::collections::BTreeSet::new();
+        for task in &tasks {
+            wanted.extend(task.front.base.clone());
+            wanted.extend(task.front.starts_from.clone());
+            for dep in &task.front.depends_on {
+                wanted.extend(repo.dependency_own_branch(dep).ok());
+                wanted.extend(repo.task(dep).ok().and_then(|dep| dep.front.base));
+            }
+        }
+        Some(wanted)
+    });
+}
+
 /// Settle the books on what the run was holding.
 ///
 /// Both ways a dispatcher ends come through here — the queue emptying, and a
@@ -1819,6 +1879,76 @@ mod tests {
     use super::*;
     use crate::commands::testutil::fixture;
     use crate::screen::corner::TOP_LEFT;
+
+    /// The `git.fetch-failed` lines in the problem log, each as its text.
+    fn fetch_lines(repo: &Repo) -> Vec<String> {
+        std::fs::read_to_string(crate::problem_log::path(repo))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("  git.fetch-failed  "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn failed_fetch(base: &str) -> (String, Option<Problem>) {
+        let problem =
+            Problem::new(Kind::GitFetchFailed, "`git fetch` failed: offline").field("base", base);
+        (base.to_string(), Some(problem))
+    }
+
+    /// A recorded failure opens the condition for its base once, however many
+    /// passes record it again, and a later recorded success closes it with its
+    /// `cleared` line. A success for another base closes nothing.
+    #[test]
+    fn a_failed_fetch_opens_the_condition_and_a_good_one_clears_it() {
+        let (repo, _root) = fixture("settle-fetches");
+
+        settle_fetches(&repo, vec![failed_fetch("main")]);
+        settle_fetches(&repo, vec![failed_fetch("main")]);
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("base=main"), "{}", lines[0]);
+
+        settle_fetches(&repo, vec![("other".to_string(), None)]);
+        assert_eq!(fetch_lines(&repo).len(), 1, "another base's success");
+
+        settle_fetches(&repo, vec![("main".to_string(), None)]);
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("cleared") && lines[1].contains("base=main"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    /// A failure for a base no queued task names can never be closed by a
+    /// later fetch, so it is closed once nothing is left to cut from it. One
+    /// a queued task still names stays open.
+    #[test]
+    fn a_failed_fetch_for_a_base_no_task_wants_is_closed() {
+        let (repo, _root) = fixture("close-unfetched-bases");
+        crate::commands::testutil::add(&repo, "demo", &[]);
+        settle_fetches(
+            &repo,
+            vec![failed_fetch("plan/demo"), failed_fetch("task/gone")],
+        );
+        assert_eq!(fetch_lines(&repo).len(), 2);
+
+        close_unfetched_bases(&repo);
+
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("cleared") && lines[2].contains("base=task/gone"),
+            "{}",
+            lines[2]
+        );
+
+        std::fs::remove_file(repo.queue_dir().join("demo.md")).unwrap();
+        close_unfetched_bases(&repo);
+        assert_eq!(fetch_lines(&repo).len(), 4, "the last task's base closes");
+    }
 
     /// A first pass that fails stamps `first-pass` all the same, and a later
     /// pass does not stamp again.

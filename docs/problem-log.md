@@ -37,6 +37,9 @@ The fields are:
 | The task | `task=` |
 | The dependency | `dep=` |
 | The step | `step=` |
+| The step a task went to after a spent `loop:` | `to=` |
+| The base branch a fetch was for | `base=` |
+| The task branch that could not be deleted | `branch=` |
 | The process | `pid=` |
 | The queue file | `file=` |
 | The cron job | `job=` |
@@ -76,6 +79,10 @@ The two `config.` kinds are opened when a config reload fails. A good reload cle
 The `lane.limit` kind is opened when a lane's transcript ends in a usage limit or rate limit reply. It carries `model=` and `window=`, and the sentence reads `resets <time>`. It is cleared when the model writes a turn after the reply.
 
 The `lane.trust-dialog` kind is opened while a Claude lane waits on its trust dialog. It is cleared once the lane is seen idle, working or done, or is gone.
+
+The `route.loop-spent` kind carries `step=` with the step whose `loop:` budget is spent and `to=` with its loop exit. The `route.cycling` kind is opened on the pass after 100 passes in a row have moved a task, and is cleared by the first pass that moves nothing. The `task.held` kind carries `task=` and is cleared once `gh` can answer.
+
+The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, or says the fetch was stopped, and says what the cut uses instead: the base as last fetched, the local branch, or that this checkout has no such branch. It is opened by a failed or stopped fetch of a base. It is cleared by the next fetch of that base that works, or once no queued task names that base any more. A checkout with no `origin` never opens it, and neither does a base that `origin` does not have, such as a branch that only this checkout holds.
 
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
@@ -128,6 +135,10 @@ line when it starts and a `cleared` line when it ends.
 | `pipeline.unresolved` | condition | No pipeline could be found for a task. |
 | `route.fall-through` | condition | Skipped steps did not settle on a step, so the pipeline's `on_pass` wiring likely cycles. |
 | `route.loop-unchecked` | event | A step's loop limit could not be checked because its pipeline went missing mid-pass. |
+| `route.loop-spent` | event | A step used its whole `loop:` budget, so the task went to its loop exit. Carries `step=` and `to=`. |
+| `route.sent-back` | event | An unattended run had no one on `blocked`, so the task went back to its step. |
+| `route.cycling` | condition | Passes kept moving tasks without the queue settling. |
+| `task.held` | condition | `gh` could not say whether a parent's work landed, so the task waits. |
 | `step.no-agent` | condition | A lane step reached the scheduler with no `agent:`. |
 | `step.agent-undefined` | condition | A step names an agent profile the config does not define. |
 | `step.no-run` | condition | A command step names no `run:`. |
@@ -166,6 +177,10 @@ line when it starts and a `cleared` line when it ends.
 | `workspace.shared-unknown` | event | Whether a workspace is shared could not be told, so it was left standing. |
 | `git.branch-undeletable` | event | A task branch could not be deleted. |
 | `git.branch-kept` | event | A task branch was kept because it holds work no remote has, or something still needs it. |
+| `git.branch-left` | event | A task branch could not be deleted, so it stays. Carries `branch=`. |
+| `git.fetch-failed` | condition | Fetching a base failed, so worktrees are cut from a stale base. Carries `base=`. |
+| `worktree.recut` | event | A worktree was missing or half cut, and was cut again. |
+| `workspace.reopened` | event | herdr no longer had a task's workspace, so it was opened again. |
 | `teardown.held` | event | Cleanup held a task on `blocked`: it was off its branch, or its uncommitted work could not be recorded. |
 | `teardown.retry` | event | A finished task's worktree could not be removed, so cleanup runs again next pass. |
 | `archive.index-stale` | event | The archive index was not updated, so its next read rebuilds it. |
