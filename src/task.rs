@@ -1813,15 +1813,7 @@ fn write_replacing(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
 
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let pid = std::process::id();
-    let call = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.{pid}-{call}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("spoolway")
-    ));
+    let tmp = temp_path(path, parent);
     {
         // Every error here is named by `path`, never `tmp` — `tmp` is a
         // hidden, pid-and-counter-named file nobody asked for and nothing
@@ -1851,6 +1843,22 @@ fn write_replacing(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// A temp file in `parent` to write `path`'s new contents into before a
+/// rename: `.<name>.<pid>-<n>.tmp`, numbered per call so no two writes share
+/// one, whichever process or thread makes them. The one place that shape is
+/// made, so [`sweep_stale_tmp`] always reads back the pid of the writer.
+pub fn temp_path(path: &Path, parent: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let call = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(
+        ".{}.{pid}-{call}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("spoolway")
+    ))
 }
 
 /// Remove the `.<name>.<pid>-<n>.tmp` files in `dir` whose writer is gone.

@@ -606,6 +606,10 @@ fn write_line(path: &Path, problem: &Problem) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    // Waits out a trim that is replacing the file, so this line lands in the
+    // file the trim leaves. Appended without it once the wait is up: a lost
+    // problem costs more than the rare line a trim could drop.
+    let _lock = crate::lock::LedgerLock::acquire(&lock_path(path));
     let now = crate::clock::rfc3339_local(&jiff::ZonedDateTime::now());
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -620,6 +624,14 @@ fn write_line(path: &Path, problem: &Problem) -> Result<()> {
     file.write_all(line.as_bytes())
         .with_context(|| format!("appending to {}", path.display()))?;
     Ok(())
+}
+
+/// The lock an append and a trim of the log at `path` share:
+/// `<path>.lock`, beside it.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
 }
 
 /// How many times [`trim`] starts again when the log changed under it.
@@ -643,10 +655,15 @@ const TRIM_TRIES: usize = 3;
 /// log. A no-op, not an error, when there is nothing to trim yet.
 ///
 /// Another process may append while this runs, and a plain rewrite would
-/// lose that line. So the kept lines go to a temp file, the log is read again
-/// just before the rename, and the trim starts over when it changed. The
-/// temp file is named the way [`crate::task::sweep_stale_tmp`] sweeps, which
-/// runs first, so a trim killed before its rename leaves nothing for good.
+/// lose that line. Every append through [`write_line`] takes the lock at
+/// [`lock_path`] that the trim holds from its first read to its rename, so it
+/// waits and lands in the new file. An append that went ahead without the
+/// lock, because a holder kept it past its wait or an older release wrote
+/// it, can still land in the old file; the log is read again just before the
+/// rename and the trim starts over when it changed, which catches every such
+/// line but one that lands between that read and the rename. The temp file
+/// comes from [`crate::task::temp_path`], so [`crate::task::sweep_stale_tmp`],
+/// which runs first, removes one a killed trim left.
 fn trim(path: &Path, days: u64) -> Result<()> {
     trim_with(path, days, |_| {})
 }
@@ -667,6 +684,18 @@ fn trim_with(path: &Path, days: u64, mut between: impl FnMut(&Path)) -> Result<(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // No log is nothing to trim, and taking the lock would make the `logs/`
+    // folder on every command of a project that never had a problem.
+    if !path.exists() {
+        return Ok(());
+    }
+    // Held from the first read to the rename, so an append that takes it
+    // waits for the new file instead of landing in the one being replaced.
+    // A holder past the wait is left to finish, and the trim comes at the
+    // next call.
+    let Ok(_lock) = crate::lock::LedgerLock::acquire(&lock_path(path)) else {
+        return Ok(());
+    };
     crate::task::sweep_stale_tmp(parent);
     for _ in 0..TRIM_TRIES {
         let raw = match std::fs::read_to_string(path) {
@@ -677,17 +706,7 @@ fn trim_with(path: &Path, days: u64, mut between: impl FnMut(&Path)) -> Result<(
         let Some(out) = trimmed(&raw, cutoff) else {
             return Ok(());
         };
-        // Numbered per call, the way `crate::task::write_atomic` numbers its
-        // own, so no two trims share a temp file whichever thread runs them.
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let call = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".{}.{}-{call}.tmp",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("problems"),
-            std::process::id()
-        ));
+        let tmp = crate::task::temp_path(path, parent);
         std::fs::write(&tmp, out).with_context(|| format!("trimming {}", path.display()))?;
         between(path);
         let now = std::fs::read_to_string(path).unwrap_or_default();
@@ -877,8 +896,46 @@ mod tests {
         );
     }
 
-    /// A line appended between the temp file's write and the rename is not
-    /// lost: the trim sees the log changed and starts again from it.
+    /// An append made while a trim holds the log waits for the rename and
+    /// lands in the trimmed file, so the trim has no need to start again.
+    #[test]
+    fn an_append_waits_for_a_trim_and_lands_in_the_new_file() {
+        let dir = crate::scratch::root("problem-log-locked");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.log");
+        let old = crate::clock::rfc3339_local(
+            &(&jiff::ZonedDateTime::now() - jiff::SignedDuration::from_hours(24 * 45)),
+        );
+        std::fs::write(&path, format!("{old}  old\n")).unwrap();
+
+        let mut calls = 0;
+        let mut writer = None;
+        trim_with(&path, 30, |log| {
+            calls += 1;
+            let at = log.to_path_buf();
+            writer = Some(std::thread::spawn(move || {
+                append_at(&at, &Problem::new(Kind::PassFailed, "landed mid-trim"));
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(
+                std::fs::read_to_string(log).unwrap(),
+                format!("{old}  old\n"),
+                "the append did not wait for the trim"
+            );
+        })
+        .unwrap();
+        writer.unwrap().join().unwrap();
+
+        assert_eq!(calls, 1, "the trim started again");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("  old"), "{after}");
+        assert!(after.contains("landed mid-trim"), "{after}");
+        assert!(!lock_path(&path).exists(), "the lock was left behind");
+    }
+
+    /// A line an append writes without the lock, between the temp file's
+    /// write and the re-read, is not lost: the trim sees the log changed and
+    /// starts again from it.
     #[test]
     fn trim_starts_again_when_a_line_lands_under_it() {
         let dir = crate::scratch::root("problem-log-race");
@@ -1003,6 +1060,18 @@ mod tests {
         assert!(!after.contains("forty-five"), "{after}");
         assert!(after.contains("ten"), "{after}");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A trim with no log yet makes nothing: no `logs/` folder and no lock
+    /// file, since every command's sweep runs it.
+    #[test]
+    fn a_trim_with_no_log_makes_no_folder() {
+        let dir = crate::scratch::root("problem-log-no-folder");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs").join("proj.log");
+        trim(&path, 30).unwrap();
+        assert!(!dir.join("logs").exists());
     }
 
     /// No file yet is not an error — a fresh project's first problem should

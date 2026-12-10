@@ -905,7 +905,6 @@ fn bad_values_are_refused() {
     );
 }
 
-/// `git` in `dir`, panicking with git's message when it refuses.
 /// The time `days` ago, written the way a problem log line starts.
 fn days_ago(days: i64) -> String {
     (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days))
@@ -913,6 +912,7 @@ fn days_ago(days: i64) -> String {
         .to_string()
 }
 
+/// `git` in `dir`, panicking with git's message when it refuses.
 fn git_at(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])

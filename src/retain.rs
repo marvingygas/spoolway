@@ -242,8 +242,8 @@ fn max_age(days: u64) -> Option<Duration> {
 
 fn sweep_now(repo: &Repo) {
     // One file, read and rewritten whole, so it takes nothing from the
-    // deletion budget. Here and not only at a dispatcher's start, so a
-    // project that is never dispatched still ages its log out.
+    // deletion budget. Here, at every command's start, so a project that is
+    // never dispatched still ages its log out.
     crate::problem_log::open(repo);
     let mut budget = SWEEP_LIMIT;
     if let Some(max_age) = max_age(repo.config.housekeeping.retention_days) {

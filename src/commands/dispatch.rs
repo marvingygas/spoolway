@@ -3188,9 +3188,9 @@ mod tests {
         }
     }
 
-    /// The zero-window note keeps doctor's words but wraps at the gate's 80
-    /// columns. The plan's drawing puts `kept` on the first line, which makes
-    /// it 81 columns, so `kept` moves down and `30` wraps on its own.
+    /// The zero-window note keeps doctor's words and wraps at the gate's 80
+    /// columns: the first line breaks before `kept`, and `30` wraps onto a
+    /// line of its own.
     #[test]
     fn the_zero_retention_note_wraps_at_80_columns_in_the_gate() {
         let note = "housekeeping.retention_days is 0, so the problem log and every run log \

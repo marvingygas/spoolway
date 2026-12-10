@@ -460,7 +460,8 @@ impl Default for IssueTrackingConfig {
 ///
 /// The tracked config says where the folder is and how often to publish, once
 /// for everyone. A person's overrides layer then changes only what is theirs:
-/// their name, the folder's path on their VM, the interval, or `enabled`.
+/// their name, the folder's path on their VM, the interval, `enabled`, or
+/// how long their shared problem log keeps a line (`retention_days`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SharedConfig {
