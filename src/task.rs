@@ -1913,6 +1913,21 @@ impl LoadProblem {
             )
         }
     }
+
+    /// [`LoadProblem::skipped_line`] as a problem-log entry. The file's name
+    /// is also a field, so a count by file does not depend on where the
+    /// project home sits.
+    pub fn skipped_problem(&self) -> crate::problem_log::Problem {
+        let kind = match self.duplicate {
+            true => crate::problem_log::Kind::TaskDuplicateId,
+            false => crate::problem_log::Kind::TaskUnparsable,
+        };
+        let file = self.path.file_name().map_or_else(
+            || self.path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        crate::problem_log::Problem::new(kind, self.skipped_line()).field("file", file)
+    }
 }
 
 /// Load every `*.md` task file in a directory, sorted by id for stable

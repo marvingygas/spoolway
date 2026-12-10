@@ -387,9 +387,9 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
         home.file_name().unwrap().to_string_lossy()
     ));
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let old = "2026-11-01T10:00:00+00:00  old problem";
-    let same = "2026-11-02T10:00:00+00:00  first";
-    let twin = "2026-11-02T10:00:00+00:00  second";
+    let old = "2026-11-01T10:00:00+00:00  git.branch-kept  v=0.20.0 task=a  old problem";
+    let same = "2026-11-02T10:00:00+00:00  git.branch-kept  v=0.20.0 task=b  first";
+    let twin = "2026-11-02T10:00:00+00:00  git.branch-kept  v=0.20.0 task=b  second";
     fs::write(&log, format!("{old}\n{same}\n")).unwrap();
 
     let said = project.ok(&["publish"]);

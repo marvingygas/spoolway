@@ -9,6 +9,13 @@
 //! somebody cleared it. This is where that trouble goes instead: appended
 //! here, in full, and left off the board entirely.
 //!
+//! A line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, built by
+//! [`Problem`]. The kind comes from the fixed list in [`Kind`], so a team can
+//! count kinds across many users' logs, and the task, step or pid a line
+//! concerns sit in `key=value` fields instead of in the sentence. The time
+//! stays first because `trim` here and `copy_problems` in `src/publish.rs`
+//! both find an entry by it.
+//!
 //! The module also keeps copies of failed command steps' logs, in
 //! `logs/<home's name>/` beside the problem log. It already owns the `logs/`
 //! path, and a failed step's log is the other record of the same trouble.
@@ -19,6 +26,271 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::repo::Repo;
+
+/// The longest sentence a line carries, in characters. A cause is often a
+/// whole error chain or a command's stderr; the start of it names the fault,
+/// and the rest only makes every line of a shared log longer.
+const SENTENCE_MAX: usize = 300;
+
+macro_rules! kinds {
+    ($($variant:ident => $name:literal, $type:ident, $when:literal;)*) => {
+        /// What kind of trouble a line records. The list is fixed: a team
+        /// counts kinds across many users' logs, so a kind is never spelled
+        /// two ways and never built from a message.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Kind {
+            $($variant),*
+        }
+
+        impl Kind {
+            /// Every kind, in the order `docs/problem-log.md` lists them.
+            #[cfg(test)]
+            pub const ALL: &'static [Kind] = &[$(Kind::$variant),*];
+
+            /// The kind as it is written in a line.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Kind::$variant => $name),*
+                }
+            }
+
+            /// Whether the problem lasts across passes or happens once.
+            #[cfg(test)]
+            pub fn is_condition(self) -> bool {
+                match self {
+                    $(Kind::$variant => stringify!($type) == "Condition"),*
+                }
+            }
+
+            /// When the kind is written, in the words the docs table uses.
+            #[cfg(test)]
+            pub fn when(self) -> &'static str {
+                match self {
+                    $(Kind::$variant => $when),*
+                }
+            }
+        }
+    };
+}
+
+kinds! {
+    DispatcherStopped => "dispatcher.stopped", Event,
+        "A dispatcher stopped on ctrl-c, an empty queue, a spend ceiling, or when the board asked it to.";
+    DispatcherExited => "dispatcher.exited", Event,
+        "The dispatcher the board started exited on its own. Carries the exit status and the last of what it said.";
+    LockLost => "lock.lost", Event,
+        "A dispatcher found `dispatch.pid` no longer named it, and stopped.";
+    PassFailed => "pass.failed", Event,
+        "A pass returned an error. The loop goes on to the next pass.";
+    TaskUnparsable => "task.unparsable", Condition,
+        "A queue file did not parse, or repeated another file's id, and was skipped.";
+    TaskDuplicateId => "task.duplicate-id", Condition,
+        "A queue file repeats the id of another queue file, and was skipped.";
+    TaskLostDependency => "task.lost-dependency", Condition,
+        "A queued task depends on an id that is not a task.";
+    TaskNoBase => "task.no-base", Condition,
+        "A queued task has no `base:`.";
+    TaskBaseConflict => "task.base-conflict", Condition,
+        "A task's `base:` disagrees with its branch or the remote.";
+    TaskStepUndefined => "task.step-undefined", Condition,
+        "A task sits on a step its pipeline does not define.";
+    TaskPaused => "task.paused", Event,
+        "A task was paused because the branch it starts from does not exist.";
+    PipelineUnresolved => "pipeline.unresolved", Condition,
+        "No pipeline could be found for a task.";
+    RouteFallThrough => "route.fall-through", Condition,
+        "Skipped steps did not settle on a step, so the pipeline's `on_pass` wiring likely cycles.";
+    RouteLoopUnchecked => "route.loop-unchecked", Event,
+        "A step's loop limit could not be checked because its pipeline went missing mid-pass.";
+    StepNoAgent => "step.no-agent", Condition,
+        "A lane step reached the scheduler with no `agent:`.";
+    StepAgentUndefined => "step.agent-undefined", Condition,
+        "A step names an agent profile the config does not define.";
+    StepNoRun => "step.no-run", Condition,
+        "A command step names no `run:`.";
+    LaneStopFailed => "lane.stop-failed", Event,
+        "A lane, or the pane of an earlier step, could not be stopped or closed.";
+    TabFailed => "tab.failed", Event,
+        "A herdr tab could not be listed, closed or renamed.";
+    LanePromptFailed => "lane.prompt-failed", Event,
+        "A lane's next opening message could not be sent. It is tried again.";
+    LaneFocusFailed => "lane.focus-failed", Event,
+        "A finished lane's pane could not be focused.";
+    LaunchFailed => "launch.failed", Event,
+        "A step could not be started after its last attempt, or its pane never became ready.";
+    HookNotStarted => "hook.not-started", Event,
+        "A lifecycle hook could not be started.";
+    HookStopped => "hook.stopped", Event,
+        "A lifecycle hook was stopped after running past its limit.";
+    CommandLogUnkept => "command.log-unkept", Event,
+        "A failed command step's log could not be copied beside the problem log.";
+    CommandUnbanked => "command.unbanked", Event,
+        "A background command's Status Log line or ledger row could not be written.";
+    LanesWriteFailed => "lanes.write-failed", Event,
+        "`lanes.json` could not be written.";
+    LanesUnparsable => "lanes.unparsable", Event,
+        "`lanes.json` did not parse, so the pass started from no lane records.";
+    LockTaskHeld => "lock.task-held", Event,
+        "A live process still held a task's lock after the wait, so a save, report or edit went ahead without it.";
+    WorktreeRemoveFailed => "worktree.remove-failed", Event,
+        "A worktree could not be removed.";
+    WorkspaceSharedUnknown => "workspace.shared-unknown", Event,
+        "Whether a workspace is shared could not be told, so it was left standing.";
+    GitBranchUndeletable => "git.branch-undeletable", Event,
+        "A task branch could not be deleted.";
+    GitBranchKept => "git.branch-kept", Event,
+        "A task branch was kept because it holds work no remote has, or something still needs it.";
+    TeardownHeld => "teardown.held", Event,
+        "Cleanup held a task on `blocked`: it was off its branch, or its uncommitted work could not be recorded.";
+    TeardownRetry => "teardown.retry", Event,
+        "A finished task's worktree could not be removed, so cleanup runs again next pass.";
+    ArchiveIndexStale => "archive.index-stale", Event,
+        "The archive index was not updated, so its next read rebuilds it.";
+    LaneAliasesKept => "lane-aliases.kept", Event,
+        "A task's herdr lane names could not be removed from `lane_aliases.json`.";
+    TeardownStopFailed => "teardown.stop-failed", Event,
+        "A worktree cut or hook run could not be stopped before cleanup.";
+    ResumeFailed => "resume.failed", Event,
+        "A task a stopping dispatcher parked could not be resumed at the next start.";
+    UnqueueSkipped => "unqueue.skipped", Event,
+        "The board did not unqueue a task because a newer draft is already pending.";
+    ConfigReloadFailed => "config.reload-failed", Condition,
+        "`config.toml` did not reload, so the run stays on the last good one.";
+    ConfigRecordFailed => "config.record-failed", Condition,
+        "The last good config could not be recorded in the project home.";
+    ReloadRefused => "reload.refused", Event,
+        "A reload request was refused and nothing changed.";
+    ReloadAnswerFailed => "reload.answer-failed", Event,
+        "The answer to a reload request could not be written.";
+    FirstPassUnwritten => "first-pass.unwritten", Event,
+        "The `first-pass` file could not be written, so the dispatch tab's popup stays up.";
+    JobFailed => "job.failed", Event,
+        "A cron job could not be read, locked, fired or recorded.";
+    JobOpenStopped => "job.open-stopped", Event,
+        "An `open` hook a stopped `queue add` left running was stopped.";
+}
+
+/// One line of the problem log, before it is written: a kind from the fixed
+/// list, the fields that say which task, step or process it concerns, and
+/// the sentence a person reads.
+///
+/// The same value is printed on the dispatcher's stdout through [`Display`],
+/// which leads with the task id the way those lines always have. The fields
+/// are what moved out of the sentence, so the sentence alone does not
+/// repeat them.
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    kind: Kind,
+    fields: Vec<(&'static str, String)>,
+    sentence: String,
+    /// Whether the sentence already names the task, so [`Display`] does not
+    /// lead with it again.
+    ///
+    /// [`Display`]: std::fmt::Display
+    names_task: bool,
+}
+
+impl Problem {
+    pub fn new(kind: Kind, sentence: impl Into<String>) -> Self {
+        Problem {
+            kind,
+            fields: Vec::new(),
+            sentence: sentence.into(),
+            names_task: false,
+        }
+    }
+
+    pub fn task(self, id: impl std::fmt::Display) -> Self {
+        self.field("task", id)
+    }
+
+    /// [`Problem::task`], for a sentence that already names the task in its
+    /// own words, such as one shared with `spoolway doctor`.
+    pub fn task_named(mut self, id: impl std::fmt::Display) -> Self {
+        self.names_task = true;
+        self.field("task", id)
+    }
+
+    pub fn step(self, id: impl std::fmt::Display) -> Self {
+        self.field("step", id)
+    }
+
+    pub fn pid(self, pid: u32) -> Self {
+        self.field("pid", pid)
+    }
+
+    /// Adds `key=value`. A value is one word: whitespace in it would break
+    /// counting by field, so any is written as `_`. A value that is a phrase
+    /// belongs in the sentence.
+    pub fn field(mut self, key: &'static str, value: impl std::fmt::Display) -> Self {
+        let value: String = value
+            .to_string()
+            .chars()
+            .map(|c| if c.is_whitespace() { '_' } else { c })
+            .collect();
+        self.fields.push((key, value));
+        self
+    }
+
+    /// The sentence as given, before the line's folding and cut.
+    #[cfg(test)]
+    pub fn sentence(&self) -> &str {
+        &self.sentence
+    }
+
+    /// Whether the sentence holds `needle`.
+    #[cfg(test)]
+    pub fn contains(&self, needle: &str) -> bool {
+        self.sentence.contains(needle)
+    }
+
+    /// The text after the time: `<kind>  v=<version> <fields>  <sentence>`,
+    /// with two spaces between the parts. A newline in the sentence becomes
+    /// ` / `, so an entry is always one line and `trim` and the publish
+    /// split find a timestamp at the start of every line. A sentence longer
+    /// than [`SENTENCE_MAX`] keeps its start and ends with `…`.
+    pub fn line(&self) -> String {
+        let mut head = format!("v={}", crate::release::current());
+        for (key, value) in &self.fields {
+            head.push_str(&format!(" {key}={value}"));
+        }
+        format!("{}  {head}  {}", self.kind.as_str(), fold(&self.sentence))
+    }
+
+    fn task_id(&self) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(key, _)| *key == "task")
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.task_id().filter(|_| !self.names_task) {
+            Some(task) => write!(f, "{task}: {}", self.sentence),
+            None => f.write_str(&self.sentence),
+        }
+    }
+}
+
+/// `text` on one line, cut to [`SENTENCE_MAX`] characters.
+fn fold(text: &str) -> String {
+    let parts: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let one = parts.join(" / ");
+    if one.chars().count() <= SENTENCE_MAX {
+        return one;
+    }
+    let mut cut: String = one.chars().take(SENTENCE_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
 
 /// Where one project's problems accumulate: `<repo.home's own
 /// parent>/logs/<home's own directory name>.log` — `~/.spoolway/logs/…` for
@@ -158,17 +430,17 @@ pub fn open(repo: &Repo) {
 /// let this stop a pass. A pass's own trouble is written here whether or not
 /// a board is drawn; `drain_keys`' failed keypress only where one is, since
 /// there are no keys to read without a board to read them for.
-pub fn append(repo: &Repo, message: &str) {
-    let _ = write_line(&path(repo), message);
+pub fn append(repo: &Repo, problem: &Problem) {
+    let _ = write_line(&path(repo), problem);
 }
 
 /// [`append`], for a caller that holds the log's path but not the `Repo` —
 /// the dispatch tab's child, which outlives the call that started it.
-pub fn append_at(path: &Path, message: &str) {
-    let _ = write_line(path, message);
+pub fn append_at(path: &Path, problem: &Problem) {
+    let _ = write_line(path, problem);
 }
 
-fn write_line(path: &Path, message: &str) -> Result<()> {
+fn write_line(path: &Path, problem: &Problem) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -183,7 +455,7 @@ fn write_line(path: &Path, message: &str) -> Result<()> {
     // fix and its reasoning in `usage::append`. Several calls in `dispatch.rs`
     // land in this file, so it is appended to from more than one place in a
     // single pass, let alone across runs.
-    let line = format!("{now}  {message}\n");
+    let line = format!("{now}  {}\n", problem.line());
     file.write_all(line.as_bytes())
         .with_context(|| format!("appending to {}", path.display()))?;
     Ok(())
@@ -446,5 +718,136 @@ mod tests {
             log_path.display(),
             fixture_root.display()
         );
+    }
+
+    /// A line reads `<kind>  v=<version> <fields>  <sentence>`, with two
+    /// spaces between the parts, so the kind is the third space-separated
+    /// field once the time and the empty field between its two spaces are
+    /// counted. A problem with no fields still keeps the version.
+    #[test]
+    fn a_line_leads_with_its_kind_then_the_version_and_fields() {
+        let v = crate::release::current();
+        let problem = Problem::new(Kind::LaunchFailed, "it did not start")
+            .task("demo")
+            .step("implement");
+        assert_eq!(
+            problem.line(),
+            format!("launch.failed  v={v} task=demo step=implement  it did not start")
+        );
+        assert_eq!(
+            Problem::new(Kind::PassFailed, "boom").line(),
+            format!("pass.failed  v={v}  boom")
+        );
+        let written = format!("2026-12-10T10:00:00+01:00  {}", problem.line());
+        assert_eq!(written.split(' ').nth(2), Some("launch.failed"));
+    }
+
+    /// A newline in a sentence becomes ` / `, so one problem is one line and
+    /// every line starts with its own timestamp.
+    #[test]
+    fn a_newline_in_the_sentence_becomes_a_slash() {
+        let problem = Problem::new(
+            Kind::TeardownHeld,
+            "held.\n    nothing was removed.\r\nthen resume",
+        );
+        let line = problem.line();
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        assert!(
+            line.ends_with("held. / nothing was removed. / then resume"),
+            "{line}"
+        );
+    }
+
+    /// A sentence over 300 characters keeps its start and ends with `…`, and
+    /// is exactly 300 characters long. One at the limit is left alone, and a
+    /// multi-byte character is never split.
+    #[test]
+    fn a_long_sentence_is_cut_to_three_hundred_characters() {
+        let at_limit = "x".repeat(300);
+        assert_eq!(fold(&at_limit), at_limit);
+        let long = format!("start {}", "é".repeat(400));
+        let cut = fold(&long);
+        assert_eq!(cut.chars().count(), 300);
+        assert!(cut.starts_with("start é") && cut.ends_with('…'), "{cut}");
+    }
+
+    /// A field value is one word, so counting by field never splits a value.
+    #[test]
+    fn a_field_value_holds_no_space() {
+        let line = Problem::new(Kind::JobFailed, "x")
+            .field("job", "nightly build")
+            .line();
+        assert!(line.contains(" job=nightly_build  "), "{line}");
+    }
+
+    /// The task's id leads the text a person reads on stdout, as it always
+    /// has, unless the sentence already says it.
+    #[test]
+    fn display_leads_with_the_task_unless_the_sentence_names_it() {
+        assert_eq!(
+            Problem::new(Kind::StepNoRun, "no run")
+                .task("demo")
+                .to_string(),
+            "demo: no run"
+        );
+        assert_eq!(
+            Problem::new(Kind::HookStopped, "demo stopped")
+                .task_named("demo")
+                .to_string(),
+            "demo stopped"
+        );
+        assert_eq!(Problem::new(Kind::PassFailed, "boom").to_string(), "boom");
+    }
+
+    /// A written line is timestamped first, and `trim` still reads that
+    /// timestamp from the new shape.
+    #[test]
+    fn a_written_line_is_trimmed_by_its_time() {
+        let dir = crate::scratch::root("problem-log-written");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proj.log");
+        let _ = std::fs::remove_file(&path);
+        append_at(&path, &Problem::new(Kind::PassFailed, "a\nb"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 1, "{raw}");
+        trim(&path, 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        trim(&path, 1_000_000).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    /// Kinds are lower-case words joined by `.` and `-`, and none is listed
+    /// twice.
+    #[test]
+    fn kinds_are_unique_dotted_lower_case_names() {
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in Kind::ALL {
+            let name = kind.as_str();
+            assert!(
+                name.contains('.')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '.' || c == '-'),
+                "{name}"
+            );
+            assert!(seen.insert(name), "{name} is listed twice");
+        }
+    }
+
+    /// `docs/problem-log.md` lists every kind with its type and when it is
+    /// written, in the words this list carries, and lists nothing else.
+    #[test]
+    fn the_docs_list_every_kind_with_its_type_and_when() {
+        let docs = include_str!("../docs/problem-log.md");
+        for kind in Kind::ALL {
+            let kind_type = match kind.is_condition() {
+                true => "condition",
+                false => "event",
+            };
+            let row = format!("| `{}` | {kind_type} | {} |", kind.as_str(), kind.when());
+            assert!(docs.contains(&row), "docs/problem-log.md lacks: {row}");
+        }
+        let rows = docs.lines().filter(|line| line.starts_with("| `")).count();
+        assert_eq!(rows, Kind::ALL.len(), "a row in the docs names no kind");
     }
 }

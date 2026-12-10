@@ -424,6 +424,8 @@ screen_start "$BOARD_LOG"
 screen_dispatch
 if wait_for_text 20 "$PROJECT_LOG" 'not-a-real-step'; then
   ok "a pass problem is appended to the project's own log"
+  has "and it leads with its kind, the version and the task" \
+    "  task.step-undefined  v=" "$PROJECT_LOG"
 else
   bad "a pass problem is appended to the project's own log"
 fi

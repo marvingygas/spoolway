@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 
 use crate::graph::Graph;
 use crate::pipeline::{Outcome, Pipelines};
+use crate::problem_log::{Kind, Problem};
 use crate::repo::Repo;
 
 #[cfg(test)]
@@ -1746,7 +1747,8 @@ impl Board {
             }
             // Its refusal says "see above", so the problems go above it.
             Err(err) if !problems.is_empty() && err.downcast_ref::<Redrawn>().is_none() => {
-                Err(anyhow::anyhow!("{}\n{err:#}", problems.join("\n")))
+                let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                Err(anyhow::anyhow!("{}\n{err:#}", said.join("\n")))
             }
             Err(err) => Err(err),
         }
@@ -2956,17 +2958,20 @@ pub(crate) fn queued_for_stop(repo: &Repo) -> Option<usize> {
 /// One task that will not resume does not hold the rest back, nor the start:
 /// each failure comes back as a problem line for the caller to report, and
 /// that task keeps its mark for the next start to try again.
-pub(crate) fn resume_stop_parked(repo: &Repo, pipelines: &Pipelines) -> Result<Vec<String>> {
+pub(crate) fn resume_stop_parked(repo: &Repo, pipelines: &Pipelines) -> Result<Vec<Problem>> {
     let mut problems = Vec::new();
     for task in repo.tasks()? {
         if task.stage() != crate::pipeline::PAUSED || !task.front.parked_by_stop {
             continue;
         }
         if let Err(err) = resume_task(repo, pipelines, task.id()) {
-            problems.push(format!(
-                "{}: could not resume what stopping interrupted: {err:#}",
-                task.id()
-            ));
+            problems.push(
+                Problem::new(
+                    Kind::ResumeFailed,
+                    format!("could not resume what stopping interrupted: {err:#}"),
+                )
+                .task(task.id()),
+            );
         }
     }
     Ok(problems)
@@ -3754,9 +3759,11 @@ pub(crate) fn unqueue_in(repo: &Repo, id: &str, drafted: &[String]) -> Result<Un
         None => {
             crate::problem_log::append(
                 repo,
-                &format!(
-                    "did not unqueue `{id}`: a newer draft is already in the pending directory"
-                ),
+                &crate::problem_log::Problem::new(
+                    crate::problem_log::Kind::UnqueueSkipped,
+                    "did not unqueue: a newer draft is already in the pending directory",
+                )
+                .task(id),
             );
             Ok(Unqueued::NewerDraft)
         }

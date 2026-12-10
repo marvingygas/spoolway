@@ -40,6 +40,7 @@ use toml_edit::{DocumentMut, Item, Table};
 
 use crate::cron::Cron;
 use crate::pipeline::Pipelines;
+use crate::problem_log::{Kind, Problem};
 use crate::repo::Repo;
 
 /// File recording when each job last fired: in machine home beside
@@ -971,7 +972,7 @@ fn clear_opening(repo: &Repo, scope: Scope, name: &str) {
 /// read; only a hang is ended, with all the processes it started. Called
 /// every pass, after [`fire_due`], whose jobs are the ones this must not
 /// stop — they are asked about their own.
-pub fn stop_stray_opens(repo: &Repo, problems: &mut Vec<String>) {
+pub fn stop_stray_opens(repo: &Repo, problems: &mut Vec<Problem>) {
     let Ok(jobs) = load(repo) else {
         return;
     };
@@ -982,12 +983,18 @@ pub fn stop_stray_opens(repo: &Repo, problems: &mut Vec<String>) {
         .map(|(_, task)| task)
         .collect();
     for (task, ran) in crate::tracking::stop_overdue_strays(repo, &waited_on) {
-        problems.push(format!(
-            "the open hook for `{task}` was still running after {} and was stopped — \
-             nothing was queued for it. run `spoolway queue add` again, or let the job \
-             that fired it run again, to open it.",
-            crate::tracking::minutes(ran),
-        ));
+        problems.push(
+            Problem::new(
+                Kind::JobOpenStopped,
+                format!(
+                    "the open hook for `{task}` was still running after {} and was stopped — \
+                     nothing was queued for it. run `spoolway queue add` again, or let the job \
+                     that fired it run again, to open it.",
+                    crate::tracking::minutes(ran),
+                ),
+            )
+            .task_named(&task),
+        );
     }
 }
 
@@ -1007,12 +1014,12 @@ pub fn fire_due(
     repo: &Repo,
     pipelines: &Pipelines,
     actions: &mut Vec<String>,
-    problems: &mut Vec<String>,
+    problems: &mut Vec<Problem>,
 ) {
     let jobs = match load(repo) {
         Ok(jobs) => jobs,
         Err(err) => {
-            problems.push(format!("jobs: {err:#}"));
+            problems.push(Problem::new(Kind::JobFailed, format!("jobs: {err:#}")));
             return;
         }
     };
@@ -1058,11 +1065,14 @@ pub fn fire_due(
                 Ok(lock) => (Some(lock), false),
                 Err(err) => {
                     if err.downcast_ref::<crate::lock::TaskLockHeld>().is_none() {
-                        problems.push(format!(
-                            "jobs: could not lock {}: {err:#} — no project job fires from this \
-                             clone until it can, so make the workspace folder writable by this \
-                             user",
-                            path.display()
+                        problems.push(Problem::new(
+                            Kind::JobFailed,
+                            format!(
+                                "jobs: could not lock {}: {err:#} — no project job fires from this \
+                                 clone until it can, so make the workspace folder writable by this \
+                                 user",
+                                path.display()
+                            ),
                         ));
                     }
                     (None, true)
@@ -1076,7 +1086,7 @@ pub fn fire_due(
         } else {
             read_state(repo, &path, shared.then_some(&project_names))
         };
-        problems.extend(problem);
+        problems.extend(problem.map(|text| Problem::new(Kind::JobFailed, text)));
         // A record seeded from the clones' files is written at once, so the
         // seeding happens one time and not on every pass until a firing.
         let seeded = shared && !state.is_empty() && !path.exists();
@@ -1177,7 +1187,7 @@ pub fn fire_due(
             // like a skip, rather than on every pass.
             record.skipped_minute = Some(minute.clone());
             *dirty = true;
-            problems.push(note);
+            problems.push(Problem::new(Kind::JobFailed, note).field("job", &job.name));
             continue;
         }
 
@@ -1215,7 +1225,9 @@ pub fn fire_due(
                 // refused the same on every pass until the store is edited.
                 record.skipped_minute = Some(minute.clone());
                 *dirty = true;
-                problems.push(format!("{err:#}"));
+                problems.push(
+                    Problem::new(Kind::JobFailed, format!("{err:#}")).field("job", &job.name),
+                );
                 continue;
             }
         };
@@ -1226,7 +1238,10 @@ pub fn fire_due(
         if let Some(refusal) = crate::commands::routine_target_refusal(&target) {
             record.skipped_minute = Some(minute.clone());
             *dirty = true;
-            problems.push(format!("job {}: {refusal}", job.name));
+            problems.push(
+                Problem::new(Kind::JobFailed, format!("job {}: {refusal}", job.name))
+                    .field("job", &job.name),
+            );
             continue;
         }
         // Any outcome but "still running" ends the wait; the pending arm
@@ -1313,7 +1328,10 @@ pub fn fire_due(
                     record.skipped_minute = Some(minute.clone());
                     *dirty = true;
                 }
-                problems.push(format!("job {}: {err:#}", job.name));
+                problems.push(
+                    Problem::new(Kind::JobFailed, format!("job {}: {err:#}", job.name))
+                        .field("job", &job.name),
+                );
             }
         }
         if !still_opening {
@@ -1332,10 +1350,13 @@ pub fn fire_due(
             && (loaded.dirty || pending)
             && let Err(err) = write_state(path, &loaded.state)
         {
-            problems.push(format!(
-                "jobs: could not write {}: {err:#} — until it can be written, jobs are \
-                 kept from firing twice in a window by this dispatcher alone",
-                path.display()
+            problems.push(Problem::new(
+                Kind::JobFailed,
+                format!(
+                    "jobs: could not write {}: {err:#} — until it can be written, jobs are \
+                     kept from firing twice in a window by this dispatcher alone",
+                    path.display()
+                ),
             ));
         }
     }
@@ -2250,7 +2271,7 @@ mod tests {
         );
     }
 
-    fn fire(repo: &Repo) -> (Vec<String>, Vec<String>) {
+    fn fire(repo: &Repo) -> (Vec<String>, Vec<Problem>) {
         let (mut actions, mut problems) = (Vec::new(), Vec::new());
         fire_due(
             repo,
