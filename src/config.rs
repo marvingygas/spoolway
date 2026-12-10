@@ -484,6 +484,13 @@ pub struct SharedConfig {
     /// config switches sharing on for everyone, and this is how one person
     /// opts out from their own overrides.
     pub enabled: bool,
+
+    /// How many days a line stays in this VM's shared `problems.log`. A
+    /// publish drops older entries there and never copies an older local one
+    /// back. `0` keeps every line. Longer than
+    /// [`HousekeepingConfig::retention_days`] by default, so the share keeps
+    /// what the local trim drops.
+    pub retention_days: u64,
 }
 
 impl SharedConfig {
@@ -508,6 +515,9 @@ impl Default for SharedConfig {
             publish_every: Duration::from_secs(3_600),
             person: String::new(),
             enabled: true,
+            // Half a year: long enough to compare one quarter with the last,
+            // short enough that the shared file does not grow without end.
+            retention_days: 180,
         }
     }
 }

@@ -274,6 +274,7 @@ pub(crate) fn cheap_findings(
     report.record_all(config_checks(repo, None, config, Some(pipelines)));
     report.record_all(issue_tracking_checks(repo, &config.issue_tracking));
     report.record_all(retired_key_notes(&repo.checkout, &tasks));
+    report.record_all(retention_notes(config));
     warmth_notes(repo, pipelines, config, &mut report);
     report.record_all(pipeline_graph_checks(pipelines, config, &graph));
     report.record_all(stale_gate_checks(&tasks, pipelines));
@@ -510,6 +511,7 @@ pub fn doctor(
             ));
             report.record_all(retired_key_notes(&repo.checkout, &tasks));
             report.record_all(override_layer_note(repo));
+            report.record_all(retention_notes(&config));
             report.record_all(orphaned_home_note());
             report.record(mux_finding(&mux));
             doctor_sync(repo, &mut report);
@@ -540,6 +542,7 @@ pub fn doctor(
     report.record_all(issue_tracking_checks(repo, &config.issue_tracking));
     report.record_all(retired_key_notes(&repo.checkout, &tasks));
     report.record_all(override_layer_note(repo));
+    report.record_all(retention_notes(&config));
     report.record_all(orphaned_home_note());
     warmth_notes(repo, pipelines, &config, &mut report);
     report.record_all(pipeline_graph_checks(pipelines, &config, &graph));
@@ -1578,6 +1581,29 @@ fn override_layer_note(repo: &Repo) -> Vec<Finding> {
         for item in &row.ignored {
             findings.push(Finding::Note(item.notice()));
         }
+    }
+    findings
+}
+
+/// A note for each retention window set to `0`, which keeps its log for
+/// ever. `0` is a real choice and nothing refuses it, but a log that is never
+/// trimmed grows until somebody notices the disk, so doctor and the warnings
+/// gate before each start name it and say how to set a window.
+fn retention_notes(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if config.housekeeping.retention_days == 0 {
+        findings.push(Finding::Note(
+            "housekeeping.retention_days is 0, so the problem log and every run log are kept \
+             forever — set a window: spoolway config set housekeeping.retention_days 30"
+                .to_string(),
+        ));
+    }
+    if config.shared.retention_days == 0 {
+        findings.push(Finding::Note(
+            "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
+             window: spoolway config set shared.retention_days 180"
+                .to_string(),
+        ));
     }
     findings
 }
@@ -3386,6 +3412,48 @@ mod tests {
             "`compact_ctx` (150) must be between 1 and 100 (in /p/config.toml; correct it \
              with `spoolway config edit`)"
         );
+    }
+
+    /// A window of `0` is a note in doctor's report, worded as the warnings
+    /// gate shows it too, and the default windows say nothing.
+    #[test]
+    fn a_zero_retention_window_is_a_note_with_the_command_that_sets_one() {
+        assert!(retention_notes(&Config::default()).is_empty());
+
+        let mut config = Config::default();
+        config.housekeeping.retention_days = 0;
+        config.shared.retention_days = 0;
+        let mut report = Report::default();
+        report.record_all(retention_notes(&config));
+        assert_eq!(
+            report.render(false),
+            "  note  housekeeping.retention_days is 0, so the problem log and every run log are \
+             kept forever — set a window: spoolway config set housekeeping.retention_days 30\n\
+             \x20 note  [shared] retention_days is 0, so the shared problem log keeps every line \
+             — set a window: spoolway config set shared.retention_days 180\n\n0 checks passed.\n"
+        );
+    }
+
+    /// The same two notes reach the warnings gate as settings.
+    #[test]
+    fn cheap_findings_names_a_zero_retention_window_as_a_setting() {
+        let (repo, _root_guard) = crate::commands::testutil::fixture("doctor-cheap-retention");
+        let pipelines = Pipelines::builtin();
+        let mut config = Config::default();
+        config.housekeeping.retention_days = 0;
+        config.shared.retention_days = 0;
+        let warnings = cheap_findings(&repo, &pipelines, &config, config.unattended.enabled);
+        for text in [
+            "housekeeping.retention_days is 0, so the problem log and every run log are kept \
+             forever — set a window: spoolway config set housekeeping.retention_days 30",
+            "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
+             window: spoolway config set shared.retention_days 180",
+        ] {
+            assert!(
+                warnings.contains(&Warning::Setting(text.to_string())),
+                "{warnings:?}"
+            );
+        }
     }
 
     /// No layer at all is nothing to say: `override_layer_note` must not add

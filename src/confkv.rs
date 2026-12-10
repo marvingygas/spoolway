@@ -216,6 +216,12 @@ pub const REFERENCE: &[Reference] = &[
         sentence: "false = this VM publishes nothing, whatever dir says.",
     },
     Reference {
+        key: "shared.retention_days",
+        values: "days",
+        sentence: "Drop lines older than this many days from this VM's shared problem log at \
+                    each publish. 0 = keep every line.",
+    },
+    Reference {
         key: "agents.<profile>.kind",
         values: "claude, codex, pi",
         sentence: "Which agent program this profile starts.",
