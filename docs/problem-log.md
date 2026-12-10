@@ -1,42 +1,72 @@
+---
+domain: problem-log
+covers: ["src/problem_log.rs"]
+---
+
 # The problem log
 
-Everything spoolway writes about trouble that points at a fix goes to one file per project,
-`~/.spoolway/logs/<project>.log`. This page gives the shape of a line and lists every kind a line
-can have.
+The problem log is the file where spoolway records every problem that points at a fix, one tagged line each.
 
-## The shape of a line
+## Overview
 
-Every line reads on one line:
+Each project has one log, `~/.spoolway/logs/<project>.log`. The dispatcher, the board and the
+commands append to it. Each line carries a kind from a fixed list, so a team can count the kinds
+across many users' logs. The log is trimmed when a dispatcher starts, as described in
+[The dispatcher](dispatcher.md#the-problem-log).
+
+## How it works
+
+An entry is one line. Two spaces separate the time, the kind, the version with the fields, and the sentence:
 
 ```
 <time>  <kind>  v=<version> <fields>  <sentence>
 ```
 
-There are two spaces between the four parts, and no other line breaks. Only the sentence holds
-spaces of its own.
+| Part | What it holds |
+|---|---|
+| Time | The time of the write in RFC 3339 local time, with the offset. |
+| Kind | One of the kinds listed below. |
+| Version | `v=<version>` is the spoolway version that wrote the line. |
+| Fields | `key=value` pairs separated by one space, after the version. A line has only the fields that apply to it. |
+| Sentence | What a person reads. A newline in it is written as ` / `. A sentence over 300 characters is cut to 300 and ends with `…`. |
 
-- The time is RFC 3339 in local time, with the offset.
-- The kind comes from the fixed list below. A team that collects many users' logs counts them with
-  `cut -d' ' -f3 problems.log | sort | uniq -c`, because the kind is the third space-separated
-  field.
-- `v=` is the spoolway version that wrote the line.
-- The fields are `key=value` pairs separated by one space. No value holds a space. They name the
-  task (`task=`), the step (`step=`), the process (`pid=`) or the file (`file=`) the line is about.
-  A line has only the fields that apply to it.
-- The sentence is what a person reads. A newline in it is written as ` / `, and a sentence longer
-  than 300 characters is cut to 300 and ends with `…`.
+The fields are:
 
-For example:
+| What the line is about | Field |
+|---|---|
+| The task | `task=` |
+| The step | `step=` |
+| The process | `pid=` |
+| The queue file | `file=` |
+| The cron job | `job=` |
+| The hook event | `event=` |
+| The reload request | `request=` |
+
+No field value holds a space. The sentence does not repeat a task, step or process that a field names.
 
 ```
 2026-12-09T15:16:00.085811863+01:00  dispatcher.stopped  v=0.20.0 pid=616  stopped: asked by the board, which was quitting; the board left before it exited
 2026-11-30T02:57:17.850711619+01:00  launch.failed  v=0.20.0 task=eval-one-walk-per-load step=review-spec  could not be started: pane `w1:p2` never reached its prompt after 1m00s
 ```
 
-The dispatcher prints the same problems on its own output. There the task's id leads the sentence,
-as `<task>: <sentence>`, and the other fields are left out.
+The dispatcher prints the same problems on its own output. There the line starts with the task's id
+when it has one, as `<task>: <sentence>`, and the other fields are left out.
 
-## Kinds
+## Usage
+
+The kind is the third space-separated field of a line. This command counts the lines of each kind:
+
+```
+cut -d' ' -f3 ~/.spoolway/logs/<project>.log | sort | uniq -c
+```
+
+## Configuration
+
+| Setting | Default | What it controls |
+|---|---|---|
+| Retention window, `housekeeping.retention_days` | `30` | Days a line is kept. A dispatcher deletes older lines when it starts. `0` keeps every line. |
+
+## Reference
 
 The type says how a kind behaves. An event happens once. A condition holds for as long as its cause
 does.
@@ -112,3 +142,8 @@ does.
 |---|---|---|
 | `job.failed` | event | A cron job could not be read, locked, fired or recorded. |
 | `job.open-stopped` | event | An `open` hook a stopped `queue add` left running was stopped. |
+
+## Related
+
+- [The dispatcher](dispatcher.md#the-problem-log) writes most lines and trims the log.
+- [Cost accounting](cost.md) covers the copy of the log that a publish makes.
