@@ -42,6 +42,10 @@ The fields are:
 | The cron job | `job=` |
 | The hook event | `event=` |
 | The reload request | `request=` |
+| The model | `model=` |
+| The usage limit's window | `window=` |
+| How many reminders a lane needed | `reminders=` |
+| The exit code of a headless turn | `code=` |
 | How long a condition lasted | `lasted=` |
 | How many passes saw a condition | `passes=` |
 
@@ -127,6 +131,12 @@ line when it starts and a `cleared` line when it ends.
 
 | Kind | Type | Written when |
 |---|---|---|
+| `lane.limit` | condition | The agent answered with a usage limit, rate limit or API error. |
+| `lane.no-report` | event | A lane reported, or was torn down, after one or more reminders. Carries the count. |
+| `lane.stuck` | event | Three answered reminders drew no report, so the lane was torn down. |
+| `lane.crashed` | event | The agent exited mid-step and was started again, or a headless turn ended with a non-zero exit code or none. |
+| `lane.context-ceiling` | event | The lane passed `session_blocked_ctx` and was stopped. |
+| `lane.child-ceiling` | event | The lane held a child process past `dispatch.lane_child_ceiling`. |
 | `lane.stop-failed` | event | A lane, or the pane of an earlier step, could not be stopped or closed. |
 | `tab.failed` | event | A herdr tab could not be listed, closed or renamed. |
 | `lane.prompt-failed` | event | A lane's next opening message could not be sent. It is tried again. |

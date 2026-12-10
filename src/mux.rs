@@ -38,6 +38,18 @@ pub enum LaneStatus {
     Unknown,
 }
 
+/// How a turn that ran as a process ended, read for the problem log alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The agent exited with a zero code.
+    Clean,
+    /// The agent exited with this non-zero code.
+    Failed(i32),
+    /// The turn is over and left no code: the process was killed, or the
+    /// machine went down under it.
+    Lost,
+}
+
 impl LaneStatus {
     /// Has the lane finished its turn and become promptable again?
     pub fn is_settled(self) -> bool {
@@ -255,6 +267,20 @@ pub trait Mux: Sync {
     /// [`crate::dispatch::Dispatcher::note_progress`] then trusts its other
     /// signal, the transcript, alone, exactly as it always has.
     fn lane_process_alive(&self, _name: &str) -> Option<bool> {
+        None
+    }
+
+    /// How the turn a settled lane just finished ended, for a backend that
+    /// runs each turn as a process and so is left an exit code to read.
+    ///
+    /// Only the problem log reads it. [`LaneStatus`] reads any end of a turn
+    /// as `Done`, and routing goes on trusting that: a lane that exited
+    /// badly is still reminded to report, as one that exited cleanly is.
+    ///
+    /// `None`, the default, for a backend whose agent stays resident in a
+    /// pane and leaves no exit code, and for a lane whose turn is still
+    /// running or never ran.
+    fn turn_end(&self, _name: &str) -> Option<TurnEnd> {
         None
     }
 

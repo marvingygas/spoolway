@@ -1282,6 +1282,13 @@ pub fn harvest(
 /// are parsed: the reading so far is kept in [`TAIL_READS`], and a file that
 /// shrank or was replaced is read again from its start.
 fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
+    read_tail(kind_name, path)?.last
+}
+
+/// [`last_turn_at`]'s read, kept whole: the last turn and the usage limit the
+/// transcript ends in, if it does. One read answers both, so asking for the
+/// limit costs no second pass over a long transcript.
+fn read_tail(kind_name: &str, path: &Path) -> Option<TailRead> {
     // The guard `records_at` used to apply: an unresolvable kind reads as
     // "nothing yet" rather than as a transcript at `path`.
     kind(kind_name)?;
@@ -1295,7 +1302,7 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         .filter(|state| state.identity.continues_as(&identity))
         .unwrap_or_default();
     if state.offset == identity.len && state.identity == identity {
-        return state.last;
+        return Some(state);
     }
 
     let (text, whole) = new_whole_lines(path, state.offset, None)?;
@@ -1303,6 +1310,12 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        // A usage limit or API error, which Claude Code writes as a record of
+        // its own with no `usage` block, so `read_turn` below never sees it.
+        if let Some(limit) = limit_in(&value) {
+            state.limit = Some(limit);
+            continue;
+        }
         // The same two-line dance `read_transcript` does: on a kind that names
         // its model beside the turn rather than on it, the turn alone does not
         // know what ran it.
@@ -1321,18 +1334,52 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
                 continue;
             }
             state.last = Some(turn);
+            // The model spoke after the limit, so the limit is over.
+            state.limit = None;
         }
     }
     state.offset += whole;
     state.identity = identity;
-    let last = state.last.clone();
     if let Ok(mut reads) = TAIL_READS.lock() {
         if reads.len() >= MAX_REMEMBERED {
             reads.clear();
         }
-        reads.insert(key, state);
+        reads.insert(key, state.clone());
     }
-    last
+    Some(state)
+}
+
+/// A usage limit, rate limit or API error the transcript ends in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    /// The limit's own name for the window it counts over, such as
+    /// `five_hour`. `unknown` for an error that carries none.
+    pub window: String,
+    /// What the harness said went wrong, such as `usage_limit_reached`.
+    pub error: String,
+    /// When the window opens again, in Unix seconds, if the reply says.
+    pub resets_at: Option<i64>,
+}
+
+/// The limit one transcript record reports, if it is one: Claude Code marks
+/// the reply it writes for a limit or an API error with a top-level
+/// `apiError`, and puts the window and reset time in `apiErrorParams`.
+fn limit_in(value: &serde_json::Value) -> Option<Limit> {
+    let error = value.get("apiError")?;
+    let info = value
+        .get("apiErrorParams")
+        .and_then(|params| params.get("rate_limit_info"));
+    Some(Limit {
+        window: info
+            .and_then(|info| info.get("rateLimitType"))
+            .and_then(|window| window.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        error: error.as_str().unwrap_or("api_error").to_string(),
+        resets_at: info
+            .and_then(|info| info.get("resetsAt"))
+            .and_then(|at| at.as_i64()),
+    })
 }
 
 /// Declares a process-wide memo: a `Mutex` around a map, read as
@@ -1430,6 +1477,9 @@ struct TailRead {
     last: Option<Turn>,
     /// The model a kind announced beside its turns, carried across reads.
     announced: String,
+    /// The limit the last record that carried one reported, until a turn the
+    /// model wrote comes after it.
+    limit: Option<Limit>,
 }
 
 process_memo!(
@@ -1538,18 +1588,26 @@ pub fn last_turn(kind: &str, session: &str) -> Option<u64> {
     Some(turn.tokens.input + turn.tokens.cache_read + turn.tokens.cache_write())
 }
 
-/// When the model last wrote a turn in `session`, in Unix seconds: the
-/// timestamp on the last assistant record that is not a harness's own reply.
+/// When the model last wrote a turn in `session`, in Unix seconds, and the
+/// usage limit the transcript ends in, from one read of it.
 ///
-/// This is what tells a lane that answered a reminder from one the harness
-/// answered on its behalf. A usage limit or an API error is written as a
-/// [`SYNTHETIC_MODEL`] turn half a second after the message that provoked it,
-/// and an interrupt as one when a person presses Escape. Each moves the
-/// transcript's modified time exactly as a real answer would. `None` when the transcript cannot be found or no turn
-/// carries a timestamp.
-pub fn last_model_turn(kind: &str, session: &str) -> Option<i64> {
-    let path = session_file(kind, session)?;
-    last_turn_at(kind, &path)?.at.map(|at| at.as_second())
+/// The time is the timestamp on the last assistant record that is not a
+/// harness's own reply. It tells a lane that answered a reminder from one the
+/// harness answered on its behalf. A usage limit or an API error is written
+/// as a [`SYNTHETIC_MODEL`] turn half a second after the message that
+/// provoked it, and an interrupt as one when a person presses Escape. Each
+/// moves the transcript's modified time exactly as a real answer would. It is
+/// `None` when the transcript cannot be found or no turn carries a timestamp.
+///
+/// The limit is `None` once the model has written a turn after it.
+pub fn last_model_turn_and_limit(kind: &str, session: &str) -> (Option<i64>, Option<Limit>) {
+    let Some(tail) = session_file(kind, session).and_then(|path| read_tail(kind, &path)) else {
+        return (None, None);
+    };
+    (
+        tail.last.and_then(|turn| turn.at).map(|at| at.as_second()),
+        tail.limit,
+    )
 }
 
 /// Whether this agent kind writes harness replies into its transcript as
@@ -12438,5 +12496,40 @@ cache_write_5m = 0.625
         let typo = "[models.m]\ninptu = 1.0\n";
         let err = toml::from_str::<Models>(typo).unwrap_err().to_string();
         assert!(err.contains("inptu"), "{err}");
+    }
+
+    /// A record is a limit when it carries `apiError`, whatever else is on
+    /// it. The window and reset time come from `rate_limit_info`, and an
+    /// error without one is still a limit, with an unknown window.
+    #[test]
+    fn a_record_with_an_api_error_is_a_limit() {
+        let usage_limit = serde_json::json!({
+            "type": "assistant",
+            "apiError": "usage_limit_reached",
+            "apiErrorParams": {"rate_limit_info": {
+                "status": "rejected", "resetsAt": 1791680400, "rateLimitType": "five_hour"
+            }},
+        });
+        assert_eq!(
+            limit_in(&usage_limit),
+            Some(Limit {
+                window: "five_hour".into(),
+                error: "usage_limit_reached".into(),
+                resets_at: Some(1791680400),
+            })
+        );
+
+        let overloaded = serde_json::json!({"type": "assistant", "apiError": "overloaded"});
+        assert_eq!(
+            limit_in(&overloaded),
+            Some(Limit {
+                window: "unknown".into(),
+                error: "overloaded".into(),
+                resets_at: None,
+            })
+        );
+
+        let turn = serde_json::json!({"type": "assistant", "message": {"model": "claude-x"}});
+        assert_eq!(limit_in(&turn), None, "an ordinary turn is not a limit");
     }
 }
