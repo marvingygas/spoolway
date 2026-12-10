@@ -1184,9 +1184,9 @@ fn no_report(task: &str, step: &str, reminders: u32, what: &str) -> Problem {
 /// The `lane.limit` condition for a lane whose transcript ends in `limit`.
 ///
 /// The key is the task, step, model and window, so a reset time that moves
-/// between passes does not open it again; the time is in the sentence. The
-/// model is the one the lane runs, because the harness's own reply names
-/// `<synthetic>`.
+/// between passes does not open it again; the time is the sentence, or the
+/// harness's error name when it gave none. The model is the one the lane
+/// runs, because the harness's own reply names `<synthetic>`.
 fn limit_problem(
     task: &str,
     step: &Step,
@@ -1210,7 +1210,7 @@ fn limit_problem(
                 .to_string()
         });
     let sentence = match resets {
-        Some(at) => format!("{}, resets {at}", limit.error),
+        Some(at) => format!("resets {at}"),
         None => limit.error.clone(),
     };
     Problem::new(Kind::LaneLimit, sentence)
@@ -21324,7 +21324,7 @@ mod tests {
                 lines[0]
             );
             assert!(
-                lines[0].contains("usage_limit_reached, resets 20"),
+                lines[0].contains("window=five_hour  resets 20"),
                 "{}",
                 lines[0]
             );
@@ -21367,7 +21367,7 @@ mod tests {
                 .filter(|l| l.contains("  lane.limit  "))
                 .collect();
             assert_eq!(limit_lines.len(), 2, "one to open, one to clear: {log}");
-            assert!(limit_lines[0].contains("window=five_hour  usage_limit_reached"));
+            assert!(limit_lines[0].contains("window=five_hour  resets 20"));
             assert!(
                 limit_lines[1].contains("window=five_hour lasted=")
                     && limit_lines[1].ends_with(" passes=2  cleared"),
