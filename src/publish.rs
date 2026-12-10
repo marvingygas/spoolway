@@ -1783,7 +1783,7 @@ mod tests {
     #[test]
     fn a_write_leaves_no_temp_file() {
         let dir = crate::scratch::root("publish-write");
-        let path = dir.join("alice").join("vm").join("r.csv");
+        let path = dir.join("alice").join("alice-laptop-3f9a").join("r.csv");
         write_file(&path, "a\n", &dir).unwrap();
         write_file(&path, "b\n", &dir).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
