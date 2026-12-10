@@ -1176,6 +1176,23 @@ fn untracked_event_line(id: &str, event: &str, reason: &str) -> String {
     )
 }
 
+/// The problem for a `blocked` or `paused` hook stopped at its limit. The log
+/// sentence says `its issue`, since `task=` names the task; the dispatcher's
+/// stdout keeps [`untracked_event_line`].
+fn untracked_event_problem(id: &str, event: &str, reason: &str) -> Problem {
+    Problem::new(
+        Kind::HookStopped,
+        format!(
+            "{}: its issue {}",
+            crate::commands::HOOK_FAILURE_LABEL,
+            crate::tracking::not_updated_clause(event, reason)
+        ),
+    )
+    .task(id)
+    .field("event", event)
+    .shown(untracked_event_line(id, event, reason))
+}
+
 /// What [`Dispatcher::collect_candidates`]'s loop should do with a step once
 /// [`fall_through`] has weighed in — see its own doc comment for why a step
 /// falls through at all.
@@ -2715,8 +2732,10 @@ impl<'a> Dispatcher<'a> {
                                     report.problems.push(
                                         Problem::new(
                                             Kind::LanePromptFailed,
-                            format!(
-                                                "could not send its next opening message, will retry: {err:#}"
+                                            format!(
+                                                "could not send its next opening message, \
+                                                 will retry: {}",
+                                                crate::problem_log::said_without_lane(&err)
                                             ),
                                         )
                                         .task(tasks[index].id())
@@ -2880,16 +2899,9 @@ impl<'a> Dispatcher<'a> {
             if (stage == crate::pipeline::BLOCKED || stage == crate::pipeline::PAUSED)
                 && crate::tracking::stop_if_overdue(self.repo, task, stage).is_some()
             {
-                let whole = untracked_event_line(task.id(), stage, &timeout_reason());
-                report.problems.push(
-                    Problem::new(
-                        Kind::HookStopped,
-                        whole.replacen(&format!("the issue for {}", task.id()), "its issue", 1),
-                    )
-                    .task(task.id())
-                    .field("event", stage)
-                    .shown(whole),
-                );
+                report
+                    .problems
+                    .push(untracked_event_problem(task.id(), stage, &timeout_reason()));
             }
         }
         if stage == crate::pipeline::QUEUED {
@@ -35144,6 +35156,18 @@ exit 0"#,
             untracked_event_line("demo", crate::pipeline::PAUSED, &reason),
             "issue tracker: the issue for demo was not updated when it was paused \
              (the hook ran longer than 10m and was stopped). the task is fine."
+        );
+        // The log's sentence leaves the task to its field, and stdout keeps
+        // the line above.
+        let stopped = untracked_event_problem("demo", crate::pipeline::PAUSED, &reason);
+        assert_eq!(
+            stopped.sentence(),
+            "issue tracker: its issue was not updated when it was paused \
+             (the hook ran longer than 10m and was stopped). the task is fine."
+        );
+        assert_eq!(
+            stopped.to_string(),
+            untracked_event_line("demo", crate::pipeline::PAUSED, &reason)
         );
     }
 

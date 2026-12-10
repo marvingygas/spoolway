@@ -203,15 +203,15 @@ impl Problem {
     }
 
     /// Adds `task=<id>`, and takes a leading mention of the task off the
-    /// sentence: `<id>: `, `task `<id>` ` or `<id> `. The line then says
-    /// the task once, in its field.
+    /// sentence: `<id>: `, ``task `<id>` `` or ``` `<id>` ```. The line then
+    /// says the task once, in its field. A bare `<id> ` is not taken off: a
+    /// task named like the sentence's first word would lose that word.
     pub fn task(self, id: impl std::fmt::Display) -> Self {
         let id = id.to_string();
         let prefixes = [
             format!("{id}: "),
             format!("task `{id}` "),
             format!("`{id}` "),
-            format!("{id} "),
         ];
         self.without_prefix(&prefixes).field("task", id)
     }
@@ -238,7 +238,12 @@ impl Problem {
             .find_map(|prefix| self.sentence.strip_prefix(prefix.as_str()))
             .map(str::to_string);
         if let Some(rest) = rest {
-            let whole = std::mem::replace(&mut self.sentence, rest);
+            // What stdout printed before the strip, task lead included: a
+            // sentence that never named the task is printed as
+            // `<task>: <sentence>`, and keeping the bare sentence would drop
+            // the task from the line.
+            let whole = self.to_string();
+            self.sentence = rest;
             self.shown.get_or_insert(whole);
         }
         self
@@ -338,10 +343,10 @@ impl std::fmt::Display for LaneError {
 
 impl std::error::Error for LaneError {}
 
-/// The entry for a pass that returned `err`. An error that came from one
-/// lane carries its task and step as fields, and the sentence drops the
-/// lane's name, which they now say.
-pub fn pass_failed(err: &anyhow::Error) -> Problem {
+/// What `err` says, without the lane's name when it came from one lane: the
+/// task and step of such an error are fields of its entry, so the sentence
+/// does not repeat them.
+pub fn said_without_lane(err: &anyhow::Error) -> String {
     let said = format!("{err:#}");
     match err.downcast_ref::<LaneError>() {
         Some(lane) => {
@@ -351,11 +356,20 @@ pub fn pass_failed(err: &anyhow::Error) -> Problem {
                 crate::mux::LANE_NAME_SEPARATOR,
                 lane.step
             );
-            Problem::new(Kind::PassFailed, said.replacen(&name, "", 1))
-                .task(&lane.task)
-                .step(&lane.step)
+            said.replacen(&name, "", 1)
         }
-        None => Problem::new(Kind::PassFailed, said),
+        None => said,
+    }
+}
+
+/// The entry for a pass that returned `err`. An error that came from one
+/// lane carries its task and step as fields, and the sentence drops the
+/// lane's name, which they now say.
+pub fn pass_failed(err: &anyhow::Error) -> Problem {
+    let problem = Problem::new(Kind::PassFailed, said_without_lane(err));
+    match err.downcast_ref::<LaneError>() {
+        Some(lane) => problem.task(&lane.task).step(&lane.step),
+        None => problem,
     }
 }
 
@@ -844,6 +858,20 @@ mod tests {
             .step("implement");
         assert_eq!(step.sentence(), "could not start");
 
+        // A step mention comes off a sentence the task never led: stdout
+        // still prints the task, as it did before the strip.
+        let unled = Problem::new(Kind::StepNoAgent, "`implement` reached the scheduler")
+            .task("demo")
+            .step("implement");
+        assert_eq!(unled.sentence(), "reached the scheduler");
+        assert_eq!(unled.to_string(), "demo: `implement` reached the scheduler");
+
+        // A task named like the sentence's first word keeps the sentence whole.
+        let named =
+            Problem::new(Kind::TaskLostDependency, "held at `blocked` — fix it").task("held");
+        assert_eq!(named.sentence(), "held at `blocked` — fix it");
+        assert_eq!(named.to_string(), "held: held at `blocked` — fix it");
+
         let far = Problem::new(Kind::StepNoRun, "names no run")
             .task("demo")
             .step("implement");
@@ -867,6 +895,12 @@ mod tests {
                  stalled even after Enter",
                 crate::release::current()
             )
+        );
+        // The same strip serves any site that formats a lane's error into
+        // its own sentence.
+        assert_eq!(
+            said_without_lane(&err),
+            "herdr agent prompt: submission stalled even after Enter"
         );
         let wrapped = err.context("pass");
         assert_eq!(

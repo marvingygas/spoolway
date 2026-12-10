@@ -1425,17 +1425,24 @@ pub fn stopped_sentence(task: &str, event: &str, reason: &str) -> String {
     )
 }
 
-/// The sentence for a hook that failed on an event that holds nothing
-/// (`blocked`, `paused`, `open`): the issue missed an update and the task is
-/// fine. Doctor's row and the dispatcher's timeout line both print it.
-pub fn not_updated_sentence(task: &str, event: &str, reason: &str) -> String {
+/// What happened to the issue when a hook failed on an event that holds
+/// nothing (`blocked`, `paused`, `open`), with the reason, for a sentence that
+/// has already named the issue's task or leaves it to a field.
+pub fn not_updated_clause(event: &str, reason: &str) -> String {
     let what = match event {
         crate::pipeline::BLOCKED => "was not updated when it became blocked".to_string(),
         crate::pipeline::PAUSED => "was not updated when it was paused".to_string(),
         "open" => "could not be opened".to_string(),
         other => format!("was not updated on `{other}`"),
     };
-    format!("the issue for {task} {what} ({reason}). the task is fine.")
+    format!("{what} ({reason}). the task is fine.")
+}
+
+/// The sentence for a hook that failed on an event that holds nothing
+/// (`blocked`, `paused`, `open`): the issue missed an update and the task is
+/// fine. Doctor's row and the dispatcher's timeout line both print it.
+pub fn not_updated_sentence(task: &str, event: &str, reason: &str) -> String {
+    format!("the issue for {task} {}", not_updated_clause(event, reason))
 }
 
 /// Every task hook run under `tracking/` that exited non-zero, in key order.

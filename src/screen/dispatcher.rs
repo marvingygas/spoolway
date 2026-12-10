@@ -305,7 +305,7 @@ impl Dispatcher {
         text
     }
 
-    /// Write `line` to the problem log, once for this child: a second
+    /// Write `problem` to the problem log, once for this child: a second
     /// exit line for the same child would say the same thing twice.
     fn log_problem(&mut self, problem: Problem) {
         if !std::mem::replace(&mut self.logged, true) {
