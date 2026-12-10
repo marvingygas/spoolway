@@ -72,6 +72,8 @@ Two conditions are the same condition when their kind and fields match. The sent
 
 The two `config.` kinds are opened when a config reload fails. A good reload clears them.
 
+The `lane.limit` kind is opened when a lane's transcript ends in a usage limit or rate limit reply. It carries `model=` and `window=`, and the sentence reads `resets <time>`. It is cleared when the model writes a turn after the reply.
+
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
 
