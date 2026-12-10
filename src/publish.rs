@@ -35,6 +35,11 @@
 //! folder each, and `<repo>` is the `origin` URL folded into a file name, so
 //! every clone of a repo names it the same way.
 //!
+//! Nothing in that path names the checkout, so two checkouts of one repository
+//! on one host would write the same files and each replace the other's rows.
+//! The host notes which checkout wrote each path, and a second one is refused
+//! before it writes anything — see [`claim`].
+//!
 //! When the shared folder is itself a git clone, the publish also commits its own
 //! CSV and `<repo>/` folder, pulls with rebase and pushes. Each host writes only
 //! its own paths, so the pulls of different hosts never meet in one file.
@@ -206,13 +211,28 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     let host = host_name(&home);
 
     let repo_name = path_safe(&repo_name)?;
-    let host_dir = dir.join(path_safe(&person)?).join(&host);
+    let person_dir = path_safe(&person)?;
+    let host_dir = dir.join(&person_dir).join(&host);
     let path = host_dir.join(format!("{repo_name}.csv"));
     let repo_dir = host_dir.join(&repo_name);
+    // The CSV by its real path: a symlink, a `..` or a second mount of one
+    // folder would otherwise be two paths for one CSV, and the second checkout
+    // would pass the check and replace the first one's rows.
+    let key = real_path(&path);
+
+    // Before the first write: a refused publish must leave the share, and in a
+    // git clone the history, exactly as it found them.
+    let noted = claim(repo, &key, &path, &repo_dir, &repo_name, &home)?;
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
     write_file(&path, &csv, &dir)?;
+    // Only now that the CSV is in the share. A publish that failed on an
+    // unmounted share must not take a path from the checkout that holds it:
+    // the path looks free until the share is back.
+    if let Some(claims) = noted {
+        write_claims(&home, &claims)?;
+    }
     let tasks = copy_tasks(&repo.archive_dir(), &repo_dir.join("tasks"), &dir)?;
     let problems = copy_problems(
         &crate::problem_log::path(repo),
@@ -229,6 +249,168 @@ fn publish(repo: &Repo) -> Result<Outcome> {
         problems,
         pushed,
     })
+}
+
+/// The file in the host's `~/.spoolway` that notes which checkout publishes to
+/// each shared CSV path.
+const CLAIMS_FILE: &str = "shared-claims.json";
+
+/// Who publishes to one shared CSV path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Claim {
+    /// The writer's project home, which is what tells two checkouts apart.
+    home: PathBuf,
+    /// The writer's checkout, so a refusal can name where the other one is.
+    checkout: PathBuf,
+}
+
+/// The claims on this host, by the CSV path each one is for.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Claims {
+    claims: std::collections::BTreeMap<PathBuf, Claim>,
+}
+
+/// A second checkout of one repository tried to publish to a path another
+/// one writes. A type of its own, so that [`failure_of`] can keep its cause and
+/// its fix apart, and `main` can print it with the `error:` prefix.
+#[derive(Debug)]
+pub struct SecondCheckout {
+    /// The checkout that already publishes there.
+    other: PathBuf,
+    /// The repository, as the file name spells it.
+    repo_name: String,
+    csv: PathBuf,
+    repo_dir: PathBuf,
+}
+
+impl SecondCheckout {
+    fn cause(&self) -> String {
+        format!(
+            "{} already publishes {} from this host, and two checkouts of one repository on one \
+             host are not supported. Nothing was written",
+            self.other.display(),
+            self.repo_name
+        )
+    }
+
+    /// How to free the path, ending as every fix does, so the eval tab can
+    /// swap the ending for its key.
+    fn fix(&self) -> String {
+        format!(
+            "Turn sharing off here with `spoolway config override --set shared.enabled=false`, \
+             or move {} and {}/ out of the share, {RUN_AGAIN}",
+            self.csv.display(),
+            self.repo_dir.display()
+        )
+    }
+}
+
+impl std::fmt::Display for SecondCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. {}", self.cause(), self.fix())
+    }
+}
+
+impl std::error::Error for SecondCheckout {}
+
+/// Decide whether this checkout may write the shared `csv`, which is noted
+/// under `key`, its real path. The answer is
+/// the claims to write once it has, or `None` when the note already names it.
+///
+/// Two checkouts of one repository on one host name the same CSV and the same
+/// `<repo>/` folder, and each publish rewrites the CSV whole from its own
+/// ledger, so each would replace the other's rows. The host therefore keeps
+/// `~/.spoolway/shared-claims.json`, with the project home and checkout that
+/// wrote each CSV path, so two spellings of one share folder are one path.
+/// Another project home is refused while the CSV or the
+/// folder is still in the share.
+///
+/// A path with no note goes to whoever publishes first, which is every share
+/// published before the file existed. A path whose CSV and folder are both gone
+/// goes to whoever publishes next, so moving the files out is how a person
+/// hands the path over. A note changes otherwise only to follow its own
+/// project home to a moved checkout, so a checkout that turns sharing off,
+/// points `shared.dir` elsewhere or is deleted keeps its path.
+///
+/// The caller holds the host's publish lock, which is what makes the read and
+/// the write one step: two publishes cannot each find a path free.
+fn claim(
+    repo: &Repo,
+    key: &Path,
+    csv: &Path,
+    repo_dir: &Path,
+    repo_name: &str,
+    home: &Path,
+) -> Result<Option<Claims>> {
+    let file = claims_file(home);
+    let mut claims = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str::<Claims>(&text).map_err(|err| err.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Claims::default()),
+        Err(err) => Err(err.to_string()),
+    }
+    .map_err(|why| {
+        // A publish that skipped the check could overwrite another
+        // checkout's rows, so it stops instead.
+        anyhow::anyhow!(
+            "{} cannot be read ({why}), so it is not known which checkout publishes to the \
+             shared folder. Delete it, and the next publish notes this checkout as the writer \
+             of its path",
+            file.display()
+        )
+    })?;
+    let mine = Claim {
+        home: repo.home().to_path_buf(),
+        checkout: repo.root.clone(),
+    };
+    match claims.claims.get(key) {
+        Some(held) if *held == mine => return Ok(None),
+        Some(held) if held.home != mine.home && (csv.exists() || repo_dir.exists()) => {
+            return Err(SecondCheckout {
+                other: held.checkout.clone(),
+                repo_name: repo_name.to_string(),
+                csv: csv.to_path_buf(),
+                repo_dir: repo_dir.to_path_buf(),
+            }
+            .into());
+        }
+        _ => {}
+    }
+    claims.claims.insert(key.to_path_buf(), mine);
+    Ok(Some(claims))
+}
+
+/// `path` with every link in it followed. The part that is not there yet, such
+/// as a share folder the first publish is about to make, is kept as spelled
+/// and joined to the real path of its deepest folder that is. The answer is
+/// then the same before and after the folder is made, which a note taken
+/// before the write and looked up after it needs.
+fn real_path(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        if let Ok(real) = at.canonicalize() {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match at.file_name() {
+            Some(name) => rest.push(name),
+            None => break,
+        }
+        at = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Where the host keeps its claims.
+fn claims_file(home: &Path) -> PathBuf {
+    home.join(".spoolway").join(CLAIMS_FILE)
+}
+
+/// Put `claims` in the host's claims file, whole or not at all.
+fn write_claims(home: &Path, claims: &Claims) -> Result<()> {
+    let file = claims_file(home);
+    let text = serde_json::to_string_pretty(claims).context("writing the shared claims")?;
+    crate::task::write_atomic(&file, text + "\n")
+        .with_context(|| format!("writing {}", file.display()))
 }
 
 /// Copy every `<id>.md` in `archive` into `dest`, byte for byte, and say what
@@ -1352,7 +1534,8 @@ const RUN_AGAIN: &str = "then run `spoolway publish`.";
 
 /// The cause and the fix for a failed publish.
 ///
-/// An unwritable folder has one fix, which is to mount it or name another.
+/// An unwritable folder has one fix, which is to mount it or name another. A
+/// second checkout of the repository has one too, which is to free the path.
 /// Every other failure is raised with its own advice in its message: git's
 /// refusals, an unreadable ledger, a home that cannot hold the publish lock.
 /// So the cause is that message whole, on one line, and the fix points back
@@ -1372,6 +1555,9 @@ fn failure_of(repo: &Repo, err: &anyhow::Error) -> (String, String) {
                 overrides_config(repo, true)
             ),
         );
+    }
+    if let Some(second) = err.downcast_ref::<SecondCheckout>() {
+        return (second.cause(), second.fix());
     }
     let cause = format!("{err:#}")
         .split_whitespace()

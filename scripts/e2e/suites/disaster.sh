@@ -854,6 +854,23 @@ works "the rewritten CSV is whole" \
 works "the publish record is whole after four at once, with a good time and no failure" \
   python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("last_good") and not r.get("failure")' "$PUB_HOME/shared-publish.json"
 
+# A second checkout of the same repository on this host shares the CSV's path,
+# so the host's `~/.spoolway/shared-claims.json` refuses it before it writes,
+# and the first checkout's rows stay. Moving the files out hands the path over.
+PUB_SUM=$(cksum < "$PUB_CSV")
+new_repo "$LIVE/pub2"
+configure_project plan/pub2
+must "an origin to name the second checkout by" git remote add origin https://github.com/acme/webshop.git
+must "the second checkout names the same shared folder" "$SPOOLWAY" config set shared.dir "$PUB_DIR"
+must "and the same person" "$SPOOLWAY" config set shared.person ada
+refuses "a second checkout of one repository on this host is refused" "already publishes" "$SPOOLWAY" publish
+works "the refusal left the first checkout's CSV as it was" \
+  bash -c '[ "$(cksum < "$1")" = "$2" ]' _ "$PUB_CSV" "$PUB_SUM"
+says "the refusal names the files to move out of the share" "$PUB_CSV" "$SPOOLWAY" publish
+mkdir -p "$LIVE/moved"
+must "the first checkout's files are moved out of the share" mv "$PUB_CSV" "$LIVE/moved/"
+works "the second checkout publishes once the path is free" "$SPOOLWAY" publish
+
 # ---------------- a home deleted by hand refuses, naming both files
 # `binding-record`'s own Goal names three ways the checkout's stamp and its
 # home's record can stop agreeing, and says each one "stops with an error

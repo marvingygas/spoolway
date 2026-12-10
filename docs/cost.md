@@ -351,6 +351,13 @@ give the same name. Any character in `<person>`, `<hostname>` or `<repo>` other 
 digit, `.`, `_` or `-` becomes `-`. No two hosts write one file, so any number can publish into one
 folder.
 
+Two checkouts of one repository on one host would name the same file, so the host keeps
+`~/.spoolway/shared-claims.json` with the project home and checkout that wrote each CSV path by its real path.
+A symlink or `..` that reaches one folder by two names counts as one path. Two mounts of one folder count as two.
+A publish from another project home is refused before it writes anything, while the CSV or the `<repo>/` folder
+is still in the share. Moving both out of the share frees the path for the next publish. A path with no
+note goes to the first checkout that publishes to it.
+
 The file has one row per ledger line. Its first three columns are:
 
 | Column | Holds |
