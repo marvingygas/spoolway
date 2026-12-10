@@ -3188,6 +3188,26 @@ mod tests {
         }
     }
 
+    /// The zero-window note keeps doctor's words but wraps at the gate's 80
+    /// columns. The plan's drawing puts `kept` on the first line, which makes
+    /// it 81 columns, so `kept` moves down and `30` wraps on its own.
+    #[test]
+    fn the_zero_retention_note_wraps_at_80_columns_in_the_gate() {
+        let note = "housekeeping.retention_days is 0, so the problem log and every run log \
+                    are kept forever — set a window: spoolway config set \
+                    housekeeping.retention_days 30";
+        let lines = warnings_lines(&[note.to_string()], &[], &[]);
+        assert_eq!(
+            lines,
+            [
+                "settings",
+                "  housekeeping.retention_days is 0, so the problem log and every run log are",
+                "    kept forever — set a window: spoolway config set housekeeping.retention_days",
+                "    30",
+            ]
+        );
+    }
+
     /// The row `boxed` wraps a body line in, trimmed back to that line.
     fn popup_row(row: &str) -> &str {
         row.trim_matches(['│', ' '])

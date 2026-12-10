@@ -95,7 +95,7 @@ kinds! {
     TaskDuplicateId => "task.duplicate-id", Condition,
         "A queue file repeats the id of another queue file, and was skipped.";
     TaskLostDependency => "task.lost-dependency", Condition,
-        "A queued task depends on an id that is not a task.";
+        "A queued task depends on an id that is not a task. The line carries `dep=` with that id.";
     TaskNoBase => "task.no-base", Condition,
         "A queued task has no `base:`.";
     TaskBaseConflict => "task.base-conflict", Condition,
