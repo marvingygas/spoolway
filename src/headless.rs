@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::mux::{Lane, LaneSpec, LaneStatus, Mux, Workspace, branch_slug, cut_worktree};
+use crate::mux::{Lane, LaneSpec, LaneStatus, Mux, TurnEnd, Workspace, branch_slug, cut_worktree};
 
 /// Where lane records live, under the project's home directory — see
 /// [`crate::repo::Repo::headless_dir`]. The logs are in [`LOGS_DIR`] inside it.
@@ -306,6 +306,27 @@ impl Headless {
         // Gone without writing an exit code: killed, or the machine went down
         // under it. Either way the turn is not running.
         LaneStatus::Done
+    }
+
+    /// How the lane's last turn ended, when it is over. See [`Mux::turn_end`].
+    ///
+    /// An exit file that holds no number counts as no code, the same as a
+    /// turn that never wrote one. The turn's number is the count `prompt`
+    /// raises for each turn it spawns, so a person's prompt numbers its turn
+    /// as the dispatcher's does.
+    fn end_of_turn(&self, record: &Record) -> Option<(u32, TurnEnd)> {
+        if self.status(record) != LaneStatus::Done {
+            return None;
+        }
+        let code = std::fs::read_to_string(self.exit_path(record.key()))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i32>().ok());
+        let end = match code {
+            Some(0) => TurnEnd::Clean,
+            Some(code) => TurnEnd::Failed(code),
+            None => TurnEnd::Lost,
+        };
+        Some((record.turns, end))
     }
 
     fn read_pid(&self, name: &str) -> Option<u32> {
@@ -753,6 +774,10 @@ impl Mux for Headless {
     /// slot spent on an approval somebody has not got to yet.
     fn resident_while_waiting(&self) -> bool {
         false
+    }
+
+    fn turn_end(&self, name: &str) -> Option<(u32, TurnEnd)> {
+        self.end_of_turn(&self.load(name).ok()?)
     }
 
     fn list_lanes(&self) -> Result<Vec<Lane>> {
@@ -1292,6 +1317,50 @@ mod tests {
                 .contains("finished"),
             "the lane's output is its log"
         );
+    }
+
+    /// How a turn ended is read off its exit file for the problem log alone:
+    /// a clean exit, a code, and a turn that left none, each with the number
+    /// of the turn that ended. The lane reads `Done` in every case, and
+    /// nothing is answered while the turn still runs.
+    #[test]
+    fn a_turn_reports_how_it_ended_without_changing_its_status() {
+        let f = Fixture::new("turn-end");
+        f.agent("pi", "exit 0");
+        f.lane("implement-demo", "pi", &["--session-id", "s1"]);
+        assert_eq!(
+            f.mux.turn_end("implement-demo"),
+            None,
+            "no turn has run yet"
+        );
+
+        for (turn, code, want) in [
+            (1, "0", TurnEnd::Clean),
+            (2, "3", TurnEnd::Failed(3)),
+            (3, "137", TurnEnd::Failed(137)),
+        ] {
+            // The stand-in agent is rewritten for each turn, since a lane's
+            // environment is fixed when it starts.
+            f.agent("pi", &format!("exit {code}"));
+            f.mux.prompt("implement-demo", "go").unwrap();
+            f.settle("implement-demo");
+            assert_eq!(
+                f.mux.turn_end("implement-demo"),
+                Some((turn, want)),
+                "exit {code}"
+            );
+            assert_eq!(f.status("implement-demo"), LaneStatus::Done);
+        }
+
+        // Killed before the shell wrote its code: over, and no code to read.
+        let record = f.mux.load("implement-demo").unwrap();
+        std::fs::remove_file(f.mux.exit_path(record.key())).unwrap();
+        assert_eq!(f.mux.turn_end("implement-demo"), Some((3, TurnEnd::Lost)));
+        assert_eq!(f.status("implement-demo"), LaneStatus::Done);
+
+        // An exit file that holds no number is no code either.
+        std::fs::write(f.mux.exit_path(record.key()), "\n").unwrap();
+        assert_eq!(f.mux.turn_end("implement-demo"), Some((3, TurnEnd::Lost)));
     }
 
     /// `Done` is the resting state a settled lane sits in, and the dispatcher

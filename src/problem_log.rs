@@ -116,6 +116,18 @@ kinds! {
         "A step names an agent profile the config does not define.";
     StepNoRun => "step.no-run", Condition,
         "A command step names no `run:`.";
+    LaneLimit => "lane.limit", Condition,
+        "The agent answered with a usage limit or a rate limit.";
+    LaneNoReport => "lane.no-report", Event,
+        "A lane reported, or was torn down, after one or more reminders. Carries the count.";
+    LaneStuck => "lane.stuck", Event,
+        "Three answered reminders drew no report, so the lane was torn down.";
+    LaneCrashed => "lane.crashed", Event,
+        "The agent exited mid-step and was started again, or a headless turn ended with a non-zero exit code or none.";
+    LaneContextCeiling => "lane.context-ceiling", Event,
+        "The lane passed `session_blocked_ctx` and was stopped.";
+    LaneChildCeiling => "lane.child-ceiling", Event,
+        "The lane held a child process past `dispatch.lane_child_ceiling`.";
     LaneStopFailed => "lane.stop-failed", Event,
         "A lane, or the pane of an earlier step, could not be stopped or closed.";
     TabFailed => "tab.failed", Event,

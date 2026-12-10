@@ -367,6 +367,22 @@ pub(crate) struct LaneRecord {
     /// counts a silent lane's silence from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_model_turn: Option<i64>,
+    /// The usage limit or rate limit this lane's transcript ends in, until
+    /// the model writes a turn after it. Read by [`Dispatcher::note_progress`]
+    /// in the same transcript read as `last_model_turn`, and kept here because
+    /// that read is skipped while the transcript is still.
+    /// [`Dispatcher::raise_limit`] raises `lane.limit` from it on every pass
+    /// that finds the lane, whatever it is doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit: Option<crate::usage::Limit>,
+    /// The number of the last turn whose bad end has been written to the
+    /// problem log, as [`Mux::turn_end`] numbers it. A headless turn that
+    /// ended badly stays ended, and every pass finds the lane settled, so this
+    /// is what keeps the line to one. A prompt of any origin, including a
+    /// person's `spoolway lane answer`, starts a turn with a new number, so
+    /// nothing has to clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_logged: Option<u32>,
     /// The lane's last write before the first reminder it left unanswered,
     /// in Unix seconds, kept while that reminder and every one sent again
     /// after it stay unanswered, and cleared with `reminder_unanswered`.
@@ -573,6 +589,18 @@ impl LaneRecord {
         }
     }
 
+    /// Whether the agent had begun a turn by the time this record was last
+    /// updated: it was seen working, or the model wrote a turn after the lane
+    /// started. A lane that is gone without either never got going, and
+    /// launching it again is a first start that happens to repeat, which
+    /// `attempts` already counts.
+    fn turn_started(&self) -> bool {
+        self.busy_s > 0
+            || self
+                .last_model_turn
+                .is_some_and(|turn| turn >= self.started_at)
+    }
+
     /// A record for a lane this dispatcher did not start — an interrupted pass
     /// picking up where it left off. There is nothing to attribute its usage to,
     /// so the ledger fields stay blank and only `started_at` and
@@ -591,6 +619,8 @@ impl LaneRecord {
             reminder_unanswered: false,
             reminder_sent_at: None,
             last_model_turn: None,
+            limit: None,
+            end_logged: None,
             quiet_since: None,
             session: String::new(),
             kind: String::new(),
@@ -1142,6 +1172,58 @@ fn refired_note(id: &str, event: &str, kills: u32) -> String {
         crate::commands::HOOK_FAILURE_LABEL,
         crate::tracking::MAX_HOOK_KILLS
     )
+}
+
+/// The sentence of a `lane.no-report` line for a lane that did report in the
+/// end, once it was reminded.
+const REPORTED_AFTER_REMINDER: &str = "reported after a reminder";
+
+/// The `lane.no-report` line: a lane needed `reminders` reminders before it
+/// reported, or was torn down without ever reporting. `what` says which.
+fn no_report(task: &str, step: &str, reminders: u32, what: &str) -> Problem {
+    Problem::new(Kind::LaneNoReport, what)
+        .task(task)
+        .step(step)
+        .field("reminders", reminders)
+}
+
+/// The `lane.limit` condition for a lane whose transcript ends in `limit`.
+///
+/// The key is the task, step, model and window, so a reset time that moves
+/// between passes does not open it again; the time is the sentence, or the
+/// harness's error name when it gave none. The model is the one the lane
+/// runs, because the harness's own reply names `<synthetic>`.
+fn limit_problem(
+    task: &str,
+    step: &Step,
+    record: &LaneRecord,
+    limit: &crate::usage::Limit,
+) -> Problem {
+    let model = match record.model.is_empty() {
+        true => resolve_model(step),
+        false => record.model.clone(),
+    };
+    let model = match model.is_empty() {
+        true => "unknown".to_string(),
+        false => model,
+    };
+    let resets = limit
+        .resets_at
+        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+        .map(|at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string()
+        });
+    let sentence = match resets {
+        Some(at) => format!("resets {at}"),
+        None => limit.error.clone(),
+    };
+    Problem::new(Kind::LaneLimit, sentence)
+        .task(task)
+        .step(&step.id)
+        .field("model", model)
+        .field("window", &limit.window)
 }
 
 /// The problem for a hook [`crate::tracking::fire`] could not start at all.
@@ -2561,6 +2643,7 @@ impl<'a> Dispatcher<'a> {
                             &pipeline,
                             &step,
                             lane,
+                            Kind::LaneContextCeiling,
                             &reason,
                             report,
                         )?;
@@ -2645,6 +2728,7 @@ impl<'a> Dispatcher<'a> {
                         // mid-turn is not holding a question, so the mark that
                         // says it is comes off.
                         Some(lane) if lane.status.is_busy() => {
+                            self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report);
                             // A parked task whose lane is busy again is not
                             // waiting on a launch — a person typed straight
                             // into the pane `spoolway resume` just put back on
@@ -2685,6 +2769,7 @@ impl<'a> Dispatcher<'a> {
                         // alone until it is next seen `Working` or gone
                         // (settles or vanishes like any other lane).
                         Some(lane) if lane.status == LaneStatus::Blocked => {
+                            self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report);
                             self.unpark_quietly(&mut tasks[index], &step, report)?;
                         }
 
@@ -2715,6 +2800,8 @@ impl<'a> Dispatcher<'a> {
                                 self.park_after_interrupt(&mut tasks[index], &step, report)?;
                                 continue;
                             }
+
+                            self.log_turn_end(lane, &tasks[index], &step, report);
 
                             // A lane still being opened has not forgotten to
                             // report: the skill it was just sent has ended its
@@ -2793,7 +2880,9 @@ impl<'a> Dispatcher<'a> {
                         // The multiplexer cannot say what this session is doing.
                         // Not knowing is not a reason to act on it: leave the pane
                         // alone and ask again next pass.
-                        Some(_) => {}
+                        Some(lane) => {
+                            self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report)
+                        }
 
                         None => {
                             let id = tasks[index].id().to_string();
@@ -3702,11 +3791,39 @@ impl<'a> Dispatcher<'a> {
                 }
             }
 
+            // Read before the finish, which drops the record on a backend with
+            // no pane to keep. A held lane wrote its line when it was held, or
+            // when it was torn down, and writes nothing again here.
+            let reminders = match held {
+                true => 0,
+                false => self.reminders_before_report(&lane.name, current),
+            };
             if self.finish_lane(lane, task_id, step_id, current, report) {
                 finished.insert(lane.name.clone());
+                if reminders > 0 {
+                    report.problems.push(no_report(
+                        task_id,
+                        step_id,
+                        reminders,
+                        REPORTED_AFTER_REMINDER,
+                    ));
+                }
             }
         }
         Ok(finished)
+    }
+
+    /// How many reminders the lane `name` needed before the task reported
+    /// from it, or 0 when the task has not reported since the lane started.
+    /// The line this feeds is written once per lane: when it is finished, or
+    /// when its report parks the task and [`Dispatcher::hold_for_block`] holds
+    /// it, which is the only time a held lane is looked at as a reporter.
+    fn reminders_before_report(&self, name: &str, task: Option<&Task>) -> u32 {
+        self.lanes
+            .get(name)
+            .zip(task)
+            .filter(|(record, task)| task.reported_since(record.started_at, record.started_at_ms))
+            .map_or(0, |(record, _)| record.reminders)
     }
 
     /// Bank what a finished lane has spent, and mark it kept. Answers whether
@@ -3801,6 +3918,18 @@ impl<'a> Dispatcher<'a> {
         report: &mut Report,
     ) {
         let ledger = self.ledger();
+        // Read before the hold, which is the only pass that sees this lane as
+        // a reporter: a held lane is finished later without a line, because
+        // its report is what parked the task.
+        let reminders = self.reminders_before_report(&lane.name, task);
+        if reminders > 0 {
+            report.problems.push(no_report(
+                task_id,
+                step_id,
+                reminders,
+                REPORTED_AFTER_REMINDER,
+            ));
+        }
         let record = self
             .lanes
             .entry(lane.name.clone())
@@ -4176,8 +4305,9 @@ impl<'a> Dispatcher<'a> {
         // transcript, and a silent lane stays settled for as long as the harness
         // takes to come back, which can be hours. So the read is skipped while
         // the file has not been written since a pass that already read it: the
-        // last model turn cannot have moved. `last_progress` is that pass's
-        // mark, because it only ever moves up to the file's write time.
+        // last model turn, and the limit read beside it, cannot have moved.
+        // `last_progress` is that pass's mark, because it only ever moves up to
+        // the file's write time.
         let model_turn = self
             .lanes
             .get(&lane.name)
@@ -4186,7 +4316,7 @@ impl<'a> Dispatcher<'a> {
                     && !(record.last_model_turn.is_some()
                         && wrote_at.is_some_and(|at| at <= record.last_progress))
             })
-            .map(|record| crate::usage::last_model_turn(&record.kind, &record.session));
+            .map(|record| crate::usage::last_model_turn_and_limit(&record.kind, &record.session));
 
         let fallback = match wrote_at {
             Some(_) => None,
@@ -4222,8 +4352,9 @@ impl<'a> Dispatcher<'a> {
         // reply such as a usage limit moves `last_progress` but is not one. The
         // comparison is strict because the reminder's baseline can be the
         // write time of the model's own last turn, which is not an answer.
-        if let Some(turn) = model_turn {
+        if let Some((turn, limit)) = model_turn {
             record.last_model_turn = turn.or(record.last_model_turn);
+            record.limit = limit;
         }
         record.reminder_unanswered = record.reminded_at.is_some_and(|reminded_at| {
             if reads_turns {
@@ -4434,16 +4565,25 @@ impl<'a> Dispatcher<'a> {
     /// to `blocked` in an unattended run, else to `paused`, with `reason` as
     /// the whole of what a person reads. A lane that merely stops writing is
     /// not one of these: [`Dispatcher::check_unreported`] reminds it again.
+    ///
+    /// `cause` is the problem-log kind that says why: [`Kind::LaneStuck`],
+    /// [`Kind::LaneContextCeiling`] or [`Kind::LaneChildCeiling`]. A lane that
+    /// had been reminded before it was torn down also writes `lane.no-report`
+    /// with the count, whichever the cause.
+    #[allow(clippy::too_many_arguments)]
     fn escalate_clock(
         &mut self,
         task: &mut Task,
         pipeline: &Pipeline,
         step: &Step,
         lane: &Lane,
+        cause: Kind,
         reason: &str,
         report: &mut Report,
     ) -> Result<()> {
         let output = self.pane_tail(lane);
+        // Read before the teardown drops the record that holds the count.
+        let reminders = self.lanes.get(&lane.name).map_or(0, |r| r.reminders);
         self.tear_down_and_escalate(
             task,
             pipeline,
@@ -4452,6 +4592,17 @@ impl<'a> Dispatcher<'a> {
             &output,
             &format!("`{}` {reason}", step.id),
         )?;
+        if reminders > 0 {
+            report.problems.push(no_report(
+                task.id(),
+                &step.id,
+                reminders,
+                "torn down after its reminders drew no report",
+            ));
+        }
+        report
+            .problems
+            .push(Problem::new(cause, reason).task(task.id()).step(&step.id));
 
         report
             .actions
@@ -4598,6 +4749,80 @@ impl<'a> Dispatcher<'a> {
         Ok(())
     }
 
+    /// Writes `lane.crashed` once for a headless turn that ended with a
+    /// non-zero exit code, or with none. Only the log reads the end of the
+    /// turn: the lane is still `Done`, so it is reminded and routed as it
+    /// always was.
+    fn log_turn_end(&mut self, lane: &Lane, task: &Task, step: &Step, report: &mut Report) {
+        let Some(record) = self.lanes.get_mut(&lane.name) else {
+            return;
+        };
+        let Some((turn, end)) = self.mux.turn_end(&lane.name) else {
+            return;
+        };
+        if record.end_logged == Some(turn) {
+            return;
+        }
+        let problem = match end {
+            crate::mux::TurnEnd::Clean => return,
+            crate::mux::TurnEnd::Failed(code) => Problem::new(
+                Kind::LaneCrashed,
+                format!("the agent's turn ended with exit code {code}"),
+            )
+            .task(task.id())
+            .step(&step.id)
+            .field("code", code),
+            crate::mux::TurnEnd::Lost => Problem::new(
+                Kind::LaneCrashed,
+                "the agent's turn ended with no exit code, so it was killed or lost",
+            )
+            .task(task.id())
+            .step(&step.id),
+        };
+        record.end_logged = Some(turn);
+        report.problems.push(problem);
+    }
+
+    /// Raises `lane.limit` for a lane whose record still holds a limit, which
+    /// only a model turn written after it clears. The open-conditions file
+    /// closes a condition on the first pass that does not raise it, so every
+    /// pass that finds the lane, whatever it is doing, raises it: a pass that
+    /// skipped a lane would close the condition and the next would open it
+    /// again, though the model had written nothing.
+    fn raise_limit(&self, lane: &Lane, task_id: &str, step: &Step, report: &mut Report) {
+        if let Some(record) = self.lanes.get(&lane.name)
+            && let Some(limit) = &record.limit
+        {
+            report
+                .problems
+                .push(limit_problem(task_id, step, record, limit));
+        }
+    }
+
+    /// [`Dispatcher::raise_limit`] for a lane the pass is not settling, which
+    /// [`Dispatcher::note_progress`] does not read. A lane that holds a limit
+    /// is read again first, because it may be working only because it was
+    /// reminded and the limit has lifted, and only the transcript says so.
+    /// A lane holding no limit costs nothing, so the read is bounded to the
+    /// lanes under one, and ends with the first model turn it finds.
+    fn raise_limit_of_unsettled(
+        &mut self,
+        lane: &Lane,
+        task_id: &str,
+        step: &Step,
+        report: &mut Report,
+    ) {
+        if let Some(record) = self.lanes.get_mut(&lane.name)
+            && record.limit.is_some()
+        {
+            let (turn, limit) =
+                crate::usage::last_model_turn_and_limit(&record.kind, &record.session);
+            record.last_model_turn = turn.or(record.last_model_turn);
+            record.limit = limit;
+        }
+        self.raise_limit(lane, task_id, step, report);
+    }
+
     /// A lane that ended its turn and left its task where it found it has not
     /// reported. Reading the transcript to decide whether that is a forgotten
     /// `spoolway report` or a genuine question is exactly the judgement the
@@ -4639,11 +4864,13 @@ impl<'a> Dispatcher<'a> {
     ) -> Result<()> {
         // A lane sitting on its own kind's usage-limit message reaches here
         // exactly like any other quiet pane — nothing upstream singles it
-        // out, so it is reminded again every `lane_quiet` and never
-        // escalated for it: the limit's reply is not an answer, and an
-        // unanswered reminder does not count toward `MAX_REMINDERS`.
+        // out for handling, so it is reminded again every `lane_quiet` and
+        // never escalated for it: the limit's reply is not an answer, and an
+        // unanswered reminder does not count toward `MAX_REMINDERS`. It is
+        // only written down, as `lane.limit`, from what `note_progress` read.
         let now = now_secs();
         let silent_for = self.note_progress(lane, now);
+        self.raise_limit(lane, task.id(), step, report);
 
         // A lane still holding a process it started is not silent, whatever
         // its transcript says — that is `note_progress`'s other signal, and
@@ -4667,7 +4894,15 @@ impl<'a> Dispatcher<'a> {
                 crate::config::format_duration(ceiling),
                 lane.pane_id
             );
-            self.escalate_clock(task, pipeline, step, lane, &reason, report)?;
+            self.escalate_clock(
+                task,
+                pipeline,
+                step,
+                lane,
+                Kind::LaneChildCeiling,
+                &reason,
+                report,
+            )?;
             return Ok(());
         }
 
@@ -4723,7 +4958,7 @@ impl<'a> Dispatcher<'a> {
                 "reminded {reminders} times and never reported — its pane is `{}`",
                 lane.pane_id
             );
-            self.escalate_clock(task, pipeline, step, lane, &reason, report)?;
+            self.escalate_clock(task, pipeline, step, lane, Kind::LaneStuck, &reason, report)?;
             return Ok(());
         }
 
@@ -5385,6 +5620,27 @@ impl<'a> Dispatcher<'a> {
             }
             if let Some(previous) = &previous {
                 self.record_usage(previous, task.id(), &step.id, Some(task), &pipeline.name);
+                // A lane this step started, that is gone, and was neither
+                // finished nor held: its agent exited mid-step. Only one that
+                // had begun a turn counts, so a start that is merely repeating
+                // is not read as a crash. `spoolway restart` stops the lane
+                // and leaves its record behind, so a task that names this step
+                // in `restart` lost its lane on purpose.
+                let restarted = task.front.restart.as_deref() == Some(step.id.as_str());
+                if !previous.kept
+                    && !previous.held_for_block
+                    && !restarted
+                    && previous.turn_started()
+                {
+                    report.problems.push(
+                        Problem::new(
+                            Kind::LaneCrashed,
+                            "the agent exited before it reported, so the step is started again",
+                        )
+                        .task(task.id())
+                        .step(&step.id),
+                    );
+                }
             }
             // The pass's one ledger snapshot, built on first use here and
             // reused for every later candidate — `prepare_boot`'s session
@@ -5733,6 +5989,8 @@ impl<'a> Dispatcher<'a> {
                             reminder_unanswered: false,
                             reminder_sent_at: None,
                             last_model_turn: None,
+                            limit: None,
+                            end_logged: None,
                             quiet_since: None,
                             session: started.session,
                             kind: pending[i].kind.clone(),
@@ -10623,6 +10881,10 @@ mod tests {
         /// [`LaneStatus`] its screen reads. Every other lane gets nothing to
         /// say here, the same as `Herdr` today.
         busy_children: Mutex<HashSet<String>>,
+        /// How each lane's last turn ended, and which turn that was, for a
+        /// backend that runs a turn as a process and reads an exit code — see
+        /// [`Mux::turn_end`]. A lane not named here has no answer, as on herdr.
+        turn_ends: Mutex<HashMap<String, (u32, crate::mux::TurnEnd)>>,
         /// Panes [`FakeMux::pane_is_idle`] answers `false` for, as a pane a
         /// person has typed a long-running command into would. Empty by
         /// default: every pane the fake opens is an idle shell.
@@ -10690,6 +10952,7 @@ mod tests {
                 run_commands_in_pane: false,
                 pane_groups: Mutex::new(HashMap::new()),
                 busy_children: Mutex::new(HashSet::new()),
+                turn_ends: Mutex::new(HashMap::new()),
                 busy_panes: Mutex::new(HashSet::new()),
                 sweep_tabs: Vec::new(),
                 pane_tabs: Mutex::new(HashMap::new()),
@@ -10748,6 +11011,15 @@ mod tests {
         /// the test says otherwise.
         fn with_busy_child(&self, name: &str) {
             self.busy_children.lock().unwrap().insert(name.to_string());
+        }
+        /// Say how `name`'s turn number `turn` ended, from now until the test
+        /// says otherwise.
+        fn set_turn_end(&self, name: &str, end: Option<(u32, crate::mux::TurnEnd)>) {
+            let mut ends = self.turn_ends.lock().unwrap();
+            match end {
+                Some(end) => ends.insert(name.to_string(), end),
+                None => ends.remove(name),
+            };
         }
         /// A backend that still has `workspace_id` as the shared workspace an
         /// earlier release grouped every task into.
@@ -11032,6 +11304,9 @@ mod tests {
                 .unwrap()
                 .contains(name)
                 .then_some(true)
+        }
+        fn turn_end(&self, name: &str) -> Option<(u32, crate::mux::TurnEnd)> {
+            self.turn_ends.lock().unwrap().get(name).copied()
         }
         fn workspace_alive(&self, workspace_id: &str, tab_id: Option<&str>) -> Result<bool> {
             // Never `workspace ...`: `did("workspace")` is how other tests
@@ -12026,6 +12301,17 @@ mod tests {
         Dispatcher::new(repo, pipelines, mux)
             .pass(&mut || {})
             .unwrap()
+    }
+
+    /// The lines a pass raised of `kind`, as the log writes them after the
+    /// time.
+    fn lines_of(report: &Report, kind: Kind) -> Vec<String> {
+        report
+            .problems
+            .iter()
+            .filter(|problem| problem.kind() == kind)
+            .map(Problem::line)
+            .collect()
     }
 
     /// The shipped pipelines, minus their `blocked` step — the shape every
@@ -19504,6 +19790,262 @@ mod tests {
         );
     }
 
+    /// A lane torn down after answering every reminder writes `lane.no-report`
+    /// with the count, and `lane.stuck` for the teardown itself.
+    #[test]
+    fn a_lane_torn_down_after_its_reminders_logs_no_report_and_stuck() {
+        let (repo, _root_guard) = fixture("stuck-logged");
+        add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+
+        let report =
+            run_to_the_reminder_ceiling(&repo, &mux, "demo · implement", || run_pass(&repo, &mux));
+
+        let no_report = lines_of(&report, Kind::LaneNoReport);
+        assert_eq!(no_report.len(), 1, "{:?}", report.problems);
+        assert!(
+            no_report[0].contains(&format!(
+                " task=demo step=implement reminders={MAX_REMINDERS}  "
+            )),
+            "{}",
+            no_report[0]
+        );
+        let stuck = lines_of(&report, Kind::LaneStuck);
+        assert_eq!(stuck.len(), 1, "{:?}", report.problems);
+        assert!(
+            stuck[0].contains(" task=demo step=implement  "),
+            "{}",
+            stuck[0]
+        );
+        assert!(
+            stuck[0].contains(&format!("reminded {MAX_REMINDERS} times")),
+            "{}",
+            stuck[0]
+        );
+    }
+
+    /// A lane that reports after being reminded once writes one
+    /// `lane.no-report`, and a lane that reports unprompted writes none.
+    #[test]
+    fn a_lane_that_reports_after_a_reminder_logs_no_report_once() {
+        let (repo, _root_guard) = fixture("reported-after-reminder");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+        run_pass(&repo, &mux);
+        age_lane(&repo, "demo · implement", Duration::from_secs(15));
+        run_pass(&repo, &mux);
+        assert_eq!(mux.did("prompt").len(), 1, "reminded once");
+
+        let started_at = load_lane_records(&repo)["demo · implement"].started_at;
+        let mut task = reload(&path);
+        task.front.last_report = Some(crate::task::LastReport {
+            step: "implement".into(),
+            outcome: "pass".into(),
+            at: started_at + 5,
+            ..crate::task::LastReport::neutral()
+        });
+        task.save().unwrap();
+
+        let report = run_pass(&repo, &mux);
+        let lines = lines_of(&report, Kind::LaneNoReport);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement reminders=1  "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines_of(&run_pass(&repo, &mux), Kind::LaneNoReport).is_empty(),
+            "written once, when the lane is finished"
+        );
+    }
+
+    /// A lane that reports after a reminder and whose report parks the task is
+    /// held, not finished, so the line is written when it is held. Finishing it
+    /// later, once the task is back, writes nothing more.
+    #[test]
+    fn a_reminded_lane_whose_report_parks_the_task_logs_no_report_once() {
+        let (repo, _root_guard) = fixture("reported-onto-paused");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+        run_pass(&repo, &mux);
+        age_lane(&repo, "demo · implement", Duration::from_secs(15));
+        run_pass(&repo, &mux);
+        assert_eq!(mux.did("prompt").len(), 1, "reminded once");
+
+        let started_at = load_lane_records(&repo)["demo · implement"].started_at;
+        let mut task = reload(&path);
+        task.front.last_report = Some(crate::task::LastReport {
+            step: "implement".into(),
+            outcome: "pass".into(),
+            at: started_at + 5,
+            ..crate::task::LastReport::neutral()
+        });
+        task.front.parked_from = Some("implement".into());
+        task.set_stage_unbanked(crate::pipeline::PAUSED, "paused at a gate");
+        task.save().unwrap();
+
+        let report = run_pass(&repo, &mux);
+        assert!(
+            report.actions.iter().any(|a| a.contains("is left open")),
+            "the lane was held: {:?}",
+            report.actions
+        );
+        let lines = lines_of(&report, Kind::LaneNoReport);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement reminders=1  "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines_of(&run_pass(&repo, &mux), Kind::LaneNoReport).is_empty(),
+            "written once, when the lane is held"
+        );
+    }
+
+    /// A lane that began a turn and is then gone is started again as a crash.
+    /// One that never began a turn is a first start that repeats, and one
+    /// that was finished or held is not gone at all.
+    #[test]
+    fn a_lane_gone_after_it_began_a_turn_logs_a_crash_when_started_again() {
+        let (repo, _root_guard) = fixture("crash-logged");
+        let path = add_task_with(&repo, "demo", "implement", |_| {});
+        let record = |busy_s: i64, kept: bool| {
+            // A lane seen running forgives the launch counter, which each
+            // pass here spends again.
+            let mut task = reload(&path);
+            task.launch_landed();
+            task.save().unwrap();
+            let mut records = HashMap::new();
+            records.insert(
+                "demo · implement".to_string(),
+                LaneRecord {
+                    busy_s,
+                    kept,
+                    task: "demo".into(),
+                    ..LaneRecord::adopted(now_secs() - 60)
+                },
+            );
+            save_lane_records(&repo, &records).unwrap();
+        };
+        let mux = FakeMux::new(vec![]);
+
+        record(0, false);
+        let report = run_pass(&repo, &mux);
+        assert!(
+            lines_of(&report, Kind::LaneCrashed).is_empty(),
+            "never began a turn: {:?}",
+            report.problems
+        );
+
+        record(20, true);
+        let report = run_pass(&repo, &mux);
+        assert!(
+            lines_of(&report, Kind::LaneCrashed).is_empty(),
+            "finished, not crashed: {:?}",
+            report.problems
+        );
+
+        record(20, false);
+        let report = run_pass(&repo, &mux);
+        let lines = lines_of(&report, Kind::LaneCrashed);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+
+        // `spoolway restart` stops the lane and leaves its record, so the
+        // start that follows is one the person asked for.
+        record(20, false);
+        let mut task = reload(&path);
+        task.front.restart = Some("implement".into());
+        task.save().unwrap();
+        let report = run_pass(&repo, &mux);
+        assert!(
+            lines_of(&report, Kind::LaneCrashed).is_empty(),
+            "restarted by hand, not crashed: {:?}",
+            report.problems
+        );
+    }
+
+    /// A lane has begun a turn once it was seen working or the model wrote a
+    /// turn at or after its start. A turn from before the start belongs to an
+    /// earlier lane that shared the session, so it is not this one's.
+    #[test]
+    fn a_lane_has_begun_a_turn_when_it_was_seen_working_or_the_model_wrote_one() {
+        let began = |busy_s: i64, turn: Option<i64>| {
+            LaneRecord {
+                busy_s,
+                last_model_turn: turn,
+                ..LaneRecord::adopted(1_000)
+            }
+            .turn_started()
+        };
+        assert!(!began(0, None), "neither");
+        assert!(began(5, None), "seen working");
+        assert!(began(0, Some(1_000)), "a turn at the start");
+        assert!(began(0, Some(1_500)), "a turn after it");
+        assert!(!began(0, Some(999)), "a turn from before the lane");
+    }
+
+    /// A headless turn that ends with a non-zero exit code, or with none,
+    /// writes `lane.crashed` once, with the code when there is one. The lane
+    /// stays `Done`, so the same pass still reminds it.
+    #[test]
+    fn a_headless_turn_that_ended_badly_logs_a_crash_once() {
+        let (repo, _root_guard) = fixture("headless-crash");
+        add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+        mux.set_turn_end("demo · implement", Some((1, crate::mux::TurnEnd::Clean)));
+        let report = run_pass(&repo, &mux);
+        assert!(lines_of(&report, Kind::LaneCrashed).is_empty());
+
+        mux.set_turn_end(
+            "demo · implement",
+            Some((2, crate::mux::TurnEnd::Failed(137))),
+        );
+        let report = run_pass(&repo, &mux);
+        let lines = lines_of(&report, Kind::LaneCrashed);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement code=137  "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines_of(&run_pass(&repo, &mux), Kind::LaneCrashed).is_empty(),
+            "the same ended turn is not written again"
+        );
+
+        // A new turn that is lost: no code, so no `code=` field. No pass saw
+        // it working, as when a person answers the lane and it ends before the
+        // next pass, so only its number tells it from the turn written above.
+        mux.set_turn_end("demo · implement", Some((3, crate::mux::TurnEnd::Lost)));
+        let lines = lines_of(&run_pass(&repo, &mux), Kind::LaneCrashed);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("code="), "{}", lines[0]);
+    }
+
     /// Attended, a lane that dies at launch parks the task, on the grounds that
     /// more launches do not fix a broken agent. Unattended there is nobody to
     /// park it in front of — so it is tried again, but not on the very next
@@ -20190,6 +20732,18 @@ mod tests {
             "got {:?}",
             report.actions
         );
+        // Passing the ceiling is a problem of its own, and the lane was never
+        // reminded, so it is not also one that failed to report.
+        let lines = lines_of(&report, Kind::LaneChildCeiling);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("held a process open"), "{}", lines[0]);
+        assert!(lines_of(&report, Kind::LaneNoReport).is_empty());
+        assert!(lines_of(&report, Kind::LaneStuck).is_empty());
     }
 
     /// The child going away restarts the excuse's own clock rather than
@@ -20797,6 +21351,11 @@ mod tests {
         }
     }
 
+    /// A usage-limit reply exactly as Claude Code writes it into a transcript.
+    /// Its own timestamp is a day old; what places it after a reminder is the
+    /// file's write time, which a test sets.
+    const LIMIT_RECORD: &str = r#"{"type":"assistant","timestamp":"2026-10-10T23:59:54.020Z","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your session limit · resets 3am (Europe/Berlin)"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1791680400,"rateLimitType":"five_hour"}}}"#;
+
     /// Claude Code writes its own limit reply under model `<synthetic>` half a
     /// second after each reminder, which moves the transcript's write time as
     /// an answer would. Only a turn the model wrote answers a reminder, and
@@ -20809,10 +21368,6 @@ mod tests {
             f.pane_id = Some("w1:p1".into());
         });
         let session = "limited-lane";
-        // The record drawn in the plan's "Limit lands" step, field for field.
-        // Its own timestamp is a day old; what places it after the reminder is
-        // the file's write time, which `write` sets below.
-        const LIMIT_RECORD: &str = r#"{"type":"assistant","timestamp":"2026-10-10T23:59:54.020Z","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your session limit · resets 3am (Europe/Berlin)"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1791680400,"rateLimitType":"five_hour"}}}"#;
         let base = now_secs();
         let at = |secs: i64| {
             jiff::Timestamp::from_second(secs)
@@ -20902,8 +21457,23 @@ mod tests {
             // The harness's limit reply lands. The file changed, but no model
             // spoke, so the lane is silent: reminded again, and not counted.
             write(limit(base - 50), base - 50, true);
-            run_pass(&repo, &mux);
+            let report = run_pass(&repo, &mux);
             assert_eq!(reload(&path).stage(), "implement");
+            // The same record opens `lane.limit`, with the lane's own model
+            // and the window and reset time the harness named.
+            let lines = lines_of(&report, Kind::LaneLimit);
+            assert_eq!(lines.len(), 1, "{:?}", report.problems);
+            assert!(
+                lines[0].contains(" task=demo step=implement model=claude-x window=five_hour  "),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[0].contains("window=five_hour  resets 20"),
+                "{}",
+                lines[0]
+            );
+            crate::problem_open::settle_pass(&repo, &report.problems);
             assert_eq!(mux.did("prompt").len(), 1, "reminded again");
             let record = &load_lane_records(&repo)["demo · implement"];
             assert_eq!(record.reminders, 1, "the synthetic reply answered nothing");
@@ -20917,8 +21487,12 @@ mod tests {
             // The transcript grows — a tool result included — so the lane is
             // not quiet, whatever it has or has not answered.
             write(tool_result(base), base, true);
-            run_pass(&repo, &mux);
+            let report = run_pass(&repo, &mux);
             assert!(mux.did("prompt").is_empty(), "inside `lane_quiet`");
+            // A tool result is not the model working again: still limited,
+            // and the condition is held open, not written a second time.
+            assert_eq!(lines_of(&report, Kind::LaneLimit).len(), 1);
+            crate::problem_open::settle_pass(&repo, &report.problems);
 
             // The model writes a turn: that answers, so the next reminder is
             // the second counted one, not a repeat.
@@ -20926,12 +21500,121 @@ mod tests {
             // result is put back on the record the way a real one would pass.
             age_lane(&repo, "demo · implement", Duration::from_secs(20));
             write(model_turn(base - 19), base - 19, true);
-            run_pass(&repo, &mux);
+            let report = run_pass(&repo, &mux);
             assert_eq!(mux.did("prompt").len(), 1);
+            // The model spoke after the limit, so it is no longer raised and
+            // the pass that finds it gone closes it.
+            assert!(lines_of(&report, Kind::LaneLimit).is_empty());
+            crate::problem_open::settle_pass(&repo, &report.problems);
+            let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+            let limit_lines: Vec<_> = log
+                .lines()
+                .filter(|l| l.contains("  lane.limit  "))
+                .collect();
+            assert_eq!(limit_lines.len(), 2, "one to open, one to clear: {log}");
+            assert!(limit_lines[0].contains("window=five_hour  resets 20"));
+            assert!(
+                limit_lines[1].contains("window=five_hour lasted=")
+                    && limit_lines[1].ends_with(" passes=2  cleared"),
+                "{}",
+                limit_lines[1]
+            );
             let record = &load_lane_records(&repo)["demo · implement"];
             assert_eq!(record.reminders, 2);
             assert!(record.reminder_unanswered, "and the new one is waiting");
             assert_eq!(record.last_model_turn, Some(base - 19));
+        });
+    }
+
+    /// A lane under a limit is one `lane.limit` condition for as long as the
+    /// model writes nothing, whatever the multiplexer says about it in
+    /// between. A pass that finds it working or unreadable raises it as a
+    /// settled one does, and only the model's own turn closes it.
+    #[test]
+    fn a_limit_stays_open_across_passes_that_do_not_settle_the_lane() {
+        let (repo, _root_guard) = fixture("limit-across-statuses");
+        add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let session = "limited-across";
+        let base = now_secs();
+        let model_turn = |secs: i64| {
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{}\",\"requestId\":\"r{secs}\",\
+                 \"message\":{{\"model\":\"claude-x\",\"usage\":{{\"input_tokens\":10,\
+                 \"output_tokens\":5}}}}}}\n",
+                jiff::Timestamp::from_second(secs)
+                    .unwrap()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
+        };
+        let home = crate::scratch::root("dispatch-limit-across-statuses-home");
+        let dir = home.join(".claude/projects/-home-someone-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{session}.jsonl"));
+        let write = |text: String, modified: i64| {
+            use std::io::Write;
+            let mut handle = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .unwrap();
+            handle.write_all(text.as_bytes()).unwrap();
+            handle
+                .set_modified(
+                    std::time::UNIX_EPOCH + Duration::from_secs(modified.try_into().unwrap()),
+                )
+                .unwrap();
+        };
+        write(model_turn(base - 100), base - 100);
+        write(format!("{LIMIT_RECORD}\n"), base - 50);
+
+        let mut records = HashMap::new();
+        records.insert(
+            "demo · implement".to_string(),
+            LaneRecord {
+                kind: "claude".into(),
+                agent: "claude".into(),
+                model: "claude-x".into(),
+                session: session.into(),
+                last_progress: base - 100,
+                ..LaneRecord::adopted(base - 200)
+            },
+        );
+        save_lane_records(&repo, &records).unwrap();
+        let with_status = |status| FakeMux::new(vec![lane(&repo, "demo · implement", status)]);
+        let limit_lines = || {
+            let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+            log.lines()
+                .filter(|l| l.contains("  lane.limit  "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        with_home(&home, || {
+            let pass = |status| {
+                let report = run_pass(&repo, &with_status(status));
+                crate::problem_open::settle_pass(&repo, &report.problems);
+                lines_of(&report, Kind::LaneLimit).len()
+            };
+            assert_eq!(pass(LaneStatus::Done), 1, "settled");
+            assert_eq!(pass(LaneStatus::Unknown), 1, "unreadable");
+            assert_eq!(pass(LaneStatus::Blocked), 1, "on a prompt");
+            assert_eq!(
+                pass(LaneStatus::Working),
+                1,
+                "working, the transcript still ending in the limit"
+            );
+            assert_eq!(limit_lines().len(), 1, "opened once, never closed");
+
+            // The model writes a turn, and a pass that finds the lane working
+            // reads it, so the condition closes there.
+            write(model_turn(base - 10), base - 10);
+            assert_eq!(pass(LaneStatus::Working), 0, "the model spoke");
+            let lines = limit_lines();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[1].ends_with("  cleared"), "{}", lines[1]);
         });
     }
 
@@ -24514,6 +25197,14 @@ mod tests {
             "{:?}",
             report.actions
         );
+        let lines = lines_of(&report, Kind::LaneContextCeiling);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("session_blocked_ctx"), "{}", lines[0]);
     }
 
     /// The exclusion the review found missing: a lane that already reported
