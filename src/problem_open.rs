@@ -110,14 +110,18 @@ fn settle_pass_at(repo: &Repo, raised: &[Problem], now: i64) {
 
 /// Opens `problem`, a condition no pass raises, unless it is open already.
 /// It opens with no pass counted: [`count_open`] counts the passes that see
-/// it, this one included.
+/// it, this one included. One that is open already costs a read and no
+/// write: an unpriced model raises it for every ledger row.
 pub fn raise(repo: &Repo, problem: &Problem) {
     if !problem.kind().is_condition() {
         crate::problem_log::append(repo, problem);
         return;
     }
+    let key = key(problem.kind(), problem.fields());
+    if any_open(repo, |open, _| open == key) {
+        return;
+    }
     update(repo, |open, lines| {
-        let key = key(problem.kind(), problem.fields());
         if let std::collections::btree_map::Entry::Vacant(slot) = open.entry(key) {
             slot.insert(Entry {
                 kind: problem.kind().as_str().to_string(),
@@ -420,10 +424,19 @@ mod tests {
         assert!(lines[1].ends_with("  cleared"), "{lines:?}");
     }
 
+    /// Which file sits at `path`. A rewrite renames a new file into place,
+    /// so it changes even when the bytes do not.
+    #[cfg(unix)]
+    fn file_id(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().ino()
+    }
+
     /// Clearing a condition that is not open leaves the state file alone: a
     /// priced ledger row asks for it, and that is every row. Fails while a
     /// clear takes the lock and rewrites the file whether or not it closes
     /// anything.
+    #[cfg(unix)]
     #[test]
     fn clearing_what_is_not_open_writes_nothing() {
         let repo = fixture("problem-open-clear-nothing");
@@ -436,10 +449,25 @@ mod tests {
             &repo,
             &Problem::new(Kind::ModelUnpriced, "no price").field("model", "m-2"),
         );
-        let written = std::fs::read(repo.problems_open_file()).unwrap();
+        let written = file_id(&repo.problems_open_file());
         clear(&repo, Kind::ModelUnpriced, &fields);
         clear_where(&repo, Kind::ModelUnpriced, "model", |model| model == "m-1");
-        assert_eq!(std::fs::read(repo.problems_open_file()).unwrap(), written);
+        assert_eq!(file_id(&repo.problems_open_file()), written);
+    }
+
+    /// Raising a condition that is open already leaves the state file alone:
+    /// an unpriced model raises it for every ledger row. Fails while a raise
+    /// takes the lock and rewrites the file whether or not it opens anything.
+    #[cfg(unix)]
+    #[test]
+    fn raising_what_is_open_writes_nothing() {
+        let repo = fixture("problem-open-raise-open");
+        let unpriced = Problem::new(Kind::ModelUnpriced, "no price").field("model", "m-1");
+        raise(&repo, &unpriced);
+        let written = file_id(&repo.problems_open_file());
+        raise(&repo, &unpriced);
+        assert_eq!(file_id(&repo.problems_open_file()), written);
+        assert_eq!(log(&repo).len(), 1, "{:?}", log(&repo));
     }
 
     /// A condition closed by its fields closes only the one with those fields:
