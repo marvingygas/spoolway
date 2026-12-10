@@ -215,16 +215,10 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     let host_dir = dir.join(&person_dir).join(&host);
     let path = host_dir.join(format!("{repo_name}.csv"));
     let repo_dir = host_dir.join(&repo_name);
-    // The share folder by its real path: a symlink, a `..` or a second mount
-    // of one folder would otherwise be two paths for one CSV, and the second
-    // checkout would pass the check and replace the first one's rows. A
-    // folder that is not there cannot be resolved, and the write fails on it.
-    let key = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.clone())
-        .join(person_dir)
-        .join(&host)
-        .join(format!("{repo_name}.csv"));
+    // The CSV by its real path: a symlink, a `..` or a second mount of one
+    // folder would otherwise be two paths for one CSV, and the second checkout
+    // would pass the check and replace the first one's rows.
+    let key = real_path(&path);
 
     // Before the first write: a refused publish must leave the share, and in a
     // git clone the history, exactly as it found them.
@@ -320,7 +314,7 @@ impl std::fmt::Display for SecondCheckout {
 impl std::error::Error for SecondCheckout {}
 
 /// Decide whether this checkout may write the shared `csv`, which is noted
-/// under `key`, its path through the share folder's real path. The answer is
+/// under `key`, its real path. The answer is
 /// the claims to write once it has, or `None` when the note already names it.
 ///
 /// Two checkouts of one repository on one host name the same CSV and the same
@@ -383,6 +377,27 @@ fn claim(
     }
     claims.claims.insert(key.to_path_buf(), mine);
     Ok(Some(claims))
+}
+
+/// `path` with every link in it followed. The part that is not there yet, such
+/// as a share folder the first publish is about to make, is kept as spelled
+/// and joined to the real path of its deepest folder that is. The answer is
+/// then the same before and after the folder is made, which a note taken
+/// before the write and looked up after it needs.
+fn real_path(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        if let Ok(real) = at.canonicalize() {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match at.file_name() {
+            Some(name) => rest.push(name),
+            None => break,
+        }
+        at = parent;
+    }
+    path.to_path_buf()
 }
 
 /// Where the host keeps its claims.

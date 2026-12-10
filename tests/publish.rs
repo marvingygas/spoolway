@@ -1571,3 +1571,41 @@ fn a_second_spelling_of_the_share_folder_is_the_same_path() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
     assert_eq!(share_contents(&first), before);
 }
+
+/// A share folder that does not exist yet, reached through a symlink, is noted
+/// under the same path the next publish looks it up by, so the second checkout
+/// with the same `shared.dir` is refused.
+#[cfg(unix)]
+#[test]
+fn a_share_folder_made_by_the_first_publish_is_noted_by_its_real_path() {
+    let first = Project::new(Some(WEBSHOP));
+    first.bank_ledger();
+    let real = first.base.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = first.base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let team = link.join("team");
+    first.ok(&["config", "set", "shared.dir", team.to_str().unwrap()]);
+    first.ok(&["config", "set", "shared.person", "alice"]);
+    let second = first.second_checkout(WEBSHOP);
+    first.spoolway_in(
+        &second,
+        &["config", "set", "shared.dir", team.to_str().unwrap()],
+    );
+    first.ok(&["publish"]);
+    let before: Vec<_> = {
+        let csv = fs::read_dir(real.join("team/alice"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("github.com-acme-webshop.csv");
+        vec![(csv.clone(), fs::read(&csv).unwrap())]
+    };
+
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
+    assert_eq!(fs::read(&before[0].0).unwrap(), before[0].1);
+}
