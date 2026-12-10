@@ -54,8 +54,16 @@ macro_rules! kinds {
                 }
             }
 
+            /// The kind written as `name`, or none for a name this version
+            /// does not know, such as one a newer version wrote.
+            pub fn from_name(name: &str) -> Option<Kind> {
+                match name {
+                    $($name => Some(Kind::$variant),)*
+                    _ => None,
+                }
+            }
+
             /// Whether the problem lasts across passes or happens once.
-            #[cfg(test)]
             pub fn is_condition(self) -> bool {
                 match self {
                     $(Kind::$variant => stringify!($type) == "Condition"),*
@@ -184,7 +192,7 @@ kinds! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     kind: Kind,
-    fields: Vec<(&'static str, String)>,
+    fields: Vec<(String, String)>,
     sentence: String,
     /// The whole line the dispatcher's stdout prints, when it is not
     /// `<task>: <sentence>`: the sentence as it was before a field took a
@@ -262,8 +270,26 @@ impl Problem {
             .chars()
             .map(|c| if c.is_whitespace() { '_' } else { c })
             .collect();
-        self.fields.push((key, value));
+        self.fields.push((key.to_string(), value));
         self
+    }
+
+    /// A condition's closing line: the kind and fields it opened with, plus
+    /// how long it lasted and how many passes saw it, and the sentence
+    /// `cleared`. A count by kind skips these lines by their `lasted=` field.
+    pub fn cleared(kind: Kind, fields: &[(String, String)], lasted: &str, passes: u64) -> Self {
+        let mut problem = Problem::new(kind, "cleared");
+        problem.fields = fields.to_vec();
+        problem.field("lasted", lasted).field("passes", passes)
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The `key=value` fields, in the order they were added.
+    pub fn fields(&self) -> &[(String, String)] {
+        &self.fields
     }
 
     /// The sentence as given, before the line's folding and cut.
@@ -294,7 +320,7 @@ impl Problem {
     fn task_id(&self) -> Option<&str> {
         self.fields
             .iter()
-            .find(|(key, _)| *key == "task")
+            .find(|(key, _)| key == "task")
             .map(|(_, value)| value.as_str())
     }
 }
