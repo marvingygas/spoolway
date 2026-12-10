@@ -12995,6 +12995,7 @@ mod tests {
                     "test",
                     "suite".into(),
                     false,
+                    &mut Vec::new(),
                 );
                 task.set_stage(&to, None);
                 task.save().unwrap();

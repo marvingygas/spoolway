@@ -3718,14 +3718,86 @@ fn bounded(
     GitWithin::TimedOut
 }
 
-/// Run `git fetch origin <base>` in `repo` under [`git_within`]. Returns
+/// What fetching each base last came to, until the dispatcher takes it: the
+/// base, and the `git.fetch-failed` problem when the fetch failed.
+///
+/// The fetches run in free functions with no [`crate::repo::Repo`] to log
+/// with, and from more than one place. The dispatcher drains this once a pass
+/// ([`take_fetches`]) and opens or clears the condition. Only the latest
+/// outcome of a base is kept, so it never holds more than one entry per base.
+static FETCHES: Mutex<BTreeMap<String, Option<crate::problem_log::Problem>>> =
+    Mutex::new(BTreeMap::new());
+
+/// The fetch outcomes recorded since the last call, each as its base and the
+/// problem when it failed. A base that fetched is there with no problem, so
+/// the caller can close what an earlier failure opened.
+pub(crate) fn take_fetches() -> Vec<(String, Option<crate::problem_log::Problem>)> {
+    let mut fetches = FETCHES.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *fetches).into_iter().collect()
+}
+
+/// Run `git fetch origin <base>` in `repo` under [`git_bounded`]. Returns
 /// `true` if it was stopped. Every other failure is swallowed: the caller
-/// falls through to naming `base` bare.
+/// falls through to naming `base` bare. What it came to is recorded for
+/// [`take_fetches`].
 fn fetch_within(repo: &Path, base: &str, timeout: Duration) -> bool {
-    matches!(
-        git_within(repo, &["fetch", "origin", base], timeout, false),
-        GitWithin::TimedOut
-    )
+    let outcome = git_bounded(
+        repo,
+        &["fetch", "origin", base],
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        timeout,
+        &GitCapture {
+            stdout: false,
+            stderr: true,
+            at_deadline: &|_| {},
+        },
+    );
+    let cause = match &outcome {
+        GitWithin::NotRun => return false,
+        GitWithin::TimedOut => format!(
+            "did not finish within {}s and was stopped",
+            timeout.as_secs()
+        ),
+        GitWithin::Finished { success: true, .. } => {
+            note_fetch(base, None);
+            return false;
+        }
+        GitWithin::Finished { stderr, status, .. } => {
+            let text = String::from_utf8_lossy(stderr);
+            match text.trim() {
+                "" => format!("failed ({status})"),
+                text => format!("failed: {text}"),
+            }
+        }
+    };
+    // A checkout with no `origin` fails every fetch, on every cut, and has
+    // nothing a person could fix by looking at the log. It would hold the
+    // condition open for as long as the project is there.
+    if run(repo, "git", &["remote", "get-url", "origin"]).is_ok() {
+        let then = match known_origin_ref(repo, base) {
+            Some(remote) => format!("cutting from {remote} as last fetched"),
+            None => format!("cutting from `{base}` as it is here"),
+        };
+        note_fetch(
+            base,
+            Some(
+                crate::problem_log::Problem::new(
+                    crate::problem_log::Kind::GitFetchFailed,
+                    format!("`git fetch origin {base}` {cause}; {then}"),
+                )
+                .field("base", base),
+            ),
+        );
+    }
+    matches!(outcome, GitWithin::TimedOut)
+}
+
+/// Keeps the outcome of a fetch of `base` for [`take_fetches`].
+fn note_fetch(base: &str, failed: Option<crate::problem_log::Problem>) {
+    FETCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base.to_string(), failed);
 }
 
 /// The commit-ish a fresh branch is cut from: `base` itself when this
@@ -6227,8 +6299,114 @@ mod tests {
             "a fetch given up on leaves the base named bare, as a failed fetch does"
         );
         assert!(timed_out, "the stopped fetch is reported to the caller");
+        let noted = recorded_fetch("task/remote-only").expect("the stopped fetch was recorded");
+        let problem = noted.expect("a stopped fetch is a failure");
+        assert!(
+            problem.contains("did not finish within 10s and was stopped"),
+            "{}",
+            problem.sentence()
+        );
 
         std::fs::remove_dir_all(&work).ok();
+    }
+
+    /// The outcome a fetch of `base` left for the dispatcher, read without
+    /// taking it: the dispatcher's own tests drain the shared list.
+    fn recorded_fetch(base: &str) -> Option<Option<crate::problem_log::Problem>> {
+        FETCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(base)
+            .cloned()
+    }
+
+    /// A fetch that fails is recorded as `git.fetch-failed` for its base,
+    /// with git's own message and what the cut falls back to. The next fetch
+    /// of that base that works records no problem, which is what closes the
+    /// condition. A checkout with no `origin` records nothing: every fetch
+    /// there fails, and nobody could act on the line.
+    #[test]
+    fn a_failed_fetch_is_recorded_until_a_good_one_replaces_it() {
+        let origin = crate::scratch::root("mux-fetch-record-origin");
+        let work = crate::scratch::root("mux-fetch-record-work");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run(&origin, "git", &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        crate::scratch::git_init(&work, &["-b", "main"]);
+
+        assert!(!fetch_within(
+            &work,
+            "fetch-rec-none",
+            Duration::from_secs(10)
+        ));
+        assert_eq!(
+            recorded_fetch("fetch-rec-none"),
+            None,
+            "no origin, nothing to say"
+        );
+
+        let gone = origin.join("not-there.git");
+        run(
+            &work,
+            "git",
+            &["remote", "add", "origin", gone.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(!fetch_within(
+            &work,
+            "fetch-rec-main",
+            Duration::from_secs(10)
+        ));
+        let problem = recorded_fetch("fetch-rec-main")
+            .expect("the failure was recorded")
+            .expect("a failed fetch carries its problem");
+        assert_eq!(problem.kind(), crate::problem_log::Kind::GitFetchFailed);
+        assert_eq!(
+            problem.fields(),
+            [("base".to_string(), "fetch-rec-main".to_string())]
+        );
+        let sentence = problem.sentence();
+        assert!(
+            sentence.starts_with("`git fetch origin fetch-rec-main` failed: "),
+            "{sentence}"
+        );
+        assert!(
+            sentence.ends_with("; cutting from `fetch-rec-main` as it is here"),
+            "{sentence}"
+        );
+
+        run(
+            &work,
+            "git",
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        run(
+            &work,
+            "git",
+            &["push", "-q", "origin", "main:fetch-rec-main"],
+        )
+        .ok();
+        run(&work, "git", &["commit", "-q", "--allow-empty", "-m", "x"]).unwrap();
+        run(
+            &work,
+            "git",
+            &["push", "-q", "origin", "main:fetch-rec-main"],
+        )
+        .unwrap();
+        assert!(!fetch_within(
+            &work,
+            "fetch-rec-main",
+            Duration::from_secs(10)
+        ));
+        assert_eq!(
+            recorded_fetch("fetch-rec-main"),
+            Some(None),
+            "a good fetch replaces the failure with none"
+        );
+
+        std::fs::remove_dir_all(&work).ok();
+        std::fs::remove_dir_all(&origin).ok();
     }
 
     /// A task's own base is read from `origin` when `origin` has it, and from

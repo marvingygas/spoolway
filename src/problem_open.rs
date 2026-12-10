@@ -50,9 +50,15 @@ fn key(kind: Kind, fields: &[(String, String)]) -> String {
 
 /// Whether a pass raises `kind` itself, so that a pass that does not raise
 /// it again may close it. The config kinds come from a reload, not a pass,
-/// and are closed by the reload that succeeds.
+/// and are closed by the reload that succeeds. `git.fetch-failed` comes from
+/// a fetch, which only some passes make, and is closed by the next one that
+/// succeeds.
 pub fn raised_by_pass(kind: Kind) -> bool {
-    kind.is_condition() && !matches!(kind, Kind::ConfigReloadFailed | Kind::ConfigRecordFailed)
+    kind.is_condition()
+        && !matches!(
+            kind,
+            Kind::ConfigReloadFailed | Kind::ConfigRecordFailed | Kind::GitFetchFailed
+        )
 }
 
 /// Settles the conditions one pass raised. A condition not yet open writes
@@ -128,6 +134,15 @@ pub fn count_open(repo: &Repo, kinds: &[Kind]) {
                 entry.passes += 1;
             }
         }
+    });
+}
+
+/// Closes the open condition of `kind` with exactly these `fields`, writing
+/// its `cleared` line. Nothing happens when it is not open.
+pub fn clear(repo: &Repo, kind: Kind, fields: &[(String, String)]) {
+    let wanted = key(kind, fields);
+    update(repo, |open, lines| {
+        close(open, lines, now(), |_, found| found == wanted);
     });
 }
 
@@ -304,6 +319,36 @@ mod tests {
             2,
             "nothing is open, so nothing is written"
         );
+    }
+
+    /// A condition closed by its fields closes only the one with those fields:
+    /// two bases that failed to fetch are two conditions, and a good fetch of
+    /// one leaves the other open.
+    #[test]
+    fn clearing_by_fields_closes_only_that_condition() {
+        let repo = fixture("problem-open-clear-key");
+        let failed = |base: &str| Problem::new(Kind::GitFetchFailed, "offline").field("base", base);
+        raise(&repo, &failed("main"));
+        raise(&repo, &failed("plan/live"));
+        // A pass that raises neither leaves them open: a fetch is not made by
+        // every pass.
+        settle_pass_at(&repo, &[], 2000);
+        assert_eq!(log(&repo).len(), 2, "{:?}", log(&repo));
+
+        clear(&repo, Kind::GitFetchFailed, failed("main").fields());
+        let lines = log(&repo);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("git.fetch-failed")
+                && lines[2].contains("base=main")
+                && lines[2].ends_with("  cleared"),
+            "{}",
+            lines[2]
+        );
+        clear(&repo, Kind::GitFetchFailed, failed("main").fields());
+        assert_eq!(log(&repo).len(), 3, "already closed, so nothing is written");
+        clear_kind(&repo, Kind::GitFetchFailed);
+        assert_eq!(log(&repo).len(), 4, "the other base was still open");
     }
 
     /// A later dispatcher reads the file instead of writing the line again,

@@ -330,6 +330,8 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // moment a pass finds nothing to move, so the count only ever measures
     // one unbroken streak, never the run's total.
     let mut consecutive_working: u32 = 0;
+    // Whether the queue is cycling: see [`crate::dispatch::cycling`].
+    let mut cycling = false;
 
     // Whatever the last stop interrupted — the dispatch tab's stop popup,
     // `interrupt them now` — goes back to work before the first pass, so
@@ -427,11 +429,16 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 println!("  ! {problem}");
             }
         }
-        // The config conditions are opened by a reload, which nothing repeats
-        // while they hold, so each pass counts itself against them here.
+        // The config conditions are opened by a reload, and a failed fetch by
+        // a cut, which nothing repeats while they hold, so each pass counts
+        // itself against them here.
         crate::problem_open::count_open(
             repo,
-            &[Kind::ConfigReloadFailed, Kind::ConfigRecordFailed],
+            &[
+                Kind::ConfigReloadFailed,
+                Kind::ConfigRecordFailed,
+                Kind::GitFetchFailed,
+            ],
         );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
             .with_memory(std::mem::take(&mut pass_memory));
@@ -452,8 +459,12 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         });
         daily_trim.tick(&live, std::time::Instant::now());
         match outcome {
-            Ok(report) => {
+            Ok(mut report) => {
                 worked = skip_wait(&report, consecutive_working);
+                cycling = crate::dispatch::cycling(&report, consecutive_working, cycling);
+                if cycling {
+                    report.problems.push(crate::dispatch::cycling_problem());
+                }
                 // The ceiling drains rather than kills: the run is over, but not
                 // until whatever is mid-turn has had its chance to report. A
                 // lane torn down halfway spent its tokens and produced nothing.
@@ -495,6 +506,21 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
             Err(err) => {
                 crate::problem_log::append(repo, &crate::problem_log::pass_failed(&err));
                 println!("  ! pass failed: {err:#}");
+            }
+        }
+
+        // A fetch settles the condition it raised before: a failure opens it
+        // for its base, and the next success closes it. Taken after the pass
+        // whether or not the pass succeeded, since a cut that ran before an
+        // error still fetched.
+        for (base, failed) in crate::mux::take_fetches() {
+            match failed {
+                Some(problem) => crate::problem_open::raise(repo, &problem),
+                None => crate::problem_open::clear(
+                    repo,
+                    Kind::GitFetchFailed,
+                    &[("base".to_string(), base)],
+                ),
             }
         }
 

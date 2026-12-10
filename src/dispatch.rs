@@ -183,6 +183,45 @@ pub fn skip_wait(report: &Report, consecutive_working: u32) -> bool {
     report.moved && consecutive_working < MAX_CONSECUTIVE_WORKING_PASSES
 }
 
+/// Whether the queue is cycling after a pass: [`skip_wait`] was refused for
+/// reaching [`MAX_CONSECUTIVE_WORKING_PASSES`], or it was and no pass has
+/// failed to move a task since.
+///
+/// The count starts over after the pass that reaches the bound, so the bound
+/// alone would read the next pass as settled and the condition would close
+/// and open again every hundred passes. It holds until a pass moves nothing,
+/// which is the queue settling.
+pub fn cycling(report: &Report, consecutive_working: u32, was_cycling: bool) -> bool {
+    match report.moved {
+        true => was_cycling || consecutive_working >= MAX_CONSECUTIVE_WORKING_PASSES,
+        false => false,
+    }
+}
+
+/// The `route.cycling` condition, raised by every pass while the queue
+/// cycles.
+pub fn cycling_problem() -> Problem {
+    Problem::new(
+        Kind::RouteCycling,
+        format!(
+            "{MAX_CONSECUTIVE_WORKING_PASSES} passes in a row moved a task, so the dispatcher \
+             now waits between passes. a pipeline whose `on_pass` or `on_fail` wiring loops a \
+             task back is the usual cause"
+        ),
+    )
+}
+
+/// The `task.held` condition for a task the dispatcher cannot start because
+/// `gh` could not say whether its parent's work landed.
+fn held_problem(task: &str) -> Problem {
+    Problem::new(
+        Kind::TaskHeld,
+        "`gh` could not say whether the work of the task it follows landed, so it waits. check \
+         that `gh auth status` succeeds and the network is up",
+    )
+    .task(task)
+}
+
 /// How long a task waits before its lane is launched again, in an unattended
 /// run, after `attempts` launches that left nothing behind.
 ///
@@ -1194,6 +1233,44 @@ pub(crate) fn prompt_stalled(task: &str, step: &str) -> Problem {
     Problem::new(
         Kind::PromptStalled,
         "the prompt sat unsent until Enter was pressed again",
+    )
+    .task(task)
+    .step(step)
+}
+
+/// The `workspace.reopened` line for a task whose recorded herdr workspace
+/// was no longer there, so a pane was opened again on its checkout.
+fn workspace_reopened(task: &str) -> Problem {
+    Problem::new(
+        Kind::WorkspaceReopened,
+        "its herdr workspace was gone, so a pane was opened again on its worktree",
+    )
+    .task(task)
+}
+
+/// The `worktree.recut` line for a task whose worktree is being cut again,
+/// with `why` when the pass saw what was wrong with the one it had.
+fn worktree_recut(task: &str, why: Option<&str>) -> Problem {
+    Problem::new(
+        Kind::WorktreeRecut,
+        format!(
+            "{}, so it is being cut again",
+            why.unwrap_or("its worktree was missing")
+        ),
+    )
+    .task(task)
+}
+
+/// The `route.sent-back` line for a task an unattended run sent back to
+/// `target` because nobody staffs `blocked`, with the `reason` it was stopped
+/// for. The step is the one it stopped on.
+fn sent_back(task: &str, step: &str, target: &str, reason: &str) -> Problem {
+    Problem::new(
+        Kind::RouteSentBack,
+        format!(
+            "nothing staffs `blocked` in this unattended run, so the task went back to \
+             `{target}`: {reason}"
+        ),
     )
     .task(task)
     .step(step)
@@ -2289,6 +2366,7 @@ impl<'a> Dispatcher<'a> {
                             &this_step.id,
                             destination,
                             self.unattended,
+                            &mut report.problems,
                         );
                         if destination == crate::pipeline::BLOCKED {
                             crate::commands::set_blocked_from(&mut tasks[index], &this_step.id);
@@ -2352,7 +2430,10 @@ impl<'a> Dispatcher<'a> {
                     // and blocking could stall a healthy task. The task is
                     // held and asked again next pass, as a start branch
                     // `origin` cannot be asked about is.
-                    ParentWork::Unknown => continue,
+                    ParentWork::Unknown => {
+                        report.problems.push(held_problem(tasks[index].id()));
+                        continue;
+                    }
                     ParentWork::Missing {
                         dependency,
                         branch,
@@ -2554,6 +2635,7 @@ impl<'a> Dispatcher<'a> {
                         &mut landing,
                         &step.id,
                         self.unattended,
+                        &mut report.problems,
                     );
                     let walked_past = landing.note();
                     let destination = landing.destination;
@@ -2569,6 +2651,7 @@ impl<'a> Dispatcher<'a> {
                         &step.id,
                         destination,
                         self.unattended,
+                        &mut report.problems,
                     );
 
                     // Banked once the destination is final: a spent `loop:`
@@ -3138,6 +3221,7 @@ impl<'a> Dispatcher<'a> {
                         crate::pipeline::QUEUED,
                         next,
                         self.unattended,
+                        &mut report.problems,
                     );
                     if next == crate::pipeline::BLOCKED {
                         crate::commands::set_blocked_from(task, crate::pipeline::QUEUED);
@@ -6232,6 +6316,7 @@ impl<'a> Dispatcher<'a> {
                     &step.id,
                     destination,
                     self.unattended,
+                    &mut report.problems,
                 ),
                 Err(err) => {
                     // The task was launched from this pipeline, so this is a
@@ -7516,6 +7601,7 @@ impl<'a> Dispatcher<'a> {
             crate::commands::resume_at(task, &target);
             task.set_stage(&target, Some(reason));
             self.persist(task)?;
+            crate::problem_log::append(self.repo, &sent_back(task.id(), &step.id, &target, reason));
             return Ok(());
         }
 
@@ -8257,6 +8343,11 @@ fn ensure_checkout(
     // skip the commit of work done since — see `Dispatcher::clean_up`.
     let _ = std::fs::remove_file(crate::teardown::removal_marker(repo, task.id()));
 
+    // Why a worktree is cut again, for the `worktree.recut` line: set where a
+    // recorded or listed checkout is found missing or half cut, and read where
+    // the cut below happens.
+    let mut recut_why: Option<String> = None;
+
     // Where a task's lane sits — its worktree, workspace and panes — is a fact
     // about one machine, and the only part of a task file that is. A task file
     // that arrives from somewhere else carries a path that does not exist here,
@@ -8281,6 +8372,10 @@ fn ensure_checkout(
         // start; had the path been cleared by then, the next attempt would
         // skip this block and borrow the stale entry. Leaving the missing
         // path recorded makes every retry prune again.
+        recut_why = Some(format!(
+            "its worktree folder {} was gone",
+            recorded.display()
+        ));
         repo.git(&["worktree", "prune"]).with_context(|| {
             format!(
                 "{}: its worktree folder {} is gone, and git could not forget the entry it kept for it; run `git worktree prune` in the repository, then resume the task",
@@ -8413,6 +8508,7 @@ fn ensure_checkout(
         task.front.tab_id = workspace.tab_id;
         fresh_pane = Some(workspace.pane_id);
         persist_task(repo, task, file_seen)?;
+        crate::problem_log::append(repo, &workspace_reopened(task.id()));
     }
 
     // `collect_candidates` refuses a task with no `base:` before it ever
@@ -8509,6 +8605,10 @@ fn ensure_checkout(
                             crate::mux::remove_by_hand_command(&repo.root, &checkout)
                         )
                     })?;
+                    recut_why = Some(format!(
+                        "the worktree at {} was left half cut",
+                        checkout.display()
+                    ));
                     found = None;
                 }
             }
@@ -8608,6 +8708,16 @@ fn ensure_checkout(
                          to keep it, rename it with `git branch -m {branch} <name>` and set `starts_from: <name>` in the task. \
                          to drop it, run `git branch -D {branch}`. then resume the task",
                         task.id()
+                    );
+                }
+                // Said as the cut starts. A cut still going is waited on
+                // before this point on later passes, and one that has finished
+                // is `cut_finished`, so neither says it again. A cut that
+                // fails is tried again, and says it again.
+                if cut_before && !cut_finished {
+                    crate::problem_log::append(
+                        repo,
+                        &worktree_recut(task.id(), recut_why.as_deref()),
                     );
                 }
                 // Only a cut that creates the branch has a commit to pin. A
@@ -13572,6 +13682,49 @@ mod tests {
             has_branch(&repo, "task/first"),
             "nothing queued needs it, but `work` does not contain it"
         );
+    }
+
+    /// A finished task's branch that cleanup decides to delete, and git will
+    /// not, stays behind. It is a `git.branch-left` problem naming the branch
+    /// and the command to run, where it used to be dropped without a word.
+    #[test]
+    fn a_branch_cleanup_cannot_delete_is_logged_as_left() {
+        let (repo, _root_guard) = fixture("branch-left");
+        repo.git(&["branch", "task/demo"]).unwrap();
+        // Checked out in a worktree of somebody else's, which git refuses to
+        // delete a branch out from under.
+        let elsewhere = crate::scratch::root("dispatch-branch-left-wt");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "task/demo",
+        ])
+        .unwrap();
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.branch = Some("task/demo".into());
+            f.base = Some("work".into());
+        });
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        let mut report = Report::default();
+        dispatcher.tear_down_checkout(&mut reload(&path), &mut report);
+
+        let left = lines_of(&report, Kind::GitBranchLeft);
+        assert_eq!(left.len(), 1, "{:?}", report.problems);
+        assert!(
+            left[0].contains(" task=demo branch=task/demo  could not delete branch `task/demo`")
+                && left[0].contains("git branch -D task/demo"),
+            "{}",
+            left[0]
+        );
+        assert!(has_branch(&repo, "task/demo"), "the branch is still there");
+        repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
+            .ok();
     }
 
     /// A task waiting in `pending/` — unqueued to be redone — is cut from its
@@ -19942,6 +20095,35 @@ mod tests {
         );
     }
 
+    /// An unattended run with nobody on `blocked` sends the task back instead
+    /// of parking it, and says so in the problem log: the Status Log is read
+    /// one task at a time, and a team counts these across tasks.
+    #[test]
+    fn an_unattended_run_with_nobody_on_blocked_logs_route_sent_back() {
+        let (repo, _root_guard) = unattended_fixture("unattended-sent-back-log");
+        let pipelines = unstaffed_builtin();
+        let pipeline = pipelines.get("default").unwrap();
+        let path = add_task_with(&repo, "demo", "implement", |_| {});
+        let mux = FakeMux::new(vec![]);
+        let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        let mut task = reload(&path);
+        let step = pipeline.step("implement").unwrap();
+
+        dispatcher
+            .escalate(&mut task, pipeline, step, "went quiet", true)
+            .unwrap();
+
+        assert_eq!(reload(&path).stage(), "implement", "sent back to its step");
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(
+            log.lines().any(|line| line.contains("  route.sent-back  ")
+                && line.contains("task=demo")
+                && line.contains("step=implement")
+                && line.ends_with("went quiet")),
+            "{log}"
+        );
+    }
+
     /// With `blocked` staffed, an unattended run sends the escalation there so
     /// the unblocker lane takes the task, rather than leaving it on `paused`
     /// with nobody coming to look.
@@ -20373,6 +20555,31 @@ mod tests {
         assert!(skip_wait(&moved, MAX_CONSECUTIVE_WORKING_PASSES - 1));
         assert!(!skip_wait(&moved, MAX_CONSECUTIVE_WORKING_PASSES));
         assert!(!skip_wait(&moved, MAX_CONSECUTIVE_WORKING_PASSES + 1));
+    }
+
+    /// The queue is cycling from the pass that reaches the streak's ceiling
+    /// until a pass moves nothing. The streak's own count starts over after
+    /// the ceiling, so the ceiling alone would close the condition on the next
+    /// pass and open it again a hundred passes later.
+    #[test]
+    fn cycling_holds_from_the_ceiling_until_a_pass_moves_nothing() {
+        let moved = Report {
+            moved: true,
+            ..Report::default()
+        };
+        let idle = Report::default();
+        assert!(!cycling(&moved, MAX_CONSECUTIVE_WORKING_PASSES - 1, false));
+        assert!(cycling(&moved, MAX_CONSECUTIVE_WORKING_PASSES, false));
+        assert!(
+            cycling(&moved, 0, true),
+            "the streak restarted at zero, and the queue is still moving"
+        );
+        assert!(
+            !cycling(&idle, 0, true),
+            "a pass that moved nothing settles it"
+        );
+        assert!(!cycling(&idle, MAX_CONSECUTIVE_WORKING_PASSES, true));
+        assert_eq!(cycling_problem().kind(), Kind::RouteCycling);
     }
 
     /// [`Report::moved`] itself, computed by a real pass rather than built
@@ -27273,6 +27480,16 @@ mod tests {
             mux.did("create_workspace").is_empty(),
             "nothing here should ever cut a worktree that is still standing"
         );
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("  workspace.reopened  ") && line.contains("task=demo")),
+            "{log}"
+        );
+        assert!(
+            !log.contains("worktree.recut"),
+            "a stale workspace is not a re-cut: {log}"
+        );
 
         std::fs::remove_dir_all(&worktree).ok();
     }
@@ -27792,6 +28009,13 @@ mod tests {
             assert!(checkout.join(name).exists(), "{name} is back");
         }
         assert!(!admin.join("index.lock").exists());
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(
+            log.lines().any(|line| line.contains("  worktree.recut  ")
+                && line.contains("task=demo")
+                && line.contains("left half cut")),
+            "{log}"
+        );
         std::fs::remove_dir_all(&checkout).ok();
     }
 
@@ -28749,6 +28973,48 @@ mod tests {
             reload(&path).front.parent_work_tip.as_deref(),
             Some(tip.trim()),
             "the tip found inside is recorded, for handover's squash to come"
+        );
+    }
+
+    /// A task whose parent's work `gh` cannot check is held, and the pass says
+    /// so as a `task.held` condition. Once `gh` answers, the next pass no
+    /// longer raises it, which is what closes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_held_on_an_unknown_parent_raises_task_held_until_gh_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _root_guard) = fixture("held-unknown-parent");
+        let (path, gh) = second_lacks_firsts_commits(&repo);
+        let broken = repo.root.join("gh-broken");
+        std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mux = FakeMux::new(vec![]);
+
+        let held = {
+            let _gh = crate::platform::GhOverride::new(&broken);
+            run_pass(&repo, &mux)
+        };
+        assert!(
+            held.problems
+                .iter()
+                .any(|p| p.kind() == Kind::TaskHeld && p.contains("could not say")),
+            "{:?}",
+            held.problems
+        );
+        assert_eq!(
+            reload(&path).stage(),
+            "implement",
+            "the task is held where it is"
+        );
+
+        let answered = {
+            let _gh = crate::platform::GhOverride::new(&gh);
+            run_pass(&repo, &mux)
+        };
+        assert!(
+            answered.problems.iter().all(|p| p.kind() != Kind::TaskHeld),
+            "{:?}",
+            answered.problems
         );
     }
 

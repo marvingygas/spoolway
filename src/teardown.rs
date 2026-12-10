@@ -85,6 +85,23 @@ pub(crate) struct OffBranch {
     pub(crate) reason: String,
 }
 
+/// The `git.branch-left` line for a task branch cleanup found, decided to
+/// delete, and could not. Only the delete that runs once git has confirmed
+/// the branch exists is reported: a branch that is already gone is not
+/// trouble. The branch stays until a person deletes it, so the sentence says
+/// the command.
+fn branch_left(task: &str, branch: &str, err: &anyhow::Error) -> Problem {
+    Problem::new(
+        Kind::GitBranchLeft,
+        format!(
+            "could not delete branch `{branch}`, so it stays: {err:#}. to remove it, run \
+             `git branch -D {branch}`"
+        ),
+    )
+    .task(task)
+    .field("branch", branch)
+}
+
 /// The branch `task`'s worktree is meant to be on.
 fn task_branch(task: &Task) -> String {
     task.front
@@ -927,7 +944,9 @@ impl<'a> Dispatcher<'a> {
                     return false;
                 }
             } else if task.front.trial.is_some() {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+                if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                    report.problems.push(branch_left(task.id(), &branch, &e));
+                }
             } else if let Some(why) = self.branch_keep_reason(&branch, task.front.base.as_deref()) {
                 report.problems.push(
                     Problem::new(
@@ -936,8 +955,8 @@ impl<'a> Dispatcher<'a> {
                     )
                     .task(task.id()),
                 );
-            } else {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+            } else if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                report.problems.push(branch_left(task.id(), &branch, &e));
             }
         }
         true

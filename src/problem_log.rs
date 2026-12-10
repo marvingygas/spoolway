@@ -146,6 +146,22 @@ kinds! {
         "A step could not resume or reuse its session and opened a fresh one. Carries why.";
     LaneTrustDialog => "lane.trust-dialog", Condition,
         "A lane is waiting on the agent's trust dialog.";
+    RouteLoopSpent => "route.loop-spent", Event,
+        "A step used its whole `loop:` budget, so the task went to its loop exit. Carries `step=` and `to=`.";
+    RouteSentBack => "route.sent-back", Event,
+        "An unattended run had no one on `blocked`, so the task went back to its step.";
+    RouteCycling => "route.cycling", Condition,
+        "Passes kept moving tasks without the queue settling.";
+    TaskHeld => "task.held", Condition,
+        "`gh` could not say whether a parent's work landed, so the task waits.";
+    GitFetchFailed => "git.fetch-failed", Condition,
+        "Fetching a base failed, so worktrees are cut from a stale base. Carries `base=`.";
+    WorktreeRecut => "worktree.recut", Event,
+        "A worktree was missing or half cut, and was cut again.";
+    WorkspaceReopened => "workspace.reopened", Event,
+        "herdr no longer had a task's workspace, so it was opened again.";
+    GitBranchLeft => "git.branch-left", Event,
+        "A task branch could not be deleted, so it stays. Carries `branch=`.";
     HookNotStarted => "hook.not-started", Event,
         "A lifecycle hook could not be started.";
     HookStopped => "hook.stopped", Event,
