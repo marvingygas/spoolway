@@ -1172,12 +1172,23 @@ local line it does not hold, in the local order, and a line the local trim drops
 | `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
 | `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
 | The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
+| A second checkout of the same repository on this host already publishes to the path | Nothing is written. The command exits with an error that names the other checkout and the two shared paths. Turn sharing off in this checkout, or move the CSV and the `<repo>/` folder out of the share, and publish again. See below. |
 | The shared folder is the top level of a git clone | The command commits this host's CSV and `<repo>/` folder alone, by path, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when none of them changed. |
 | A push to `origin` fails | The command pulls and pushes once more. A second failure exits with an error that holds git's message. |
 | The pull stops on a conflict | The pull is aborted and the command exits with an error that says so. |
 | A change the person left in the clone conflicts with a pulled commit | The change stays in git's stash. The command exits before pushing, with an error that names the file and the commands that bring the change back. |
 | The clone has no `origin`, or is on a detached HEAD | The command exits with an error that says what to run. |
 | The shared folder is not the top level of a git clone | The file is written and nothing else happens. No `pushed` line is printed. |
+
+Two checkouts of one repository on one host would write the same CSV and replace each other's rows. So
+the host notes which project home, and which checkout, wrote each CSV path, in
+`~/.spoolway/shared-claims.json`. A publish from another project home is refused before it writes anything,
+for as long as the CSV or the `<repo>/` folder is still in the share. A path with no note goes to the
+first checkout that publishes to it, which includes every share published before the note existed. The
+note does not change when its checkout turns sharing off, points `[shared] dir` elsewhere or is
+deleted. Moving both the CSV and the `<repo>/` folder out of the share frees the path, and the next
+publish to it takes it. The refusal is a failed publish like any other, so `spoolway doctor` and the
+eval tab show it.
 
 Only one publish per host runs at a time. A second one waits for the first, for up to 30 seconds.
 

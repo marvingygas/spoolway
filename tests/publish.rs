@@ -63,10 +63,16 @@ impl Project {
     }
 
     fn spoolway(&self, args: &[&str]) -> Output {
+        self.spoolway_in(&self.root, args)
+    }
+
+    /// `spoolway` run in the checkout `root`, as the same person on the same
+    /// host: every checkout of one test shares this project's `$HOME`.
+    fn spoolway_in(&self, root: &Path, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spoolway"));
         command
             .args(args)
-            .current_dir(&self.root)
+            .current_dir(root)
             .env("HOME", self.base.join("home"))
             .env("SPOOLWAY_SKIP_VERSION_CHECK", "1")
             // Doctor asks `origin` for the base with `git ls-remote`. The
@@ -126,6 +132,28 @@ impl Project {
             .find(|p| p.is_dir())
             .expect("init made a project home");
         fs::write(home.join("usage.jsonl"), ledger).unwrap();
+    }
+
+    /// A second checkout of this project's repository on the same host,
+    /// sharing into the same folder as the same person.
+    fn second_checkout(&self, origin: &str) -> PathBuf {
+        let root = self.base.join("proj2");
+        fs::create_dir_all(&root).unwrap();
+        git_at(&root, &["init", "-q", "-b", "main"]);
+        git_at(&root, &["remote", "add", "origin", origin]);
+        for args in [
+            &["init", "--yes", "--provider", "claude", "--tracker", "none"][..],
+            &["config", "set", "shared.dir", self.shared.to_str().unwrap()],
+            &["config", "set", "shared.person", "alice"],
+        ] {
+            let out = self.spoolway_in(&root, args);
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        root
     }
 
     fn csvs(&self) -> Vec<PathBuf> {
@@ -1126,7 +1154,12 @@ fn a_left_change_that_conflicts_is_named_and_recoverable() {
 /// `--no-live`: run from a herdr pane, as the gate is, doctor would otherwise
 /// open a real pane in that session and wait on it.
 fn doctor(project: &Project) -> String {
-    let out = project.spoolway(&["doctor", "--no-live"]);
+    doctor_in(project, &project.root)
+}
+
+/// [`doctor`] run in the checkout `root`.
+fn doctor_in(project: &Project, root: &Path) -> String {
+    let out = project.spoolway_in(root, &["doctor", "--no-live"]);
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1318,4 +1351,169 @@ fn a_share_that_refuses_the_file_names_the_folder_and_the_fix() {
         note.contains("Mount the shared folder, or set [shared] dir in"),
         "{note}"
     );
+}
+
+const WEBSHOP: &str = "git@github.com:acme/webshop.git";
+
+/// A project set to publish into its own `shared` folder as alice.
+fn sharing_project() -> Project {
+    let project = Project::new(Some(WEBSHOP));
+    project.bank_ledger();
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    project
+}
+
+/// Every file under the share with its bytes, to compare before and after a
+/// refused publish.
+fn share_contents(project: &Project) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = project
+        .csvs()
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A second checkout of one repository is refused with the drawn error, writes
+/// nothing, and shows as a failed publish in doctor. The first checkout keeps
+/// publishing, also after it turns sharing off, which the claim outlives.
+///
+/// Without the claim the second publish rewrote the CSV from its own empty
+/// ledger and replaced the first one's rows.
+#[test]
+fn a_second_checkout_is_refused_before_it_writes() {
+    let first = sharing_project();
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    let before = share_contents(&first);
+    assert_eq!(before.len(), 1, "{before:?}");
+    let csv = before[0].0.clone();
+
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let folder = csv.with_extension("");
+    assert!(
+        said.contains(&format!(
+            "{} already publishes github.com-acme-webshop from this host, and two checkouts of \
+             one repository on one host are not supported. Nothing was written. Turn sharing \
+             off here with `spoolway config override --set shared.enabled=false`, or move {} \
+             and {}/ out of the share, then run `spoolway publish`.",
+            first.root.display(),
+            csv.display(),
+            folder.display()
+        )),
+        "{said}"
+    );
+    assert_eq!(share_contents(&first), before);
+
+    let note = doctor_in(&first, &second);
+    assert!(
+        note.contains("shared publish failed at")
+            && note.contains("No publish has worked yet. Turn sharing off here"),
+        "{note}"
+    );
+
+    // The note outlives the first checkout's own settings.
+    first.ok(&["config", "set", "shared.enabled", "false"]);
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(!out.status.success());
+    assert_eq!(share_contents(&first), before);
+}
+
+/// Moving the CSV and the repository folder out of the share hands the path to
+/// whoever publishes next, and the old writer is then the one refused.
+#[test]
+fn moving_the_files_out_frees_the_path() {
+    let first = sharing_project();
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    let csv = first.csvs().remove(0);
+    let folder = csv.with_extension("");
+    fs::create_dir_all(folder.join("tasks")).unwrap();
+    fs::write(folder.join("tasks/old.md"), "a task").unwrap();
+
+    // Either file alone still holds the path.
+    fs::remove_file(&csv).unwrap();
+    assert!(!first.spoolway_in(&second, &["publish"]).status.success());
+    assert!(!csv.exists());
+    fs::write(&csv, "person\n").unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    assert!(!first.spoolway_in(&second, &["publish"]).status.success());
+    assert_eq!(fs::read_to_string(&csv).unwrap(), "person\n");
+
+    fs::remove_file(&csv).unwrap();
+    let said =
+        String::from_utf8_lossy(&first.spoolway_in(&second, &["publish"]).stdout).into_owned();
+    assert!(
+        said.starts_with(&format!("wrote   {}", csv.display())),
+        "{said}"
+    );
+    assert!(!first.spoolway(&["publish"]).status.success());
+}
+
+/// A share published before the claims file existed has no note, so the first
+/// checkout to publish to it afterwards takes the path, whichever one wrote it.
+#[test]
+fn a_path_with_no_note_goes_to_the_first_publisher() {
+    let first = sharing_project();
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    fs::remove_file(first.base.join("home/.spoolway/shared-claims.json")).unwrap();
+
+    assert!(first.spoolway_in(&second, &["publish"]).status.success());
+    assert!(!first.spoolway(&["publish"]).status.success());
+}
+
+/// A claims file that cannot be read stops the publish and is named, since
+/// going on without it could overwrite the other checkout's rows.
+#[test]
+fn an_unreadable_claims_file_fails_the_publish_and_names_it() {
+    let project = sharing_project();
+    let claims = project.base.join("home/.spoolway/shared-claims.json");
+    fs::write(&claims, "{ not json").unwrap();
+
+    let out = project.spoolway(&["publish"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&claims.display().to_string()), "{said}");
+    assert!(said.contains("cannot be read"), "{said}");
+    assert!(project.csvs().is_empty());
+}
+
+/// In a git share a refused publish makes no commit and pushes nothing.
+#[test]
+fn a_refused_publish_in_a_git_share_makes_no_commit() {
+    let first = Project::new(Some(WEBSHOP));
+    first.bank_ledger();
+    let (bare, clone) = shared_clone(&first, "mine");
+    publish_into(&first, &clone);
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    first.spoolway_in(
+        &second,
+        &["config", "set", "shared.dir", clone.to_str().unwrap()],
+    );
+    let commits = git_at(&bare, &["rev-list", "--count", "main"]);
+    let head = git_at(&clone, &["rev-parse", "HEAD"]);
+
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
+    assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), commits);
+    assert_eq!(git_at(&clone, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_at(&clone, &["status", "--porcelain"]), "");
 }
