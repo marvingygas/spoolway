@@ -3737,14 +3737,20 @@ pub(crate) fn take_fetches() -> Vec<(String, Option<crate::problem_log::Problem>
 }
 
 /// Run `git fetch origin <base>` in `repo` under [`git_bounded`]. Returns
-/// `true` if it was stopped. Every other failure is swallowed: the caller
-/// falls through to naming `base` bare. What it came to is recorded for
+/// `true` if it was stopped. Every other failure leaves the caller to fall
+/// through to naming `base` bare. What it came to is recorded for
 /// [`take_fetches`].
+///
+/// `origin` answering that it has no such branch is not a failure to record.
+/// A base that lives only in this checkout is a supported setup, and every
+/// cut of it asks `origin` for a ref `origin` will never have, so the
+/// condition would open on the first cut and never close. `LC_ALL=C` keeps
+/// git's message in the English the check below looks for.
 fn fetch_within(repo: &Path, base: &str, timeout: Duration) -> bool {
     let outcome = git_bounded(
         repo,
         &["fetch", "origin", base],
-        &[("GIT_TERMINAL_PROMPT", "0")],
+        &[("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")],
         timeout,
         &GitCapture {
             stdout: false,
@@ -3764,6 +3770,10 @@ fn fetch_within(repo: &Path, base: &str, timeout: Duration) -> bool {
         }
         GitWithin::Finished { stderr, status, .. } => {
             let text = String::from_utf8_lossy(stderr);
+            if text.contains("couldn't find remote ref") {
+                note_fetch(base, None);
+                return false;
+            }
             match text.trim() {
                 "" => format!("failed ({status})"),
                 text => format!("failed: {text}"),
@@ -3774,9 +3784,13 @@ fn fetch_within(repo: &Path, base: &str, timeout: Duration) -> bool {
     // nothing a person could fix by looking at the log. It would hold the
     // condition open for as long as the project is there.
     if run(repo, "git", &["remote", "get-url", "origin"]).is_ok() {
+        let local = format!("refs/heads/{base}");
         let then = match known_origin_ref(repo, base) {
             Some(remote) => format!("cutting from {remote} as last fetched"),
-            None => format!("cutting from `{base}` as it is here"),
+            None if run(repo, "git", &["rev-parse", "--verify", "--quiet", &local]).is_ok() => {
+                format!("cutting from `{base}` as it is here")
+            }
+            None => format!("this checkout has no `{base}` to cut from"),
         };
         note_fetch(
             base,
@@ -6284,7 +6298,7 @@ mod tests {
         )
         .unwrap();
 
-        let (got, timed_out) = resolve_cut_base_noting_timeout(&work, "task/remote-only");
+        let (got, timed_out) = resolve_cut_base_noting_timeout(&work, "task/remote-hung");
 
         assert!(
             started.exists(),
@@ -6295,11 +6309,11 @@ mod tests {
             "the fetch returned while the transport was still running, not after it"
         );
         assert_eq!(
-            got, "task/remote-only",
+            got, "task/remote-hung",
             "a fetch given up on leaves the base named bare, as a failed fetch does"
         );
         assert!(timed_out, "the stopped fetch is reported to the caller");
-        let noted = recorded_fetch("task/remote-only").expect("the stopped fetch was recorded");
+        let noted = recorded_fetch("task/remote-hung").expect("the stopped fetch was recorded");
         let problem = noted.expect("a stopped fetch is a failure");
         assert!(
             problem.contains("did not finish within 10s and was stopped"),
@@ -6371,7 +6385,7 @@ mod tests {
             "{sentence}"
         );
         assert!(
-            sentence.ends_with("; cutting from `fetch-rec-main` as it is here"),
+            sentence.ends_with("; this checkout has no `fetch-rec-main` to cut from"),
             "{sentence}"
         );
 
@@ -6381,12 +6395,6 @@ mod tests {
             &["remote", "set-url", "origin", origin.to_str().unwrap()],
         )
         .unwrap();
-        run(
-            &work,
-            "git",
-            &["push", "-q", "origin", "main:fetch-rec-main"],
-        )
-        .ok();
         run(&work, "git", &["commit", "-q", "--allow-empty", "-m", "x"]).unwrap();
         run(
             &work,
@@ -6403,6 +6411,41 @@ mod tests {
             recorded_fetch("fetch-rec-main"),
             Some(None),
             "a good fetch replaces the failure with none"
+        );
+
+        std::fs::remove_dir_all(&work).ok();
+        std::fs::remove_dir_all(&origin).ok();
+    }
+
+    /// `origin` answering that it has no such branch is not a failed fetch: a
+    /// base only this checkout has is cut from on every first cut, and the
+    /// condition would open on the first and never close. A base the cut then
+    /// cannot find anywhere is named in the sentence of a real failure, so the
+    /// two stay apart.
+    #[test]
+    fn a_base_origin_does_not_have_is_not_a_failed_fetch() {
+        let origin = crate::scratch::root("mux-fetch-lacks-origin");
+        let work = crate::scratch::root("mux-fetch-lacks-work");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run(&origin, "git", &["init", "-q", "--bare", "-b", "main"]).unwrap();
+        crate::scratch::git_init(&work, &["-b", "main"]);
+        run(
+            &work,
+            "git",
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+
+        assert!(!fetch_within(
+            &work,
+            "fetch-lacks-local-only",
+            Duration::from_secs(10)
+        ));
+        assert_eq!(
+            recorded_fetch("fetch-lacks-local-only"),
+            Some(None),
+            "origin answered, so there is nothing to open"
         );
 
         std::fs::remove_dir_all(&work).ok();

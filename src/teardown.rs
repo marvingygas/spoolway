@@ -88,9 +88,9 @@ pub(crate) struct OffBranch {
 /// The `git.branch-left` line for a task branch cleanup found, decided to
 /// delete, and could not. Only a delete that runs once git has confirmed
 /// the branch exists is reported, by `show-ref` or by the listing the orphan
-/// sweep walks: a branch that is already gone is not trouble. The branch stays until a person deletes it, so the sentence says
-/// the command.
-fn branch_left(task: &str, branch: &str, err: &anyhow::Error) -> Problem {
+/// sweep walks: a branch that is already gone is not trouble. The branch
+/// stays until a person deletes it, so the sentence says the command.
+pub(crate) fn branch_left(task: &str, branch: &str, err: &anyhow::Error) -> Problem {
     Problem::new(
         Kind::GitBranchLeft,
         format!(

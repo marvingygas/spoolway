@@ -1249,14 +1249,11 @@ fn workspace_reopened(task: &str) -> Problem {
 }
 
 /// The `worktree.recut` line for a task whose worktree is being cut again,
-/// with `why` when the pass saw what was wrong with the one it had.
-fn worktree_recut(task: &str, why: Option<&str>) -> Problem {
+/// and `why` the one it had is missing or half cut.
+fn worktree_recut(task: &str, why: &str) -> Problem {
     Problem::new(
         Kind::WorktreeRecut,
-        format!(
-            "{}, so it is being cut again",
-            why.unwrap_or("its worktree was missing")
-        ),
+        format!("{why}, so it is being cut again"),
     )
     .task(task)
 }
@@ -7889,6 +7886,7 @@ pub(crate) fn persist_task(
 ///
 /// A checkout that cannot be removed is named in `report`: left standing under
 /// `worktrees/`, it would be found again by the next task cut with this id.
+/// So is a branch git refuses to delete.
 fn take_back_fresh_cut(
     mux: &dyn Mux,
     repo: &Repo,
@@ -7928,7 +7926,13 @@ fn take_back_fresh_cut(
         .git(&["rev-parse", branch])
         .is_ok_and(|tip| tip.trim() == base_commit)
     {
-        let _ = repo.git(&["branch", "-D", branch]);
+        // A branch git refuses to delete stays, and queueing the task again
+        // would then fail on a branch with no checkout on record.
+        if let Err(err) = repo.git(&["branch", "-D", branch]) {
+            report
+                .problems
+                .push(crate::teardown::branch_left(task.id(), branch, &err));
+        }
     }
 }
 
@@ -8345,7 +8349,7 @@ fn ensure_checkout(
 
     // Why a worktree is cut again, for the `worktree.recut` line: set where a
     // recorded or listed checkout is found missing or half cut, and read where
-    // the cut below happens.
+    // the cut below happens. Left `None` for a first cut, which says nothing.
     let mut recut_why: Option<String> = None;
 
     // Where a task's lane sits — its worktree, workspace and panes — is a fact
@@ -8710,15 +8714,17 @@ fn ensure_checkout(
                         task.id()
                     );
                 }
-                // Said as the cut starts. A cut still going is waited on
-                // before this point on later passes, and one that has finished
-                // is `cut_finished`, so neither says it again. A cut that
-                // fails is tried again, and says it again.
-                if cut_before && !cut_finished {
-                    crate::problem_log::append(
-                        repo,
-                        &worktree_recut(task.id(), recut_why.as_deref()),
-                    );
+                // Said as the cut starts, and only when this pass found a
+                // worktree it had before missing or half cut. A first cut
+                // that fails is retried with `run` and `base_commit` already
+                // on record, so `cut_before` alone would call every retry a
+                // re-cut of a worktree that never existed. A cut still going
+                // is waited on before this point on later passes, and one
+                // that has finished is `cut_finished`, so neither says it
+                // again. A re-cut that fails is found missing again, and says
+                // it again.
+                if !cut_finished && let Some(why) = recut_why.as_deref() {
+                    crate::problem_log::append(repo, &worktree_recut(task.id(), why));
                 }
                 // Only a cut that creates the branch has a commit to pin. A
                 // re-cut that reuses this task's own branch checks out the
@@ -16572,6 +16578,53 @@ mod tests {
             &mut Report::default(),
         );
         assert!(exists(), "a branch with a commit beyond its base is kept");
+    }
+
+    /// A branch git refuses to delete while taking back a cut is a
+    /// `git.branch-left`, because it stays and fails the task's next cut.
+    #[test]
+    fn taking_back_a_cut_logs_a_branch_it_cannot_delete() {
+        let (repo, _root_guard) = fixture("take-back-branch-left");
+        let base = repo.git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let path = add_task_with(&repo, "demo", crate::pipeline::QUEUED, |front| {
+            front.branch = Some("task/demo".to_string());
+            front.base_commit = Some(base.clone());
+            front.workspace_id = Some("w9".to_string());
+        });
+        let task = Task::load(&path).unwrap();
+        // Checked out in another worktree, so git will not delete it.
+        let elsewhere = crate::scratch::root("dispatch-take-back-branch-left-wt");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/demo",
+            elsewhere.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let mut report = Report::default();
+        take_back_fresh_cut(
+            &FakeMux::new(vec![]),
+            &repo,
+            &task,
+            crate::pipeline::QUEUED,
+            &mut report,
+        );
+
+        let left = lines_of(&report, Kind::GitBranchLeft);
+        assert_eq!(left.len(), 1, "{:?}", report.problems);
+        assert!(
+            left[0].contains(" task=demo branch=task/demo "),
+            "{}",
+            left[0]
+        );
+        assert!(has_branch(&repo, "task/demo"), "the branch is still there");
+
+        repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
+            .unwrap();
     }
 
     /// `pass` calls the callback it is handed between each task —
@@ -28156,6 +28209,32 @@ mod tests {
             "{log}"
         );
         std::fs::remove_dir_all(&checkout).ok();
+    }
+
+    /// A first cut that fails is tried again with `run` and `base_commit`
+    /// already on record. That is a retry of a worktree that never existed,
+    /// not a re-cut, so it writes no `worktree.recut`.
+    #[test]
+    fn a_failed_first_cut_that_is_retried_logs_no_recut() {
+        let (repo, _root_guard) = fixture("failed-first-cut-retry");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.starts_from = Some("no-such-branch".into());
+        });
+        let mux = FakeMux::new(vec![]).cutting_real_worktrees(repo.worktree_root());
+
+        for attempt in 1..=2 {
+            let mut task = reload(&path);
+            ensure_workspace(&repo, &mux, &mut task, &mut Default::default())
+                .expect_err("a start point that does not exist cannot be cut from");
+            assert!(
+                reload(&path).front.run.is_some(),
+                "attempt {attempt}: the cut was started, so the retry sees a cut on record"
+            );
+        }
+
+        assert_eq!(mux.did("create_workspace").len(), 2, "{:?}", mux.calls());
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        assert!(!log.contains("worktree.recut"), "{log}");
     }
 
     /// A `post-checkout` hook for the repository that hangs only in the

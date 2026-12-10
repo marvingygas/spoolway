@@ -77,9 +77,9 @@ The `lane.limit` kind is opened when a lane's transcript ends in a usage limit o
 
 The `lane.trust-dialog` kind is opened while a Claude lane waits on its trust dialog. It is cleared once the lane is seen idle, working or done, or is gone.
 
-The `route.loop-spent` kind carries `step=` with the step whose `loop:` budget is spent and `to=` with the step the task went to instead. The `route.cycling` kind is opened when passes have moved a task 100 times in a row, and is cleared by the first pass that moves nothing. The `task.held` kind carries `task=` and is cleared once `gh` can answer.
+The `route.loop-spent` kind carries `step=` with the step whose `loop:` budget is spent and `to=` with the step the task went to instead. The `route.cycling` kind is opened on the pass after 100 passes in a row have moved a task, and is cleared by the first pass that moves nothing. The `task.held` kind carries `task=` and is cleared once `gh` can answer.
 
-The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, or says the fetch was stopped, and says what the cut used instead. It is opened by a failed or stopped fetch of a base and cleared by the next fetch of that base that works. A checkout with no `origin` never opens it. The `git.branch-left` kind carries `branch=`.
+The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, or says the fetch was stopped, and says what the cut uses instead: the base as last fetched, the local branch, or that this checkout has no such branch. It is opened by a failed or stopped fetch of a base. It is cleared by the next fetch of that base that works, or once no queued task names that base any more. A checkout with no `origin` never opens it, and neither does a base that `origin` does not have, such as a branch that only this checkout holds. The `git.branch-left` kind carries `branch=`.
 
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.

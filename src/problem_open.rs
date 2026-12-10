@@ -52,7 +52,7 @@ fn key(kind: Kind, fields: &[(String, String)]) -> String {
 /// it again may close it. The config kinds come from a reload, not a pass,
 /// and are closed by the reload that succeeds. `git.fetch-failed` comes from
 /// a fetch, which only some passes make, and is closed by the next one that
-/// succeeds.
+/// succeeds, or by [`clear_unwanted`] once no task is left to fetch its base.
 pub fn raised_by_pass(kind: Kind) -> bool {
     kind.is_condition()
         && !matches!(
@@ -143,6 +143,44 @@ pub fn clear(repo: &Repo, kind: Kind, fields: &[(String, String)]) {
     let wanted = key(kind, fields);
     update(repo, |open, lines| {
         close(open, lines, now(), |_, found| found == wanted);
+    });
+}
+
+/// Closes each open condition of `kind` whose `field` value `keep` does not
+/// list, writing its `cleared` line. `keep` is asked only when a condition of
+/// `kind` is open, and under the lock. It answers `None` when it cannot say,
+/// and then nothing is closed.
+///
+/// For a condition that only a later success closes, and that has no way out
+/// once nothing is left to succeed.
+pub fn clear_unwanted(
+    repo: &Repo,
+    kind: Kind,
+    field: &str,
+    keep: impl FnOnce() -> Option<std::collections::BTreeSet<String>>,
+) {
+    update(repo, |open, lines| {
+        let of_kind: Vec<(&String, &Entry)> = open
+            .iter()
+            .filter(|(_, entry)| Kind::from_name(&entry.kind) == Some(kind))
+            .collect();
+        if of_kind.is_empty() {
+            return;
+        }
+        let Some(keep) = keep() else { return };
+        let unwanted: Vec<String> = of_kind
+            .into_iter()
+            .filter(|(_, entry)| {
+                entry
+                    .fields
+                    .iter()
+                    .any(|(name, value)| name == field && !keep.contains(value))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        close(open, lines, now(), |_, key| {
+            unwanted.iter().any(|u| u == key)
+        });
     });
 }
 

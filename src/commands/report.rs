@@ -2622,7 +2622,7 @@ fn resume_checked(
             let dependents = crate::dispatch::queue_dependents(repo, pipelines, &task)?;
             let landing =
                 crate::dispatch::land_past_hidden(pipeline, &task, destination, dependents);
-            let (destination, walked_past) =
+            let (destination, walked_past, spent) =
                 land_resume(repo, pipeline, &mut task, &gated, landing);
             let task = past_the_gate(
                 task,
@@ -2633,6 +2633,9 @@ fn resume_checked(
                 destination,
                 walked_past,
             )?;
+            for problem in &spent {
+                crate::problem_log::append(repo, problem);
+            }
             // The gate road lands the task on a step a settled lane of its
             // own may already sit on, the same as the other roads out of a
             // stop, and the dispatcher would wait on that lane forever. It
@@ -2997,15 +3000,20 @@ fn steps_a_close_skips(
 /// it refunds nothing and checks nothing. One that walked past a hidden step
 /// is the move the dispatcher's fall-through used to make a tick later, and
 /// that one answered to the landing step's `loop:`, so it still does.
+///
+/// The `route.loop-spent` lines for the budgets it spent come back as the
+/// third part. The caller writes them once the task is saved, because a save
+/// that fails moves nothing and a line for a move that never happened would
+/// be false.
 fn land_resume(
     repo: &Repo,
     pipeline: &Pipeline,
     task: &mut Task,
     from: &str,
     mut landing: crate::dispatch::Landing,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Vec<crate::problem_log::Problem>) {
     if landing.passed.is_empty() {
-        return (landing.destination, None);
+        return (landing.destination, None, Vec::new());
     }
     let mut spent = Vec::new();
     spend_walked_past(
@@ -3025,13 +3033,10 @@ fn land_resume(
         repo.unattended(),
         &mut spent,
     );
-    for problem in &spent {
-        crate::problem_log::append(repo, problem);
-    }
     if destination == crate::pipeline::BLOCKED {
         set_blocked_from(task, from);
     }
-    (destination, note)
+    (destination, note, spent)
 }
 
 /// Refuse a task whose record is in the archive: it has finished and left the
@@ -3289,7 +3294,7 @@ fn back_onto_its_step(
     // After that reset, so a walk-past from `blocked` meets the landing
     // step's `loop:` with its counts started again.
     let current = task.stage().to_string();
-    let (target, walked_past) = land_resume(repo, pipeline, &mut task, &current, landing);
+    let (target, walked_past, spent) = land_resume(repo, pipeline, &mut task, &current, landing);
     resume_at(&mut task, &target);
     // Whatever gate it was waiting on, it is not waiting on it here any more.
     task.front.paused_at = None;
@@ -3303,6 +3308,9 @@ fn back_onto_its_step(
     let arrival = crate::dispatch::with_walk_note(Some(&message), walked_past);
     task.set_stage(&target, arrival.as_deref());
     task.save()?;
+    for problem in &spent {
+        crate::problem_log::append(repo, problem);
+    }
 
     free_stale_lanes(repo, pipelines, &task);
 
@@ -12211,6 +12219,62 @@ mod tests {
                 .contains("may not send this past `mid` a 2nd time"),
             "{}",
             task.body
+        );
+    }
+
+    /// A resume that is refused for a spent `loop:` writes `route.loop-spent`
+    /// once the task is saved, and writes nothing when the save fails: the
+    /// task did not move, so a line saying it was turned aside would be false.
+    #[test]
+    fn a_resume_logs_a_spent_loop_only_once_the_task_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _root_guard) = fixture("resume-spent-after-save");
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .insert("default".into(), walk_past_pipeline("loop: 1"));
+        add(&repo, "demo", &[]);
+        let mut task = queued(&repo, "demo");
+        task.set_stage("work", None);
+        task.front.skip = vec!["mid".into()];
+        task.front.arrivals.insert("mid".into(), 1);
+        task.front.paused_at = Some("work".into());
+        task.front.paused_by = Some("schedule".into());
+        task.set_stage(crate::pipeline::PAUSED, None);
+        task.save().unwrap();
+        let args = crate::cli::ResumeArgs {
+            task: "demo".into(),
+            stage: None,
+            message: None,
+            skip_hook: false,
+        };
+        let loop_spent_lines = || {
+            std::fs::read_to_string(crate::problem_log::path(&repo))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("  route.loop-spent  "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let queue = repo.queue_dir();
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = resume(&repo, &pipelines, &args, None);
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if refused.is_ok() {
+            // A caller that can write through a read-only folder, such as
+            // root, cannot make the save fail; the check below still holds.
+            return;
+        }
+        assert!(loop_spent_lines().is_empty(), "{:?}", loop_spent_lines());
+
+        resume(&repo, &pipelines, &args, None).unwrap();
+        let lines = loop_spent_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("task=demo") && lines[0].contains("step=mid"),
+            "{}",
+            lines[0]
         );
     }
 
