@@ -1758,19 +1758,23 @@ impl<'a> Dispatcher<'a> {
         // Named every pass for a dependent still on `queued`, which a lost
         // dependency holds back for good and which would otherwise read as an
         // idle queue. One already past `queued` is held by nothing.
-        report.problems.extend(
-            tasks
-                .iter()
-                .filter(|t| t.stage() == crate::pipeline::QUEUED)
-                .flat_map(|t| {
-                    graph
-                        .lost_dependency_problems_of(t.id())
-                        .into_iter()
-                        .map(|sentence| {
-                            Problem::new(Kind::TaskLostDependency, sentence).task(t.id())
-                        })
-                }),
-        );
+        // Each lost dependency is its own condition, so `dep=` is a field: the
+        // task alone would give two of them one key, and the second would
+        // never be written.
+        for task in tasks
+            .iter()
+            .filter(|t| t.stage() == crate::pipeline::QUEUED)
+        {
+            let lost = graph.lost_dependencies(task.id());
+            let sentences = graph.lost_dependency_problems_of(task.id());
+            report
+                .problems
+                .extend(lost.into_iter().zip(sentences).map(|(dep, sentence)| {
+                    Problem::new(Kind::TaskLostDependency, sentence)
+                        .task(task.id())
+                        .field("dep", dep)
+                }));
+        }
 
         // A lane whose step is over keeps its pane, but it is no longer the
         // task's work: it is banked, marked `kept`, and dropped from `owned`,
@@ -25852,6 +25856,23 @@ mod tests {
         }
         assert!(mux.did("start").is_empty());
         assert_eq!(reload(&leaf).stage(), "queued");
+    }
+
+    /// Two lost dependencies of one task are two conditions: each carries its
+    /// own `dep=` field, so the problem log opens a line for each.
+    #[test]
+    fn each_lost_dependency_of_a_task_carries_its_own_field() {
+        let (repo, _root_guard) = fixture("lost-dependency-two");
+        add_task_with(&repo, "leaf", "queued", |f| {
+            f.depends_on = vec!["d1".into(), "d2".into()]
+        });
+
+        let mux = FakeMux::new(vec![]);
+        let report = run_pass(&repo, &mux);
+        crate::problem_open::settle_pass(&repo, &report.problems);
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(log.contains("task=leaf dep=d1"), "{log}");
+        assert!(log.contains("task=leaf dep=d2"), "{log}");
     }
 
     /// Only a dependent still on `queued` is held by the lost dependency, so

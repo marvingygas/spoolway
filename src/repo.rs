@@ -1079,6 +1079,12 @@ impl Repo {
         self.home().join(crate::dispatch::LANES_FILE)
     }
 
+    /// The conditions the problem log has opened and not yet closed. See
+    /// [`crate::problem_open`].
+    pub fn problems_open_file(&self) -> PathBuf {
+        self.home().join("problems-open.json")
+    }
+
     /// Written once per dispatcher run, right after its first pass returns,
     /// and holding the dispatcher's pid. The dispatch tab learns the first
     /// pass is over from it, because the child's stdout goes nowhere and

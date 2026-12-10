@@ -1,6 +1,6 @@
 ---
 domain: problem-log
-covers: ["src/problem_log.rs"]
+covers: ["src/problem_log.rs", "src/problem_open.rs"]
 ---
 
 # The problem log
@@ -35,12 +35,15 @@ The fields are:
 | What the line is about | Field |
 |---|---|
 | The task | `task=` |
+| The dependency | `dep=` |
 | The step | `step=` |
 | The process | `pid=` |
 | The queue file | `file=` |
 | The cron job | `job=` |
 | The hook event | `event=` |
 | The reload request | `request=` |
+| How long a condition lasted | `lasted=` |
+| How many passes saw a condition | `passes=` |
 
 No field value holds a space. The sentence does not repeat a task, step or process that a field names.
 
@@ -49,15 +52,31 @@ No field value holds a space. The sentence does not repeat a task, step or proce
 2026-11-30T02:57:17.850711619+01:00  launch.failed  v=0.20.0 task=eval-one-walk-per-load step=review-spec  could not be started: pane `w1:p2` never reached its prompt after 1m00s
 ```
 
+### Events and conditions
+
+An event writes one line each time it happens.
+
+A condition writes one line when it first appears. It writes no more lines while it lasts, however many passes or dispatcher restarts see it. When a pass no longer raises it, one more line is written. That line has the same kind and fields, then `lasted=` and `passes=`, and the sentence `cleared`.
+
+```
+2026-10-09T09:02:41.118204733+02:00  task.unparsable  v=0.20.0 file=queue/gd.md lasted=43m passes=258  cleared
+```
+
+`lasted=` reads as `45s`, `43m`, `1h0m` or `2d3h`. `passes=` is the number of passes that saw the condition.
+
+Two conditions are the same condition when their kind and fields match. The sentence is not compared. The open conditions are kept in `problems-open.json` in the project home. A dispatcher that starts reads that file, so it does not write the open lines again. The first pass of a dispatcher also clears every open condition that pass does not raise.
+
+The two `config.` kinds are opened when a config reload fails. A good reload clears them.
+
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
 
 ## Usage
 
-The kind is the third space-separated field of a line. This command counts the lines of each kind:
+The kind is the third space-separated field of a line. This command counts the lines of each kind and skips the `cleared` lines:
 
 ```
-cut -d' ' -f3 ~/.spoolway/logs/<project>.log | sort | uniq -c
+grep -v ' lasted=' ~/.spoolway/logs/<project>.log | cut -d' ' -f3 | sort | uniq -c
 ```
 
 ## Configuration
@@ -68,8 +87,8 @@ cut -d' ' -f3 ~/.spoolway/logs/<project>.log | sort | uniq -c
 
 ## Reference
 
-The type says how a kind behaves. An event happens once. A condition holds for as long as its cause
-does.
+The type says how a kind behaves. An event writes a line each time it happens. A condition writes a
+line when it starts and a `cleared` line when it ends.
 
 ### Dispatcher and locks
 
@@ -92,7 +111,7 @@ does.
 |---|---|---|
 | `task.unparsable` | condition | A queue file did not parse and was skipped. |
 | `task.duplicate-id` | condition | A queue file repeats the id of another queue file, and was skipped. |
-| `task.lost-dependency` | condition | A queued task depends on an id that is not a task. |
+| `task.lost-dependency` | condition | A queued task depends on an id that is not a task. The line carries `dep=` with that id. |
 | `task.no-base` | condition | A queued task has no `base:`. |
 | `task.base-conflict` | condition | A task's `base:` disagrees with its branch or the remote. |
 | `task.step-undefined` | condition | A task sits on a step its pipeline does not define. |
@@ -145,5 +164,5 @@ does.
 
 ## Related
 
-- [The dispatcher](dispatcher.md#the-problem-log) writes most lines and trims the log.
+- [The dispatcher](dispatcher.md#the-problem-log) writes most lines, trims the log and keeps `problems-open.json`.
 - [Cost accounting](cost.md) covers the copy of the log that a publish makes.

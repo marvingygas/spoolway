@@ -461,8 +461,25 @@ else
     "$(stage_of survivor)" "${SURVIVOR_PID:-none}"
   grep -i broken "$PROJECT_LOG" 2>/dev/null | sed 's/^/        log: /'
 fi
-one_shot_stop "$BROKEN_PID"
+# The file stays broken for several passes, yet the log holds one open line
+# for it. Removing it makes the next pass write the one `cleared` line.
+# Waits for the dispatcher's own count of passes, not for a time.
+poll_until 40 bash -c "jq -e '[.[] | select(.fields | map(.[1]) | index(\"broken.md\")) | select(.passes >= 2)] | length > 0' \"\$1\" >/dev/null 2>&1" _ "$SPOOLWAY_PROJECT_HOME/problems-open.json"
+if [ "$(grep -ac 'task.unparsable .*file=broken.md' "$PROJECT_LOG")" = 1 ]; then
+  ok "a broken queue file writes one open line while it stays broken"
+else
+  bad "a broken queue file writes one open line while it stays broken"
+  grep -a broken "$PROJECT_LOG" | sed 's/^/        log: /'
+fi
 rm -f "$SPOOLWAY_PROJECT_HOME/queue/broken.md"
+if poll_until 20 grep -aq 'file=broken.md lasted=.* passes=.*  cleared' "$PROJECT_LOG" \
+  && [ "$(grep -ac 'file=broken.md' "$PROJECT_LOG")" = 2 ]; then
+  ok "and one cleared line once the file is removed"
+else
+  bad "and one cleared line once the file is removed"
+  grep -a broken "$PROJECT_LOG" | sed 's/^/        log: /'
+fi
+one_shot_stop "$BROKEN_PID"
 forget survivor
 
 # --------- the retention sweep spares a queued task's scratch and headless state

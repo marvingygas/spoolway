@@ -45,6 +45,7 @@ mod pipeline;
 mod pipeline_snapshot;
 mod platform;
 mod problem_log;
+mod problem_open;
 mod prompt;
 mod publish;
 mod release;

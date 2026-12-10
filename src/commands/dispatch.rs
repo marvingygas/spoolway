@@ -423,10 +423,16 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 None => println!("  reload: {}", served.answer.render()),
             }
             for problem in &served.problems {
-                crate::problem_log::append(repo, problem);
+                crate::problem_open::raise(repo, problem);
                 println!("  ! {problem}");
             }
         }
+        // The config conditions are opened by a reload, which nothing repeats
+        // while they hold, so each pass counts itself against them here.
+        crate::problem_open::count_open(
+            repo,
+            &[Kind::ConfigReloadFailed, Kind::ConfigRecordFailed],
+        );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
             .with_memory(std::mem::take(&mut pass_memory));
 
@@ -455,9 +461,13 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 {
                     spent_out = Some(ceiling.clone());
                 }
-                for problem in &report.problems {
+                // Events are written each time. Conditions go through the
+                // open file, which writes one line when one appears and one
+                // when a pass stops raising it.
+                for problem in report.problems.iter().filter(|p| !p.kind().is_condition()) {
                     crate::problem_log::append(repo, problem);
                 }
+                crate::problem_open::settle_pass(repo, &report.problems);
                 for action in &report.actions {
                     println!("  {action}");
                 }
@@ -705,7 +715,10 @@ fn reload_config(
     match crate::config::Config::load_present(&live.setup_source()) {
         Ok(config) => {
             match crate::pipeline_snapshot::record_config(live, &config) {
-                Ok(()) => *record_reported = None,
+                Ok(()) => {
+                    crate::problem_open::clear_kind(live, Kind::ConfigRecordFailed);
+                    *record_reported = None;
+                }
                 Err(err) => {
                     let message = format!("{err:#}");
                     if record_reported.as_deref() != Some(message.as_str()) {
@@ -718,13 +731,14 @@ fn reload_config(
                                  home writable; the next pass tries again"
                             ),
                         );
-                        crate::problem_log::append(live, &problem);
+                        crate::problem_open::raise(live, &problem);
                         println!("  ! {problem}");
                         *record_reported = Some(message);
                     }
                 }
             }
             live.config = config;
+            crate::problem_open::clear_kind(live, Kind::ConfigReloadFailed);
             *reported = None;
         }
         Err(err) => {
@@ -737,7 +751,7 @@ fn reload_config(
                          (fix the file; the next pass picks it up)"
                     ),
                 );
-                crate::problem_log::append(live, &problem);
+                crate::problem_open::raise(live, &problem);
                 println!("  ! {problem}");
                 *reported = Some(message);
             }
