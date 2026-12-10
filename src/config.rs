@@ -460,7 +460,8 @@ impl Default for IssueTrackingConfig {
 ///
 /// The tracked config says where the folder is and how often to publish, once
 /// for everyone. A person's overrides layer then changes only what is theirs:
-/// their name, the folder's path on their VM, the interval, or `enabled`.
+/// their name, the folder's path on their VM, the interval, `enabled`, or
+/// how long their shared problem log keeps a line (`retention_days`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SharedConfig {
@@ -484,6 +485,13 @@ pub struct SharedConfig {
     /// config switches sharing on for everyone, and this is how one person
     /// opts out from their own overrides.
     pub enabled: bool,
+
+    /// How many days a line stays in this VM's shared `problems.log`. A
+    /// publish drops older entries there and never copies an older local one
+    /// back. `0` keeps every line. Longer than
+    /// [`HousekeepingConfig::retention_days`] by default, so the share keeps
+    /// what the local trim drops.
+    pub retention_days: u64,
 }
 
 impl SharedConfig {
@@ -508,6 +516,9 @@ impl Default for SharedConfig {
             publish_every: Duration::from_secs(3_600),
             person: String::new(),
             enabled: true,
+            // Half a year: long enough to compare one quarter with the last,
+            // short enough that the shared file does not grow without end.
+            retention_days: 180,
         }
     }
 }

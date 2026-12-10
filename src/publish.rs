@@ -24,11 +24,13 @@
 //! renamed `<id>.<YYYY-MM-DD>.md` first, so both records stay.
 //!
 //! The project's problem log is copied beside the task folder as
-//! `<repo>/problems.log`. The local log is trimmed to the retention window, so
-//! the shared copy is only ever appended to: a line it does not hold yet is
-//! added in the local order, and a line the local trim has dropped stays. A
-//! publish with no new line writes nothing, and a project with no problem log
-//! makes no shared one.
+//! `<repo>/problems.log`. A line it does not hold yet is added in the local
+//! order, and a line the local trim has dropped stays until it is older than
+//! `[shared] retention_days`, which is longer than the local window by
+//! default. Each publish drops the older lines from this VM's copy and never
+//! copies an older local one back, so the shared file stops growing at that
+//! window. A publish with nothing to add or drop writes nothing, and a
+//! project with no problem log makes no shared one.
 //!
 //! The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. `<id>` is a short
 //! prefix of the machine id, so two VMs cloned from one image still get a
@@ -147,6 +149,11 @@ pub struct Problems {
     pub held: usize,
     /// How many of them this publish added.
     pub added: usize,
+    /// How many lines this publish dropped for being older than `days`.
+    pub dropped: usize,
+    /// `[shared] retention_days` as this publish read it; `0` keeps every
+    /// line.
+    pub days: u64,
 }
 
 /// Why this project publishes nothing, or `None` when sharing is on.
@@ -218,6 +225,7 @@ fn publish(repo: &Repo) -> Result<Outcome> {
         &crate::problem_log::path(repo),
         &repo_dir.join("problems.log"),
         &dir,
+        shared.retention_days,
     )?;
     // Still under the lock: a second publish on this VM must not commit
     // between the first one's write and its push.
@@ -320,25 +328,31 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
 }
 
 /// Add every entry of the problem log at `local` that the shared log at `dest`
-/// does not hold to the end of `dest`, and say how many lines `dest` holds
-/// after and how many this added. `None` when there is no local log, since
-/// there is nothing to add and no shared log is made for it.
+/// does not hold to the end of `dest`, drop each entry of `dest` older than
+/// `days`, and say how many lines `dest` holds after, how many this added and
+/// how many it dropped. `None` when there is no local log, since there is
+/// nothing to add and no shared log is made for it.
 ///
 /// An entry is new when `dest` lacks that exact text, so two entries with one
 /// time are both taken and a clock that moved back loses none. `dest` is never
 /// rebuilt from `local`: the local trim drops old lines, and the team keeps
-/// them. A publish that finds no new entry writes nothing, which in a git
-/// clone means no commit.
+/// them until they are older than `days`. A local entry older than `days` is
+/// never added, or the next publish after a trim would copy it straight back.
+/// `0` days keeps every line. A publish that neither adds nor drops an entry
+/// writes nothing, which in a git clone means no commit.
 ///
 /// An entry is one line that starts with a time, and every line after it that
 /// does not. A message can hold newlines, such as git's stderr, and a
 /// continuation line like `hint: ...` repeats across entries, so entries are
-/// compared whole. Lines before the first timed one are the tail of an entry
-/// the local trim dropped. Its first line is gone, so they are left out.
+/// compared whole. Lines of the local log before the first timed one belong
+/// to no entry, such as the tail an older release's trim left when it dropped
+/// only an entry's first line, so they are left out. Such lines in `dest` are
+/// kept, since they have no time to age them by.
 ///
 /// The local log is read while lanes append to it and while the local trim
-/// rewrites it, and `dest` never loses a line, so a half-read entry would stay
-/// in the share for ever and the whole one would follow it. The log is used
+/// rewrites it, and `dest` loses a line only once it is older than `days`, so
+/// a half-read entry would stay in the share for months and the whole one
+/// would follow it. The log is used
 /// only when two reads agree ([`settled`]); a log that keeps changing adds
 /// nothing this time and is tried again at the next publish. A final piece
 /// with no newline is a line still being written and is left the same way.
@@ -346,7 +360,7 @@ fn copy_tasks(archive: &Path, dest: &Path, shared: &Path) -> Result<Tasks> {
 /// The new file is written whole beside the old one and renamed over it, so a
 /// crash leaves no torn last line. A `dest` that cannot be read fails the
 /// publish, since replacing it with the local log would lose its older lines.
-fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Problems>> {
+fn copy_problems(local: &Path, dest: &Path, shared: &Path, days: u64) -> Result<Option<Problems>> {
     // A crash between the write and the rename leaves `problems.log.tmp`, and
     // in a git clone `git add` of the repo folder would send it to the team.
     let mut stale = dest.as_os_str().to_owned();
@@ -376,7 +390,7 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Prob
             });
         }
     };
-    let mut kept = match std::fs::read(dest) {
+    let kept = match std::fs::read(dest) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => {
@@ -389,35 +403,73 @@ fn copy_problems(local: &Path, dest: &Path, shared: &Path) -> Result<Option<Prob
             });
         }
     };
-    let mut known: std::collections::HashSet<&[u8]> =
-        log_entries(&kept, true).into_iter().collect();
+    // Saturating, like the local trim: an overflow must fall toward keeping
+    // lines. `None` for `0`, which keeps every line.
+    let cutoff = (days > 0).then(|| {
+        let window = i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(24 * 3600);
+        jiff::Timestamp::now().as_second().saturating_sub(window)
+    });
+    let old = |entry: &[u8]| cutoff.is_some_and(|cutoff| entry_time(entry) < cutoff);
+    // A final line with no newline still counts as a line.
+    let lines = |bytes: &[u8]| {
+        bytes.iter().filter(|b| **b == b'\n').count()
+            + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+    };
+
+    // What `dest` holds above its first entry belongs to no entry, so it has
+    // no time to judge it by and is kept, as the local trim keeps such lines.
+    // The entries run on from there to the end, so it is whatever they leave.
+    let entries = log_entries(&kept, true);
+    let head = kept.len() - entries.iter().map(|entry| entry.len()).sum::<usize>();
+    let mut dropped = 0;
+    let mut out = kept[..head].to_vec();
+    let mut known = std::collections::HashSet::new();
+    for entry in entries {
+        known.insert(entry);
+        if old(entry) {
+            dropped += lines(entry);
+        } else {
+            out.extend_from_slice(entry);
+        }
+    }
     let mut added = 0;
-    let mut text = Vec::new();
     for entry in log_entries(&local_bytes, false) {
-        if known.insert(entry) {
-            added += entry.iter().filter(|b| **b == b'\n').count();
-            text.extend_from_slice(entry);
+        if !old(entry) && known.insert(entry) {
+            // A shared file that ends without a newline is closed before the
+            // new entries follow it, or the first would be glued onto its
+            // last line.
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            added += lines(entry);
+            out.extend_from_slice(entry);
         }
     }
-    let mut held = kept.iter().filter(|b| **b == b'\n').count();
-    if !kept.is_empty() && !kept.ends_with(b"\n") {
-        held += 1;
-    }
-    if added > 0 {
-        // A shared file that ends without a newline is closed before the new
-        // entries follow it, or the first would be glued onto its last line.
-        if !kept.is_empty() && !kept.ends_with(b"\n") {
-            kept.push(b'\n');
-        }
-        kept.extend_from_slice(&text);
-        write_file(dest, &kept, shared)?;
-        held += added;
+    let held = lines(&out);
+    if added > 0 || dropped > 0 {
+        write_file(dest, &out, shared)?;
     }
     Ok(Some(Problems {
         path: dest.to_path_buf(),
         held,
         added,
+        dropped,
+        days,
     }))
+}
+
+/// The time an entry from [`log_entries`] starts with, in seconds. Every
+/// entry starts with one that parses, since that is how it was found; `MAX`
+/// for any other bytes keeps them rather than guessing an age.
+fn entry_time(entry: &[u8]) -> i64 {
+    entry
+        .windows(2)
+        .position(|pair| pair == b"  ")
+        .and_then(|at| std::str::from_utf8(&entry[..at]).ok())
+        .and_then(crate::clock::parse_rfc3339)
+        .map_or(i64::MAX, |time| time.as_second())
 }
 
 /// How long to wait before each read of the local problem log, so that two
@@ -1582,8 +1634,18 @@ pub fn run(repo: &Repo) -> Result<()> {
             );
             if let Some(problems) = problems {
                 let noun = if problems.held == 1 { "line" } else { "lines" };
+                // The drop is said only when there was one, so a publish
+                // inside the window prints the line it always has.
+                let dropped = match problems.dropped {
+                    0 => String::new(),
+                    n => format!(
+                        ", {} older than {} days dropped",
+                        thousands(n),
+                        problems.days
+                    ),
+                };
                 println!(
-                    "wrote   {}  {} {noun}, {} new",
+                    "wrote   {}  {} {noun}, {} new{dropped}",
                     problems.path.display(),
                     thousands(problems.held),
                     thousands(problems.added)
@@ -1807,10 +1869,10 @@ mod tests {
         let first = "2026-11-01T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
         let second = "2026-11-02T10:00:00+00:00  pass failed: push\nhint: pull first\n\n";
         std::fs::write(&local, first).unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (3, 3));
         std::fs::write(&local, format!("{first}{second}")).unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (6, 3));
         assert_eq!(
             std::fs::read_to_string(&dest).unwrap(),
@@ -1830,11 +1892,11 @@ mod tests {
         let whole = "2026-11-01T10:00:00+00:00  whole\n";
         let torn = "2026-11-02T10:00:00+00:00  half writ";
         std::fs::write(&local, format!("{whole}{torn}")).unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (1, 1));
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), whole);
         std::fs::write(&local, format!("{whole}{torn}ten\n")).unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (2, 1));
         assert_eq!(
             std::fs::read_to_string(&dest).unwrap(),
@@ -1855,7 +1917,7 @@ mod tests {
         let new = "2026-11-02T10:00:00+00:00  new\n";
         std::fs::write(&dest, old).unwrap();
         std::fs::write(&local, new).unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (2, 1));
         assert_eq!(
             std::fs::read_to_string(&dest).unwrap(),
@@ -1876,7 +1938,7 @@ mod tests {
         std::fs::write(&local, line).unwrap();
         std::fs::write(&dest, line).unwrap();
         std::fs::write(dir.join("problems.log.tmp"), "half").unwrap();
-        let got = copy_problems(&local, &dest, &dir).unwrap().unwrap();
+        let got = copy_problems(&local, &dest, &dir, 0).unwrap().unwrap();
         assert_eq!((got.held, got.added), (1, 0));
         assert!(!dir.join("problems.log.tmp").exists());
         std::fs::remove_dir_all(&dir).ok();
@@ -1898,7 +1960,7 @@ mod tests {
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).unwrap();
         // A superuser reads through any mode, so there is nothing to refuse.
         let refused = std::fs::read(&dest).is_err();
-        let result = copy_problems(&local, &dest, &dir);
+        let result = copy_problems(&local, &dest, &dir, 0);
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
         if refused {
             let err = format!("{:#}", result.unwrap_err());

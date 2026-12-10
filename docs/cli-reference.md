@@ -1139,7 +1139,8 @@ spoolway publish
 
 It prints the file and the number of rows, then the task folder, how many task files it holds and
 how many this publish added, then the problem log, how many lines it holds and how many are new.
-A project with no problem log prints no third line:
+When the publish dropped lines older than `[shared] retention_days`, the third line ends with how
+many. A project with no problem log prints no third line:
 
 ```
 wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
@@ -1156,14 +1157,24 @@ wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.
 pushed  git@github.com:acme/spoolway-shared.git
 ```
 
+A publish that dropped old lines from the shared problem log says so at the end of that line:
+
+```
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 14 new, 38 older than 180 days dropped
+pushed  git@github.com:acme/spoolway-shared.git
+```
+
 The file is `<dir>/<person>/<hostname>-<id>/<repo>.csv`. See [Published as CSV](cost.md#published-as-csv)
 for what the rows hold. The rows come from the ledger alone. Beside it, every `archive/<id>.md` of
 the project is copied as written to `<dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md`, so lane
 text and absolute paths reach the share. The first publish after an upgrade copies the whole
 archive. A task the local sweep deletes stays in the share. A later task that reuses its id leaves
 both records: the older one is renamed `<id>.<YYYY-MM-DD>.md`. The project's problem log is copied
-as written to `<repo>/problems.log`, and the shared copy only gains lines: a publish adds every
-local line it does not hold, in the local order, and a line the local trim drops stays.
+as written to `<repo>/problems.log`: a publish adds every local line it does not hold, in the local
+order, and a line the local trim drops stays until it is older than `[shared] retention_days`.
+Each publish drops the older lines from this VM's copy, and never copies an older local line back.
 
 | Case | What happens |
 |---|---|
@@ -2491,6 +2502,15 @@ prints a note with the fix and is never a failure. See [Editor](dispatcher.md#ed
 
 ```
   ok    editor — notepad.exe, from $VISUAL — own window, Windows paths
+```
+
+A note names a zero retention window, with the command that sets one. `housekeeping.retention_days`
+at `0` keeps the problem log and every run log forever. `[shared] retention_days` at `0` keeps every
+line of the shared problem log. The warnings screen shows the same note under `settings`.
+
+```
+  note  housekeeping.retention_days is 0, so the problem log and every run log are kept forever — set a window: spoolway config set housekeeping.retention_days 30
+  note  [shared] retention_days is 0, so the shared problem log keeps every line — set a window: spoolway config set shared.retention_days 180
 ```
 
 A note names each `pipeline · step` that runs the deprecated stack command. See [Checking the setup](installation.md#checking-the-setup).

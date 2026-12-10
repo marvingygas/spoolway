@@ -119,6 +119,22 @@ impl Project {
         archive
     }
 
+    /// The project's problem log, beside its home under the scratch home.
+    /// Its folder is made; the file is not.
+    fn problem_log(&self) -> PathBuf {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
+            .expect("init made a project home");
+        let log = home.parent().unwrap().join("logs").join(format!(
+            "{}.log",
+            home.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        log
+    }
+
     fn bank_ledger_with(&self, ledger: &str) {
         let home = fs::read_dir(self.base.join("home/.spoolway"))
             .unwrap()
@@ -377,19 +393,14 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
     let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
     assert!(!tree.contains("problems.log"), "{tree}");
 
-    let home = fs::read_dir(project.base.join("home/.spoolway"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
-        .expect("init made a project home");
-    let log = home.parent().unwrap().join("logs").join(format!(
-        "{}.log",
-        home.file_name().unwrap().to_string_lossy()
-    ));
-    fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let old = "2026-11-01T10:00:00+00:00  git.branch-kept  v=0.20.0 task=a  old problem";
-    let same = "2026-11-02T10:00:00+00:00  git.branch-kept  v=0.20.0 task=b  first";
-    let twin = "2026-11-02T10:00:00+00:00  git.branch-kept  v=0.20.0 task=b  second";
+    let log = project.problem_log();
+    // Inside the local window, which every command's sweep trims to.
+    let old = format!(
+        "{}  git.branch-kept  v=0.20.0 task=a  old problem",
+        days_ago(3)
+    );
+    let same = format!("{}  git.branch-kept  v=0.20.0 task=b  first", days_ago(2));
+    let twin = format!("{}  git.branch-kept  v=0.20.0 task=b  second", days_ago(2));
     fs::write(&log, format!("{old}\n{same}\n")).unwrap();
 
     let said = project.ok(&["publish"]);
@@ -442,6 +453,79 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
             ]
         ),
         format!("{old}\n{same}\n{twin}")
+    );
+}
+
+/// A publish drops entries older than `[shared] retention_days` from the
+/// share, an old entry's untimed line with it, says how many lines it dropped,
+/// and never copies the old local entry back. `0` keeps every line.
+#[test]
+fn the_share_drops_entries_older_than_its_window_and_never_takes_them_back() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    publish_into(&project, &project.shared);
+    // The local log keeps everything, so the old entry is there to copy.
+    project.ok(&["config", "set", "housekeeping.retention_days", "0"]);
+    let log = project.problem_log();
+    let ancient = format!(
+        "{}  git.branch-kept  v=0.20.0 task=a  ancient\nhint: its second line\n",
+        days_ago(200)
+    );
+    let recent = format!(
+        "{}  git.branch-kept  v=0.20.0 task=b  recent\n",
+        days_ago(1)
+    );
+    fs::write(&log, &recent).unwrap();
+    let said = project.ok(&["publish"]);
+    let copy = project
+        .shared
+        .join("alice")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("github.com-acme-webshop/problems.log");
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  1 line, 1 new", copy.display()),
+        "{said}"
+    );
+
+    // An earlier publish copied the old entry while it was young.
+    fs::write(&copy, format!("{ancient}{recent}")).unwrap();
+    fs::write(&log, format!("{ancient}{recent}")).unwrap();
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!(
+            "wrote   {}  1 line, 0 new, 2 older than 180 days dropped",
+            copy.display()
+        ),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), recent);
+
+    // The local log still holds it, and the next publish leaves it out.
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  1 line, 0 new", copy.display()),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), recent);
+
+    project.ok(&["config", "set", "shared.retention_days", "0"]);
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  3 lines, 2 new", copy.display()),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{recent}{ancient}")
     );
 }
 
@@ -819,6 +903,13 @@ fn bad_values_are_refused() {
         !out.status.success() && err.contains("not an absolute path"),
         "{err}"
     );
+}
+
+/// The time `days` ago, written the way a problem log line starts.
+fn days_ago(days: i64) -> String {
+    (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days))
+        .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string()
 }
 
 /// `git` in `dir`, panicking with git's message when it refuses.

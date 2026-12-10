@@ -191,7 +191,7 @@ That pass also asks herdr for workspaces, panes and tabs.
 
 When `[shared]` names a folder, the dispatcher also publishes this VM's ledger as CSV, and copies
 its finished task files and its problem log, as written, into a folder beside it. Those files carry
-lane text and absolute paths. The shared problem log only gains lines. The first publish happens when the dispatcher starts, and then one happens every
+lane text and absolute paths. The shared problem log drops lines older than `[shared] retention_days`. The first publish happens when the dispatcher starts, and then one happens every
 `publish_every`, which is one hour by default. The first publish after an upgrade copies the whole
 archive. With sharing off, the dispatcher never publishes.
 
@@ -550,8 +550,10 @@ A panel's body still names a file by the task's id.
 ### The problem log
 
 Errors from a pass go to `~/.spoolway/logs/<project>.log`. The same file gets one line for every
-stop of a dispatcher. When a dispatcher starts, it deletes the lines older than
-`housekeeping.retention_days` days, and `0` keeps them all.
+stop of a dispatcher. Every command start deletes the lines older than
+`housekeeping.retention_days` days, and a running dispatcher does the same once a day. A line
+that carries no time goes with the timed line above it. `0` keeps them all, and the warnings
+screen names it under `settings`.
 
 Every line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, on one line, with two spaces
 between the four parts. The kind comes from a fixed list, so logs can be counted by kind. The

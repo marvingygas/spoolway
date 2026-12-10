@@ -487,6 +487,10 @@ impl Drop for TaskLock {
 ///   across every session's transcript read and append, so it can legitimately
 ///   outlast the bound, and whoever holds the lock is running the same
 ///   catch-up. A later `eval` re-runs it.
+///
+/// The problem log takes the same lock on a file of its own, beside the log,
+/// so an append never lands in a file its trim is replacing; see
+/// `crate::problem_log::lock_path`.
 pub struct LedgerLock {
     path: PathBuf,
 }

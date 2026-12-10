@@ -317,10 +317,6 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // its ledger later. A project that is dispatched in is a project that spends.
     crate::usage::registry::register(&repo.root);
 
-    // Trimmed once, here, rather than on every append below — see
-    // `crate::problem_log::open`.
-    crate::problem_log::open(repo);
-
     let interval = crate::dispatch::PROBE_INTERVAL;
 
     // From here the run holds live lanes, so an interrupted one's spend and
@@ -376,6 +372,10 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // see `crate::dispatch::PublishTimer`. A failure is written to the
     // publish record for `spoolway doctor` and never stops the run.
     let mut publish_timer = crate::dispatch::PublishTimer::default();
+    // The start sweep trimmed the problem log once for this process; a run
+    // that lasts for weeks trims it again once a day, between passes, beside
+    // the publish. See `crate::problem_log::DailyTrim`.
+    let mut daily_trim = crate::problem_log::DailyTrim::new(std::time::Instant::now());
 
     // Whether the first pass has returned and said so in `first-pass`.
     let mut first_pass_stamped = false;
@@ -450,6 +450,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         publish_timer.tick(&live, std::time::Instant::now(), |repo| {
             let _ = crate::publish::publish_recorded(&repo);
         });
+        daily_trim.tick(&live, std::time::Instant::now());
         match outcome {
             Ok(report) => {
                 worked = skip_wait(&report, consecutive_working);
@@ -3185,6 +3186,26 @@ mod tests {
             assert!(line.starts_with("    "), "{lines:?}");
             assert!(line.chars().count() <= 80, "{lines:?}");
         }
+    }
+
+    /// The zero-window note keeps doctor's words and wraps at the gate's 80
+    /// columns: the first line breaks before `kept`, and `30` wraps onto a
+    /// line of its own.
+    #[test]
+    fn the_zero_retention_note_wraps_at_80_columns_in_the_gate() {
+        let note = "housekeeping.retention_days is 0, so the problem log and every run log \
+                    are kept forever — set a window: spoolway config set \
+                    housekeeping.retention_days 30";
+        let lines = warnings_lines(&[note.to_string()], &[], &[]);
+        assert_eq!(
+            lines,
+            [
+                "settings",
+                "  housekeeping.retention_days is 0, so the problem log and every run log are",
+                "    kept forever — set a window: spoolway config set housekeeping.retention_days",
+                "    30",
+            ]
+        );
     }
 
     /// The row `boxed` wraps a body line in, trimmed back to that line.
