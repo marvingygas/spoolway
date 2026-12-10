@@ -88,7 +88,7 @@ The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, o
 
 Every dispatcher start opens its run with `dispatcher.started`. Its `pid=` is the new dispatcher, and its sentence names the tools the run uses: herdr, each agent CLI a step of a loaded pipeline runs, and the operating system with its kernel. A tool that does not answer `--version` within three seconds is written as `unknown`. A start that is refused writes `dispatcher.refused` with the refusal's sentence, whether it was started in a terminal or from the board. The `lock.taken-over` kind carries `dead=` with the pid the stale `dispatch.pid` named, when it named one. The `lock.cleared` kind carries `lock=` with the file name of the task, ledger, publish or archive lock.
 
-The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price.
+The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price, or by a dispatcher pass that finds the config now prices it.
 
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.

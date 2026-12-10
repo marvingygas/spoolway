@@ -124,10 +124,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // scrolls away. An error once the run has started is not a refusal, and
     // `dispatcher.exited` or the run's own lines say what happened to it.
     match &outcome {
-        Err(err) if !started => crate::problem_log::append(
-            repo,
-            &Problem::new(Kind::DispatcherRefused, format!("{err:#}")).pid(std::process::id()),
-        ),
+        Err(err) if !started => log_refused(repo, err),
         Ok(EXIT_ALREADY_RUNNING) => crate::problem_log::append(
             repo,
             &Problem::new(Kind::DispatcherRefused, ALREADY_RUNNING).pid(std::process::id()),
@@ -135,6 +132,19 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         _ => {}
     }
     outcome
+}
+
+/// Writes the `dispatcher.refused` line for a start that was turned away with
+/// `err`.
+///
+/// Public for `main`, which refuses a start before [`dispatch`] is reached
+/// when the project's pipeline files do not load, and must leave the same
+/// line as every other refusal.
+pub fn log_refused(repo: &Repo, err: &anyhow::Error) {
+    crate::problem_log::append(
+        repo,
+        &Problem::new(Kind::DispatcherRefused, format!("{err:#}")).pid(std::process::id()),
+    );
 }
 
 /// [`dispatch`]'s body. `started` is set once the run holds its lock and has
@@ -470,6 +480,10 @@ fn run_dispatch(
                 println!("  ! {problem}");
             }
         }
+        // Closed before it is counted, so a price a reload just brought in
+        // ends the condition on this pass and not a pass later. Nothing else
+        // would: a model that is priced now banks no unpriced row to close it.
+        close_priced_models(&live);
         // The config conditions are opened by a reload, a failed fetch by a
         // cut, and an unpriced model by a banked lane, which nothing repeats
         // while they hold, so each pass counts itself against them here.
@@ -1805,6 +1819,21 @@ fn settle_fetches(repo: &Repo, fetches: Vec<(String, Option<Problem>)>) {
     }
 }
 
+/// Closes each open `model.unpriced` whose model the config now prices.
+///
+/// A priced row of the model closes the condition too, but a price added to
+/// `config.toml` ends the need for one, and a model nothing banks again would
+/// otherwise count passes for good. Asked every pass, so it covers the run's
+/// start and a config reload alike, and costs the problem log's lock only
+/// while a `model.unpriced` is open.
+fn close_priced_models(repo: &Repo) {
+    crate::problem_open::clear_where(repo, Kind::ModelUnpriced, "model", |model| {
+        crate::models::resolve(&repo.config.models, model)
+            .price
+            .is_some()
+    });
+}
+
 /// Closes a `git.fetch-failed` whose base no queued task will cut from. Only
 /// a later fetch of the same base closes the condition, and nothing fetches a
 /// base again once its tasks are gone: the queue emptied while the machine was
@@ -1990,6 +2019,39 @@ mod tests {
         std::fs::remove_file(repo.queue_dir().join("demo.md")).unwrap();
         close_unfetched_bases(&repo);
         assert_eq!(fetch_lines(&repo).len(), 4, "the last task's base closes");
+    }
+
+    /// A `model.unpriced` stays open while the config has no price for the
+    /// model, and closes once a price is added, though no row is banked.
+    /// Fails while only a priced row closes it.
+    #[test]
+    fn an_unpriced_model_closes_once_the_config_prices_it() {
+        let (mut repo, _root) = fixture("close-priced-models");
+        crate::problem_open::raise(
+            &repo,
+            &crate::problem_log::Problem::new(Kind::ModelUnpriced, "no price")
+                .field("model", "no-price-model-xyz"),
+        );
+        let log_path = crate::problem_log::path(&repo);
+        let lines = || {
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("model=no-price-model-xyz"))
+                .count()
+        };
+        close_priced_models(&repo);
+        assert_eq!(lines(), 1, "no price yet, so it stays open");
+
+        repo.config.models.insert(
+            "no-price-model-xyz".to_string(),
+            crate::usage::ModelPrice {
+                output: 1.0,
+                ..Default::default()
+            },
+        );
+        close_priced_models(&repo);
+        assert_eq!(lines(), 2, "the cleared line");
     }
 
     /// A first pass that fails stamps `first-pass` all the same, and a later

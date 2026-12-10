@@ -194,13 +194,14 @@ fi
 
 # The takeover is in the project's problem log with the pid the killed
 # dispatcher left in the lock, and the restart opened its own run with a
-# `dispatcher.started` line naming its pid and the tools it ran with.
+# `dispatcher.started` line naming its pid and herdr. The OS is not matched:
+# the line names it the way Rust does (`macos`), not the way `uname` does.
 RESTART_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
 restart_logged() {
   local p
   p=$(head -1 "$LOCKFILE" 2>/dev/null) || return 1
   grep -aq "lock.taken-over .*dead=$OLD_LOCK_PID " "$RESTART_LOG" 2>/dev/null \
-    && grep -aq "dispatcher.started .*pid=$p .*herdr .*$(uname -s | tr 'A-Z' 'a-z')" "$RESTART_LOG" 2>/dev/null
+    && grep -aq "dispatcher.started .*pid=$p .*herdr " "$RESTART_LOG" 2>/dev/null
 }
 if poll_until 10 restart_logged; then
   ok "a restart over a killed dispatcher's lock logs the takeover and its own start"

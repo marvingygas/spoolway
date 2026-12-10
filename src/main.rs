@@ -406,6 +406,12 @@ fn run() -> Result<()> {
                 Repo::discover(&cwd)?
             };
 
+            // Before anything can take a lock, and apart from the sweep below:
+            // the sweep is skipped for `sync` and runs late on bare
+            // `spoolway`, and both clear stale locks the problem log should
+            // hear about.
+            problem_log::register_locks(&repo);
+
             // Byproducts older than `housekeeping.retention_days`, and archived
             // tasks older than `housekeeping.archive_retention_days` when that
             // is set, go, once per process — see `retain` for the fixed split
@@ -719,9 +725,16 @@ fn run() -> Result<()> {
                     commands::refuse_json("dispatch reload", cli.json)?;
                     exit_dispatch(commands::dispatch_reload(&repo))
                 }
-                Command::Dispatch(args) => {
-                    exit_dispatch(commands::dispatch(&repo, routing(&graph)?, args))
-                }
+                Command::Dispatch(args) => match routing(&graph) {
+                    Ok(pipelines) => exit_dispatch(commands::dispatch(&repo, pipelines, args)),
+                    // Refused here, before `commands::dispatch` is reached, so
+                    // the line it writes for every other refusal is written
+                    // for this one too.
+                    Err(err) => {
+                        commands::log_refused(&repo, &err);
+                        Err(err)
+                    }
+                },
                 Command::Install(args) => {
                     // A home-mode project promises to write nothing into its
                     // checkout, and a project skill folder sits inside it, so

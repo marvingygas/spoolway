@@ -55,7 +55,7 @@ fn key(kind: Kind, fields: &[(String, String)]) -> String {
 /// succeeds, or by [`clear_unwanted`] once no task is left to fetch its base.
 /// `model.unpriced` comes from banking a lane's spend, which a pass does only
 /// when a lane finishes, and is closed by the next row of that model that has
-/// a price.
+/// a price, or by [`clear_where`] once the config prices the model.
 pub fn raised_by_pass(kind: Kind) -> bool {
     kind.is_condition()
         && !matches!(
@@ -187,6 +187,26 @@ pub fn clear_unwanted(
         close(open, lines, now(), |_, key| {
             unwanted.iter().any(|u| u == key)
         });
+    });
+}
+
+/// Closes each open condition of `kind` whose `field` value `done` says is
+/// over, writing its `cleared` line. For a condition that a change outside
+/// any pass settles, such as a price added to the config.
+pub fn clear_where(repo: &Repo, kind: Kind, field: &str, done: impl Fn(&str) -> bool) {
+    update(repo, |open, lines| {
+        let over: Vec<String> = open
+            .iter()
+            .filter(|(_, entry)| Kind::from_name(&entry.kind) == Some(kind))
+            .filter(|(_, entry)| {
+                entry
+                    .fields
+                    .iter()
+                    .any(|(name, value)| name == field && done(value))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        close(open, lines, now(), |_, key| over.iter().any(|o| o == key));
     });
 }
 

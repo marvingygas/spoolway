@@ -3022,8 +3022,15 @@ pub fn append(repo: &Repo, entry: &Entry) -> Result<()> {
 /// [`append`], and a `ledger.write-failed` line in the problem log when it
 /// fails, with the entry's task and step when it has them. `None` for a line
 /// that was not written, which every caller already reads as "not banked".
+///
+/// A row that landed also settles `model.unpriced` for its model, here
+/// rather than in any one caller, because a lane's spend is banked from
+/// several places (a pass, a pause, the headless interrupt, a catch-up sweep)
+/// and a condition only the first of them settled would stay open after a
+/// priced row from another.
 pub fn append_or_say(repo: &Repo, entry: &Entry) -> Option<()> {
     let Err(err) = append(repo, entry) else {
+        settle_unpriced(repo, entry);
         return Some(());
     };
     let mut problem = crate::problem_log::Problem::new(
@@ -3044,6 +3051,36 @@ pub fn append_or_say(repo: &Repo, entry: &Entry) -> Option<()> {
     None
 }
 
+/// Opens `model.unpriced` for the model of a row that has no `cost_usd`
+/// because no price covers it, and closes it once a row of that model is
+/// priced. The condition is keyed by model, so a model that stays unpriced
+/// is one line however many rows it has.
+fn settle_unpriced(repo: &Repo, entry: &Entry) {
+    if entry.model.is_empty() {
+        return;
+    }
+    let fields = [("model".to_string(), entry.model.clone())];
+    let priced = crate::models::resolve(&repo.config.models, &entry.model)
+        .price
+        .is_some();
+    match (entry.cost_usd.is_none(), priced) {
+        (true, false) => crate::problem_open::raise(
+            repo,
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::ModelUnpriced,
+                "no price covers this model, so its rows have no cost_usd — add a [models.\"<glob>\"] price in config.toml",
+            )
+            .field("model", &entry.model),
+        ),
+        (false, true) => crate::problem_open::clear(
+            repo,
+            crate::problem_log::Kind::ModelUnpriced,
+            &fields,
+        ),
+        _ => {}
+    }
+}
+
 /// Bank one command step run, unless the ledger already holds a line for that
 /// run. Answers whether a line was appended.
 ///
@@ -3052,11 +3089,23 @@ pub fn append_or_say(repo: &Repo, entry: &Entry) -> Option<()> {
 /// code on every pass, since no background code routes anywhere. Each read
 /// reaches this function, so the run's own id — see [`CommandRun::id`] — is
 /// what keeps one run from being banked once per pass.
+///
+/// A failed append writes `ledger.write-failed`. A caller that reports the
+/// failure itself, with a line of its own, asks [`bank_command_run_unsaid`]
+/// so one failure is not two lines.
 pub fn bank_command_run(repo: &Repo, entry: &Entry) -> bool {
     let Some(run) = &entry.command else {
         return false;
     };
     !command_run_banked(repo, &run.id) && append_or_say(repo, entry).is_some()
+}
+
+/// [`bank_command_run`] that says nothing when the append fails.
+pub fn bank_command_run_unsaid(repo: &Repo, entry: &Entry) -> bool {
+    let Some(run) = &entry.command else {
+        return false;
+    };
+    !command_run_banked(repo, &run.id) && append(repo, entry).is_ok()
 }
 
 /// Whether the ledger already holds a line for the command run with this id.
@@ -3181,10 +3230,18 @@ fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>, w
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
         .unwrap_or(0);
+    // The largest count only says that the last read failed. Once a read works
+    // nothing is known to have been said about its lines, so any bad line it
+    // finds is new, and counting from the marker's value would hide them all.
+    let said_lines = if said == u64::MAX && failed.is_none() {
+        0
+    } else {
+        said
+    };
     let now = match (failed, whole) {
         (Some(_), _) => u64::MAX,
         (None, true) => skipped,
-        (None, false) => said.saturating_add(skipped),
+        (None, false) => said_lines.saturating_add(skipped),
     };
     if now != said {
         let _ = std::fs::write(&marker, now.to_string());
@@ -3196,11 +3253,11 @@ fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>, w
              permissions of {}",
             ledger_path(repo).display()
         ),
-        None if now == u64::MAX || now <= said => return,
+        None if now <= said_lines => return,
         None => format!(
             "{} ledger line(s) did not parse and were left out of every total: fix or \
              delete them in {}",
-            now - said,
+            now - said_lines,
             ledger_path(repo).display()
         ),
     };
@@ -7888,6 +7945,28 @@ mod tests {
         assert_eq!(said(&repo), 2, "three are known already");
     }
 
+    /// Bad lines found by the first read that works after a failed one are
+    /// said, and the failure itself is said once. Fails while the marker a
+    /// failed read leaves hides every line a later read finds.
+    #[test]
+    fn bad_lines_found_after_a_failed_read_are_said() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-after-failure");
+        let said = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .matches("  ledger.write-failed  ")
+                .count()
+        };
+        let err = std::io::Error::other("denied");
+        note_unreadable(&repo, 0, Some(&err), true);
+        note_unreadable(&repo, 0, Some(&err), true);
+        assert_eq!(said(&repo), 1, "a failed read is said once");
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 2, "the two bad lines are new");
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 2, "and said once");
+    }
+
     /// A foreground command run whose ledger line cannot be written writes
     /// `ledger.write-failed` with its task and step, and reads as not banked.
     /// The ledger path is made a directory, which no append can open.
@@ -7909,6 +7988,58 @@ mod tests {
             .find(|line| line.contains("  ledger.write-failed  v=") && line.contains(" task=t "))
             .unwrap_or_else(|| panic!("{log}"));
         assert!(line.contains(" task=t step=test "), "{line}");
+    }
+
+    /// A model no price covers opens `model.unpriced` once, keyed by its name,
+    /// however many rows it banks, and a priced row of that model closes it.
+    /// Fails while nothing says a row's `cost_usd` is empty for want of a
+    /// price, and while the closing arm of `settle_unpriced` is missing.
+    #[test]
+    fn an_unpriced_model_opens_one_condition_and_a_priced_row_closes_it() {
+        let (mut repo, _, _root_guard) = fixture("unpriced-model-condition");
+        let row = |cost: Option<f64>| Entry {
+            model: "no-price-model-xyz".into(),
+            cost_usd: cost,
+            ..minimal_entry("t")
+        };
+        for _ in 0..3 {
+            append_or_say(&repo, &row(None)).unwrap();
+        }
+        let log_path = crate::problem_log::path(&repo);
+        let log = || std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log().matches("model.unpriced  ").count(), 1, "{}", log());
+        assert!(log().contains(" model=no-price-model-xyz "), "{}", log());
+        assert_eq!(log().matches("  cleared").count(), 0, "{}", log());
+
+        repo.config.models.insert(
+            "no-price-model-xyz".to_string(),
+            ModelPrice {
+                output: 1.0,
+                ..ModelPrice::default()
+            },
+        );
+        append_or_say(&repo, &row(Some(0.5))).unwrap();
+        assert_eq!(log().matches("  cleared").count(), 1, "{}", log());
+    }
+
+    /// A row banked by a path other than a lane's own pass, here a command
+    /// run's, opens the condition as well. Fails while only the dispatcher's
+    /// `record_usage` opened it.
+    #[test]
+    fn a_row_banked_outside_a_pass_opens_model_unpriced_too() {
+        let (repo, _, _root_guard) = fixture("unpriced-model-bank-lane");
+        let entry = Entry {
+            model: "no-price-model-xyz".into(),
+            command: Some(CommandRun {
+                id: "t · test@1".into(),
+                ended: CommandEnd::Exited,
+                exit: Some(0),
+            }),
+            ..minimal_entry("t")
+        };
+        assert!(bank_command_run(&repo, &entry));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(log.contains("model.unpriced  "), "{log}");
     }
 
     /// `totals` reads the ledger once and folds in only what was appended

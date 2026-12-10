@@ -597,7 +597,6 @@ fn keep_command_log_at(
 /// A write that fails is swallowed: a run that could not tidy its own
 /// postmortem is not a run that should stop for it.
 pub fn open(repo: &Repo) {
-    remember_lock_log(repo);
     let _ = trim(&path(repo), repo.config.housekeeping.retention_days);
 }
 
@@ -617,10 +616,19 @@ thread_local! {
 /// A lock takes a path and nothing else, so when it clears a stale file it
 /// can only say where. The home holds the dispatcher, task, ledger and
 /// archive locks. The publish lock sits in the state root, which is the
-/// folder the homes sit in for a repo-mode project but not for a workspace
-/// one, whose home is a level or two below it. It belongs to every project,
-/// so the longest match in [`note_stale_lock`] still sends a lock inside a
-/// home to its own project.
+/// folder the homes sit in for a repo-mode project, but not for a workspace
+/// one, whose home is `<workspace>/dispatchers/<name>/`, three levels below
+/// it. The state root belongs to every project, so the longest match in
+/// [`note_stale_lock`] still sends a lock inside a home to its own project.
+///
+/// Called where a command sets its `Repo` up, ahead of anything that can
+/// take a lock, and not from [`open`]: the retention sweep that calls `open`
+/// is skipped by `sync` and `dispatch reload`, and bare `spoolway` runs it on
+/// a thread, so a lock cleared before that thread got there would be silent.
+pub fn register_locks(repo: &Repo) {
+    remember_lock_log(repo);
+}
+
 fn remember_lock_log(repo: &Repo) {
     let log = path(repo);
     let mut places = vec![(repo.home.clone(), log.clone())];
@@ -1250,7 +1258,7 @@ mod tests {
     #[test]
     fn a_stale_lock_is_written_to_the_log_of_the_project_it_sits_under() {
         let (repo, base) = kept_fixture("problem-log-stale-locks");
-        open(&repo);
+        register_locks(&repo);
         std::fs::create_dir_all(repo.home.join("task-locks")).unwrap();
 
         // Pid 0 is never a live process, the same stand-in the lock tests use
@@ -1277,14 +1285,14 @@ mod tests {
     }
 
     /// The publish lock sits in the state root, which a workspace project's
-    /// home, a level or two down, does not share a parent with. Opening the
+    /// home, three levels down, does not share a parent with. Registering the
     /// project still sends a lock in the state root to its log. Fails while
     /// only the home and its parent are remembered.
     #[test]
     fn a_workspace_project_also_owns_the_state_roots_locks() {
         let (mut repo, base) = kept_fixture("problem-log-workspace-home");
         repo.home = base.join("ws").join("dispatchers").join("proj-abc");
-        open(&repo);
+        register_locks(&repo);
         let known = LOCK_LOGS.lock().unwrap();
         let root = crate::mux::state_root();
         assert!(

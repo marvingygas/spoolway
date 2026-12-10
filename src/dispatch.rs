@@ -1050,7 +1050,8 @@ fn sidecar_end_line(step_id: &str, what: &str, log: &Path) -> String {
 /// on `blocked`. The run's verdict is `pass` or `fail` when it exited or
 /// timed out, and absent when it vanished, since no verdict exists then.
 /// Answers whether a line was banked: `false` for a run the ledger already
-/// holds, or when the append failed.
+/// holds, or when the append failed. A failed append writes
+/// `ledger.write-failed` unless `own_report` says the caller reports it.
 fn bank_command_run(
     repo: &Repo,
     task: &Task,
@@ -1058,6 +1059,7 @@ fn bank_command_run(
     pipeline: Option<&Pipeline>,
     finished: &FinishedCommand,
     blocked: bool,
+    own_report: bool,
 ) -> bool {
     use crate::usage::CommandEnd;
     let outcome = match (finished.ended, finished.exit) {
@@ -1100,7 +1102,11 @@ fn bank_command_run(
         }),
         project: String::new(),
     };
-    crate::usage::bank_command_run(repo, &entry)
+    if own_report {
+        crate::usage::bank_command_run_unsaid(repo, &entry)
+    } else {
+        crate::usage::bank_command_run(repo, &entry)
+    }
 }
 
 /// A task that wants a lane started for it, and the step to start.
@@ -2664,6 +2670,7 @@ impl<'a> Dispatcher<'a> {
                             Some(&pipeline),
                             finished,
                             destination == crate::pipeline::BLOCKED,
+                            false,
                         );
                     }
 
@@ -4339,7 +4346,6 @@ impl<'a> Dispatcher<'a> {
         // record for `busy_s`'s sake (see that field's own doc) reads this
         // and does not zero accrued time a write never actually banked.
         let appended = crate::usage::append_or_say(self.repo, &entry).is_some();
-        self.settle_unpriced(&entry);
         // The pass's ledger snapshot was loaded at the top of this function,
         // or earlier in the pass, before this line existed, so the ceiling
         // checks would sum a ledger missing the very lane just banked and
@@ -4380,32 +4386,6 @@ impl<'a> Dispatcher<'a> {
             .task(task_id)
             .step(step_id),
         );
-    }
-
-    /// Opens `model.unpriced` for the model of a row that has no `cost_usd`
-    /// because no price covers it, and closes it once a row of that model is
-    /// priced. The condition is keyed by model, so a model that stays
-    /// unpriced is one line however many rows it has.
-    fn settle_unpriced(&self, entry: &crate::usage::Entry) {
-        if entry.model.is_empty() {
-            return;
-        }
-        let fields = [("model".to_string(), entry.model.clone())];
-        let priced = crate::models::resolve(&self.repo.config.models, &entry.model)
-            .price
-            .is_some();
-        match (entry.cost_usd.is_none(), priced) {
-            (true, false) => crate::problem_open::raise(
-                self.repo,
-                &Problem::new(
-                    Kind::ModelUnpriced,
-                    "no price covers this model, so its rows have no cost_usd — add a [models.\"<glob>\"] price in config.toml",
-                )
-                .field("model", &entry.model),
-            ),
-            (false, true) => crate::problem_open::clear(self.repo, Kind::ModelUnpriced, &fields),
-            _ => {}
-        }
     }
 
     /// Fold what a lane has said into its record, and answer with how long it
@@ -6726,7 +6706,7 @@ impl<'a> Dispatcher<'a> {
                 // with the pid file `discard` clears next, and the run that
                 // replaces it banks its own.
                 let pipeline = self.pipelines.for_task(task).ok();
-                bank_command_run(self.repo, task, &step.id, pipeline, &finished, false);
+                bank_command_run(self.repo, task, &step.id, pipeline, &finished, false, false);
                 runs.discard(&key)?;
                 // Closed rather than left standing: the run is about to be
                 // started again from `Fresh`, which would only replace it
@@ -7557,8 +7537,19 @@ impl<'a> Dispatcher<'a> {
             wrote = true;
         }
         // The run was unbanked when it was checked above, so a `false` here
-        // after a saved line can only be a failed append.
-        if !bank_command_run(self.repo, task, step_id, Some(pipeline), finished, false) && wrote {
+        // after a saved line can only be a failed append. The
+        // `command.unbanked` below says so, with what it means for a
+        // background run, so the append does not say it a second time.
+        if !bank_command_run(
+            self.repo,
+            task,
+            step_id,
+            Some(pipeline),
+            finished,
+            false,
+            true,
+        ) && wrote
+        {
             report.problems.push(
                 Problem::new(
                     Kind::CommandUnbanked,
@@ -23632,35 +23623,12 @@ mod tests {
         assert!(lines[1].contains("no session id"), "{log}");
     }
 
-    /// A model no price covers opens `model.unpriced` once, keyed by its
-    /// name, however many rows it banks. Fails while nothing says a row's
-    /// `cost_usd` is empty for want of a price.
-    #[test]
-    fn an_unpriced_model_opens_one_condition_however_many_rows() {
-        let (repo, _root_guard) = fixture("unpriced-model-condition");
-        let mux = FakeMux::new(Vec::new());
-        let pipelines = Pipelines::builtin();
-        let entry = |model: &str, cost: Option<f64>| crate::usage::Entry {
-            model: model.into(),
-            cost_usd: cost,
-            ..crate::usage::Entry::neutral()
-        };
-        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
-        for _ in 0..3 {
-            dispatcher.settle_unpriced(&entry("no-price-model-xyz", None));
-        }
-        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
-        let opened = |log: &str| log.matches("model.unpriced  ").count();
-        assert_eq!(opened(&log), 1, "{log}");
-        assert!(log.contains(" model=no-price-model-xyz "), "{log}");
-    }
-
     /// A failed ledger append writes `ledger.write-failed`. The ledger path
     /// is made a directory, which no append can open.
     #[test]
     fn a_ledger_that_cannot_be_appended_writes_ledger_write_failed() {
-        let (repo, _root_guard) = fixture("ledger-write-failed");
-        priced(&mut repo.clone(), "priced-model");
+        let (mut repo, _root_guard) = fixture("ledger-write-failed");
+        priced(&mut repo, "priced-model");
         let session = "append-fails";
         let kind = local_kind(&repo);
         let record = LaneRecord {
@@ -33112,6 +33080,12 @@ mod tests {
             "{problems:?}"
         );
         assert_eq!(count(), 2, "a refused append writes the line again");
+
+        // One line for the failed append, this problem's, and not a second
+        // from the append beneath it. The ledger being a directory also makes
+        // it unreadable, which is its own `ledger.write-failed` and not this.
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        assert!(!log.contains("a ledger line was not written"), "{log}");
 
         std::fs::remove_dir(repo.usage_file()).unwrap();
         assert!(command_rows(&repo).is_empty(), "nothing was banked");
