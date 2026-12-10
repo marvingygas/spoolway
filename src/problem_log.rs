@@ -601,8 +601,8 @@ pub fn open(repo: &Repo) {
     let _ = trim(&path(repo), repo.config.housekeeping.retention_days);
 }
 
-/// Where each project's stale locks are reported: its home, and the folder
-/// the homes sit in, each paired with that project's log.
+/// Where each project's stale locks are reported: its home, the folder it
+/// sits in and the state root, each paired with that project's log.
 static LOCK_LOGS: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
 
 thread_local! {
@@ -616,15 +616,18 @@ thread_local! {
 ///
 /// A lock takes a path and nothing else, so when it clears a stale file it
 /// can only say where. The home holds the dispatcher, task, ledger and
-/// archive locks. The folder the homes sit in holds the publish lock, which
-/// belongs to every project, so the longest match in [`note_stale_lock`]
-/// still sends a lock inside a home to its own project.
+/// archive locks. The publish lock sits in the state root, which is the
+/// folder the homes sit in for a repo-mode project but not for a workspace
+/// one, whose home is a level or two below it. It belongs to every project,
+/// so the longest match in [`note_stale_lock`] still sends a lock inside a
+/// home to its own project.
 fn remember_lock_log(repo: &Repo) {
     let log = path(repo);
     let mut places = vec![(repo.home.clone(), log.clone())];
     if let Some(parent) = repo.home.parent() {
-        places.push((parent.to_path_buf(), log));
+        places.push((parent.to_path_buf(), log.clone()));
     }
+    places.push((crate::mux::state_root(), log));
     let Ok(mut known) = LOCK_LOGS.lock() else {
         return;
     };
@@ -1270,6 +1273,25 @@ mod tests {
         assert!(log.contains(" lock=demo.lock  "), "{log}");
         assert!(log.contains(" lock=usage.jsonl.lock  "), "{log}");
         assert!(!log.contains("other.lock"), "{log}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The publish lock sits in the state root, which a workspace project's
+    /// home, a level or two down, does not share a parent with. Opening the
+    /// project still sends a lock in the state root to its log. Fails while
+    /// only the home and its parent are remembered.
+    #[test]
+    fn a_workspace_project_also_owns_the_state_roots_locks() {
+        let (mut repo, base) = kept_fixture("problem-log-workspace-home");
+        repo.home = base.join("ws").join("dispatchers").join("proj-abc");
+        open(&repo);
+        let known = LOCK_LOGS.lock().unwrap();
+        let root = crate::mux::state_root();
+        assert!(
+            known.contains(&(root.clone(), path(&repo))),
+            "{root:?} is not routed to {:?}",
+            path(&repo)
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 

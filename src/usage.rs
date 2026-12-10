@@ -3019,6 +3019,31 @@ pub fn append(repo: &Repo, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// [`append`], and a `ledger.write-failed` line in the problem log when it
+/// fails, with the entry's task and step when it has them. `None` for a line
+/// that was not written, which every caller already reads as "not banked".
+pub fn append_or_say(repo: &Repo, entry: &Entry) -> Option<()> {
+    let Err(err) = append(repo, entry) else {
+        return Some(());
+    };
+    let mut problem = crate::problem_log::Problem::new(
+        crate::problem_log::Kind::LedgerWriteFailed,
+        format!(
+            "a ledger line was not written, so that spend is missing from the CSV: {err:#}. \
+             check the permissions and free space of {}",
+            ledger_path(repo).display()
+        ),
+    );
+    if !entry.task.is_empty() {
+        problem = problem.task(&entry.task);
+    }
+    if !entry.step.is_empty() {
+        problem = problem.step(&entry.step);
+    }
+    crate::problem_log::append(repo, &problem);
+    None
+}
+
 /// Bank one command step run, unless the ledger already holds a line for that
 /// run. Answers whether a line was appended.
 ///
@@ -3031,7 +3056,7 @@ pub fn bank_command_run(repo: &Repo, entry: &Entry) -> bool {
     let Some(run) = &entry.command else {
         return false;
     };
-    !command_run_banked(repo, &run.id) && append(repo, entry).is_ok()
+    !command_run_banked(repo, &run.id) && append_or_say(repo, entry).is_some()
 }
 
 /// Whether the ledger already holds a line for the command run with this id.
@@ -3141,20 +3166,41 @@ fn stream_entries_counting(
 }
 
 /// Writes `ledger.write-failed` for what a read of the ledger could not use:
-/// lines that would not parse, or a file that could not be read. Said once a
-/// read, from the lines that read looked at, so a ledger folded in a tail at
-/// a time says each bad line once.
-fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>) {
-    let sentence = match (skipped, failed) {
-        (0, None) => return,
-        (_, Some(err)) => format!(
+/// lines that would not parse, or a file that could not be read.
+///
+/// Every process that reads the ledger from the top finds the same bad line
+/// again: the board, the dispatcher and each lane's `spoolway report`. What
+/// was already said is kept in `ledger-unreadable` in the project home, as a
+/// count of bad lines, so a full read says only what is more than that and a
+/// tail read, which holds only lines appended since, adds its own. A file
+/// that could not be read is kept as the largest count, so it is said once
+/// until a read works again.
+fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>, whole: bool) {
+    let marker = repo.home().join("ledger-unreadable");
+    let said: u64 = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0);
+    let now = match (failed, whole) {
+        (Some(_), _) => u64::MAX,
+        (None, true) => skipped,
+        (None, false) => said.saturating_add(skipped),
+    };
+    if now != said {
+        let _ = std::fs::write(&marker, now.to_string());
+    }
+    let sentence = match failed {
+        Some(_) if said == u64::MAX => return,
+        Some(err) => format!(
             "the ledger could not be read, so its spend reads as zero: {err}. check the \
              permissions of {}",
             ledger_path(repo).display()
         ),
-        (count, None) => format!(
-            "{count} ledger line(s) did not parse and were left out of every total: fix or \
+        None if now == u64::MAX || now <= said => return,
+        None => format!(
+            "{} ledger line(s) did not parse and were left out of every total: fix or \
              delete them in {}",
+            now - said,
             ledger_path(repo).display()
         ),
     };
@@ -3507,7 +3553,7 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
                 |entry| std::sync::Arc::make_mut(&mut grown).fold(&entry),
                 &mut skipped,
             );
-            note_unreadable(repo, skipped, folded.as_ref().err());
+            note_unreadable(repo, skipped, folded.as_ref().err(), false);
             if let Ok(Some(len)) = folded {
                 cached.totals = grown;
                 cached.len = len;
@@ -3532,7 +3578,7 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
         .as_ref()
         .err()
         .filter(|err| err.kind() != std::io::ErrorKind::NotFound);
-    note_unreadable(repo, skipped, unreadable);
+    note_unreadable(repo, skipped, unreadable, true);
     let len = read.ok().flatten();
     let (built, len) = match len {
         Some(len) => (built, len),
@@ -4123,7 +4169,7 @@ fn bank_lane_at(
         command: None,
         project: String::new(),
     };
-    append(repo, &entry).ok()?;
+    append_or_say(repo, &entry)?;
     Some(entry)
 }
 
@@ -5172,7 +5218,7 @@ fn bank_dir_session(
         command: None,
         project: String::new(),
     };
-    append(repo, &entry).ok()?;
+    append_or_say(repo, &entry)?;
     Some(entry)
 }
 
@@ -7819,6 +7865,50 @@ mod tests {
         let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
         assert!(log.contains("  ledger.write-failed  "), "{log}");
         assert!(log.contains("2 ledger line(s) did not parse"), "{log}");
+    }
+
+    /// The same bad line read by one process after another is said once, and
+    /// a line appended after that is said once more. Fails while every full
+    /// read of the ledger writes its own line.
+    #[test]
+    fn a_bad_ledger_line_is_said_once_however_many_processes_read_it() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-once");
+        let said = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .matches("  ledger.write-failed  ")
+                .count()
+        };
+        note_unreadable(&repo, 2, None, true);
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 1);
+        note_unreadable(&repo, 1, None, false);
+        assert_eq!(said(&repo), 2);
+        note_unreadable(&repo, 3, None, true);
+        assert_eq!(said(&repo), 2, "three are known already");
+    }
+
+    /// A foreground command run whose ledger line cannot be written writes
+    /// `ledger.write-failed` with its task and step, and reads as not banked.
+    /// The ledger path is made a directory, which no append can open.
+    #[test]
+    fn a_command_run_that_cannot_be_banked_writes_ledger_write_failed() {
+        let (repo, _, _root_guard) = fixture("command-run-write-failed");
+        std::fs::create_dir_all(ledger_path(&repo)).unwrap();
+        let mut entry = minimal_entry("t");
+        entry.step = "test".into();
+        entry.command = Some(CommandRun {
+            id: "t · test@1".into(),
+            ended: CommandEnd::Exited,
+            exit: Some(0),
+        });
+        assert!(!bank_command_run(&repo, &entry));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("  ledger.write-failed  v=") && line.contains(" task=t "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains(" task=t step=test "), "{line}");
     }
 
     /// `totals` reads the ledger once and folds in only what was appended

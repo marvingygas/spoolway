@@ -4338,21 +4338,7 @@ impl<'a> Dispatcher<'a> {
         // return value existed; what is new is that a caller keeping its
         // record for `busy_s`'s sake (see that field's own doc) reads this
         // and does not zero accrued time a write never actually banked.
-        let appended = match crate::usage::append(self.repo, &entry) {
-            Ok(()) => true,
-            Err(err) => {
-                crate::problem_log::append(
-                    self.repo,
-                    &Problem::new(
-                        Kind::LedgerWriteFailed,
-                        format!("the lane's spend was not banked: {err:#}"),
-                    )
-                    .task(task_id)
-                    .step(step_id),
-                );
-                false
-            }
-        };
+        let appended = crate::usage::append_or_say(self.repo, &entry).is_some();
         self.settle_unpriced(&entry);
         // The pass's ledger snapshot was loaded at the top of this function,
         // or earlier in the pass, before this line existed, so the ceiling
