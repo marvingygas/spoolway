@@ -3094,18 +3094,20 @@ fn settle_unpriced(repo: &Repo, entry: &Entry) {
 /// failure itself, with a line of its own, asks [`bank_command_run_unsaid`]
 /// so one failure is not two lines.
 pub fn bank_command_run(repo: &Repo, entry: &Entry) -> bool {
-    let Some(run) = &entry.command else {
-        return false;
-    };
-    !command_run_banked(repo, &run.id) && append_or_say(repo, entry).is_some()
+    run_unbanked(repo, entry) && append_or_say(repo, entry).is_some()
 }
 
 /// [`bank_command_run`] that says nothing when the append fails.
 pub fn bank_command_run_unsaid(repo: &Repo, entry: &Entry) -> bool {
-    let Some(run) = &entry.command else {
-        return false;
-    };
-    !command_run_banked(repo, &run.id) && append(repo, entry).is_ok()
+    run_unbanked(repo, entry) && append(repo, entry).is_ok()
+}
+
+/// Whether `entry` is a command run the ledger does not hold yet.
+fn run_unbanked(repo: &Repo, entry: &Entry) -> bool {
+    entry
+        .command
+        .as_ref()
+        .is_some_and(|run| !command_run_banked(repo, &run.id))
 }
 
 /// Whether the ledger already holds a line for the command run with this id.

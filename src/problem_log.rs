@@ -626,10 +626,6 @@ thread_local! {
 /// is skipped by `sync` and `dispatch reload`, and bare `spoolway` runs it on
 /// a thread, so a lock cleared before that thread got there would be silent.
 pub fn register_locks(repo: &Repo) {
-    remember_lock_log(repo);
-}
-
-fn remember_lock_log(repo: &Repo) {
     let log = path(repo);
     let mut places = vec![(repo.home.clone(), log.clone())];
     if let Some(parent) = repo.home.parent() {

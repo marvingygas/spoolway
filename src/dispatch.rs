@@ -1045,29 +1045,26 @@ fn sidecar_end_line(step_id: &str, what: &str, log: &Path) -> String {
     )
 }
 
-/// Bank one command step's run to the usage ledger, once. `pipeline` is the
-/// task's pipeline, and `blocked` is whether the move this run chose landed
-/// on `blocked`. The run's verdict is `pass` or `fail` when it exited or
-/// timed out, and absent when it vanished, since no verdict exists then.
-/// Answers whether a line was banked: `false` for a run the ledger already
-/// holds, or when the append failed. A failed append writes
-/// `ledger.write-failed` unless `own_report` says the caller reports it.
-fn bank_command_run(
-    repo: &Repo,
+/// The usage-ledger row for one command step's run. `pipeline` is the task's
+/// pipeline, and `blocked` is whether the move this run chose landed on
+/// `blocked`. The run's verdict is `pass` or `fail` when it exited or timed
+/// out, and absent when it vanished, since no verdict exists then. Banked by
+/// [`crate::usage::bank_command_run`], or by its `_unsaid` form for a caller
+/// that reports a failed append itself.
+fn command_run_entry(
     task: &Task,
     step_id: &str,
     pipeline: Option<&Pipeline>,
     finished: &FinishedCommand,
     blocked: bool,
-    own_report: bool,
-) -> bool {
+) -> crate::usage::Entry {
     use crate::usage::CommandEnd;
     let outcome = match (finished.ended, finished.exit) {
         (CommandEnd::Exited, Some(0)) => Some("pass"),
         (CommandEnd::Exited, _) | (CommandEnd::Timeout, _) => Some("fail"),
         (CommandEnd::Interrupted, _) | (CommandEnd::Killed, _) => None,
     };
-    let entry = crate::usage::Entry {
+    crate::usage::Entry {
         ts: crate::clock::rfc3339(jiff::Timestamp::now()),
         task: task.id().to_string(),
         plan: task.front.group.clone(),
@@ -1101,11 +1098,6 @@ fn bank_command_run(
             exit: finished.exit,
         }),
         project: String::new(),
-    };
-    if own_report {
-        crate::usage::bank_command_run_unsaid(repo, &entry)
-    } else {
-        crate::usage::bank_command_run(repo, &entry)
     }
 }
 
@@ -2663,14 +2655,15 @@ impl<'a> Dispatcher<'a> {
                     // turns a destination into `paused` and is the same
                     // choice `LastReport::blocked` records for it.
                     if let Some(finished) = &finished_command {
-                        bank_command_run(
+                        crate::usage::bank_command_run(
                             self.repo,
-                            &tasks[index],
-                            &step.id,
-                            Some(&pipeline),
-                            finished,
-                            destination == crate::pipeline::BLOCKED,
-                            false,
+                            &command_run_entry(
+                                &tasks[index],
+                                &step.id,
+                                Some(&pipeline),
+                                finished,
+                                destination == crate::pipeline::BLOCKED,
+                            ),
                         );
                     }
 
@@ -6706,7 +6699,10 @@ impl<'a> Dispatcher<'a> {
                 // with the pid file `discard` clears next, and the run that
                 // replaces it banks its own.
                 let pipeline = self.pipelines.for_task(task).ok();
-                bank_command_run(self.repo, task, &step.id, pipeline, &finished, false, false);
+                crate::usage::bank_command_run(
+                    self.repo,
+                    &command_run_entry(task, &step.id, pipeline, &finished, false),
+                );
                 runs.discard(&key)?;
                 // Closed rather than left standing: the run is about to be
                 // started again from `Fresh`, which would only replace it
@@ -7540,16 +7536,8 @@ impl<'a> Dispatcher<'a> {
         // after a saved line can only be a failed append. The
         // `command.unbanked` below says so, with what it means for a
         // background run, so the append does not say it a second time.
-        if !bank_command_run(
-            self.repo,
-            task,
-            step_id,
-            Some(pipeline),
-            finished,
-            false,
-            true,
-        ) && wrote
-        {
+        let entry = command_run_entry(task, step_id, Some(pipeline), finished, false);
+        if !crate::usage::bank_command_run_unsaid(self.repo, &entry) && wrote {
             report.problems.push(
                 Problem::new(
                     Kind::CommandUnbanked,

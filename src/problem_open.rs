@@ -147,6 +147,9 @@ pub fn count_open(repo: &Repo, kinds: &[Kind]) {
 /// its `cleared` line. Nothing happens when it is not open.
 pub fn clear(repo: &Repo, kind: Kind, fields: &[(String, String)]) {
     let wanted = key(kind, fields);
+    if !any_open(repo, |found, _| found == wanted) {
+        return;
+    }
     update(repo, |open, lines| {
         close(open, lines, now(), |_, found| found == wanted);
     });
@@ -194,19 +197,23 @@ pub fn clear_unwanted(
 /// over, writing its `cleared` line. For a condition that a change outside
 /// any pass settles, such as a price added to the config.
 pub fn clear_where(repo: &Repo, kind: Kind, field: &str, done: impl Fn(&str) -> bool) {
+    let over = |entry: &Entry| {
+        Kind::from_name(&entry.kind) == Some(kind)
+            && entry
+                .fields
+                .iter()
+                .any(|(name, value)| name == field && done(value))
+    };
+    if !any_open(repo, |_, entry| over(entry)) {
+        return;
+    }
     update(repo, |open, lines| {
-        let over: Vec<String> = open
+        let ended: Vec<String> = open
             .iter()
-            .filter(|(_, entry)| Kind::from_name(&entry.kind) == Some(kind))
-            .filter(|(_, entry)| {
-                entry
-                    .fields
-                    .iter()
-                    .any(|(name, value)| name == field && done(value))
-            })
+            .filter(|(_, entry)| over(entry))
             .map(|(key, _)| key.clone())
             .collect();
-        close(open, lines, now(), |_, key| over.iter().any(|o| o == key));
+        close(open, lines, now(), |_, key| ended.iter().any(|e| e == key));
     });
 }
 
@@ -253,6 +260,17 @@ fn lasted(secs: i64) -> String {
 
 fn now() -> i64 {
     jiff::Timestamp::now().as_second()
+}
+
+/// Whether any open condition satisfies `found`, given its key, read without
+/// the lock. For the callers that close a condition and are asked far more
+/// often than one is open, such as a ledger append: they skip [`update`]'s
+/// lock, stale-file sweep and two-fsync rewrite when there is nothing to
+/// close. A condition raised after this read is closed by the next call.
+fn any_open(repo: &Repo, found: impl Fn(&str, &Entry) -> bool) -> bool {
+    read(&repo.problems_open_file())
+        .iter()
+        .any(|(key, entry)| found(key, entry))
 }
 
 /// Reads the open conditions under the lock, lets `change` edit them and say
@@ -400,6 +418,28 @@ mod tests {
         clear(&repo, Kind::ModelUnpriced, unpriced.fields());
         let lines = log(&repo);
         assert!(lines[1].ends_with("  cleared"), "{lines:?}");
+    }
+
+    /// Clearing a condition that is not open leaves the state file alone: a
+    /// priced ledger row asks for it, and that is every row. Fails while a
+    /// clear takes the lock and rewrites the file whether or not it closes
+    /// anything.
+    #[test]
+    fn clearing_what_is_not_open_writes_nothing() {
+        let repo = fixture("problem-open-clear-nothing");
+        let fields = [("model".to_string(), "m-1".to_string())];
+        clear(&repo, Kind::ModelUnpriced, &fields);
+        clear_where(&repo, Kind::ModelUnpriced, "model", |_| true);
+        assert!(!repo.problems_open_file().exists());
+
+        raise(
+            &repo,
+            &Problem::new(Kind::ModelUnpriced, "no price").field("model", "m-2"),
+        );
+        let written = std::fs::read(repo.problems_open_file()).unwrap();
+        clear(&repo, Kind::ModelUnpriced, &fields);
+        clear_where(&repo, Kind::ModelUnpriced, "model", |model| model == "m-1");
+        assert_eq!(std::fs::read(repo.problems_open_file()).unwrap(), written);
     }
 
     /// A condition closed by its fields closes only the one with those fields:

@@ -1824,8 +1824,9 @@ fn settle_fetches(repo: &Repo, fetches: Vec<(String, Option<Problem>)>) {
 /// A priced row of the model closes the condition too, but a price added to
 /// `config.toml` ends the need for one, and a model nothing banks again would
 /// otherwise count passes for good. Asked every pass, so it covers the run's
-/// start and a config reload alike, and costs the problem log's lock only
-/// while a `model.unpriced` is open.
+/// start and a config reload alike. It reads the open conditions without a
+/// lock, and takes the lock to write only when a `model.unpriced` it finds
+/// priced is open.
 fn close_priced_models(repo: &Repo) {
     crate::problem_open::clear_where(repo, Kind::ModelUnpriced, "model", |model| {
         crate::models::resolve(&repo.config.models, model)
