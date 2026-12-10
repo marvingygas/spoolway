@@ -860,7 +860,6 @@ works "the publish record is whole after four at once, with a good time and no f
 PUB_SUM=$(cksum < "$PUB_CSV")
 new_repo "$LIVE/pub2"
 configure_project plan/pub2
-PUB2_HOME="$SPOOLWAY_PROJECT_HOME"
 must "an origin to name the second checkout by" git remote add origin https://github.com/acme/webshop.git
 must "the second checkout names the same shared folder" "$SPOOLWAY" config set shared.dir "$PUB_DIR"
 must "and the same person" "$SPOOLWAY" config set shared.person ada

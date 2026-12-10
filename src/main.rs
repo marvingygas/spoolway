@@ -100,8 +100,9 @@ fn main() {
             eprintln!("error: {refusal}");
             std::process::exit(2);
         }
-        // The refusal of a second checkout is drawn with `error:` and has
-        // advice of its own, but it is a failed publish all the same: exit 1.
+        // The refusal of a second checkout reads as an error with advice of
+        // its own, like a usage refusal, but it is a failed publish all the
+        // same: exit 1.
         if let Some(second) = err.downcast_ref::<publish::SecondCheckout>() {
             eprintln!("error: {second}");
             std::process::exit(1);

@@ -211,13 +211,24 @@ fn publish(repo: &Repo) -> Result<Outcome> {
     let host = host_name(&home);
 
     let repo_name = path_safe(&repo_name)?;
-    let host_dir = dir.join(path_safe(&person)?).join(&host);
+    let person_dir = path_safe(&person)?;
+    let host_dir = dir.join(&person_dir).join(&host);
     let path = host_dir.join(format!("{repo_name}.csv"));
     let repo_dir = host_dir.join(&repo_name);
+    // The share folder by its real path: a symlink, a `..` or a second mount
+    // of one folder would otherwise be two paths for one CSV, and the second
+    // checkout would pass the check and replace the first one's rows. A
+    // folder that is not there cannot be resolved, and the write fails on it.
+    let key = dir
+        .canonicalize()
+        .unwrap_or_else(|_| dir.clone())
+        .join(person_dir)
+        .join(&host)
+        .join(format!("{repo_name}.csv"));
 
     // Before the first write: a refused publish must leave the share, and in a
     // git clone the history, exactly as it found them.
-    let noted = claim(repo, &path, &repo_dir, &repo_name, &home)?;
+    let noted = claim(repo, &key, &path, &repo_dir, &repo_name, &home)?;
 
     let ledger = read_ledger(&repo.usage_file())?;
     let (csv, rows) = render(&person, &host, &project, &ledger);
@@ -308,27 +319,30 @@ impl std::fmt::Display for SecondCheckout {
 
 impl std::error::Error for SecondCheckout {}
 
-/// Decide whether this checkout may write the shared `csv`. The answer is the
-/// claims to write once it has, or `None` when the note already names it.
+/// Decide whether this checkout may write the shared `csv`, which is noted
+/// under `key`, its path through the share folder's real path. The answer is
+/// the claims to write once it has, or `None` when the note already names it.
 ///
 /// Two checkouts of one repository on one host name the same CSV and the same
 /// `<repo>/` folder, and each publish rewrites the CSV whole from its own
 /// ledger, so each would replace the other's rows. The host therefore keeps
 /// `~/.spoolway/shared-claims.json`, with the project home and checkout that
-/// wrote each CSV path. Another project home is refused while the CSV or the
+/// wrote each CSV path, so two spellings of one share folder are one path.
+/// Another project home is refused while the CSV or the
 /// folder is still in the share.
 ///
 /// A path with no note goes to whoever publishes first, which is every share
 /// published before the file existed. A path whose CSV and folder are both gone
 /// goes to whoever publishes next, so moving the files out is how a person
-/// hands the path over. A note is never changed otherwise, so a checkout that
-/// turns sharing off, points `shared.dir` elsewhere or is deleted keeps its
-/// path.
+/// hands the path over. A note changes otherwise only to follow its own
+/// project home to a moved checkout, so a checkout that turns sharing off,
+/// points `shared.dir` elsewhere or is deleted keeps its path.
 ///
 /// The caller holds the host's publish lock, which is what makes the read and
 /// the write one step: two publishes cannot each find a path free.
 fn claim(
     repo: &Repo,
+    key: &Path,
     csv: &Path,
     repo_dir: &Path,
     repo_name: &str,
@@ -354,7 +368,7 @@ fn claim(
         home: repo.home().to_path_buf(),
         checkout: repo.root.clone(),
     };
-    match claims.claims.get(csv) {
+    match claims.claims.get(key) {
         Some(held) if *held == mine => return Ok(None),
         Some(held) if held.home != mine.home && (csv.exists() || repo_dir.exists()) => {
             return Err(SecondCheckout {
@@ -367,7 +381,7 @@ fn claim(
         }
         _ => {}
     }
-    claims.claims.insert(csv.to_path_buf(), mine);
+    claims.claims.insert(key.to_path_buf(), mine);
     Ok(Some(claims))
 }
 

@@ -1384,9 +1384,10 @@ fn share_contents(project: &Project) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-/// A second checkout of one repository is refused with the drawn error, writes
-/// nothing, and shows as a failed publish in doctor. The first checkout keeps
-/// publishing, also after it turns sharing off, which the claim outlives.
+/// A second checkout of one repository is refused with an error naming the
+/// other checkout and both shared paths, writes nothing, and shows as a failed
+/// publish in doctor. It is still refused after the first checkout turns
+/// sharing off, which the note outlives.
 ///
 /// Without the claim the second publish rewrote the CSV from its own empty
 /// ledger and replaced the first one's rows.
@@ -1546,4 +1547,27 @@ fn a_failed_publish_does_not_take_a_path() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
     assert_eq!(share_contents(&first), before);
     assert!(first.spoolway(&["publish"]).status.success());
+}
+
+/// One share folder reached through a symlink is the same share: the second
+/// checkout is refused, and the first one's rows stay.
+#[cfg(unix)]
+#[test]
+fn a_second_spelling_of_the_share_folder_is_the_same_path() {
+    let first = sharing_project();
+    first.ok(&["publish"]);
+    let second = first.second_checkout(WEBSHOP);
+    let before = share_contents(&first);
+    let link = first.base.join("shared-link");
+    std::os::unix::fs::symlink(&first.shared, &link).unwrap();
+    let out = first.spoolway_in(
+        &second,
+        &["config", "set", "shared.dir", link.to_str().unwrap()],
+    );
+    assert!(out.status.success());
+
+    let out = first.spoolway_in(&second, &["publish"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already publishes"));
+    assert_eq!(share_contents(&first), before);
 }
