@@ -180,7 +180,7 @@ pub fn answer(repo: &Repo, pipelines: &Pipelines, mux: &dyn Mux, args: &AnswerAr
     }
 
     let lane_name = args.lane.trim();
-    let (_, half) = crate::mux::parse_lane_name(lane_name, &pipelines.all_step_ids())
+    let (step, half) = crate::mux::parse_lane_name(lane_name, &pipelines.all_step_ids())
         .with_context(|| {
             format!(
                 "`{lane_name}` is not a lane name — lanes are `<task> · <step>`, and \
@@ -220,7 +220,12 @@ pub fn answer(repo: &Repo, pipelines: &Pipelines, mux: &dyn Mux, args: &AnswerAr
         );
     }
 
-    mux.prompt(lane_name, message)?;
+    // The pass that writes `prompt.stalled` for the dispatcher's own prompts
+    // is not running here, so an answer that needed a second Enter writes its
+    // line itself.
+    if mux.prompt_noting_stall(lane_name, message)? {
+        crate::problem_log::append(repo, &crate::dispatch::prompt_stalled(task.id(), step));
+    }
     println!("{lane_name}: answered — `spoolway lane {lane_name}` follows what it does with it");
     Ok(())
 }
@@ -398,5 +403,133 @@ mod tests {
         .expect_err("a lane must not be able to answer another lane for itself");
         let said = format!("{err:#}");
         assert!(said.contains("lane's own environment"), "{said}");
+    }
+
+    /// A backend with one idle lane, whose prompts all report a stall.
+    struct StallingMux {
+        lane: crate::mux::Lane,
+    }
+
+    impl Mux for StallingMux {
+        fn name(&self) -> &'static str {
+            "stalling"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn unavailable(&self) -> String {
+            unimplemented!()
+        }
+        fn resident_while_waiting(&self) -> bool {
+            unimplemented!()
+        }
+        fn list_lanes(&self) -> Result<Vec<crate::mux::Lane>> {
+            Ok(vec![self.lane.clone()])
+        }
+        fn create_workspace(
+            &self,
+            _cwd: &std::path::Path,
+            _branch: &str,
+            _base: &str,
+            _label: &str,
+        ) -> Result<crate::mux::Workspace> {
+            unimplemented!()
+        }
+        fn remove_workspace(&self, _workspace_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn close_workspace(&self, _workspace_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn close_tab(&self, _tab_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn create_pane(
+            &self,
+            _cwd: &std::path::Path,
+            _label: &str,
+        ) -> Result<crate::mux::Workspace> {
+            unimplemented!()
+        }
+        fn split_pane(&self, _tab_id: &str, _cwd: &std::path::Path) -> Result<String> {
+            unimplemented!()
+        }
+        fn close_pane(&self, _pane_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn start_lane(
+            &self,
+            _spec: &crate::mux::LaneSpec<'_>,
+            _tick: &mut dyn FnMut(),
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        fn prompt(&self, _name: &str, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn prompt_noting_stall(&self, _name: &str, _text: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn read(&self, _name: &str, _lines: usize) -> Result<String> {
+            unimplemented!()
+        }
+        fn interrupt_lane(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn stop_lane(&self, _name: &str, _pane_id: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn focus_lane(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn rename_pane(&self, _pane_id: &str, _label: &str) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// A person's answer that needed a second Enter leaves a `prompt.stalled`
+    /// line with the task and step the lane name carries, since no dispatcher
+    /// pass is there to write it.
+    #[test]
+    fn a_stalled_answer_writes_prompt_stalled() {
+        let (repo, _root_guard) = fixture("lane-answer-stalled");
+        crate::commands::testutil::add(&repo, "demo", &[]);
+        let pipelines = Pipelines::builtin();
+        let mux = StallingMux {
+            lane: crate::mux::Lane {
+                name: "demo · implement".into(),
+                kind: "pi".into(),
+                status: crate::mux::LaneStatus::Idle,
+                pane_id: "w1:p1".into(),
+                tab_id: "w1:t1".into(),
+                workspace_id: "w1".into(),
+                cwd: repo.root.clone(),
+                launch_pending: None,
+                interactive_ready: None,
+            },
+        };
+
+        answer(
+            &repo,
+            &pipelines,
+            &mux,
+            &AnswerArgs {
+                lane: "demo · implement".into(),
+                message: vec!["yes".into()],
+            },
+        )
+        .unwrap();
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("  prompt.stalled  "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
     }
 }

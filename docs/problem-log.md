@@ -74,7 +74,7 @@ The two `config.` kinds are opened when a config reload fails. A good reload cle
 
 The `lane.limit` kind is opened when a lane's transcript ends in a usage limit or rate limit reply. It carries `model=` and `window=`, and the sentence reads `resets <time>`. It is cleared when the model writes a turn after the reply.
 
-The `lane.trust-dialog` kind is opened while a Claude lane waits on its trust dialog. It is cleared once the lane is working, or gone.
+The `lane.trust-dialog` kind is opened while a Claude lane waits on its trust dialog. It is cleared once the lane is seen idle, working or done, or is gone.
 
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.

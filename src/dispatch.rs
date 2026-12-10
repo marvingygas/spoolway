@@ -1190,7 +1190,7 @@ fn no_report(task: &str, step: &str, reminders: u32, what: &str) -> Problem {
 /// The `prompt.stalled` line: a message sat unsent in a lane's input box
 /// until spoolway pressed Enter again. It carries no cause, because the cause
 /// is the same every time and Claude stalls often.
-fn prompt_stalled(task: &str, step: &str) -> Problem {
+pub(crate) fn prompt_stalled(task: &str, step: &str) -> Problem {
     Problem::new(
         Kind::PromptStalled,
         "the prompt sat unsent until Enter was pressed again",
@@ -2797,21 +2797,7 @@ impl<'a> Dispatcher<'a> {
                         // (settles or vanishes like any other lane).
                         Some(lane) if lane.status == LaneStatus::Blocked => {
                             self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report);
-                            // Raised on every pass the lane is found waiting,
-                            // so the open-conditions file closes it on the
-                            // first pass that does not: the lane is past the
-                            // dialog, or gone.
-                            if let Some(folder) = self
-                                .lanes
-                                .get(&lane.name)
-                                .and_then(|record| record.untrusted.as_deref())
-                            {
-                                report.problems.push(trust_dialog(
-                                    tasks[index].id(),
-                                    &step.id,
-                                    folder,
-                                ));
-                            }
+                            self.raise_trust_dialog(lane, tasks[index].id(), &step, report);
                             self.unpark_quietly(&mut tasks[index], &step, report)?;
                         }
 
@@ -2929,7 +2915,8 @@ impl<'a> Dispatcher<'a> {
                         // Not knowing is not a reason to act on it: leave the pane
                         // alone and ask again next pass.
                         Some(lane) => {
-                            self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report)
+                            self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report);
+                            self.raise_trust_dialog(lane, tasks[index].id(), &step, report);
                         }
 
                         None => {
@@ -4847,6 +4834,24 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
+    /// Raises `lane.trust-dialog` for a lane whose record still holds the
+    /// folder its launch found untrusted, which is cleared only once the lane
+    /// is seen idle, working or done. Called for a `Blocked` lane and for an
+    /// `Unknown` one, because herdr can read a lane still on its dialog as
+    /// either. Like [`Dispatcher::raise_limit`], it raises on every pass that
+    /// finds the lane in either state, since the open-conditions file closes
+    /// a condition on the first pass that does not raise it: a pass that
+    /// skipped an `Unknown` reading would write `cleared` and open it again.
+    fn raise_trust_dialog(&self, lane: &Lane, task_id: &str, step: &Step, report: &mut Report) {
+        if let Some(record) = self.lanes.get(&lane.name)
+            && let Some(folder) = record.untrusted.as_deref()
+        {
+            report
+                .problems
+                .push(trust_dialog(task_id, &step.id, folder));
+        }
+    }
+
     /// [`Dispatcher::raise_limit`] for a lane the pass is not settling, which
     /// [`Dispatcher::note_progress`] does not read. A lane that holds a limit
     /// is read again first, because it may be working only because it was
@@ -5159,8 +5164,7 @@ impl<'a> Dispatcher<'a> {
     /// Below the ceiling this is the whole of it: `None`, and the task stays
     /// on `step` for the next pass to try again. Each such attempt writes a
     /// `launch.retry` line, so a launch that succeeds on its third try leaves
-    /// a trace. At the ceiling the reason is
-    /// written once more, in full — to the task's own `## Status Log`,
+    /// a trace. At the ceiling the reason is written once more, in full — to the task's own `## Status Log`,
     /// directly, the same way [`crate::commands::apply_loop_budget`] writes
     /// its own spent-budget note before handing back a destination for the
     /// caller's own `set_stage` to log a second, generic arrival line over —
@@ -10012,8 +10016,9 @@ struct Started {
     /// way, because neither is worth a person's attention.
     note: Option<String>,
     /// Why the step opened a fresh session when it meant to continue one,
-    /// where [`Started::note`] is only said on the board's action line. It
-    /// also covers a one-shot resume that was dropped, which `note` never
+    /// for the `session.fresh` line. [`Started::note`] says a carried
+    /// session's miss only on the board's action line and the task's Status
+    /// Log. This also covers a one-shot resume that was dropped, which `note` never
     /// mentions. `None` when the session was continued, or none was meant to
     /// be.
     fresh: Option<String>,
@@ -24444,8 +24449,7 @@ mod tests {
     }
 
     /// A one-shot resume whose session is gone, or belongs to another agent
-    /// kind, opens fresh and says so. The shipped code dropped both without a
-    /// word, so no line was written at all.
+    /// kind, opens fresh and writes `session.fresh` with why.
     #[test]
     fn a_dropped_one_shot_resume_writes_session_fresh() {
         let (repo, _root_guard) = fixture("session-fresh-one-shot");
@@ -34366,6 +34370,18 @@ mod tests {
             lines[0]
         );
 
+        // herdr can read a lane still on its dialog as `Unknown`: the
+        // condition is held, or the pass would close it and the next open it
+        // again.
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Unknown)]);
+        let report = run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            lines_of(&report, Kind::LaneTrustDialog).len(),
+            1,
+            "{:?}",
+            report.problems
+        );
+
         let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
         let report = run_pass_with(&repo, &mux, &pipelines);
         assert!(
@@ -34375,10 +34391,10 @@ mod tests {
         );
     }
 
-    /// A lane that is `Blocked` in a folder Claude already trusts is on some
-    /// other prompt, so it raises no `lane.trust-dialog`.
+    /// A lane of a kind other than Claude that is `Blocked` is on some other
+    /// prompt, so it raises no `lane.trust-dialog`.
     #[test]
-    fn a_blocked_lane_in_a_trusted_folder_raises_no_trust_dialog() {
+    fn a_blocked_lane_of_another_kind_raises_no_trust_dialog() {
         let (repo, _root_guard) = fixture("trust-condition-other-prompt");
         add_task(&repo, "demo", "queued");
         let pipelines = Pipelines::builtin();
@@ -34417,6 +34433,56 @@ mod tests {
             lines_of(&report, Kind::PromptStalled).is_empty(),
             "{:?}",
             report.problems
+        );
+    }
+
+    /// A held opening message that needed a second Enter writes
+    /// `prompt.stalled` too, not only the first message of a launch.
+    #[test]
+    fn a_stalled_held_opening_message_writes_prompt_stalled() {
+        let (repo, _root_guard) = fixture("prompt-stalled-held");
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]).stalling_prompts();
+        let report = run_pass_with(&repo, &mux, &pipelines);
+
+        assert_eq!(mux.did("prompt").len(), 1, "{:?}", mux.calls());
+        let lines = lines_of(&report, Kind::PromptStalled);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// A reminder that needed a second Enter writes `prompt.stalled` too.
+    #[test]
+    fn a_stalled_reminder_writes_prompt_stalled() {
+        let (repo, _root_guard) = fixture("prompt-stalled-reminder");
+        add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)])
+            .stalling_prompts();
+        run_pass(&repo, &mux);
+        assert!(mux.did("prompt").is_empty());
+
+        age_lane(&repo, "demo · implement", Duration::from_secs(15));
+        let report = run_pass(&repo, &mux);
+
+        assert_eq!(mux.did("prompt"), vec!["prompt demo · implement"]);
+        let lines = lines_of(&report, Kind::PromptStalled);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
         );
     }
 
