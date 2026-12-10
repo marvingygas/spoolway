@@ -13772,6 +13772,46 @@ mod tests {
             .ok();
     }
 
+    /// `spoolway eval --discard` runs outside any dispatcher pass, so a branch
+    /// it cannot delete reaches the problem log only if the command writes it
+    /// there itself, and not only to stderr.
+    #[test]
+    fn discarding_a_trial_writes_a_branch_it_cannot_delete_to_the_problem_log() {
+        let (repo, _root_guard) = fixture("trial-discard-branch-left-log");
+        repo.git(&["branch", "task/arm-1"]).unwrap();
+        let elsewhere = crate::scratch::root("dispatch-trial-discard-branch-left-wt");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "task/arm-1",
+        ])
+        .unwrap();
+        add_task_with(&repo, "arm-1", "implement", |front| {
+            front.trial = Some("t1".into());
+            front.branch = Some("task/arm-1".into());
+        });
+
+        let mux = FakeMux::new(vec![]);
+        crate::teardown::discard_trial(&repo, &Pipelines::builtin(), &mux, "t1", false).unwrap();
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("git.branch-left"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains(" task=arm-1 branch=task/arm-1 "),
+            "{}",
+            lines[0]
+        );
+        repo.git(&["worktree", "remove", "--force", elsewhere.to_str().unwrap()])
+            .ok();
+    }
+
     /// A trial arm whose branch `tear_down_checkout` kept for a sibling is
     /// deleted by the discard itself, so a refusal there is a
     /// `git.branch-left`. A branch already gone is not trouble and logs

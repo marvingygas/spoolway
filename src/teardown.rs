@@ -1618,7 +1618,19 @@ impl<'a> Dispatcher<'a> {
                     &format!("refs/heads/{branch}"),
                 ])
                 .is_ok();
-            if still_there && let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+            // `tear_down_checkout` deletes a trial arm's branch itself when no
+            // sibling holds it, and says so when git refuses. Trying again
+            // would be refused the same way and say it twice.
+            let said = report.problems.iter().any(|p| {
+                p.kind() == Kind::GitBranchLeft
+                    && p.fields()
+                        .iter()
+                        .any(|(k, v)| k == "branch" && *v == branch)
+            });
+            if still_there
+                && !said
+                && let Err(e) = self.repo.git(&["branch", "-D", &branch])
+            {
                 report.problems.push(branch_left(task.id(), &branch, &e));
             }
         }
@@ -1896,6 +1908,14 @@ pub fn discard_trial(
     println!("  read      spoolway eval --by task --trial {trial}");
     for problem in &report.problems {
         eprintln!("  {problem}");
+    }
+    // No dispatcher pass is carrying this report, so nothing else writes it to
+    // the problem log. The branch a discard could not delete is the one trouble
+    // that outlives the command, so it goes there too.
+    for problem in &report.problems {
+        if problem.kind() == Kind::GitBranchLeft {
+            crate::problem_log::append(repo, problem);
+        }
     }
     Ok(())
 }
