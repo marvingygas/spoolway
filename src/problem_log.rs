@@ -677,9 +677,8 @@ fn trim_with(path: &Path, days: u64, mut between: impl FnMut(&Path)) -> Result<(
         let Some(out) = trimmed(&raw, cutoff) else {
             return Ok(());
         };
-        // Numbered per process, not per attempt: the bare `spoolway` sweep
-        // runs on a thread of its own, so two trims in one process can
-        // overlap.
+        // Numbered per call, the way `crate::task::write_atomic` numbers its
+        // own, so no two trims share a temp file whichever thread runs them.
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let call = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = parent.join(format!(
