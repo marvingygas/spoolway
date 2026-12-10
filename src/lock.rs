@@ -126,6 +126,20 @@ pub fn lost_problem(path: &Path) -> crate::problem_log::Problem {
     .pid(std::process::id())
 }
 
+/// Removes the stale lock file at `path`, and reports it to the problem log
+/// when this call is the one that removed it. A second waiter racing the same
+/// removal finds the file gone and says nothing, so one stale lock is one line.
+///
+/// The pid is read before the removal, since the file is what names it.
+fn clear_stale(path: &Path) {
+    let dead = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| raw.lines().next()?.trim().parse::<u32>().ok());
+    if std::fs::remove_file(path).is_ok() {
+        crate::problem_log::note_stale_lock(path, dead);
+    }
+}
+
 fn lock_file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
@@ -194,7 +208,7 @@ impl Lock {
                     // the same stale file, the retry below still lands on a
                     // fresh link either way.
                     None => {
-                        let _ = std::fs::remove_file(path);
+                        clear_stale(path);
                     }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
@@ -417,7 +431,7 @@ impl TaskLock {
                     // delete the faster one's fresh link; that needs a crash
                     // first, so it is left.
                     Some(None) => {
-                        let _ = std::fs::remove_file(path);
+                        clear_stale(path);
                     }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
@@ -528,7 +542,7 @@ impl LedgerLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     None => {
-                        let _ = std::fs::remove_file(path);
+                        clear_stale(path);
                     }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
@@ -610,7 +624,7 @@ impl PublishLock {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     None => {
-                        let _ = std::fs::remove_file(path);
+                        clear_stale(path);
                     }
                 },
                 Err(e) => {
@@ -703,7 +717,7 @@ impl ArchiveIndexLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     None => {
-                        let _ = std::fs::remove_file(path);
+                        clear_stale(path);
                     }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),

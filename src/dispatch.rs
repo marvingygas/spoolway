@@ -4198,6 +4198,7 @@ impl<'a> Dispatcher<'a> {
         pipeline: &str,
     ) -> bool {
         if record.session.is_empty() {
+            self.unbanked(task_id, step_id, "the lane has no session id");
             return false;
         }
         // Read before the harvest, and used verbatim as the line's `ts` below.
@@ -4216,6 +4217,7 @@ impl<'a> Dispatcher<'a> {
             &self.repo.config.models,
             own_subagents,
         ) else {
+            self.unbanked(task_id, step_id, "its transcript was not found");
             return false;
         };
 
@@ -4336,7 +4338,22 @@ impl<'a> Dispatcher<'a> {
         // return value existed; what is new is that a caller keeping its
         // record for `busy_s`'s sake (see that field's own doc) reads this
         // and does not zero accrued time a write never actually banked.
-        let appended = crate::usage::append(self.repo, &entry).is_ok();
+        let appended = match crate::usage::append(self.repo, &entry) {
+            Ok(()) => true,
+            Err(err) => {
+                crate::problem_log::append(
+                    self.repo,
+                    &Problem::new(
+                        Kind::LedgerWriteFailed,
+                        format!("the lane's spend was not banked: {err:#}"),
+                    )
+                    .task(task_id)
+                    .step(step_id),
+                );
+                false
+            }
+        };
+        self.settle_unpriced(&entry);
         // The pass's ledger snapshot was loaded at the top of this function,
         // or earlier in the pass, before this line existed, so the ceiling
         // checks would sum a ledger missing the very lane just banked and
@@ -4363,6 +4380,46 @@ impl<'a> Dispatcher<'a> {
         banked.cost_usd += entry.cost_usd.unwrap_or(0.0);
         banked.reported_usd += entry.reported_usd.unwrap_or(0.0);
         appended
+    }
+
+    /// Writes `ledger.unbanked` for a lane whose spend could not be read, so
+    /// the CSV's shortfall has a line that says where it came from.
+    fn unbanked(&self, task_id: &str, step_id: &str, why: &str) {
+        crate::problem_log::append(
+            self.repo,
+            &Problem::new(
+                Kind::LedgerUnbanked,
+                format!("the lane's spend was not banked: {why}"),
+            )
+            .task(task_id)
+            .step(step_id),
+        );
+    }
+
+    /// Opens `model.unpriced` for the model of a row that has no `cost_usd`
+    /// because no price covers it, and closes it once a row of that model is
+    /// priced. The condition is keyed by model, so a model that stays
+    /// unpriced is one line however many rows it has.
+    fn settle_unpriced(&self, entry: &crate::usage::Entry) {
+        if entry.model.is_empty() {
+            return;
+        }
+        let fields = [("model".to_string(), entry.model.clone())];
+        let priced = crate::models::resolve(&self.repo.config.models, &entry.model)
+            .price
+            .is_some();
+        match (entry.cost_usd.is_none(), priced) {
+            (true, false) => crate::problem_open::raise(
+                self.repo,
+                &Problem::new(
+                    Kind::ModelUnpriced,
+                    "no price covers this model, so its rows have no cost_usd — add a [models.\"<glob>\"] price in config.toml",
+                )
+                .field("model", &entry.model),
+            ),
+            (false, true) => crate::problem_open::clear(self.repo, Kind::ModelUnpriced, &fields),
+            _ => {}
+        }
     }
 
     /// Fold what a lane has said into its record, and answer with how long it
@@ -23548,6 +23605,99 @@ mod tests {
             "the accrued busy time must survive a bank that appended nothing: {}",
             record.busy_s
         );
+    }
+
+    /// A lane whose transcript is not there leaves no ledger row, and the
+    /// problem log says so with the task and step, so the CSV's shortfall is
+    /// not a mystery. Fails while `record_usage` returns without a line.
+    #[test]
+    fn a_lane_with_no_transcript_writes_ledger_unbanked() {
+        let (repo, _root_guard) = fixture("unbanked-no-transcript");
+        let mux = FakeMux::new(Vec::new());
+        let pipelines = Pipelines::builtin();
+        let empty_home = crate::scratch::root("unbanked-no-transcript-home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let record = LaneRecord {
+            session: "never-written".into(),
+            kind: local_kind(&repo),
+            agent: "pi".into(),
+            model: "priced-model".into(),
+            ..LaneRecord::adopted(now_secs())
+        };
+        with_home(&empty_home, || {
+            let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+            assert!(!dispatcher.record_usage(&record, "demo", "implement", None, "default"));
+            let none = LaneRecord {
+                session: String::new(),
+                ..record.clone()
+            };
+            assert!(!dispatcher.record_usage(&none, "demo", "review", None, "default"));
+        });
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("  ledger.unbanked  "))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].contains(" task=demo step=implement "), "{log}");
+        assert!(lines[0].contains("transcript was not found"), "{log}");
+        assert!(lines[1].contains(" task=demo step=review "), "{log}");
+        assert!(lines[1].contains("no session id"), "{log}");
+    }
+
+    /// A model no price covers opens `model.unpriced` once, keyed by its
+    /// name, however many rows it banks. Fails while nothing says a row's
+    /// `cost_usd` is empty for want of a price.
+    #[test]
+    fn an_unpriced_model_opens_one_condition_however_many_rows() {
+        let (repo, _root_guard) = fixture("unpriced-model-condition");
+        let mux = FakeMux::new(Vec::new());
+        let pipelines = Pipelines::builtin();
+        let entry = |model: &str, cost: Option<f64>| crate::usage::Entry {
+            model: model.into(),
+            cost_usd: cost,
+            ..crate::usage::Entry::neutral()
+        };
+        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        for _ in 0..3 {
+            dispatcher.settle_unpriced(&entry("no-price-model-xyz", None));
+        }
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let opened = |log: &str| log.matches("model.unpriced  ").count();
+        assert_eq!(opened(&log), 1, "{log}");
+        assert!(log.contains(" model=no-price-model-xyz "), "{log}");
+    }
+
+    /// A failed ledger append writes `ledger.write-failed`. The ledger path
+    /// is made a directory, which no append can open.
+    #[test]
+    fn a_ledger_that_cannot_be_appended_writes_ledger_write_failed() {
+        let (repo, _root_guard) = fixture("ledger-write-failed");
+        priced(&mut repo.clone(), "priced-model");
+        let session = "append-fails";
+        let kind = local_kind(&repo);
+        let record = LaneRecord {
+            session: session.into(),
+            kind: kind.clone(),
+            agent: "pi".into(),
+            model: "priced-model".into(),
+            ..LaneRecord::adopted(now_secs())
+        };
+        std::fs::create_dir_all(crate::usage::ledger_path(&repo)).unwrap();
+        let home = pi_home_with(session, 8_400);
+        let mux = FakeMux::new(Vec::new());
+        let pipelines = Pipelines::builtin();
+        with_home(&home, || {
+            let mut dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+            assert!(!dispatcher.record_usage(&record, "demo", "implement", None, "default"));
+        });
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("  ledger.write-failed  "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains(" task=demo step=implement "), "{log}");
     }
 
     /// Backdate a lane's record so the clocks read as `how_long` having passed.

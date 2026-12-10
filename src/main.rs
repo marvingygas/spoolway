@@ -71,6 +71,7 @@ mod task;
 mod task_template;
 mod teardown;
 mod tips;
+mod tool_versions;
 mod tracking;
 mod transcript_index;
 mod update;

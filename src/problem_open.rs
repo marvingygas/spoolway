@@ -53,11 +53,17 @@ fn key(kind: Kind, fields: &[(String, String)]) -> String {
 /// and are closed by the reload that succeeds. `git.fetch-failed` comes from
 /// a fetch, which only some passes make, and is closed by the next one that
 /// succeeds, or by [`clear_unwanted`] once no task is left to fetch its base.
+/// `model.unpriced` comes from banking a lane's spend, which a pass does only
+/// when a lane finishes, and is closed by the next row of that model that has
+/// a price.
 pub fn raised_by_pass(kind: Kind) -> bool {
     kind.is_condition()
         && !matches!(
             kind,
-            Kind::ConfigReloadFailed | Kind::ConfigRecordFailed | Kind::GitFetchFailed
+            Kind::ConfigReloadFailed
+                | Kind::ConfigRecordFailed
+                | Kind::GitFetchFailed
+                | Kind::ModelUnpriced
         )
 }
 
@@ -357,6 +363,23 @@ mod tests {
             2,
             "nothing is open, so nothing is written"
         );
+    }
+
+    /// An unpriced model stays open across passes that bank nothing: no pass
+    /// raises it, so closing it on the pass after it opened would write a
+    /// `cleared` line for a model that still has no price.
+    #[test]
+    fn an_unpriced_model_stays_open_until_a_priced_row_clears_it() {
+        let repo = fixture("problem-open-unpriced");
+        let unpriced = Problem::new(Kind::ModelUnpriced, "no price").field("model", "m-1");
+        raise(&repo, &unpriced);
+        settle_pass_at(&repo, &[], 2000);
+        settle_pass_at(&repo, &[], 3000);
+        assert_eq!(log(&repo).len(), 1, "{:?}", log(&repo));
+
+        clear(&repo, Kind::ModelUnpriced, unpriced.fields());
+        let lines = log(&repo);
+        assert!(lines[1].ends_with("  cleared"), "{lines:?}");
     }
 
     /// A condition closed by its fields closes only the one with those fields:

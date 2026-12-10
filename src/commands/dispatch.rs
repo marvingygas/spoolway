@@ -116,6 +116,36 @@ pub fn dispatch_reload(repo: &Repo) -> Result<i32> {
 /// still `Err` — see `crate::main` for where each of these becomes a
 /// process exit code.
 pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Result<i32> {
+    let mut started = false;
+    let outcome = run_dispatch(repo, pipelines, args, &mut started);
+    // A refusal is written here, in the one place every refusal passes, so a
+    // start from a terminal and one from the board leave the same line. The
+    // board only shows its child's stderr as the reason, and a terminal's
+    // scrolls away. An error once the run has started is not a refusal, and
+    // `dispatcher.exited` or the run's own lines say what happened to it.
+    match &outcome {
+        Err(err) if !started => crate::problem_log::append(
+            repo,
+            &Problem::new(Kind::DispatcherRefused, format!("{err:#}")).pid(std::process::id()),
+        ),
+        Ok(EXIT_ALREADY_RUNNING) => crate::problem_log::append(
+            repo,
+            &Problem::new(Kind::DispatcherRefused, ALREADY_RUNNING).pid(std::process::id()),
+        ),
+        _ => {}
+    }
+    outcome
+}
+
+/// [`dispatch`]'s body. `started` is set once the run holds its lock and has
+/// written its snapshot, so the caller can tell a refusal from a failure of
+/// the run itself.
+fn run_dispatch(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    args: &DispatchArgs,
+    started: &mut bool,
+) -> Result<i32> {
     // The mode is settled here, and written into the lock — every lane's
     // own `spoolway report` reads it back from there, so a `--unattended` typed
     // on this command line reaches the processes that actually decide what a
@@ -306,6 +336,17 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // this run can report ahead of it.
     crate::pipeline_snapshot::write(repo, pipelines, &repo.config.unattended)
         .context("refusing to start")?;
+    *started = true;
+    // Every run opens its log on this line, so a line further down is read
+    // against the tools the run was started with.
+    crate::problem_log::append(
+        repo,
+        &Problem::new(
+            Kind::DispatcherStarted,
+            crate::tool_versions::start_sentence(repo, pipelines),
+        )
+        .pid(std::process::id()),
+    );
     // A request a dead dispatcher left is answered here, as loaded: this start
     // has just loaded every file, and serving it as well would load twice.
     for problem in crate::reload::settle_left_behind(repo) {
@@ -429,15 +470,16 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 println!("  ! {problem}");
             }
         }
-        // The config conditions are opened by a reload, and a failed fetch by
-        // a cut, which nothing repeats while they hold, so each pass counts
-        // itself against them here.
+        // The config conditions are opened by a reload, a failed fetch by a
+        // cut, and an unpriced model by a banked lane, which nothing repeats
+        // while they hold, so each pass counts itself against them here.
         crate::problem_open::count_open(
             repo,
             &[
                 Kind::ConfigReloadFailed,
                 Kind::ConfigRecordFailed,
                 Kind::GitFetchFailed,
+                Kind::ModelUnpriced,
             ],
         );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
@@ -2166,6 +2208,35 @@ mod tests {
                 "attempt {attempt} of 5 should be refused the same way as every other"
             );
         }
+    }
+
+    /// A refused start writes `dispatcher.refused` with the refusal's own
+    /// sentence, and a second start against a held lock writes the one line
+    /// it prints. Fails while a refusal reaches only stderr.
+    #[test]
+    fn a_refused_start_is_written_to_the_problem_log() {
+        let (mut repo, _root_guard) = fixture("refused-start-logged");
+        repo.config.unattended.blocked_model = String::new();
+        let args = DispatchArgs {
+            unattended: true,
+            ..DispatchArgs::default()
+        };
+        assert!(dispatch(&repo, &Pipelines::builtin(), &args).is_err());
+
+        let (held, _held_guard) = fixture("refused-held-logged");
+        let _lock = crate::lock::Lock::acquire(&held.lock_file(), false, None).unwrap();
+        let code = dispatch(&held, &Pipelines::builtin(), &DispatchArgs::default()).unwrap();
+        assert_eq!(code, EXIT_ALREADY_RUNNING);
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("  dispatcher.refused  "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains("unattended.blocked_model is blank"), "{line}");
+        assert!(line.contains(" pid="), "{line}");
+        let log = std::fs::read_to_string(crate::problem_log::path(&held)).unwrap();
+        assert!(log.contains("  dispatcher already running"), "{log}");
     }
 
     /// An empty queue is an ordinary ending, exit code 3 — distinct from a

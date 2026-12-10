@@ -3102,10 +3102,17 @@ pub(crate) fn ledger_parses() -> usize {
 ///
 /// A line that will not parse is skipped, as [`read`] always did. Bytes that
 /// are not UTF-8 are an error, as they were when the file was read whole.
-fn stream_entries(
+fn stream_entries(path: &Path, from: u64, each: impl FnMut(Entry)) -> std::io::Result<Option<u64>> {
+    stream_entries_counting(path, from, each, &mut 0)
+}
+
+/// [`stream_entries`], adding each line it skipped for not parsing to
+/// `skipped`, for the reader that tells the problem log.
+fn stream_entries_counting(
     path: &Path,
     from: u64,
     mut each: impl FnMut(Entry),
+    skipped: &mut u64,
 ) -> std::io::Result<Option<u64>> {
     use std::io::{BufRead, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
@@ -3126,10 +3133,35 @@ fn stream_entries(
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
-            each(entry);
+        match serde_json::from_str::<Entry>(&line) {
+            Ok(entry) => each(entry),
+            Err(_) => *skipped += 1,
         }
     }
+}
+
+/// Writes `ledger.write-failed` for what a read of the ledger could not use:
+/// lines that would not parse, or a file that could not be read. Said once a
+/// read, from the lines that read looked at, so a ledger folded in a tail at
+/// a time says each bad line once.
+fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>) {
+    let sentence = match (skipped, failed) {
+        (0, None) => return,
+        (_, Some(err)) => format!(
+            "the ledger could not be read, so its spend reads as zero: {err}. check the \
+             permissions of {}",
+            ledger_path(repo).display()
+        ),
+        (count, None) => format!(
+            "{count} ledger line(s) did not parse and were left out of every total: fix or \
+             delete them in {}",
+            ledger_path(repo).display()
+        ),
+    };
+    crate::problem_log::append(
+        repo,
+        &crate::problem_log::Problem::new(crate::problem_log::Kind::LedgerWriteFailed, sentence),
+    );
 }
 
 /// What one task has banked at one step, every round of it summed.
@@ -3468,9 +3500,14 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
             // the offset does not cover; the rebuild below then replaces the
             // whole entry rather than keeping them.
             let mut grown = std::mem::take(&mut cached.totals);
-            let folded = stream_entries(&path, cached.len, |entry| {
-                std::sync::Arc::make_mut(&mut grown).fold(&entry)
-            });
+            let mut skipped = 0;
+            let folded = stream_entries_counting(
+                &path,
+                cached.len,
+                |entry| std::sync::Arc::make_mut(&mut grown).fold(&entry),
+                &mut skipped,
+            );
+            note_unreadable(repo, skipped, folded.as_ref().err());
             if let Ok(Some(len)) = folded {
                 cached.totals = grown;
                 cached.len = len;
@@ -3488,9 +3525,15 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
     // The mtime stays the pre-read one — a write that lands between the two
     // costs one full re-read, never a duplicate.
     let mut built = LedgerTotals::default();
-    let len = stream_entries(&path, 0, |entry| built.fold(&entry))
-        .ok()
-        .flatten();
+    let mut skipped = 0;
+    let read = stream_entries_counting(&path, 0, |entry| built.fold(&entry), &mut skipped);
+    // A ledger that is not there yet is every new project's first read.
+    let unreadable = read
+        .as_ref()
+        .err()
+        .filter(|err| err.kind() != std::io::ErrorKind::NotFound);
+    note_unreadable(repo, skipped, unreadable);
+    let len = read.ok().flatten();
     let (built, len) = match len {
         Some(len) => (built, len),
         None => (LedgerTotals::default(), 0),
@@ -7756,6 +7799,26 @@ mod tests {
                 b.session(&session).tokens.output
             );
         }
+    }
+
+    /// A ledger line that will not parse stays out of the totals, and the
+    /// problem log says how many were left out. Fails while the line is
+    /// skipped without a word.
+    #[test]
+    fn an_unreadable_ledger_line_is_written_to_the_problem_log() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-line");
+        append(&repo, &spend_entry("first", "implement", 10, 1.0, 5)).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ledger_path(&repo))
+            .unwrap();
+        file.write_all(b"{not json}\nalso not\n").unwrap();
+        drop(file);
+
+        assert_eq!(totals(&repo).spent_at("first", "implement"), Some(10));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(log.contains("  ledger.write-failed  "), "{log}");
+        assert!(log.contains("2 ledger line(s) did not parse"), "{log}");
     }
 
     /// `totals` reads the ledger once and folds in only what was appended

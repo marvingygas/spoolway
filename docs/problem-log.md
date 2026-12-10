@@ -41,6 +41,8 @@ The fields are:
 | The base branch a fetch was for | `base=` |
 | The task branch that could not be deleted | `branch=` |
 | The process | `pid=` |
+| The dispatcher process that died | `dead=` |
+| The lock file that was cleared | `lock=` |
 | The queue file | `file=` |
 | The cron job | `job=` |
 | The hook event | `event=` |
@@ -84,6 +86,10 @@ The `route.loop-spent` kind carries `step=` with the step whose `loop:` budget i
 
 The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, or says the fetch was stopped, and says what the cut uses instead: the base as last fetched, the local branch, or that this checkout has no such branch. It is opened by a failed or stopped fetch of a base. It is cleared by the next fetch of that base that works, or once no queued task names that base any more. A checkout with no `origin` never opens it, and neither does a base that `origin` does not have, such as a branch that only this checkout holds.
 
+Every dispatcher start opens its run with `dispatcher.started`. Its `pid=` is the new dispatcher, and its sentence names the tools the run uses: herdr, each agent CLI a step of a loaded pipeline runs, and the operating system with its kernel. A tool that does not answer `--version` within three seconds is written as `unknown`. A start that is refused writes `dispatcher.refused` with the refusal's sentence, whether it was started in a terminal or from the board. The `lock.taken-over` kind carries `dead=` with the pid the stale `dispatch.pid` named, when it named one. The `lock.cleared` kind carries `lock=` with the file name of the task, ledger, publish or archive lock.
+
+The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price.
+
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
 
@@ -110,9 +116,13 @@ line when it starts and a `cleared` line when it ends.
 
 | Kind | Type | Written when |
 |---|---|---|
+| `dispatcher.started` | event | A dispatcher started. Carries its pid, herdr, the agent CLIs a pipeline uses and the OS. |
+| `dispatcher.refused` | event | `spoolway dispatch` refused to start. |
 | `dispatcher.stopped` | event | A dispatcher stopped on ctrl-c, an empty queue, a spend ceiling, or when the board asked it to. |
 | `dispatcher.exited` | event | The dispatcher the board started exited on its own. Carries the exit status and the last of what it said. |
 | `lock.lost` | event | A dispatcher found `dispatch.pid` no longer named it, and stopped. |
+| `lock.taken-over` | event | A stale dispatcher lock was taken over: the last dispatcher crashed. Carries `dead=`, its pid. |
+| `lock.cleared` | event | A stale task, ledger, publish or archive lock was cleared. Carries `lock=`. |
 | `pass.failed` | event | A pass returned an error. The loop goes on to the next pass. |
 | `lock.task-held` | event | A live process still held a task's lock after the wait, so a save, report or edit went ahead without it. |
 | `config.reload-failed` | condition | `config.toml` did not reload, so the run stays on the last good one. |
@@ -166,6 +176,9 @@ line when it starts and a `cleared` line when it ends.
 | `hook.stopped` | event | A lifecycle hook was stopped after running past its limit. |
 | `command.log-unkept` | event | A failed command step's log could not be copied beside the problem log. |
 | `command.unbanked` | event | A background command's Status Log line or ledger row could not be written. |
+| `ledger.unbanked` | event | A lane's spend was not written: it had no session, or its transcript was not found. |
+| `ledger.write-failed` | event | A ledger line could not be written, or ledger lines could not be read. |
+| `model.unpriced` | condition | A model has no price, so its rows have no `cost_usd`. Carries `model=`. |
 
 ### Cleanup, git and worktrees
 

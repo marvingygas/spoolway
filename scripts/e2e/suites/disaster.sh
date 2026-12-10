@@ -192,6 +192,23 @@ else
   printf '        old holder: %s, lock now: %s\n' "$OLD_LOCK_PID" "$(cat "$LOCKFILE" 2>/dev/null)"
 fi
 
+# The takeover is in the project's problem log with the pid the killed
+# dispatcher left in the lock, and the restart opened its own run with a
+# `dispatcher.started` line naming its pid and the tools it ran with.
+RESTART_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
+restart_logged() {
+  local p
+  p=$(head -1 "$LOCKFILE" 2>/dev/null) || return 1
+  grep -aq "lock.taken-over .*dead=$OLD_LOCK_PID " "$RESTART_LOG" 2>/dev/null \
+    && grep -aq "dispatcher.started .*pid=$p .*herdr .*$(uname -s | tr 'A-Z' 'a-z')" "$RESTART_LOG" 2>/dev/null
+}
+if poll_until 10 restart_logged; then
+  ok "a restart over a killed dispatcher's lock logs the takeover and its own start"
+else
+  bad "a restart over a killed dispatcher's lock logs the takeover and its own start"
+  grep -a 'lock\.\|dispatcher\.' "$RESTART_LOG" 2>/dev/null | sed 's/^/        log: /'
+fi
+
 # ------------------------------------------------ a restart, over a live lane
 # The dispatcher just (re)started above is running now, with `hang`'s lane
 # from the very first case still alive and unreported. Its own reconciliation
@@ -864,8 +881,10 @@ done
 wait
 works "four publishes at once all succeed" \
   bash -c '! grep -il "error" "$@"' _ "$LIVE"/pub-?.log
+# The dead lock above was cleared, which the project's problem log now says, so
+# a publish also copies that log beside the CSV. The CSVs are what is counted.
 works "they leave one id folder, one CSV, and no .tmp or lock behind" \
-  bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/* | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
+  bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/*/*.csv | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
 works "the rewritten CSV is whole" \
   bash -c '[ "$(wc -l < "$1")" -eq 3 ] && ! grep -q "half a row" "$1"' _ "$PUB_CSV"
 # The same lock covers the record `spoolway doctor` reads, so four publishes

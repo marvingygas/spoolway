@@ -86,6 +86,20 @@ kinds! {
         "A dispatcher stopped on ctrl-c, an empty queue, a spend ceiling, or when the board asked it to.";
     DispatcherExited => "dispatcher.exited", Event,
         "The dispatcher the board started exited on its own. Carries the exit status and the last of what it said.";
+    DispatcherStarted => "dispatcher.started", Event,
+        "A dispatcher started. Carries its pid, herdr, the agent CLIs a pipeline uses and the OS.";
+    DispatcherRefused => "dispatcher.refused", Event,
+        "`spoolway dispatch` refused to start.";
+    LockTakenOver => "lock.taken-over", Event,
+        "A stale dispatcher lock was taken over: the last dispatcher crashed. Carries `dead=`, its pid.";
+    LockCleared => "lock.cleared", Event,
+        "A stale task, ledger, publish or archive lock was cleared. Carries `lock=`.";
+    LedgerUnbanked => "ledger.unbanked", Event,
+        "A lane's spend was not written: it had no session, or its transcript was not found.";
+    LedgerWriteFailed => "ledger.write-failed", Event,
+        "A ledger line could not be written, or ledger lines could not be read.";
+    ModelUnpriced => "model.unpriced", Condition,
+        "A model has no price, so its rows have no `cost_usd`. Carries `model=`.";
     LockLost => "lock.lost", Event,
         "A dispatcher found `dispatch.pid` no longer named it, and stopped.";
     PassFailed => "pass.failed", Event,
@@ -583,7 +597,89 @@ fn keep_command_log_at(
 /// A write that fails is swallowed: a run that could not tidy its own
 /// postmortem is not a run that should stop for it.
 pub fn open(repo: &Repo) {
+    remember_lock_log(repo);
     let _ = trim(&path(repo), repo.config.housekeeping.retention_days);
+}
+
+/// Where each project's stale locks are reported: its home, and the folder
+/// the homes sit in, each paired with that project's log.
+static LOCK_LOGS: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// Set while a lock line is being written. Writing it takes the log's own
+    /// lock, and a stale one found there would report itself through the same
+    /// write, for ever.
+    static NOTING_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Remembers which log a lock under this project's home belongs to.
+///
+/// A lock takes a path and nothing else, so when it clears a stale file it
+/// can only say where. The home holds the dispatcher, task, ledger and
+/// archive locks. The folder the homes sit in holds the publish lock, which
+/// belongs to every project, so the longest match in [`note_stale_lock`]
+/// still sends a lock inside a home to its own project.
+fn remember_lock_log(repo: &Repo) {
+    let log = path(repo);
+    let mut places = vec![(repo.home.clone(), log.clone())];
+    if let Some(parent) = repo.home.parent() {
+        places.push((parent.to_path_buf(), log));
+    }
+    let Ok(mut known) = LOCK_LOGS.lock() else {
+        return;
+    };
+    for place in places {
+        if !known.contains(&place) {
+            known.push(place);
+        }
+    }
+}
+
+/// Writes the line for a stale lock file `lock` that was just removed, into
+/// the log of the project it sits under, and nothing for a lock that sits
+/// under no project this process has opened.
+///
+/// A lock named [`crate::lock::LOCK_FILE`] is the dispatcher's, and taking it
+/// over means the last dispatcher crashed, so the line carries its pid as
+/// `dead=` when the file named one. Any other `.lock` file is one of the
+/// short-lived locks, which a crashed holder left behind in the same way.
+/// Other files, such as the screen's `spoolway.pid`, say nothing.
+pub fn note_stale_lock(lock: &Path, dead: Option<u32>) {
+    let Some(name) = lock.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let problem = if name == crate::lock::LOCK_FILE {
+        let problem = Problem::new(
+            Kind::LockTakenOver,
+            "the last dispatcher did not stop cleanly, so its lock was taken over",
+        );
+        match dead {
+            Some(pid) => problem.field("dead", pid),
+            None => problem,
+        }
+    } else if name.ends_with(".lock") {
+        Problem::new(
+            Kind::LockCleared,
+            "a process that held it died, so the lock was cleared",
+        )
+        .field("lock", name)
+    } else {
+        return;
+    };
+    if NOTING_LOCK.with(|noting| noting.replace(true)) {
+        return;
+    }
+    let log = LOCK_LOGS.lock().ok().and_then(|known| {
+        known
+            .iter()
+            .filter(|(dir, _)| lock.starts_with(dir))
+            .max_by_key(|(dir, _)| dir.components().count())
+            .map(|(_, log)| log.clone())
+    });
+    if let Some(log) = log {
+        append_at(&log, &problem);
+    }
+    NOTING_LOCK.with(|noting| noting.set(false));
 }
 
 /// The trim a running dispatcher owes once a day.
@@ -1143,6 +1239,38 @@ mod tests {
             log_path.display(),
             fixture_root.display()
         );
+    }
+
+    /// A stale dispatcher lock taken over names the dead pid, a stale task
+    /// lock cleared names its file, and a lock under no project this process
+    /// has opened writes nothing. Fails while the locks clear silently.
+    #[test]
+    fn a_stale_lock_is_written_to_the_log_of_the_project_it_sits_under() {
+        let (repo, base) = kept_fixture("problem-log-stale-locks");
+        open(&repo);
+        std::fs::create_dir_all(repo.home.join("task-locks")).unwrap();
+
+        // Pid 0 is never a live process, the same stand-in the lock tests use
+        // for the file a crashed dispatcher leaves behind.
+        std::fs::write(repo.lock_file(), "0\n").unwrap();
+        let _dispatcher = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        std::fs::write(repo.task_lock_file("demo"), "0\n").unwrap();
+        let _task = crate::lock::TaskLock::acquire(&repo.task_lock_file("demo")).unwrap();
+        std::fs::write(repo.ledger_lock_file(), "0\n").unwrap();
+        let _ledger = crate::lock::LedgerLock::acquire(&repo.ledger_lock_file()).unwrap();
+
+        let elsewhere = crate::scratch::root("problem-log-stale-locks-elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("other.lock"), "0\n").unwrap();
+        let _other = crate::lock::TaskLock::acquire(&elsewhere.join("other.lock")).unwrap();
+
+        let log = std::fs::read_to_string(path(&repo)).unwrap();
+        assert!(log.contains("  lock.taken-over  v="), "{log}");
+        assert!(log.contains(" dead=0  "), "{log}");
+        assert!(log.contains(" lock=demo.lock  "), "{log}");
+        assert!(log.contains(" lock=usage.jsonl.lock  "), "{log}");
+        assert!(!log.contains("other.lock"), "{log}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// A line reads `<kind>  v=<version> <fields>  <sentence>`, with two
