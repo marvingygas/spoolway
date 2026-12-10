@@ -388,8 +388,10 @@ dated line of its Status Log, and copies the new task to `<id>.md`. A taken date
 `archive/index.jsonl` is not copied.
 
 The project's problem log is copied as written to `<repo>/problems.log` beside the
-task folder. The shared copy only gains lines: a publish adds every local line the copy does not
-already hold, in the local order, and the local trim of old lines never removes one from the share.
+task folder. A publish adds every local line the copy does not
+already hold, in the local order, and the local trim of old lines does not remove one from the share.
+A line stays in the share for `[shared] retention_days`, 180 days by default. Each publish drops
+older entries from this VM's copy and never copies an older local entry back.
 A line still being written waits for the next publish. A project with no problem log makes no
 shared one. The failed command logs are not copied.
 

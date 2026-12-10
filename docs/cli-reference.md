@@ -2504,6 +2504,15 @@ prints a note with the fix and is never a failure. See [Editor](dispatcher.md#ed
   ok    editor — notepad.exe, from $VISUAL — own window, Windows paths
 ```
 
+A note names a zero retention window, with the command that sets one. `housekeeping.retention_days`
+at `0` keeps the problem log and every run log forever. `[shared] retention_days` at `0` keeps every
+line of the shared problem log. The warnings screen shows the same note under `settings`.
+
+```
+  note  housekeeping.retention_days is 0, so the problem log and every run log are kept forever — set a window: spoolway config set housekeeping.retention_days 30
+  note  [shared] retention_days is 0, so the shared problem log keeps every line — set a window: spoolway config set shared.retention_days 180
+```
+
 A note names each `pipeline · step` that runs the deprecated stack command. See [Checking the setup](installation.md#checking-the-setup).
 
 A note names each file `sync` refuses, on its own line with the reason. A refused file is not

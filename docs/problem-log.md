@@ -11,7 +11,7 @@ The problem log is the file where spoolway records every problem that points at 
 
 Each project has one log, `~/.spoolway/logs/<project>.log`. The dispatcher, the board and the
 commands append to it. Each line carries a kind from a fixed list, so a team can count the kinds
-across many users' logs. The log is trimmed when a dispatcher starts, as described in
+across many users' logs. The log is trimmed at the start of every command and once a day in a running dispatcher, as described in
 [The dispatcher](dispatcher.md#the-problem-log).
 
 ## How it works
@@ -83,7 +83,7 @@ grep -v ' lasted=' ~/.spoolway/logs/<project>.log | cut -d' ' -f3 | sort | uniq 
 
 | Setting | Default | What it controls |
 |---|---|---|
-| Retention window, `housekeeping.retention_days` | `30` | Days a line is kept. A dispatcher deletes older lines when it starts. `0` keeps every line. |
+| Retention window, `housekeeping.retention_days` | `30` | Days a line is kept. Every command start and a running dispatcher, once a day, delete older entries. `0` keeps every line, and `spoolway doctor` warns. |
 
 ## Reference
 
