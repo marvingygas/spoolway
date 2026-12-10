@@ -816,10 +816,10 @@ rm -f "$SPOOLWAY_PROJECT_HOME"/queue/race-*.md
 
 # ---------------- a publish that died mid-write, then two at once
 # `spoolway publish` writes `<file>.tmp` and renames it over the CSV, under a
-# per-VM lock in `~/.spoolway/publish.lock`. A publish killed between the two
+# per-host lock in `~/.spoolway/publish.lock`. A publish killed between the two
 # leaves a half `.tmp` and a lock whose holder is gone, and the next pass has
 # to reap the one and overwrite the other. Two publishes started together must
-# also settle on one file: a second id folder would count the VM's rows twice
+# also settle on one file: a second id folder would count the host's rows twice
 # in a spreadsheet's folder import. A real dead pid, not an invented one.
 new_repo "$LIVE/pub"
 configure_project plan/pub

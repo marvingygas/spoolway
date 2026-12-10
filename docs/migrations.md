@@ -63,7 +63,7 @@ wsl npm install -g spoolway
 
 ## After 0.20.0
 
-Nothing needs running. A VM that shares its ledger today copies its finished task files too,
+Nothing needs running. A host that shares its ledger today copies its finished task files too,
 with no setting changed.
 
 - Wherever `[shared]` is on, `spoolway publish`, the dispatcher's timer and the eval tab's `[p]`
@@ -80,7 +80,7 @@ with no setting changed.
   task folder. The shared copy only gains lines, so a line the local trim drops stays in the share.
   `spoolway publish` prints a third `wrote` line for it, with how many lines it holds and how many
   this publish added, when the project has a problem log.
-- In a git clone, the publish commits this VM's CSV and `<repo>/` folder by path, and nothing
+- In a git clone, the publish commits this host's CSV and `<repo>/` folder by path, and nothing
   else.
 
 ## 0.19.0 to 0.20.0

@@ -154,7 +154,7 @@ impl Drop for Project {
 /// The tracked config names the folder and the overrides layer names the
 /// person. One file lands at the drawn path with one row per ledger line.
 #[test]
-fn publishes_one_csv_per_vm_and_repo() {
+fn publishes_one_csv_per_host_and_repo() {
     let project = Project::new(Some("git@github.com:acme/webshop.git"));
     project.bank_ledger();
     project.ok(&[
@@ -316,7 +316,7 @@ fn finished_tasks_are_copied_beside_the_csv_and_only_grow() {
     assert_eq!(fs::read(tasks.join("b.md")).unwrap(), odd);
 }
 
-/// In a git clone the publish commits the CSV and this VM's folder by path:
+/// In a git clone the publish commits the CSV and this host's folder by path:
 /// a file changed elsewhere in the clone stays uncommitted, and a publish
 /// with nothing new makes no commit.
 #[test]
@@ -590,7 +590,7 @@ fn a_reused_id_is_dated_by_the_status_log_then_the_file_time() {
     assert!(!tasks.join("y.2026-12-01.md").exists());
 }
 
-/// A task file this VM cannot read fails the publish, names the file, and is
+/// A task file this host cannot read fails the publish, names the file, and is
 /// kept as the last failure for doctor.
 #[cfg(unix)]
 #[test]
@@ -864,7 +864,7 @@ fn publish_into(project: &Project, clone: &Path) {
     project.ok(&["config", "set", "shared.person", "alice"]);
 }
 
-/// Two publishes with another VM's push between them both reach the bare
+/// Two publishes with another host's push between them both reach the bare
 /// repo, a file left changed in the clone is not committed, and a second
 /// publish with nothing new makes no commit.
 #[test]
@@ -905,7 +905,7 @@ fn a_git_folder_is_committed_pulled_and_pushed() {
     project.ok(&["publish"]);
     assert_eq!(git_at(&bare, &["rev-list", "--count", "main"]), "2");
 
-    // Another VM pushes its own file, then this one publishes new rows.
+    // Another host pushes its own file, then this one publishes new rows.
     let other = project.base.join("theirs");
     git_at(
         &project.base,
@@ -981,7 +981,7 @@ fn a_pull_conflict_is_aborted_and_named() {
     publish_into(&project, &clone);
     project.ok(&["publish"]);
 
-    // Another clone rewrites this VM's own file, as two VMs that share a
+    // Another clone rewrites this host's own file, as two hosts that share a
     // folder name would.
     let other = project.base.join("theirs");
     git_at(

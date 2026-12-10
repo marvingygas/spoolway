@@ -1102,7 +1102,7 @@ Bare `spoolway`'s eval tab draws the interactive eval screen instead.
 | `[f]` | Open the filter panel |
 | `[e]` | Export the table on screen, in the view drawn, to `.spoolway/evals/eval-by-<by>-<view>-<date>-<time>.csv` |
 | `[r]` | Refresh |
-| `[p]` | Publish this VM's CSV now, only while `[shared]` is set. See [Publishing from the tab](eval.md#publishing-from-the-tab) |
+| `[p]` | Publish this host's CSV now, only while `[shared]` is set. See [Publishing from the tab](eval.md#publishing-from-the-tab) |
 | `[q]` | Quit |
 
 | Flag | Default | What it does |
@@ -1130,7 +1130,7 @@ See [Comparing pipelines](eval.md).
 
 ### `spoolway publish`
 
-Write this VM's whole ledger as one CSV file, and copy its finished task files and problem log, into the shared
+Write this host's whole ledger as one CSV file, and copy its finished task files and problem log, into the shared
 folder named by [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ```
@@ -1142,17 +1142,17 @@ how many this publish added, then the problem log, how many lines it holds and h
 A project with no problem log prints no third line:
 
 ```
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop.csv  1,204 rows
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 ```
 
 When the shared folder is a git clone, it also prints the remote it pushed to:
 
 ```
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop.csv  1,204 rows
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
-wrote   /mnt/team/spoolway/alice/vm-alice-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop.csv  1,204 rows
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop/tasks/  163 tasks, 2 new
+wrote   /mnt/team/spoolway/alice/alice-laptop-3f9a/github.com-acme-webshop/problems.log  251 lines, 3 new
 pushed  git@github.com:acme/spoolway-shared.git
 ```
 
@@ -1172,14 +1172,14 @@ local line it does not hold, in the local order, and a line the local trim drops
 | `dir` is not an absolute path | The command exits with an error. Write the whole path, or start it with `~`. |
 | `person` is blank and `git config user.name` has no answer | The command exits with an error that says how to set a name. |
 | The shared folder is not mounted or not writable | The command exits with an error naming the folder. |
-| The shared folder is the top level of a git clone | The command commits this VM's CSV and `<repo>/` folder alone, by path, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when none of them changed. |
+| The shared folder is the top level of a git clone | The command commits this host's CSV and `<repo>/` folder alone, by path, pulls with rebase, and pushes the current branch to `origin`. Nothing is committed when none of them changed. |
 | A push to `origin` fails | The command pulls and pushes once more. A second failure exits with an error that holds git's message. |
 | The pull stops on a conflict | The pull is aborted and the command exits with an error that says so. |
 | A change the person left in the clone conflicts with a pulled commit | The change stays in git's stash. The command exits before pushing, with an error that names the file and the commands that bring the change back. |
 | The clone has no `origin`, or is on a detached HEAD | The command exits with an error that says what to run. |
 | The shared folder is not the top level of a git clone | The file is written and nothing else happens. No `pushed` line is printed. |
 
-Only one publish per VM runs at a time. A second one waits for the first, for up to 30 seconds.
+Only one publish per host runs at a time. A second one waits for the first, for up to 30 seconds.
 
 Each publish, a failed one too, updates `shared-publish.json` in the project home. See
 [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).

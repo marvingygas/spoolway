@@ -337,18 +337,18 @@ what the lane reported. See [Comparing pipelines](eval.md).
 
 `spoolway publish` writes the whole ledger as one CSV file into the shared folder named by
 [`[shared] dir`](configuration.md#shared--publish-the-ledger-for-a-team). No ledger line says which
-person or VM wrote it, so the file adds that.
+person or host wrote it, so the file adds that.
 
 ```
 <dir>/<person>/<hostname>-<id>/<repo>.csv
 ```
 
-`<id>` is the first four characters of `/etc/machine-id`, so two VMs cloned with one hostname still
+`<id>` is the first four characters of `/etc/machine-id`, so two hosts cloned with one hostname still
 get a folder each. A machine without that file, such as macOS, takes an id made once and kept in
 `~/.spoolway/machine-id`. `<repo>` is the `origin` remote URL folded into a file name, such as
 `github.com-acme-webshop`. `git@github.com:acme/webshop.git` and `https://github.com/acme/webshop`
 give the same name. Any character in `<person>`, `<hostname>` or `<repo>` other than a letter, a
-digit, `.`, `_` or `-` becomes `-`. No two VMs write one file, so any number can publish into one
+digit, `.`, `_` or `-` becomes `-`. No two hosts write one file, so any number can publish into one
 folder.
 
 The file has one row per ledger line. Its first three columns are:
@@ -372,7 +372,7 @@ ledger first shows it.
 
 The CSV is read from `usage.jsonl` alone, and holds names, ids, counts, costs and paths. Beside
 it, every finished task file in the project's `archive/` is copied as written into a folder named
-like the CSV, so lane text, review findings and absolute paths leave the VM too:
+like the CSV, so lane text, review findings and absolute paths leave the host too:
 
 ```
 <dir>/<person>/<hostname>-<id>/<repo>/tasks/<id>.md
@@ -395,7 +395,7 @@ shared one. The failed command logs are not copied.
 
 A publish writes `<file>.tmp` and renames it over the old file, so a reader never sees half a
 file. A project with no `origin` remote is not published. When the shared folder is a git clone,
-the publish also commits this VM's CSV and `<repo>/` folder, by path and nothing else in the clone,
+the publish also commits this host's CSV and `<repo>/` folder, by path and nothing else in the clone,
 and pushes them. See [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## One ledger per project
