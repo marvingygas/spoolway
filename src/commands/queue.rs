@@ -897,7 +897,7 @@ pub(crate) enum Said {
     /// carried or deleted.
     Line(String),
     /// Something the teardown could not do, named for a person to fix.
-    Problem(String),
+    Problem(crate::problem_log::Problem),
 }
 
 /// What [`unqueue_stopped`] asks under the task lock before it touches

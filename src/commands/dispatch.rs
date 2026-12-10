@@ -4,6 +4,7 @@ use anyhow::anyhow;
 
 use super::*;
 use crate::dispatch::skip_wait;
+use crate::problem_log::{Kind, Problem};
 use crate::screen::PollableRead;
 
 /// An empty queue is an ordinary ending: nothing was there to dispatch, and
@@ -390,7 +391,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         // the dispatcher that owns them.
         if !lock.still_held() {
             let line = crate::lock::lost_line(&repo.lock_file());
-            crate::problem_log::append(repo, &line);
+            crate::problem_log::append(repo, &crate::lock::lost_problem(&repo.lock_file()));
             match args.screen {
                 true => eprintln!("{line}"),
                 false => println!("  ! {line}"),
@@ -412,9 +413,9 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         if let Some(served) = crate::reload::serve(&mut live, &mut live_pipelines) {
             // A refusal is a problem and goes in the log, on one line. A good
             // reload is only said.
-            match served.answer.problem_line() {
-                Some(line) => {
-                    crate::problem_log::append(repo, &line);
+            match served.answer.problem() {
+                Some(problem) => {
+                    crate::problem_log::append(repo, &problem);
                     for line in served.answer.render().lines() {
                         println!("  {line}");
                     }
@@ -481,9 +482,8 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
             // A failed pass must not kill the loop: a transient herdr hiccup or
             // a half-written task file should cost one pass, not the run.
             Err(err) => {
-                let failure = format!("pass failed: {err:#}");
-                crate::problem_log::append(repo, &failure);
-                println!("  ! {failure}");
+                crate::problem_log::append(repo, &crate::problem_log::pass_failed(&err));
+                println!("  ! pass failed: {err:#}");
             }
         }
 
@@ -603,22 +603,22 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     }
 }
 
-/// The problem-log line for a dispatcher started in a terminal that ends
-/// itself: its own pid, then why, then `detail` when there is any. The lost
-/// lock writes its own line, and a run the screen started writes none of
-/// these, since the screen logs every exit of its child.
-fn stop_line(why: &str, detail: &str) -> String {
-    let pid = std::process::id();
-    match detail.is_empty() {
-        true => format!("dispatcher {pid} {why}"),
-        false => format!("dispatcher {pid} {why}: {detail}"),
-    }
+/// The problem-log entry for a dispatcher started in a terminal that ends
+/// itself: why, then `detail` when there is any, and its own pid as a field.
+/// The lost lock writes its own entry, and a run the screen started writes
+/// none of these, since the screen logs every exit of its child.
+fn stop_line(why: &str, detail: &str) -> Problem {
+    let sentence = match detail.is_empty() {
+        true => why.to_string(),
+        false => format!("{why}: {detail}"),
+    };
+    Problem::new(Kind::DispatcherStopped, sentence).pid(std::process::id())
 }
 
-/// The problem-log line for a stop on `ctrl-c`, or none for a run the
+/// The problem-log entry for a stop on `ctrl-c`, or none for a run the
 /// screen started: the screen writes that one, since it knows who asked and
 /// is the only one that sees a kill. One exit, one line.
-fn ctrl_c_line(screen: bool) -> Option<String> {
+fn ctrl_c_line(screen: bool) -> Option<Problem> {
     (!screen).then(|| stop_line("stopped on ctrl-c", ""))
 }
 
@@ -709,11 +709,14 @@ fn reload_config(
                 Err(err) => {
                     let message = format!("{err:#}");
                     if record_reported.as_deref() != Some(message.as_str()) {
-                        let problem = format!(
-                            "the last good config could not be recorded: {message}. a lane's \
-                             `spoolway report` or a `spoolway stack` step that meets a broken \
-                             config.toml will stop instead of running on it. make the project \
-                             home writable; the next pass tries again"
+                        let problem = Problem::new(
+                            Kind::ConfigRecordFailed,
+                            format!(
+                                "the last good config could not be recorded: {message}. a lane's \
+                                 `spoolway report` or a `spoolway stack` step that meets a broken \
+                                 config.toml will stop instead of running on it. make the project \
+                                 home writable; the next pass tries again"
+                            ),
                         );
                         crate::problem_log::append(live, &problem);
                         println!("  ! {problem}");
@@ -727,9 +730,12 @@ fn reload_config(
         Err(err) => {
             let message = format!("{err:#}");
             if reported.as_deref() != Some(message.as_str()) {
-                let problem = format!(
-                    "config did not reload, still running on the last good one: {message} \
-                     (fix the file; the next pass picks it up)"
+                let problem = Problem::new(
+                    Kind::ConfigReloadFailed,
+                    format!(
+                        "config did not reload, still running on the last good one: {message} \
+                         (fix the file; the next pass picks it up)"
+                    ),
                 );
                 crate::problem_log::append(live, &problem);
                 println!("  ! {problem}");
@@ -1781,10 +1787,13 @@ fn stamp_first_pass(repo: &Repo) {
     if let Err(err) = crate::task::write_atomic(&path, std::process::id().to_string()) {
         crate::problem_log::append(
             repo,
-            &format!(
-                "could not write {}: {err:#}. the dispatch tab's `starting dispatcher` popup \
-                 stays up until a lane is claimed. make the project home writable.",
-                path.display()
+            &Problem::new(
+                Kind::FirstPassUnwritten,
+                format!(
+                    "could not write {}: {err:#}. the dispatch tab's `starting dispatcher` popup \
+                     stays up until a lane is claimed. make the project home writable.",
+                    path.display()
+                ),
             ),
         );
     }
@@ -2027,20 +2036,22 @@ mod tests {
         );
     }
 
-    /// The line a terminal dispatcher writes for its own stop names its pid,
-    /// then why, then the detail when there is one. The run loop itself is
-    /// too heavy to drive here, so the stop sites are read in review and the
-    /// line's shape is pinned here.
+    /// The line a terminal dispatcher writes for its own stop carries the
+    /// kind `dispatcher.stopped` and its pid as a field, then says why, then
+    /// the detail when there is one. The run loop itself is too heavy to
+    /// drive here, so the stop sites are read in review and the line's shape
+    /// is pinned here.
     #[test]
     fn a_terminal_dispatchers_stop_line_names_its_pid_and_why() {
         let pid = std::process::id();
+        let v = crate::release::current();
         assert_eq!(
-            stop_line("stopped on ctrl-c", ""),
-            format!("dispatcher {pid} stopped on ctrl-c")
+            stop_line("stopped on ctrl-c", "").line(),
+            format!("dispatcher.stopped  v={v} pid={pid}  stopped on ctrl-c")
         );
         assert_eq!(
-            stop_line("stopped on a spend ceiling", "max reached"),
-            format!("dispatcher {pid} stopped on a spend ceiling: max reached")
+            stop_line("stopped on a spend ceiling", "max reached").line(),
+            format!("dispatcher.stopped  v={v} pid={pid}  stopped on a spend ceiling: max reached")
         );
     }
 
@@ -2048,13 +2059,7 @@ mod tests {
     /// started leaves it to the screen, so the exit is not logged twice.
     #[test]
     fn only_a_terminal_dispatcher_logs_its_own_ctrl_c() {
-        assert_eq!(
-            ctrl_c_line(false),
-            Some(format!(
-                "dispatcher {} stopped on ctrl-c",
-                std::process::id()
-            ))
-        );
+        assert_eq!(ctrl_c_line(false), Some(stop_line("stopped on ctrl-c", "")));
         assert_eq!(ctrl_c_line(true), None);
     }
 

@@ -29,6 +29,8 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 
+use crate::problem_log::{Kind, Problem};
+
 /// A dispatcher the dispatch tab started.
 pub(crate) struct Dispatcher {
     process: std::process::Child,
@@ -279,31 +281,35 @@ impl Dispatcher {
             .and_then(|reader| reader.join().ok())
             .unwrap_or_default();
         let kept = last_lines(&text);
-        let line = match self.asked {
+        let problem = match self.asked {
             Some(by) => {
                 let tail = match kept.is_empty() {
                     true => String::new(),
                     false => format!(": {kept}"),
                 };
-                format!(
-                    "dispatcher {pid} stopped: {}; it exited with {status}{tail}",
-                    by.said()
+                Problem::new(
+                    Kind::DispatcherStopped,
+                    format!("stopped: {}; it exited with {status}{tail}", by.said()),
                 )
             }
-            None if kept.is_empty() => {
-                format!("dispatcher {pid} exited with {status} and said nothing")
-            }
-            None => format!("dispatcher {pid} exited with {status}, last said: {kept}"),
+            None if kept.is_empty() => Problem::new(
+                Kind::DispatcherExited,
+                format!("exited with {status} and said nothing"),
+            ),
+            None => Problem::new(
+                Kind::DispatcherExited,
+                format!("exited with {status}, last said: {kept}"),
+            ),
         };
-        self.log_line(&line);
+        self.log_problem(problem.pid(pid));
         text
     }
 
-    /// Write `line` to the problem log, once for this child: a second
+    /// Write `problem` to the problem log, once for this child: a second
     /// exit line for the same child would say the same thing twice.
-    fn log_line(&mut self, line: &str) {
+    fn log_problem(&mut self, problem: Problem) {
         if !std::mem::replace(&mut self.logged, true) {
-            crate::problem_log::append_at(&self.log, line);
+            crate::problem_log::append_at(&self.log, &problem);
         }
     }
 }
@@ -328,11 +334,13 @@ impl Drop for Dispatcher {
                 // whoever asked first: a stop `enter` asked for a moment ago
                 // is still the reason, and its exit has not been reaped.
                 if let Some(by) = self.asked {
-                    self.log_line(&format!(
-                        "dispatcher {} stopped: {}; the board left before it exited",
-                        self.process.id(),
-                        by.said()
-                    ));
+                    self.log_problem(
+                        Problem::new(
+                            Kind::DispatcherStopped,
+                            format!("stopped: {}; the board left before it exited", by.said()),
+                        )
+                        .pid(self.process.id()),
+                    );
                 }
             }
             Err(_) => {}
@@ -667,7 +675,8 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "dispatcher {pid} exited with exit status: 4, last said: boom"
+                "dispatcher.exited  v={} pid={pid}  exited with exit status: 4, last said: boom",
+                crate::release::current()
             )),
             "{text}"
         );
@@ -718,8 +727,9 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "dispatcher {pid} stopped: asked by the board (enter on the dispatch tab); \
-                 it exited with signal: 2 (SIGINT)"
+                "dispatcher.stopped  v={} pid={pid}  stopped: asked by the board (enter on \
+                 the dispatch tab); it exited with signal: 2 (SIGINT)",
+                crate::release::current()
             )),
             "{text}"
         );
@@ -738,8 +748,9 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "dispatcher {pid} stopped: asked by the board, which was quitting; \
-                 the board left before it exited"
+                "dispatcher.stopped  v={} pid={pid}  stopped: asked by the board, which was \
+                 quitting; the board left before it exited",
+                crate::release::current()
             )),
             "{text}"
         );
@@ -798,7 +809,8 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains(&format!(
-                "dispatcher {pid} exited with exit status: 7, last said: gone"
+                "dispatcher.exited  v={} pid={pid}  exited with exit status: 7, last said: gone",
+                crate::release::current()
             )),
             "{text}"
         );

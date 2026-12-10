@@ -1913,6 +1913,40 @@ impl LoadProblem {
             )
         }
     }
+
+    /// [`LoadProblem::skipped_line`] as a problem-log entry. The file's name
+    /// is a field instead of the path leading the sentence, so a count by
+    /// file does not depend on where the project home sits.
+    pub fn skipped_problem(&self) -> crate::problem_log::Problem {
+        let kind = match self.duplicate {
+            true => crate::problem_log::Kind::TaskDuplicateId,
+            false => crate::problem_log::Kind::TaskUnparsable,
+        };
+        let file = self.path.file_name().map_or_else(
+            || self.path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        // `file=` names the file, so the sentence starts at the cause. The
+        // path in the error's own context is dropped too, or the 300-character
+        // cut would spend its room on it and lose the cause.
+        let cause = self
+            .error
+            .strip_prefix(&format!("parsing task file {}: ", self.path.display()))
+            .unwrap_or(&self.error);
+        let sentence = match self.duplicate {
+            true => cause.to_string(),
+            false => format!("did not parse and was skipped: {cause}"),
+        };
+        // A file name with a space in it cannot be a field value, so such a
+        // file leads the sentence instead.
+        let problem = match file.contains(char::is_whitespace) {
+            true => crate::problem_log::Problem::new(kind, format!("{file} {sentence}")),
+            false => crate::problem_log::Problem::new(kind, sentence).field("file", file),
+        };
+        // The dispatcher's stdout has no `file=` field to read, so it keeps
+        // the whole line with the path in it.
+        problem.shown(self.skipped_line())
+    }
 }
 
 /// Load every `*.md` task file in a directory, sorted by id for stable
@@ -3068,10 +3102,47 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].path.ends_with("dd1 - Copy.md"));
         assert!(problems[0].duplicate);
+        // The log's entry names the file in a field and starts at the cause.
+        let entry = problems[0].skipped_problem().line();
+        assert!(
+            entry.contains("task.duplicate-id  v=")
+                && entry.contains("  dd1 - Copy.md holds the id `dd1`"),
+            "{entry}"
+        );
         assert!(
             problems[0].error.contains("dd1.md"),
             "{}",
             problems[0].error
+        );
+        // The dispatcher's stdout still names the whole path.
+        let shown = problems[0].skipped_problem().to_string();
+        assert_eq!(shown, problems[0].skipped_line());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queue file that does not parse is logged with its name in a field,
+    /// and its sentence starts at the cause rather than at the path.
+    #[test]
+    fn an_unparsable_file_is_logged_by_name_with_the_cause_first() {
+        let dir = crate::scratch::root("skipped-problem-cause");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.md"), "---\nid: broken\nstage: queued\n").unwrap();
+
+        let (_, problems) = load_dir(&dir).unwrap();
+        let entry = problems[0].skipped_problem().line();
+        assert!(
+            entry.starts_with("task.unparsable  v=")
+                && entry.contains(" file=broken.md  did not parse and was skipped: "),
+            "{entry}"
+        );
+        assert!(!entry.contains(&dir.display().to_string()), "{entry}");
+        // The log leaves the path out, but the dispatcher's stdout keeps it.
+        let shown = problems[0].skipped_problem().to_string();
+        assert!(
+            shown.contains(&dir.join("broken.md").display().to_string()),
+            "{shown}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

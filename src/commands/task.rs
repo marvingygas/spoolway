@@ -598,7 +598,11 @@ pub fn task_edit(repo: &Repo, args: &TaskEditArgs) -> Result<()> {
     if task_lock.is_err() {
         crate::problem_log::append(
             repo,
-            &format!("{}: task lock still held, editing without it", args.task),
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::LockTaskHeld,
+                "task lock still held, editing without it",
+            )
+            .task(&args.task),
         );
     }
 

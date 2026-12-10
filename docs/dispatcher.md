@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/problem_log.rs", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs"]
 ---
 
 # The dispatcher
@@ -550,17 +550,29 @@ A panel's body still names a file by the task's id.
 ### The problem log
 
 Errors from a pass go to `~/.spoolway/logs/<project>.log`. The same file gets one line for every
-stop of a dispatcher. Each line starts with the time and the dispatcher's pid. When a dispatcher
-starts, it deletes the lines older than `housekeeping.retention_days` days, and `0` keeps them all.
+stop of a dispatcher. When a dispatcher starts, it deletes the lines older than
+`housekeeping.retention_days` days, and `0` keeps them all.
+
+Every line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, on one line, with two spaces
+between the four parts. The kind comes from a fixed list, so logs can be counted by kind. The
+fields are `key=value` pairs that name the task, step or process the line is about. The page
+[The problem log](problem-log.md) gives the full shape and lists every kind.
+
+```
+2026-12-09T15:16:00.085811863+01:00  dispatcher.stopped  v=0.20.0 pid=70211  stopped: asked by the board, which was quitting; the board left before it exited
+```
+
+These are the lines a dispatcher's stop leaves. The table shows the kind, the fields and the
+sentence of each.
 
 | Who writes it | When | The line reads |
 |---|---|---|
-| The board | The dispatcher it started exits on its own. | `dispatcher 70211 exited with signal: 9 (SIGKILL) and said nothing`, or `dispatcher 70211 exited with exit status: 1, last said: <last 5 stderr lines joined by " / ">` |
-| The board | `enter` on the dispatch tab stops the dispatcher. | `dispatcher 70211 stopped: asked by the board (enter on the dispatch tab); it exited with exit status: 0` |
-| The board | The board quits and stops the dispatcher. | `dispatcher 70211 stopped: asked by the board, which was quitting; the board left before it exited` |
-| A dispatcher run in a terminal | `ctrl-c` | `dispatcher 70211 stopped on ctrl-c` |
-| A dispatcher run in a terminal | The queue is empty. | `dispatcher 70211 stopped on an empty queue: every task is done` |
-| A dispatcher run in a terminal | A spend ceiling is reached. | `dispatcher 70211 stopped on a spend ceiling: <the ceiling reached>` |
+| The board | The dispatcher it started exits on its own. | `dispatcher.exited  v=0.20.0 pid=70211  exited with signal: 9 (SIGKILL) and said nothing`, or `dispatcher.exited  v=0.20.0 pid=70211  exited with exit status: 1, last said: <last 5 stderr lines joined by " / ">` |
+| The board | `enter` on the dispatch tab stops the dispatcher. | `dispatcher.stopped  v=0.20.0 pid=70211  stopped: asked by the board (enter on the dispatch tab); it exited with exit status: 0` |
+| The board | The board quits and stops the dispatcher. | `dispatcher.stopped  v=0.20.0 pid=70211  stopped: asked by the board, which was quitting; the board left before it exited` |
+| A dispatcher run in a terminal | `ctrl-c` | `dispatcher.stopped  v=0.20.0 pid=70211  stopped on ctrl-c` |
+| A dispatcher run in a terminal | The queue is empty. | `dispatcher.stopped  v=0.20.0 pid=70211  stopped on an empty queue: every task is done` |
+| A dispatcher run in a terminal | A spend ceiling is reached. | `dispatcher.stopped  v=0.20.0 pid=70211  stopped on a spend ceiling: <the ceiling reached>` |
 
 The board writes the line for the dispatcher it started, so a dispatcher that was killed still
 leaves one. That dispatcher writes no line of its own for `ctrl-c`, an empty queue or a spend

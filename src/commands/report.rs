@@ -43,7 +43,11 @@ pub fn report(
     if task_lock.is_err() {
         crate::problem_log::append(
             repo,
-            &format!("{id}: task lock still held, reporting without it"),
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::LockTaskHeld,
+                "task lock still held, reporting without it",
+            )
+            .task(&id),
         );
     }
 

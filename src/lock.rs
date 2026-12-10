@@ -104,14 +104,32 @@ impl ModeSwitch {
 /// overwritten — because the reader's next step is the same: look at who
 /// else is running.
 pub fn lost_line(path: &Path) -> String {
-    let file = path.file_name().map_or_else(
+    format!(
+        "{} no longer names this dispatcher (pid {}); another one holds it. \
+         stopping, so two dispatchers never work one queue.",
+        lock_file_name(path),
+        std::process::id()
+    )
+}
+
+/// [`lost_line`] as a problem-log entry: the pid is a field, so the sentence
+/// does not repeat it.
+pub fn lost_problem(path: &Path) -> crate::problem_log::Problem {
+    crate::problem_log::Problem::new(
+        crate::problem_log::Kind::LockLost,
+        format!(
+            "{} no longer names this dispatcher; another one holds it. stopping, so two \
+             dispatchers never work one queue.",
+            lock_file_name(path)
+        ),
+    )
+    .pid(std::process::id())
+}
+
+fn lock_file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    );
-    format!(
-        "{file} no longer names this dispatcher (pid {}); another one holds it. \
-         stopping, so two dispatchers never work one queue.",
-        std::process::id()
     )
 }
 
@@ -1232,6 +1250,21 @@ mod tests {
         drop(lock);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         drop(dir);
+    }
+
+    /// The log's entry for the same stop carries the pid as a field, not in
+    /// its sentence.
+    #[test]
+    fn the_logged_stop_holds_the_pid_in_a_field() {
+        let line = lost_problem(Path::new("/x/dispatch.pid")).line();
+        assert!(
+            line.starts_with(&format!(
+                "lock.lost  v={} pid={}  dispatch.pid no longer names this dispatcher; ",
+                crate::release::current(),
+                std::process::id()
+            )),
+            "{line}"
+        );
     }
 
     /// The stop line is the one the dispatcher is documented to print.

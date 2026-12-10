@@ -21,6 +21,7 @@ Each page covers one part of the system. The order below is the order most peopl
 | [Planning](planning.md) | The plan skills, the queue screen, trials, routines |
 | [The dispatcher](dispatcher.md) | The board, scheduling, gates, pane layouts, stepping into a lane |
 | [Jobs](jobs.md) | Running a routine on a cron schedule |
+| [The problem log](problem-log.md) | The shape of a log line and every kind a line can have |
 
 ## Shaping the system
 

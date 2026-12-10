@@ -31,6 +31,7 @@ use crate::mux::{
 };
 use crate::pipeline::{Pipeline, Pipelines, Step, StepKind};
 use crate::platform::PathExt;
+use crate::problem_log::{Kind, Problem};
 use crate::repo::{ParentWork, Repo};
 use crate::task::Task;
 
@@ -244,7 +245,7 @@ pub struct Ceiling {
 #[derive(Debug, Default)]
 pub struct Report {
     pub actions: Vec<String>,
-    pub problems: Vec<String>,
+    pub problems: Vec<Problem>,
     /// Nothing is running and nothing is waiting to run.
     pub quiet: bool,
     /// This run has spent its `max_output_tokens` or `max_cost_usd` and
@@ -1143,12 +1144,17 @@ fn refired_note(id: &str, event: &str, kills: u32) -> String {
     )
 }
 
-/// The line for a hook [`crate::tracking::fire`] could not start at all.
-fn hook_not_started_line(id: &str, err: &anyhow::Error) -> String {
-    format!(
-        "{}: the hook for {id} could not start ({err:#}).",
-        crate::commands::HOOK_FAILURE_LABEL
+/// The problem for a hook [`crate::tracking::fire`] could not start at all.
+fn hook_not_started(id: &str, err: &anyhow::Error) -> Problem {
+    let label = crate::commands::HOOK_FAILURE_LABEL;
+    Problem::new(
+        Kind::HookNotStarted,
+        format!("{label}: the hook could not start ({err:#})."),
     )
+    .task(id)
+    .shown(format!(
+        "{label}: the hook for {id} could not start ({err:#})."
+    ))
 }
 
 /// The reason a hook run ended after [`crate::tracking::LIFECYCLE_TIMEOUT`],
@@ -1168,6 +1174,23 @@ fn untracked_event_line(id: &str, event: &str, reason: &str) -> String {
         crate::commands::HOOK_FAILURE_LABEL,
         crate::tracking::not_updated_sentence(id, event, reason)
     )
+}
+
+/// The problem for a `blocked` or `paused` hook stopped at its limit. The log
+/// sentence says `its issue`, since `task=` names the task; the dispatcher's
+/// stdout keeps [`untracked_event_line`].
+fn untracked_event_problem(id: &str, event: &str, reason: &str) -> Problem {
+    Problem::new(
+        Kind::HookStopped,
+        format!(
+            "{}: its issue {}",
+            crate::commands::HOOK_FAILURE_LABEL,
+            crate::tracking::not_updated_clause(event, reason)
+        ),
+    )
+    .task(id)
+    .field("event", event)
+    .shown(untracked_event_line(id, event, reason))
 }
 
 /// What [`Dispatcher::collect_candidates`]'s loop should do with a step once
@@ -1571,7 +1594,10 @@ impl<'a> Dispatcher<'a> {
         if let Err(err) = save_lane_records(self.repo, &self.lanes) {
             crate::problem_log::append(
                 self.repo,
-                &format!("could not write lanes.json {when}: {err}"),
+                &Problem::new(
+                    Kind::LanesWriteFailed,
+                    format!("could not write lanes.json {when}: {err}"),
+                ),
             );
         }
     }
@@ -1690,7 +1716,7 @@ impl<'a> Dispatcher<'a> {
         // than a board that has silently stopped moving. See
         // [`crate::task::load_dir`].
         for problem in &load_problems {
-            report.problems.push(problem.skipped_line());
+            report.problems.push(problem.skipped_problem());
         }
 
         let mine = our_checkouts(self.repo, &tasks);
@@ -1736,7 +1762,14 @@ impl<'a> Dispatcher<'a> {
             tasks
                 .iter()
                 .filter(|t| t.stage() == crate::pipeline::QUEUED)
-                .flat_map(|t| graph.lost_dependency_problems_of(t.id())),
+                .flat_map(|t| {
+                    graph
+                        .lost_dependency_problems_of(t.id())
+                        .into_iter()
+                        .map(|sentence| {
+                            Problem::new(Kind::TaskLostDependency, sentence).task(t.id())
+                        })
+                }),
         );
 
         // A lane whose step is over keeps its pane, but it is no longer the
@@ -1878,9 +1911,10 @@ impl<'a> Dispatcher<'a> {
             Ok(tabs) => tabs,
             Err(err) => {
                 // Nothing is remembered, so the next pass asks again.
-                report
-                    .problems
-                    .push(format!("could not list tabs for the anchor sweep: {err:#}"));
+                report.problems.push(Problem::new(
+                    Kind::TabFailed,
+                    format!("could not list tabs for the anchor sweep: {err:#}"),
+                ));
                 return;
             }
         };
@@ -1929,9 +1963,10 @@ impl<'a> Dispatcher<'a> {
                 Ok(()) => report
                     .actions
                     .push(format!("closed anchor tab {tab_id}, left standing empty")),
-                Err(err) => report
-                    .problems
-                    .push(format!("could not close anchor tab {tab_id}: {err:#}")),
+                Err(err) => report.problems.push(Problem::new(
+                    Kind::TabFailed,
+                    format!("could not close anchor tab {tab_id}: {err:#}"),
+                )),
             }
         }
     }
@@ -1986,11 +2021,14 @@ impl<'a> Dispatcher<'a> {
             // still missing one, queued before that rule held or edited by
             // hand since, is refused rather than given one.
             if tasks[index].front.base.is_none() {
-                report.problems.push(format!(
-                    "{}: has no `base:` — edit the task file to add one, or `queue remove` it \
-                     and resubmit with `queue add --base`",
-                    tasks[index].id(),
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::TaskNoBase,
+                        "has no `base:` — edit the task file to add one, or `queue remove` it \
+                         and resubmit with `queue add --base`",
+                    )
+                    .task(tasks[index].id()),
+                );
                 continue;
             }
 
@@ -1998,14 +2036,20 @@ impl<'a> Dispatcher<'a> {
             // a missing `base:` does just above — rather than the whole run:
             // see [`base_problem`] for what each of its two shapes means.
             if let Some((reason, fix)) = base_problem(self.repo, &tasks[index], &mut remote_cache) {
-                report.problems.push(format!("{reason} — {fix}"));
+                report.problems.push(
+                    Problem::new(Kind::TaskBaseConflict, format!("{reason} — {fix}"))
+                        .task(tasks[index].id()),
+                );
                 continue;
             }
 
             let pipeline = match self.pipelines.for_task(&tasks[index]) {
                 Ok(pipeline) => pipeline.clone(),
                 Err(err) => {
-                    report.problems.push(format!("{err:#}"));
+                    report.problems.push(
+                        Problem::new(Kind::PipelineUnresolved, format!("{err:#}"))
+                            .task(tasks[index].id()),
+                    );
                     continue;
                 }
             };
@@ -2054,11 +2098,22 @@ impl<'a> Dispatcher<'a> {
                 }
 
                 let Some(this_step) = pipeline.step(&stage).cloned() else {
-                    report.problems.push(format!(
-                        "{}: sitting on `{stage}`, which pipeline `{}` does not define",
-                        tasks[index].id(),
-                        pipeline.name
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::TaskStepUndefined,
+                            format!(
+                                "sitting on a step that pipeline `{}` does not define",
+                                pipeline.name
+                            ),
+                        )
+                        .task(tasks[index].id())
+                        .step(&stage)
+                        .shown(format!(
+                            "{}: sitting on `{stage}`, which pipeline `{}` does not define",
+                            tasks[index].id(),
+                            pipeline.name
+                        )),
+                    );
                     continue 'tasks;
                 };
 
@@ -2138,12 +2193,17 @@ impl<'a> Dispatcher<'a> {
                 }
             }
             let Some(step) = step else {
-                report.problems.push(format!(
-                    "{}: fall-through did not settle on a step within {} tries — \
-                     the pipeline's `on_pass` wiring likely cycles",
-                    tasks[index].id(),
-                    pipeline.steps.len() + 1,
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::RouteFallThrough,
+                        format!(
+                            "fall-through did not settle on a step within {} tries — \
+                             the pipeline's `on_pass` wiring likely cycles",
+                            pipeline.steps.len() + 1,
+                        ),
+                    )
+                    .task(tasks[index].id()),
+                );
                 continue;
             };
 
@@ -2277,11 +2337,22 @@ impl<'a> Dispatcher<'a> {
                                 ));
                             }
                             Err(err) => {
-                                report.problems.push(format!(
-                                    "{id}: could not stop the lane of `{}`, which is a command \
-                                     step now, so the command is not started: {err:#}",
-                                    step.id
-                                ));
+                                report.problems.push(
+                                    Problem::new(
+                                        Kind::LaneStopFailed,
+                                        format!(
+                                            "could not stop the lane left from when this step was \
+                                             an agent step, so the command is not started: {err:#}"
+                                        ),
+                                    )
+                                    .task(&id)
+                                    .step(&step.id)
+                                    .shown(format!(
+                                        "{id}: could not stop the lane of `{}`, which is a command \
+                                         step now, so the command is not started: {err:#}",
+                                        step.id
+                                    )),
+                                );
                                 continue;
                             }
                         }
@@ -2658,11 +2729,24 @@ impl<'a> Dispatcher<'a> {
                                 // task, on every pass after it. The message
                                 // stays on the record for the next pass.
                                 if let Err(err) = self.mux.prompt(&lane.name, &next) {
-                                    report.problems.push(format!(
-                                        "{}: could not send `{}` its next opening message, will retry: {err:#}",
-                                        tasks[index].id(),
-                                        step.id
-                                    ));
+                                    report.problems.push(
+                                        Problem::new(
+                                            Kind::LanePromptFailed,
+                                            format!(
+                                                "could not send its next opening message, \
+                                                 will retry: {}",
+                                                crate::problem_log::said_without_lane(&err)
+                                            ),
+                                        )
+                                        .task(tasks[index].id())
+                                        .step(&step.id)
+                                        .shown(format!(
+                                            "{}: could not send `{}` its next opening message, \
+                                             will retry: {err:#}",
+                                            tasks[index].id(),
+                                            step.id
+                                        )),
+                                    );
                                     continue;
                                 }
                                 if let Some(record) = self.lanes.get_mut(&lane.name) {
@@ -2805,7 +2889,7 @@ impl<'a> Dispatcher<'a> {
             match crate::tracking::fire(self.repo, task, stage, group_open) {
                 Ok(Some(kills)) => report.actions.push(refired_note(task.id(), stage, kills)),
                 Ok(None) => {}
-                Err(err) => report.problems.push(hook_not_started_line(task.id(), &err)),
+                Err(err) => report.problems.push(hook_not_started(task.id(), &err)),
             }
             // `blocked` and `paused` hooks hold nothing, so no gate below
             // reads them and nothing would ever end one that hangs: the task
@@ -2817,7 +2901,7 @@ impl<'a> Dispatcher<'a> {
             {
                 report
                     .problems
-                    .push(untracked_event_line(task.id(), stage, &timeout_reason()));
+                    .push(untracked_event_problem(task.id(), stage, &timeout_reason()));
             }
         }
         if stage == crate::pipeline::QUEUED {
@@ -2901,7 +2985,7 @@ impl<'a> Dispatcher<'a> {
                             kills,
                         )),
                         Ok(None) => {}
-                        Err(err) => report.problems.push(hook_not_started_line(task.id(), &err)),
+                        Err(err) => report.problems.push(hook_not_started(task.id(), &err)),
                     }
                 }
                 match self.tracking_gate(task, crate::pipeline::STARTED) {
@@ -3191,12 +3275,23 @@ impl<'a> Dispatcher<'a> {
         // held task printed `nothing to do`. Said once, on the pass that
         // stops it, the way `pause_for_missing_start_branch` says its own.
         report.moved = true;
-        report.problems.push(format!(
-            "{}: {} log: {}",
-            crate::commands::HOOK_FAILURE_LABEL,
-            crate::tracking::stopped_sentence(task.id(), stage, reason),
-            crate::repo::shorten_home(&log_path),
-        ));
+        let stopped = crate::tracking::stopped_sentence(task.id(), stage, reason);
+        let said = |sentence: &str| {
+            format!(
+                "{}: {sentence} log: {}",
+                crate::commands::HOOK_FAILURE_LABEL,
+                crate::repo::shorten_home(&log_path),
+            )
+        };
+        let without_task = stopped
+            .strip_prefix(&format!("{} ", task.id()))
+            .unwrap_or(&stopped);
+        report.problems.push(
+            Problem::new(Kind::HookStopped, said(without_task))
+                .task(task.id())
+                .field("event", stage)
+                .shown(said(&stopped)),
+        );
         Ok(())
     }
 
@@ -3244,11 +3339,16 @@ impl<'a> Dispatcher<'a> {
         );
         self.persist(task)?;
         report.moved = true;
-        report.problems.push(format!(
-            "paused `{}`: it starts from `{branch}`, which doesn't exist. set `starts_from:` in \
-             the task front matter and resume.",
-            task.id()
-        ));
+        report.problems.push(
+            Problem::new(
+                Kind::TaskPaused,
+                format!(
+                    "paused: it starts from `{branch}`, which doesn't exist. set `starts_from:` in \
+                     the task front matter and resume."
+                ),
+            )
+            .task(task.id()),
+        );
         Ok(())
     }
 
@@ -3646,7 +3746,11 @@ impl<'a> Dispatcher<'a> {
             // reason to abandon this one: every other task still deserves
             // its turn.
             if let Err(err) = self.mux.stop_lane(&lane.name, &lane.pane_id) {
-                report.problems.push(format!("{}: {err:#}", lane.name));
+                report.problems.push(
+                    Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                        .task(task_id)
+                        .step(step_id),
+                );
                 return false;
             }
             let record = self.lanes.remove(&lane.name).unwrap_or_else(|| {
@@ -3722,7 +3826,11 @@ impl<'a> Dispatcher<'a> {
         // `dispatch.autofocus_panes` off leaves a person's focus where it is.
         let autofocus = self.repo.config.dispatch.autofocus_panes;
         if autofocus && let Err(err) = self.mux.focus_lane(&lane.name) {
-            report.problems.push(format!("{}: {err:#}", lane.name));
+            report.problems.push(
+                Problem::new(Kind::LaneFocusFailed, format!("{err:#}"))
+                    .task(task_id)
+                    .step(step_id),
+            );
         }
         let stage = task.map(|t| t.stage()).unwrap_or(crate::pipeline::BLOCKED);
         let and_focused = if autofocus { " and focused" } else { "" };
@@ -4822,7 +4930,12 @@ impl<'a> Dispatcher<'a> {
                 step.id
             );
             task.log_status(&reason);
-            crate::problem_log::append(self.repo, &reason);
+            crate::problem_log::append(
+                self.repo,
+                &Problem::new(Kind::LaunchFailed, reason)
+                    .task(task.id())
+                    .step(&step.id),
+            );
         }
         Some(destination)
     }
@@ -4886,7 +4999,12 @@ impl<'a> Dispatcher<'a> {
             mmss(bound)
         );
         task.log_status(&reason);
-        crate::problem_log::append(self.repo, &reason);
+        crate::problem_log::append(
+            self.repo,
+            &Problem::new(Kind::LaunchFailed, reason)
+                .task(task.id())
+                .step(&step.id),
+        );
         Some(
             step.on_fail
                 .clone()
@@ -4988,11 +5106,14 @@ impl<'a> Dispatcher<'a> {
             // silence is what made a pipeline opening on a `run:` step look
             // like an empty queue.
             let Some(agent_name) = step.agent.clone() else {
-                report.problems.push(format!(
-                    "{}: `{}` reached the scheduler with no `agent:`",
-                    tasks[candidate.task_index].id(),
-                    step.id
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::StepNoAgent,
+                        format!("`{}` reached the scheduler with no `agent:`", step.id),
+                    )
+                    .task(tasks[candidate.task_index].id())
+                    .step(&step.id),
+                );
                 continue;
             };
             // A missing profile is a per-candidate problem, the same as a
@@ -5005,12 +5126,18 @@ impl<'a> Dispatcher<'a> {
             let profile = match self.repo.config.agent(&agent_name) {
                 Ok(profile) => profile.clone(),
                 Err(err) => {
-                    report.problems.push(format!(
-                        "{}: `{}` names agent profile `{agent_name}`, which config does not \
-                         define ({err})",
-                        tasks[candidate.task_index].id(),
-                        step.id
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::StepAgentUndefined,
+                            format!(
+                                "`{}` names agent profile `{agent_name}`, which config does not \
+                                 define ({err})",
+                                step.id
+                            ),
+                        )
+                        .task(tasks[candidate.task_index].id())
+                        .step(&step.id),
+                    );
                     continue;
                 }
             };
@@ -5363,7 +5490,11 @@ impl<'a> Dispatcher<'a> {
                     for old in &boot.replaced {
                         match close_limit_pane(self.mux, tabs, old) {
                             Ok(()) => early.closed.push(old.clone()),
-                            Err(err) => report.problems.push(format!("{}: {err:#}", boot.name)),
+                            Err(err) => report.problems.push(
+                                Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                                    .task(task.id())
+                                    .step(&step.id),
+                            ),
                         }
                     }
                     // A pane that was not closed, whether it would not or
@@ -5766,11 +5897,19 @@ impl<'a> Dispatcher<'a> {
                     // The task was launched from this pipeline, so this is a
                     // pipeline that went missing mid-pass. Say so, and let the
                     // failure route as it was, rather than strand the task.
-                    report.problems.push(format!(
-                        "{}: `{}`'s loop limit was not checked: {err:#}",
-                        task.id(),
-                        step.id
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::RouteLoopUnchecked,
+                            format!("the loop limit was not checked: {err:#}"),
+                        )
+                        .task(task.id())
+                        .step(&step.id)
+                        .shown(format!(
+                            "{}: `{}`'s loop limit was not checked: {err:#}",
+                            task.id(),
+                            step.id
+                        )),
+                    );
                     destination
                 }
             };
@@ -5864,10 +6003,14 @@ impl<'a> Dispatcher<'a> {
         let Some(run) = step.run.clone() else {
             // Refused at load, so reaching this means a pipeline was rewritten
             // under a running task. Say so rather than silently parking it.
-            report.problems.push(format!(
-                "{id}: step `{}` is kind `command` but names no `run:`",
-                step.id
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::StepNoRun,
+                    format!("step `{}` is kind `command` but names no `run:`", step.id),
+                )
+                .task(&id)
+                .step(&step.id),
+            );
             return Ok(None);
         };
         let runs = crate::command_step::Runs::new(&self.repo.commands_dir());
@@ -6016,10 +6159,12 @@ impl<'a> Dispatcher<'a> {
                                 Err(err) => {
                                     crate::problem_log::append(
                                         self.repo,
-                                        &format!(
-                                            "{id}: could not keep the log of `{}`: {err:#}",
-                                            step.id
-                                        ),
+                                        &Problem::new(
+                                            Kind::CommandLogUnkept,
+                                            format!("could not keep the log of the run: {err:#}"),
+                                        )
+                                        .task(&id)
+                                        .step(&step.id),
                                     );
                                     None
                                 }
@@ -6424,7 +6569,11 @@ impl<'a> Dispatcher<'a> {
         for old in &before {
             match close_limit_pane(self.mux, tabs, old) {
                 Ok(()) => closed.push(old.clone()),
-                Err(err) => report.problems.push(format!("{}: {err:#}", step.id)),
+                Err(err) => report.problems.push(
+                    Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                        .task(task.id())
+                        .step(&step.id),
+                ),
             }
         }
         let started = self.start_command_in_pane(
@@ -6441,7 +6590,11 @@ impl<'a> Dispatcher<'a> {
             for old in after.iter().chain(beside.as_ref()) {
                 match close_limit_pane(self.mux, tabs, old) {
                     Ok(()) => closed.push(old.clone()),
-                    Err(err) => report.problems.push(format!("{}: {err:#}", step.id)),
+                    Err(err) => report.problems.push(
+                        Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                            .task(task.id())
+                            .step(&step.id),
+                    ),
                 }
             }
         }
@@ -6521,9 +6674,10 @@ impl<'a> Dispatcher<'a> {
                 Ok(()) => {
                     self.memory.tab_labels.insert(tab, label);
                 }
-                Err(err) => report
-                    .problems
-                    .push(format!("could not name tab {tab}: {err:#}")),
+                Err(err) => report.problems.push(Problem::new(
+                    Kind::TabFailed,
+                    format!("could not name tab {tab}: {err:#}"),
+                )),
             }
         }
     }
@@ -6921,11 +7075,17 @@ impl<'a> Dispatcher<'a> {
                 }
                 Err(err) => {
                     *task = before;
-                    report.problems.push(format!(
-                        "{}: could not save the Status Log line for background `{step_id}`: \
-                         {err:#}",
-                        task.id()
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::CommandUnbanked,
+                            format!(
+                                "could not save the Status Log line for the background run: \
+                                 {err:#}"
+                            ),
+                        )
+                        .task(task.id())
+                        .step(step_id),
+                    );
                     return false;
                 }
             }
@@ -6934,11 +7094,15 @@ impl<'a> Dispatcher<'a> {
         // The run was unbanked when it was checked above, so a `false` here
         // after a saved line can only be a failed append.
         if !bank_command_run(self.repo, task, step_id, Some(pipeline), finished, false) && wrote {
-            report.problems.push(format!(
-                "{}: wrote the Status Log line for background `{step_id}` but could not bank \
-                 the run to the usage ledger, so the next pass will write it again",
-                task.id()
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::CommandUnbanked,
+                    "wrote the Status Log line for the background run but could not bank \
+                     the run to the usage ledger, so the next pass will write it again",
+                )
+                .task(task.id())
+                .step(step_id),
+            );
         }
         true
     }
@@ -7256,7 +7420,11 @@ pub(crate) fn persist_task(
         // task.
         crate::problem_log::append(
             repo,
-            &format!("{}: task lock still held, saving without it", task.id()),
+            &Problem::new(
+                Kind::LockTaskHeld,
+                "task lock still held, saving without it",
+            )
+            .task(task.id()),
         );
     }
     // A load failure here (briefly unreadable mid-write by someone else) is
@@ -7312,13 +7480,18 @@ fn take_back_fresh_cut(
         if let Some(path) = task.front.worktree_path.as_deref()
             && let Err(err) = mux.remove_checkout(path)
         {
-            report.problems.push(format!(
-                "{}: its worktree {} could not be removed after the task was unqueued: {err:#}. \
-                 run `{}`",
-                task.id(),
-                path.display(),
-                crate::mux::remove_by_hand_command(&repo.root, path)
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::WorktreeRemoveFailed,
+                    format!(
+                        "its worktree {} could not be removed after the task was unqueued: \
+                         {err:#}. run `{}`",
+                        path.display(),
+                        crate::mux::remove_by_hand_command(&repo.root, path)
+                    ),
+                )
+                .task(task.id()),
+            );
         }
         let _ = mux.close_workspace(workspace);
     }
@@ -8597,7 +8770,7 @@ struct EarlyCloses {
     closed: Vec<String>,
     /// What went wrong closing them, for the report: the boot goes on
     /// without them.
-    problems: Vec<String>,
+    problems: Vec<Problem>,
 }
 
 /// Put back the records of lanes that were taken out of `lanes` to close their
@@ -9319,7 +9492,11 @@ fn prepare_boot(
     for old in &before {
         match close_limit_pane(mux, tabs, old) {
             Ok(()) => early.closed.push(old.clone()),
-            Err(err) => early.problems.push(format!("{name}: {err:#}")),
+            Err(err) => early.problems.push(
+                Problem::new(Kind::LaneStopFailed, format!("{err:#}"))
+                    .task(task.id())
+                    .step(&step.id),
+            ),
         }
     }
     let (pane_id, replaced) = match fresh_pane {
@@ -10212,12 +10389,15 @@ pub(crate) fn load_lane_records(repo: &Repo) -> HashMap<String, LaneRecord> {
             let kept = std::fs::write(&bad, &raw).is_ok();
             crate::problem_log::append(
                 repo,
-                &format!(
-                    "lanes.json did not parse ({err}) — {}; starting this pass from no lane records",
-                    match kept {
-                        true => format!("kept a copy at {}", bad.display()),
-                        false => "could not keep a copy".to_string(),
-                    }
+                &Problem::new(
+                    Kind::LanesUnparsable,
+                    format!(
+                        "lanes.json did not parse ({err}) — {}; starting this pass from no lane records",
+                        match kept {
+                            true => format!("kept a copy at {}", bad.display()),
+                            false => "could not keep a copy".to_string(),
+                        }
+                    ),
                 ),
             );
             HashMap::new()
@@ -11936,10 +12116,14 @@ mod tests {
             report
                 .problems
                 .iter()
-                .any(|p| p.contains("demo") && p.contains("base:")),
+                .any(|p| p.to_string().contains("demo") && p.contains("base:")),
             "{:?}",
             report.problems
         );
+        // The log's line leads with the kind and carries the task as a field.
+        let line = report.problems[0].line();
+        assert!(line.starts_with("task.no-base  v="), "{line}");
+        assert!(line.contains(" task=demo  has no `base:`"), "{line}");
 
         let task = reload(&path);
         assert_eq!(task.stage(), "queued");
@@ -14787,12 +14971,7 @@ mod tests {
              boots should cost",
             boot_time * 3,
         );
-        assert_eq!(
-            report.problems,
-            Vec::<String>::new(),
-            "{:?}",
-            report.problems
-        );
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
     }
 
     /// Every claimed candidate carries a boot mark naming its step for as
@@ -15312,7 +15491,7 @@ mod tests {
         let held: Vec<_> = report
             .problems
             .iter()
-            .filter(|p| p.contains("`stranded`"))
+            .filter(|p| p.to_string().contains("`stranded`"))
             .collect();
         assert_eq!(held.len(), 1, "{:?}", report.problems);
         assert!(held[0].contains("`retired` is gone"), "{}", held[0]);
@@ -25664,10 +25843,9 @@ mod tests {
         for _ in 0..2 {
             let report = run_pass(&repo, &mux);
             assert!(
-                report
-                    .problems
-                    .iter()
-                    .any(|p| p.contains("`leaf` depends on `d1`, which is not a task")),
+                report.problems.iter().any(|p| p
+                    .to_string()
+                    .contains("`leaf` depends on `d1`, which is not a task")),
                 "problems: {:?}",
                 report.problems
             );
@@ -27412,11 +27590,10 @@ mod tests {
         let report = run_pass(&repo, &mux);
 
         assert!(
-            report.problems.contains(
-                &"task `held` is based on `elsewhere` but depends on `first`, which is based on \
-                  `work` — a chain has one base. set `base:` in held to `work`."
-                    .to_string()
-            ),
+            report.problems.iter().any(|p| p.to_string()
+                == "task `held` is based on `elsewhere` but depends on `first`, which is based \
+                    on `work` — a chain has one base. set `base:` in held to `work`."
+                && p.sentence().starts_with("is based on `elsewhere`")),
             "{:?}",
             report.problems
         );
@@ -27445,10 +27622,11 @@ mod tests {
             Some("task/nowhere")
         );
         assert!(task.front.worktree_path.is_none());
+        let said: Vec<String> = report.problems.iter().map(ToString::to_string).collect();
         assert_eq!(
-            report.problems,
+            said,
             vec![
-                "paused `demo`: it starts from `task/nowhere`, which doesn't exist. set \
+                "demo: paused: it starts from `task/nowhere`, which doesn't exist. set \
                  `starts_from:` in the task front matter and resume."
                     .to_string()
             ]
@@ -28117,7 +28295,20 @@ mod tests {
             });
         });
         let mux = FakeMux::new(vec![]);
-        run_pass(&repo, &mux);
+        let report = run_pass(&repo, &mux);
+
+        // The hold used to push a message with a newline in it, whose second
+        // line carried no timestamp of its own. It is one line now.
+        let holds: Vec<String> = report
+            .problems
+            .iter()
+            .map(|p| p.line())
+            .filter(|line| line.starts_with("teardown.held  "))
+            .collect();
+        assert_eq!(holds.len(), 1, "{:?}", report.problems);
+        assert!(!holds[0].contains('\n'), "{}", holds[0]);
+        assert!(holds[0].contains("task=demo"), "{}", holds[0]);
+        assert!(holds[0].ends_with("spoolway resume demo"), "{}", holds[0]);
 
         assert!(path.exists(), "the task must stay queued, not be archived");
         assert!(!repo.archive_dir().join("demo.md").exists());
@@ -31248,8 +31439,8 @@ mod tests {
 
         let problems = reap();
         assert!(
-            problems.iter().any(|p| p.contains("demo")
-                && p.contains("`implement`")
+            problems.iter().any(|p| p.to_string().contains("demo")
+                && p.line().contains(" step=implement  ")
                 && p.contains("usage ledger")),
             "{problems:?}"
         );
@@ -34860,7 +35051,10 @@ exit 0"#,
         let problem = report
             .problems
             .iter()
-            .find(|p| p.contains("demo stopped because its issue could not be marked as queued"))
+            .find(|p| {
+                p.to_string()
+                    .contains("demo stopped because its issue could not be marked as queued")
+            })
             .unwrap_or_else(|| panic!("no problem line: {:?}", report.problems));
         assert!(
             problem.contains("(the hook ran longer than 10m and was stopped)")
@@ -34907,7 +35101,7 @@ exit 0"#,
         let report = run_pass(&repo, &mux);
 
         assert!(
-            report.problems.iter().any(|p| p.contains(
+            report.problems.iter().any(|p| p.to_string().contains(
                 "the issue for demo was not updated when it was paused \
                      (the hook ran longer than 10m and was stopped). the task is fine."
             ) && !p.contains("issue_tracking")),
@@ -34943,9 +35137,14 @@ exit 0"#,
     #[test]
     fn hook_lines_that_are_not_stops_read_in_plain_words() {
         let err = anyhow::anyhow!("no such file");
+        let not_started = hook_not_started("demo", &err);
         assert_eq!(
-            hook_not_started_line("demo", &err),
+            not_started.to_string(),
             "issue tracker: the hook for demo could not start (no such file)."
+        );
+        assert_eq!(
+            not_started.sentence(),
+            "issue tracker: the hook could not start (no such file)."
         );
         let reason = timeout_reason();
         assert_eq!(
@@ -34957,6 +35156,18 @@ exit 0"#,
             untracked_event_line("demo", crate::pipeline::PAUSED, &reason),
             "issue tracker: the issue for demo was not updated when it was paused \
              (the hook ran longer than 10m and was stopped). the task is fine."
+        );
+        // The log's sentence leaves the task to its field, and stdout keeps
+        // the line above.
+        let stopped = untracked_event_problem("demo", crate::pipeline::PAUSED, &reason);
+        assert_eq!(
+            stopped.sentence(),
+            "issue tracker: its issue was not updated when it was paused \
+             (the hook ran longer than 10m and was stopped). the task is fine."
+        );
+        assert_eq!(
+            stopped.to_string(),
+            untracked_event_line("demo", crate::pipeline::PAUSED, &reason)
         );
     }
 
@@ -34985,11 +35196,15 @@ exit 0"#,
         }
         assert_eq!(reload(&path).stage(), crate::pipeline::HOOK_FAILED);
         assert!(
-            problems.iter().any(|p| p.starts_with(
+            problems.iter().any(|p| p.to_string().starts_with(
                 "issue tracker: demo stopped because its issue could not be marked as \
                      queued (error connecting to api.github.com). fix that, then run \
                      `spoolway resume demo`. log: "
-            ) && p.ends_with("queued.log")
+            ) && p.sentence().starts_with(
+                "issue tracker: stopped because its issue could not be marked as \
+                     queued (error connecting to api.github.com). fix that, then run \
+                     `spoolway resume demo`. log: "
+            ) && p.sentence().ends_with("queued.log")
                 && !p.contains("exit 7")),
             "{problems:?}"
         );
