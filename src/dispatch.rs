@@ -1187,6 +1187,33 @@ fn no_report(task: &str, step: &str, reminders: u32, what: &str) -> Problem {
         .field("reminders", reminders)
 }
 
+/// The `prompt.stalled` line: a message sat unsent in a lane's input box
+/// until spoolway pressed Enter again. It carries no cause, because the cause
+/// is the same every time and Claude stalls often.
+fn prompt_stalled(task: &str, step: &str) -> Problem {
+    Problem::new(
+        Kind::PromptStalled,
+        "the prompt sat unsent until Enter was pressed again",
+    )
+    .task(task)
+    .step(step)
+}
+
+/// The `lane.trust-dialog` condition for a lane waiting on its agent's trust
+/// dialog for `folder`. The folder is in the sentence and not a field, so a
+/// path with a space in it stays whole.
+fn trust_dialog(task: &str, step: &str, folder: &Path) -> Problem {
+    Problem::new(
+        Kind::LaneTrustDialog,
+        format!(
+            "waiting for a person to answer the trust dialog for {}",
+            folder.display()
+        ),
+    )
+    .task(task)
+    .step(step)
+}
+
 /// The `lane.limit` condition for a lane whose transcript ends in `limit`.
 ///
 /// The key is the task, step, model and window, so a reset time that moves
@@ -2770,6 +2797,21 @@ impl<'a> Dispatcher<'a> {
                         // (settles or vanishes like any other lane).
                         Some(lane) if lane.status == LaneStatus::Blocked => {
                             self.raise_limit_of_unsettled(lane, tasks[index].id(), &step, report);
+                            // Raised on every pass the lane is found waiting,
+                            // so the open-conditions file closes it on the
+                            // first pass that does not: the lane is past the
+                            // dialog, or gone.
+                            if let Some(folder) = self
+                                .lanes
+                                .get(&lane.name)
+                                .and_then(|record| record.untrusted.as_deref())
+                            {
+                                report.problems.push(trust_dialog(
+                                    tasks[index].id(),
+                                    &step.id,
+                                    folder,
+                                ));
+                            }
                             self.unpark_quietly(&mut tasks[index], &step, report)?;
                         }
 
@@ -2819,7 +2861,13 @@ impl<'a> Dispatcher<'a> {
                                 // error would fail the whole pass, for every
                                 // task, on every pass after it. The message
                                 // stays on the record for the next pass.
-                                if let Err(err) = self.mux.prompt(&lane.name, &next) {
+                                let sent = self.mux.prompt_noting_stall(&lane.name, &next);
+                                if let Ok(true) = sent {
+                                    report
+                                        .problems
+                                        .push(prompt_stalled(tasks[index].id(), &step.id));
+                                }
+                                if let Err(err) = sent {
                                     report.problems.push(
                                         Problem::new(
                                             Kind::LanePromptFailed,
@@ -4963,7 +5011,9 @@ impl<'a> Dispatcher<'a> {
         }
 
         let nudge = crate::compose::reminder_prompt(task, pipeline, step, self.unattended);
-        self.mux.prompt(&lane.name, &nudge)?;
+        if self.mux.prompt_noting_stall(&lane.name, &nudge)? {
+            report.problems.push(prompt_stalled(task.id(), &step.id));
+        }
         // Baselined *after* the nudge lands, not before. A lane with no
         // session to read its transcript by falls back to hashing the pane
         // itself, and typing the nudge into that pane is a write by this
@@ -5107,7 +5157,9 @@ impl<'a> Dispatcher<'a> {
     /// &report.problems`.
     ///
     /// Below the ceiling this is the whole of it: `None`, and the task stays
-    /// on `step` for the next pass to try again. At the ceiling the reason is
+    /// on `step` for the next pass to try again. Each such attempt writes a
+    /// `launch.retry` line, so a launch that succeeds on its third try leaves
+    /// a trace. At the ceiling the reason is
     /// written once more, in full — to the task's own `## Status Log`,
     /// directly, the same way [`crate::commands::apply_loop_budget`] writes
     /// its own spent-budget note before handing back a destination for the
@@ -5156,6 +5208,16 @@ impl<'a> Dispatcher<'a> {
             step.id,
         ));
         if attempt < MAX_LAUNCH_FAILURES {
+            // Written here and not through `report.problems`: the notice
+            // above already prints the failure on stdout, and a problem
+            // pushed there would print it a second time.
+            crate::problem_log::append(
+                self.repo,
+                &Problem::new(Kind::LaunchRetry, format!("{err:#}"))
+                    .task(task.id())
+                    .step(&step.id)
+                    .field("attempt", attempt),
+            );
             return None;
         }
         let on_fail = match fault {
@@ -5967,6 +6029,18 @@ impl<'a> Dispatcher<'a> {
                         Ok(())
                     };
                     let name = started.name;
+                    if let Some(why) = &started.fresh {
+                        report.problems.push(
+                            Problem::new(Kind::SessionFresh, why)
+                                .task(task.id())
+                                .step(&pending[i].step.id),
+                        );
+                    }
+                    if started.stalled {
+                        report
+                            .problems
+                            .push(prompt_stalled(task.id(), &pending[i].step.id));
+                    }
                     let action = match &started.note {
                         Some(note) => format!("started {name} — {note}"),
                         None => format!("started {name}"),
@@ -8732,6 +8806,9 @@ struct Boot {
     /// Where the lane's branch stood when it started — see [`Started::head`].
     head: String,
     note: Option<String>,
+    /// Why a step that meant to continue an earlier session opens fresh, for
+    /// the `session.fresh` line — see [`Started::fresh`].
+    fresh: Option<String>,
     /// Whether `task.front.resume` named this step — spent by
     /// [`finish_launch_bookkeeping`], never here: a boot whose `start_lane`
     /// goes on to fail must find the flag exactly as it left it, for the
@@ -8973,24 +9050,31 @@ fn boot_prompt(mux: &dyn Mux, boot: &Boot, persisted: bool) -> Result<Started> {
             model: boot.model.clone(),
             head: boot.head.clone(),
             note: boot.note.clone(),
+            fresh: boot.fresh.clone(),
+            stalled: false,
             persisted,
             opening: boot.prompts.clone(),
         });
     }
-    if let Err(err) = mux.prompt(&boot.name, &boot.prompts[0]) {
-        let _ = mux.stop_lane(&boot.name, &boot.pane_id);
-        // The one boot failure that can happen after its own stage move
-        // already landed — see [`StageMovedBeforeFailure`]'s own doc. Every
-        // earlier failure — `prepare_boot`'s and `boot_start_lane`'s both —
-        // returns before that write.
-        return Err(anyhow::Error::new(StageMovedBeforeFailure { persisted }).context(err));
-    }
+    let stalled = match mux.prompt_noting_stall(&boot.name, &boot.prompts[0]) {
+        Ok(stalled) => stalled,
+        Err(err) => {
+            let _ = mux.stop_lane(&boot.name, &boot.pane_id);
+            // The one boot failure that can happen after its own stage move
+            // already landed — see [`StageMovedBeforeFailure`]'s own doc. Every
+            // earlier failure — `prepare_boot`'s and `boot_start_lane`'s both —
+            // returns before that write.
+            return Err(anyhow::Error::new(StageMovedBeforeFailure { persisted }).context(err));
+        }
+    };
     Ok(Started {
         name: boot.name.clone(),
         session: boot.session.clone(),
         model: boot.model.clone(),
         head: boot.head.clone(),
         note: boot.note.clone(),
+        fresh: boot.fresh.clone(),
+        stalled,
         persisted,
         opening: boot.prompts[1..].to_vec(),
     })
@@ -9550,10 +9634,24 @@ fn prepare_boot(
     // is looked up for it, and `finish_launch_bookkeeping` still spends the
     // flag. The unattended `blocked` step takes its `session:` from
     // `unattended.blocked_session`, so the same `step.session` check covers it.
-    let one_shot = (resuming && !restarting && step.session)
+    //
+    // A resume that finds nothing, or only a cold session, still opens fresh;
+    // `fresh` says why, for the `session.fresh` line.
+    let mut fresh = None;
+    let one_shot = match (resuming && !restarting && step.session)
         .then(|| lane_session_in(repo, ledger, &name, &key))
-        .flatten()
-        .filter(|(kind, session)| !session_is_cold(lifetime, kind, session));
+    {
+        Some(Some((kind, session))) if session_is_cold(lifetime, &kind, &session) => {
+            fresh = SessionMiss::Stale.reason(&model);
+            None
+        }
+        Some(Some(found)) => Some(found),
+        Some(None) => {
+            fresh = Some("the session was not found; opened fresh".to_string());
+            None
+        }
+        None => None,
+    };
     // `session:` is a different question from the one-shot flag, not a
     // fallback for it — a task coming back from `blocked` names an exact
     // session to continue, and a miss there says that lane's session is
@@ -9563,7 +9661,10 @@ fn prepare_boot(
         (false, true) => match carried_session(repo, pipeline, task, step, profile, &model, ledger)
         {
             Ok(found) => (Some(found), None),
-            Err(reason) => (None, Some(reason.describe(step.prompt_name(), &model))),
+            Err(reason) => {
+                fresh = reason.reason(&model);
+                (None, Some(reason.describe(step.prompt_name(), &model)))
+            }
         },
         _ => (None, None),
     };
@@ -9571,8 +9672,23 @@ fn prepare_boot(
     // rather than the one-shot flag — decides which prompt a resumed lane
     // reads, so it is settled before either is consumed below.
     let via_session = !resuming && carried.is_some();
-    let previous = one_shot
-        .or(carried)
+    let found = one_shot.or(carried);
+    // A session was found and is not what this lane would continue: it
+    // belongs to another agent kind, or this kind cannot resume at all.
+    if let Some((kind, _)) = &found {
+        if *kind != profile.kind {
+            fresh = Some(format!(
+                "the earlier session belongs to `{kind}`, not `{}`; opened fresh",
+                profile.kind
+            ));
+        } else if !adapter.is_some_and(|adapter| adapter.resumes()) {
+            fresh = Some(format!(
+                "`{}` cannot resume a session; opened fresh",
+                profile.kind
+            ));
+        }
+    }
+    let previous = found
         .filter(|(kind, _)| *kind == profile.kind)
         .filter(|_| adapter.is_some_and(|adapter| adapter.resumes()));
     let session = match &previous {
@@ -9845,6 +9961,7 @@ fn prepare_boot(
         model,
         head,
         note: session_miss,
+        fresh,
         resuming,
         restarting,
         parked,
@@ -9894,6 +10011,15 @@ struct Started {
     /// conversation over — `None` on an ordinary step, and on a hit either
     /// way, because neither is worth a person's attention.
     note: Option<String>,
+    /// Why the step opened a fresh session when it meant to continue one,
+    /// where [`Started::note`] is only said on the board's action line. It
+    /// also covers a one-shot resume that was dropped, which `note` never
+    /// mentions. `None` when the session was continued, or none was meant to
+    /// be.
+    fresh: Option<String>,
+    /// Whether the first message sat unsent in the input box until Enter was
+    /// pressed again — the dispatcher writes `prompt.stalled` for it.
+    stalled: bool,
     /// Whether `finish_launch_bookkeeping`'s own stage-move write actually landed, or was
     /// dropped in favour of something — a `spoolway report`, a board
     /// keypress — that beat it to the task — see `persist_task`.
@@ -10011,10 +10137,14 @@ pub(crate) fn lane_session_in(
 /// in as many words for the pass that fell through to a fresh one instead.
 #[derive(Debug, PartialEq, Eq)]
 enum SessionMiss {
-    /// No earlier ledger entry for this task resolves to this prompt, or one
-    /// did but its transcript couldn't be read to size it — missing, rotated
-    /// away, or holding no assistant turn.
+    /// No earlier ledger entry for this task resolves to this prompt: the
+    /// step's first visit, which has nothing to carry over and is not worth a
+    /// `session.fresh` line.
     NotFound,
+    /// An earlier entry resolves to this prompt, but its transcript couldn't
+    /// be read to size it — missing, rotated away, or holding no assistant
+    /// turn.
+    Unreadable,
     /// Found, but its last turn is past `session_reuse_ctx`.
     OverSize,
     /// Found with a size ceiling enabled, but this model's window is unset,
@@ -10026,9 +10156,32 @@ enum SessionMiss {
 }
 
 impl SessionMiss {
+    /// The sentence of a `session.fresh` line: the same miss as
+    /// [`SessionMiss::describe`], without the prompt it names, because the
+    /// line already carries the task and step. `None` for a miss that is no
+    /// trouble: a first visit has no session to lose, and every `session:`
+    /// step would write a line on each task's first pass.
+    fn reason(&self, model: &str) -> Option<String> {
+        match self {
+            SessionMiss::NotFound => None,
+            SessionMiss::Unreadable => {
+                Some("the session's transcript could not be read; opened fresh".to_string())
+            }
+            SessionMiss::OverSize => {
+                Some("the session is over the declared size; opened fresh".to_string())
+            }
+            SessionMiss::WindowUnset => Some(format!(
+                "`{model}`'s context window is not set; opened fresh"
+            )),
+            SessionMiss::Stale => Some(format!(
+                "the session sat past `{model}`'s prompt_cache_ttl; opened fresh"
+            )),
+        }
+    }
+
     fn describe(&self, prompt: &str, model: &str) -> String {
         match self {
-            SessionMiss::NotFound => {
+            SessionMiss::NotFound | SessionMiss::Unreadable => {
                 format!("no readable earlier `{prompt}` session on this task — opened fresh")
             }
             SessionMiss::OverSize => {
@@ -10097,7 +10250,7 @@ fn carried_session(
             .filter(|window| *window > 0)
             .ok_or(SessionMiss::WindowUnset)?;
         let size =
-            crate::usage::last_turn(&entry.kind, &entry.session).ok_or(SessionMiss::NotFound)?;
+            crate::usage::last_turn(&entry.kind, &entry.session).ok_or(SessionMiss::Unreadable)?;
         if exceeds_percent(window, profile.session_reuse_ctx, size) {
             return Err(SessionMiss::OverSize);
         }
@@ -10776,6 +10929,10 @@ mod tests {
         /// a freshly started session never begins its turn — the lane is up,
         /// and `Mux::prompt` still comes back an error.
         refuse_prompt: bool,
+        /// Whether every prompt reports that it sat unsent until Enter was
+        /// pressed again, as one does under herdr when Claude's input box
+        /// swallows the first Enter.
+        stalls_prompts: bool,
         /// Whether a lane stands `Blocked` the moment it starts, as one does
         /// on Claude's trust dialog.
         blocks_on_start: bool,
@@ -10927,6 +11084,7 @@ mod tests {
                 refuse_start_pane_busy: false,
                 refuse_start_mid_turn: false,
                 refuse_prompt: false,
+                stalls_prompts: false,
                 blocks_on_start: false,
                 started_blocked: Mutex::new(Vec::new()),
                 refuse_start_named: None,
@@ -11095,6 +11253,11 @@ mod tests {
         /// on it: what herdr does for a step that shows no pane.
         fn cutting_checkouts_alone(mut self) -> FakeMux {
             self.cuts_checkout_alone = true;
+            self
+        }
+        /// A backend whose prompts all stall until a second Enter.
+        fn stalling_prompts(mut self) -> FakeMux {
+            self.stalls_prompts = true;
             self
         }
         fn refusing_to_start(mut self) -> FakeMux {
@@ -11653,6 +11816,9 @@ mod tests {
                 })
                 .or_insert_with(|| text.to_string());
             Ok(())
+        }
+        fn prompt_noting_stall(&self, name: &str, text: &str) -> Result<bool> {
+            self.prompt(name, text).map(|()| self.stalls_prompts)
         }
         fn read(&self, name: &str, _lines: usize) -> Result<String> {
             Ok(self
@@ -18949,6 +19115,40 @@ mod tests {
         );
     }
 
+    /// A launch that fails before the last attempt writes `launch.retry` with
+    /// the attempt and the cause, so a launch that succeeds on a later try
+    /// leaves a trace. The last attempt keeps its own `launch.failed` line.
+    #[test]
+    fn a_failed_launch_before_the_last_writes_launch_retry() {
+        let (repo, _root_guard) = fixture("launch-retry-line");
+        add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]).refusing_to_start();
+        let home = crate::scratch::root("launch-retry-line-home");
+
+        for _ in 0..MAX_LAUNCH_FAILURES {
+            with_home(&home, || run_pass(&repo, &mux));
+        }
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let retries: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("  launch.retry  "))
+            .collect();
+        assert_eq!(retries.len(), 2, "attempts 1 and 2 only: {log}");
+        for (line, attempt) in retries.iter().zip(1..) {
+            assert!(
+                line.contains(&format!(" task=demo step=implement attempt={attempt}  ")),
+                "{line}"
+            );
+            assert!(line.contains("agent_start_failed"), "{line}");
+        }
+        let failed = log
+            .lines()
+            .filter(|l| l.contains("  launch.failed  "))
+            .count();
+        assert_eq!(failed, 1, "the last attempt keeps its own line: {log}");
+    }
+
     /// The whole arc [`Dispatcher::note_launch_failure`] exists for, on the
     /// agent-lane road: three passes in a row that cannot even start `demo`'s
     /// lane park the task on `implement`'s own `on_fail` — `blocked`, in the
@@ -24202,6 +24402,106 @@ mod tests {
         );
     }
 
+    /// A `session:` step that finds an earlier session it cannot reuse writes
+    /// `session.fresh` with the reason. Before the kind existed the miss
+    /// reached only the action line and the Status Log.
+    #[test]
+    fn a_session_that_cannot_be_reused_writes_session_fresh() {
+        let (mut repo, _root_guard) = fixture("session-fresh-line");
+        add_task(&repo, "demo", "fix");
+        let kind = local_kind(&repo);
+        write_entry(&repo, "demo", "implement", &kind, "test-model", "gone");
+        repo.config.agents.get_mut("pi").unwrap().session_reuse_ctx = 60;
+        let report = Dispatcher::new(&repo, &session_pipelines(), &FakeMux::new(vec![]))
+            .pass(&mut || {})
+            .unwrap();
+
+        let lines = lines_of(&report, Kind::SessionFresh);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=fix  `test-model`'s context window is not set"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// The first visit of a `session:` step has no session to lose, so it
+    /// writes no `session.fresh`: every task would write one per such step.
+    #[test]
+    fn a_first_visit_to_a_session_step_writes_no_session_fresh() {
+        let (repo, _root_guard) = fixture("session-fresh-first-visit");
+        add_task(&repo, "demo", "fix");
+
+        let report = Dispatcher::new(&repo, &session_pipelines(), &FakeMux::new(vec![]))
+            .pass(&mut || {})
+            .unwrap();
+
+        assert!(
+            lines_of(&report, Kind::SessionFresh).is_empty(),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    /// A one-shot resume whose session is gone, or belongs to another agent
+    /// kind, opens fresh and says so. The shipped code dropped both without a
+    /// word, so no line was written at all.
+    #[test]
+    fn a_dropped_one_shot_resume_writes_session_fresh() {
+        let (repo, _root_guard) = fixture("session-fresh-one-shot");
+        add_task_with(&repo, "demo", "fix", |f| {
+            f.resume = Some("fix".into());
+        });
+
+        let report = Dispatcher::new(&repo, &session_pipelines(), &FakeMux::new(vec![]))
+            .pass(&mut || {})
+            .unwrap();
+        let lines = lines_of(&report, Kind::SessionFresh);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].ends_with("  the session was not found; opened fresh"),
+            "{}",
+            lines[0]
+        );
+
+        let (repo, _root_guard) = fixture("session-fresh-other-kind");
+        add_task_with(&repo, "demo", "fix", |f| {
+            f.resume = Some("fix".into());
+        });
+        record_lane(&repo, "demo · fix", "elsewhere", "other-agent");
+        let report = Dispatcher::new(&repo, &session_pipelines(), &FakeMux::new(vec![]))
+            .pass(&mut || {})
+            .unwrap();
+        let lines = lines_of(&report, Kind::SessionFresh);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains("belongs to `other-agent`") && lines[0].ends_with("opened fresh"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// A resume that does continue its session writes no `session.fresh`.
+    #[test]
+    fn a_continued_session_writes_no_session_fresh() {
+        let (repo, _root_guard) = fixture("session-fresh-continued");
+        add_task_with(&repo, "demo", "fix", |f| {
+            f.resume = Some("fix".into());
+        });
+        let kind = local_kind(&repo);
+        record_lane(&repo, "demo · fix", "one-shot-session", &kind);
+
+        let report = Dispatcher::new(&repo, &session_pipelines(), &FakeMux::new(vec![]))
+            .pass(&mut || {})
+            .unwrap();
+
+        assert!(
+            lines_of(&report, Kind::SessionFresh).is_empty(),
+            "{:?}",
+            report.problems
+        );
+    }
+
     /// A step that sets no `session:` of its own must not go asking by
     /// prompt just because an earlier step happens to share one — the whole
     /// of what criterion 5 asks for.
@@ -24865,13 +25165,13 @@ mod tests {
         assert_eq!(session, "newer-session");
     }
 
-    /// The four misses `carried_session` can report, each reached the way a
+    /// The five misses `carried_session` can report, each reached the way a
     /// real pass would reach it: no entry at all, an entry whose model prices
-    /// nowhere, an entry whose model is priced but whose transcript is too
-    /// big, and one that is well under size but whose store has sat past the
-    /// model's `prompt_cache_ttl`.
+    /// nowhere, an entry whose model is priced but has no transcript to read,
+    /// one whose transcript is too big, and one that is well under size but
+    /// whose store has sat past the model's `prompt_cache_ttl`.
     #[test]
-    fn carried_session_reports_which_of_the_four_misses_it_was() {
+    fn carried_session_reports_which_of_the_five_misses_it_was() {
         let (mut repo, _root_guard) = fixture("session-misses");
         // Priced separately from `test-model`, which the second assertion
         // below relies on staying unpriced.
@@ -24924,6 +25224,29 @@ mod tests {
             Err(SessionMiss::WindowUnset),
             "`test-model` is priced by neither table, so there is nothing to \
              measure the transcript against"
+        );
+
+        // A priced model with no transcript to read: the entry is found but
+        // cannot be sized, which is not the same as no entry at all.
+        write_entry(
+            &repo,
+            "demo",
+            "implement",
+            &kind,
+            "priced-model",
+            "no-transcript",
+        );
+        assert_eq!(
+            carried_session(
+                &repo,
+                pipeline,
+                &task,
+                step,
+                &profile,
+                "priced-model",
+                &crate::usage::LedgerTotals::from_entries(&crate::usage::read(&repo).unwrap())
+            ),
+            Err(SessionMiss::Unreadable)
         );
 
         // A newer entry under a model that *is* priced: found, and this time
@@ -34011,6 +34334,89 @@ mod tests {
         assert_eq!(
             load_lane_records(&repo)["demo · implement"].untrusted(),
             None
+        );
+    }
+
+    /// A lane that sits on Claude's trust dialog holds `lane.trust-dialog`
+    /// open for as long as it is `Blocked`, and the pass that finds it past
+    /// the dialog no longer raises it.
+    #[test]
+    fn a_lane_on_the_trust_dialog_raises_lane_trust_dialog_until_answered() {
+        let (mut repo, _root_guard) = fixture("trust-condition");
+        let profile = repo.config.agents.get_mut("pi").unwrap();
+        profile.kind = "claude".into();
+        profile.permission_mode = "auto".into();
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let name = "demo · implement";
+        let home = crate::platform::home_dir().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".claude.json"), r#"{"projects": {}}"#).unwrap();
+
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Blocked)]);
+        let report = run_pass_with(&repo, &mux, &pipelines);
+        let lines = lines_of(&report, Kind::LaneTrustDialog);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  waiting for a person"),
+            "{}",
+            lines[0]
+        );
+
+        let mux = FakeMux::new(vec![lane(&repo, name, LaneStatus::Idle)]);
+        let report = run_pass_with(&repo, &mux, &pipelines);
+        assert!(
+            lines_of(&report, Kind::LaneTrustDialog).is_empty(),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    /// A lane that is `Blocked` in a folder Claude already trusts is on some
+    /// other prompt, so it raises no `lane.trust-dialog`.
+    #[test]
+    fn a_blocked_lane_in_a_trusted_folder_raises_no_trust_dialog() {
+        let (repo, _root_guard) = fixture("trust-condition-other-prompt");
+        add_task(&repo, "demo", "queued");
+        let pipelines = Pipelines::builtin();
+        let mux = FakeMux::new(vec![]).blocking_on_start();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Blocked)]);
+        let report = run_pass_with(&repo, &mux, &pipelines);
+        assert!(
+            lines_of(&report, Kind::LaneTrustDialog).is_empty(),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    /// A prompt that needed a second Enter writes `prompt.stalled` once, with
+    /// the task and step, and a prompt that did not writes nothing.
+    #[test]
+    fn a_stalled_prompt_writes_prompt_stalled() {
+        let (repo, _root_guard) = fixture("prompt-stalled");
+        add_task(&repo, "demo", "queued");
+
+        let report = run_pass(&repo, &FakeMux::new(vec![]).stalling_prompts());
+        let lines = lines_of(&report, Kind::PromptStalled);
+        assert_eq!(lines.len(), 1, "{:?}", report.problems);
+        assert!(
+            lines[0].contains(" task=demo step=implement  "),
+            "{}",
+            lines[0]
+        );
+
+        let (repo, _root_guard) = fixture("prompt-not-stalled");
+        add_task(&repo, "demo", "queued");
+        let report = run_pass(&repo, &FakeMux::new(vec![]));
+        assert!(
+            lines_of(&report, Kind::PromptStalled).is_empty(),
+            "{:?}",
+            report.problems
         );
     }
 

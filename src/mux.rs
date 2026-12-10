@@ -659,6 +659,14 @@ pub trait Mux: Sync {
     /// no herdr call to wait on.
     fn start_lane(&self, spec: &LaneSpec<'_>, tick: &mut dyn FnMut()) -> Result<()>;
     fn prompt(&self, name: &str, text: &str) -> Result<()>;
+    /// [`Mux::prompt`], answering whether the text sat unsent in the input
+    /// box until spoolway pressed Enter again. The dispatcher writes
+    /// `prompt.stalled` for it, which this trait cannot: it holds no
+    /// [`crate::repo::Repo`] to write a log with. A backend that never
+    /// stalls keeps the default.
+    fn prompt_noting_stall(&self, name: &str, text: &str) -> Result<bool> {
+        self.prompt(name, text).map(|()| false)
+    }
     fn read(&self, name: &str, lines: usize) -> Result<String>;
     /// Stop a lane's turn in place, without ending the lane itself.
     ///
@@ -2595,6 +2603,10 @@ impl Mux for Herdr {
     }
 
     fn prompt(&self, lane: &str, text: &str) -> Result<()> {
+        self.prompt_noting_stall(lane, text).map(|_| ())
+    }
+
+    fn prompt_noting_stall(&self, lane: &str, text: &str) -> Result<bool> {
         let name = &self.wire_name(lane)?;
         // Bounded, and only long enough to see the turn *start*. Not a wait for
         // the lane to finish — that would serialise every lane behind whichever
@@ -2626,7 +2638,7 @@ impl Mux for Herdr {
             PROMPT_SUBMIT_TIMEOUT_MS,
         ];
         match self.call_watching_for_stall(&wait, &mut || {}) {
-            PromptOutcome::Started => return Ok(()),
+            PromptOutcome::Started => return Ok(false),
             PromptOutcome::Failed(err) => return Err(err),
             PromptOutcome::Stalled => {}
         }
@@ -2652,7 +2664,7 @@ impl Mux for Herdr {
             ],
             &mut || {},
         ) {
-            PromptOutcome::Started => Ok(()),
+            PromptOutcome::Started => Ok(true),
             PromptOutcome::Stalled => {
                 // The lane's own name, not the wire spelling: this reaches a
                 // person, and a person addresses a lane as `<task> · <step>`.

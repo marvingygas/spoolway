@@ -138,6 +138,14 @@ kinds! {
         "A finished lane's pane could not be focused.";
     LaunchFailed => "launch.failed", Event,
         "A step could not be started after its last attempt, or its pane never became ready.";
+    LaunchRetry => "launch.retry", Event,
+        "A launch failed and will be tried again. The last attempt keeps its own `launch.failed` line.";
+    PromptStalled => "prompt.stalled", Event,
+        "A prompt sat unsent until spoolway pressed Enter again.";
+    SessionFresh => "session.fresh", Event,
+        "A step could not resume or reuse its session and opened a fresh one. Carries why.";
+    LaneTrustDialog => "lane.trust-dialog", Condition,
+        "A lane is waiting on the agent's trust dialog.";
     HookNotStarted => "hook.not-started", Event,
         "A lifecycle hook could not be started.";
     HookStopped => "hook.stopped", Event,

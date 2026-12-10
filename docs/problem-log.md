@@ -74,6 +74,8 @@ The two `config.` kinds are opened when a config reload fails. A good reload cle
 
 The `lane.limit` kind is opened when a lane's transcript ends in a usage limit or rate limit reply. It carries `model=` and `window=`, and the sentence reads `resets <time>`. It is cleared when the model writes a turn after the reply.
 
+The `lane.trust-dialog` kind is opened while a Claude lane waits on its trust dialog. It is cleared once the lane is working, or gone.
+
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
 
@@ -144,6 +146,10 @@ line when it starts and a `cleared` line when it ends.
 | `lane.prompt-failed` | event | A lane's next opening message could not be sent. It is tried again. |
 | `lane.focus-failed` | event | A finished lane's pane could not be focused. |
 | `launch.failed` | event | A step could not be started after its last attempt, or its pane never became ready. |
+| `launch.retry` | event | A launch failed and will be tried again. The last attempt keeps its own `launch.failed` line. |
+| `prompt.stalled` | event | A prompt sat unsent until spoolway pressed Enter again. |
+| `session.fresh` | event | A step could not resume or reuse its session and opened a fresh one. Carries why. |
+| `lane.trust-dialog` | condition | A lane is waiting on the agent's trust dialog. |
 | `hook.not-started` | event | A lifecycle hook could not be started. |
 | `hook.stopped` | event | A lifecycle hook was stopped after running past its limit. |
 | `command.log-unkept` | event | A failed command step's log could not be copied beside the problem log. |
