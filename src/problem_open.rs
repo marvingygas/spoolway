@@ -18,7 +18,7 @@
 //! through a temp file and a rename. A reader therefore sees the old file or
 //! the new one, never half of either, and two writers cannot lose an entry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -65,22 +65,20 @@ pub fn settle_pass(repo: &Repo, raised: &[Problem]) {
 }
 
 fn settle_pass_at(repo: &Repo, raised: &[Problem], now: i64) {
-    let seen: BTreeSet<String> = raised
-        .iter()
-        .filter(|problem| problem.kind().is_condition())
-        .map(|problem| key(problem.kind(), problem.fields()))
-        .collect();
+    // One entry per key, the first raise winning: a pass that raises one key
+    // twice has been seen by one pass, and would otherwise count twice.
+    let mut seen: BTreeMap<String, &Problem> = BTreeMap::new();
+    for problem in raised.iter().filter(|p| p.kind().is_condition()) {
+        seen.entry(key(problem.kind(), problem.fields()))
+            .or_insert(problem);
+    }
     update(repo, |open, lines| {
-        for problem in raised.iter().filter(|p| p.kind().is_condition()) {
-            let key = key(problem.kind(), problem.fields());
-            if !seen.contains(&key) {
-                continue;
-            }
-            match open.get_mut(&key) {
+        for (key, problem) in &seen {
+            match open.get_mut(key) {
                 Some(entry) => entry.passes += 1,
                 None => {
                     open.insert(
-                        key,
+                        key.clone(),
                         Entry {
                             kind: problem.kind().as_str().to_string(),
                             fields: problem.fields().to_vec(),
@@ -88,19 +86,19 @@ fn settle_pass_at(repo: &Repo, raised: &[Problem], now: i64) {
                             passes: 1,
                         },
                     );
-                    lines.push(problem.clone());
+                    lines.push((*problem).clone());
                 }
             }
         }
-        // Counted once per pass: a condition raised twice in one pass has
-        // been seen by one pass.
         close(open, lines, now, |kind, key| {
-            raised_by_pass(kind) && !seen.contains(key)
+            raised_by_pass(kind) && !seen.contains_key(key)
         });
     });
 }
 
 /// Opens `problem`, a condition no pass raises, unless it is open already.
+/// It opens with no pass counted: [`count_open`] counts the passes that see
+/// it, this one included.
 pub fn raise(repo: &Repo, problem: &Problem) {
     if !problem.kind().is_condition() {
         crate::problem_log::append(repo, problem);
@@ -113,9 +111,22 @@ pub fn raise(repo: &Repo, problem: &Problem) {
                 kind: problem.kind().as_str().to_string(),
                 fields: problem.fields().to_vec(),
                 since: now(),
-                passes: 1,
+                passes: 0,
             });
             lines.push(problem.clone());
+        }
+    });
+}
+
+/// Counts one pass against every open condition of `kinds`. Called once per
+/// pass for the kinds [`raise`] opens, which nothing re-raises while they
+/// hold, so that the `cleared` line's `passes=` says how many passes saw them.
+pub fn count_open(repo: &Repo, kinds: &[Kind]) {
+    update(repo, |open, _| {
+        for entry in open.values_mut() {
+            if Kind::from_name(&entry.kind).is_some_and(|kind| kinds.contains(&kind)) {
+                entry.passes += 1;
+            }
         }
     });
 }
@@ -180,6 +191,11 @@ fn update(repo: &Repo, change: impl FnOnce(&mut Open, &mut Vec<Problem>)) {
     let Ok(_lock) = crate::lock::LedgerLock::acquire(&lock_path) else {
         return;
     };
+    // A dispatcher killed between its write and the rename leaves its temp
+    // file behind, and nothing else looks in the home for it.
+    if let Some(home) = path.parent() {
+        crate::task::sweep_stale_tmp(home);
+    }
     let mut open = read(&path);
     let mut lines = Vec::new();
     change(&mut open, &mut lines);
@@ -202,15 +218,12 @@ fn read(path: &Path) -> Open {
         .unwrap_or_default()
 }
 
-/// Writes through a temp file named for this process and renames it over
-/// `path`, so no reader sees a partial file.
-fn write(path: &Path, open: &Open) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let json = serde_json::to_string_pretty(open).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+/// Writes through a temp file and a rename, so no reader sees a partial
+/// file. The temp file is named the way [`crate::task::sweep_stale_tmp`]
+/// sweeps.
+fn write(path: &Path, open: &Open) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(open)?;
+    crate::task::write_atomic(path, json)
 }
 
 #[cfg(test)]
@@ -256,6 +269,18 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("  task.unparsable  v="), "{}", lines[0]);
         assert!(lines[0].ends_with("line 0"), "{}", lines[0]);
+    }
+
+    /// One key raised twice in a pass is one pass seen.
+    #[test]
+    fn a_key_raised_twice_in_one_pass_counts_once() {
+        let repo = fixture("problem-open-twice");
+        let twice = [unparsable("a.md", "bad"), unparsable("a.md", "bad")];
+        settle_pass_at(&repo, &twice, 1000);
+        settle_pass_at(&repo, &[], 1060);
+        let lines = log(&repo);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(" passes=1  cleared"), "{}", lines[1]);
     }
 
     /// A pass that stops raising the condition writes the closing line with
@@ -331,6 +356,31 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("config.reload-failed"), "{}", lines[1]);
         assert!(lines[1].ends_with("  cleared"), "{}", lines[1]);
+    }
+
+    /// A condition a reload opens counts each pass that finds it open.
+    #[test]
+    fn a_config_condition_counts_the_passes_that_see_it() {
+        let repo = fixture("problem-open-config-passes");
+        let kinds = [Kind::ConfigReloadFailed];
+        raise(&repo, &Problem::new(Kind::ConfigReloadFailed, "bad"));
+        count_open(&repo, &kinds);
+        count_open(&repo, &kinds);
+        count_open(&repo, &kinds);
+        clear_kind(&repo, Kind::ConfigReloadFailed);
+        let lines = log(&repo);
+        assert!(lines[1].contains(" passes=3  cleared"), "{}", lines[1]);
+    }
+
+    /// A killed writer's temp file is gone after the next change.
+    #[test]
+    fn a_dead_writers_temp_file_is_swept() {
+        let repo = fixture("problem-open-sweep");
+        std::fs::create_dir_all(repo.home()).unwrap();
+        let stale = repo.home().join(".problems-open.json.4294967290-0.tmp");
+        std::fs::write(&stale, "x").unwrap();
+        settle_pass_at(&repo, &[unparsable("a.md", "bad")], 1000);
+        assert!(!stale.exists());
     }
 
     /// Durations read the way the log draws them.

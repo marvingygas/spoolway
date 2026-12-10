@@ -427,6 +427,12 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 println!("  ! {problem}");
             }
         }
+        // The config conditions are opened by a reload, which nothing repeats
+        // while they hold, so each pass counts itself against them here.
+        crate::problem_open::count_open(
+            repo,
+            &[Kind::ConfigReloadFailed, Kind::ConfigRecordFailed],
+        );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
             .with_memory(std::mem::take(&mut pass_memory));
 

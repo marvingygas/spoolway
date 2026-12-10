@@ -463,7 +463,8 @@ else
 fi
 # The file stays broken for several passes, yet the log holds one open line
 # for it. Removing it makes the next pass write the one `cleared` line.
-sleep 12
+# Waits for the dispatcher's own count of passes, not for a time.
+poll_until 40 bash -c "jq -e '[.[] | select(.fields | map(.[1]) | index(\"broken.md\")) | select(.passes >= 2)] | length > 0' \"\$1\" >/dev/null 2>&1" _ "$SPOOLWAY_PROJECT_HOME/problems-open.json"
 if [ "$(grep -ac 'task.unparsable .*file=broken.md' "$PROJECT_LOG")" = 1 ]; then
   ok "a broken queue file writes one open line while it stays broken"
 else
