@@ -271,7 +271,10 @@ pub trait Mux: Sync {
     }
 
     /// How the turn a settled lane just finished ended, for a backend that
-    /// runs each turn as a process and so is left an exit code to read.
+    /// runs each turn as a process and so is left an exit code to read, with
+    /// the turn's number. Every prompt starts a turn with a number the last one
+    /// did not have, so a caller that has written a turn's end down knows it
+    /// is not the end of the next.
     ///
     /// Only the problem log reads it. [`LaneStatus`] reads any end of a turn
     /// as `Done`, and routing goes on trusting that: a lane that exited
@@ -280,7 +283,7 @@ pub trait Mux: Sync {
     /// `None`, the default, for a backend whose agent stays resident in a
     /// pane and leaves no exit code, and for a lane whose turn is still
     /// running or never ran.
-    fn turn_end(&self, _name: &str) -> Option<TurnEnd> {
+    fn turn_end(&self, _name: &str) -> Option<(u32, TurnEnd)> {
         None
     }
 

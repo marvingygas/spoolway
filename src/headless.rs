@@ -311,19 +311,22 @@ impl Headless {
     /// How the lane's last turn ended, when it is over. See [`Mux::turn_end`].
     ///
     /// An exit file that holds no number counts as no code, the same as a
-    /// turn that never wrote one.
-    fn end_of_turn(&self, record: &Record) -> Option<TurnEnd> {
+    /// turn that never wrote one. The turn's number is the count `prompt`
+    /// raises for each turn it spawns, so a person's prompt numbers its turn
+    /// as the dispatcher's does.
+    fn end_of_turn(&self, record: &Record) -> Option<(u32, TurnEnd)> {
         if self.status(record) != LaneStatus::Done {
             return None;
         }
         let code = std::fs::read_to_string(self.exit_path(record.key()))
             .ok()
             .and_then(|raw| raw.trim().parse::<i32>().ok());
-        Some(match code {
+        let end = match code {
             Some(0) => TurnEnd::Clean,
             Some(code) => TurnEnd::Failed(code),
             None => TurnEnd::Lost,
-        })
+        };
+        Some((record.turns, end))
     }
 
     fn read_pid(&self, name: &str) -> Option<u32> {
@@ -773,7 +776,7 @@ impl Mux for Headless {
         false
     }
 
-    fn turn_end(&self, name: &str) -> Option<TurnEnd> {
+    fn turn_end(&self, name: &str) -> Option<(u32, TurnEnd)> {
         self.end_of_turn(&self.load(name).ok()?)
     }
 
@@ -1317,8 +1320,9 @@ mod tests {
     }
 
     /// How a turn ended is read off its exit file for the problem log alone:
-    /// a clean exit, a code, and a turn that left none. The lane reads `Done`
-    /// in every case, and nothing is answered while the turn still runs.
+    /// a clean exit, a code, and a turn that left none, each with the number
+    /// of the turn that ended. The lane reads `Done` in every case, and
+    /// nothing is answered while the turn still runs.
     #[test]
     fn a_turn_reports_how_it_ended_without_changing_its_status() {
         let f = Fixture::new("turn-end");
@@ -1330,29 +1334,33 @@ mod tests {
             "no turn has run yet"
         );
 
-        for (code, want) in [
-            ("0", TurnEnd::Clean),
-            ("3", TurnEnd::Failed(3)),
-            ("137", TurnEnd::Failed(137)),
+        for (turn, code, want) in [
+            (1, "0", TurnEnd::Clean),
+            (2, "3", TurnEnd::Failed(3)),
+            (3, "137", TurnEnd::Failed(137)),
         ] {
             // The stand-in agent is rewritten for each turn, since a lane's
             // environment is fixed when it starts.
             f.agent("pi", &format!("exit {code}"));
             f.mux.prompt("implement-demo", "go").unwrap();
             f.settle("implement-demo");
-            assert_eq!(f.mux.turn_end("implement-demo"), Some(want), "exit {code}");
+            assert_eq!(
+                f.mux.turn_end("implement-demo"),
+                Some((turn, want)),
+                "exit {code}"
+            );
             assert_eq!(f.status("implement-demo"), LaneStatus::Done);
         }
 
         // Killed before the shell wrote its code: over, and no code to read.
         let record = f.mux.load("implement-demo").unwrap();
         std::fs::remove_file(f.mux.exit_path(record.key())).unwrap();
-        assert_eq!(f.mux.turn_end("implement-demo"), Some(TurnEnd::Lost));
+        assert_eq!(f.mux.turn_end("implement-demo"), Some((3, TurnEnd::Lost)));
         assert_eq!(f.status("implement-demo"), LaneStatus::Done);
 
         // An exit file that holds no number is no code either.
         std::fs::write(f.mux.exit_path(record.key()), "\n").unwrap();
-        assert_eq!(f.mux.turn_end("implement-demo"), Some(TurnEnd::Lost));
+        assert_eq!(f.mux.turn_end("implement-demo"), Some((3, TurnEnd::Lost)));
     }
 
     /// `Done` is the resting state a settled lane sits in, and the dispatcher

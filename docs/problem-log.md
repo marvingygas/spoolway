@@ -131,7 +131,7 @@ line when it starts and a `cleared` line when it ends.
 
 | Kind | Type | Written when |
 |---|---|---|
-| `lane.limit` | condition | The agent answered with a usage limit, rate limit or API error. |
+| `lane.limit` | condition | The agent answered with a usage limit or a rate limit. |
 | `lane.no-report` | event | A lane reported, or was torn down, after one or more reminders. Carries the count. |
 | `lane.stuck` | event | Three answered reminders drew no report, so the lane was torn down. |
 | `lane.crashed` | event | The agent exited mid-step and was started again, or a headless turn ended with a non-zero exit code or none. |

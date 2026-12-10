@@ -1310,8 +1310,8 @@ fn read_tail(kind_name: &str, path: &Path) -> Option<TailRead> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        // A usage limit or API error, which Claude Code writes as a record of
-        // its own with no `usage` block, so `read_turn` below never sees it.
+        // A usage limit, which Claude Code writes as a record of its own with
+        // no `usage` block, so `read_turn` below never sees it.
         if let Some(limit) = limit_in(&value) {
             state.limit = Some(limit);
             continue;
@@ -1349,7 +1349,7 @@ fn read_tail(kind_name: &str, path: &Path) -> Option<TailRead> {
     Some(state)
 }
 
-/// A usage limit, rate limit or API error the transcript ends in.
+/// A usage limit or rate limit the transcript ends in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
     /// The limit's own name for the window it counts over, such as
@@ -1362,8 +1362,9 @@ pub struct Limit {
 }
 
 /// The limit one transcript record reports, if it is one: Claude Code marks
-/// the reply it writes for a limit or an API error with a top-level
-/// `apiError`, and puts the window and reset time in `apiErrorParams`.
+/// the reply it writes for a limit with a top-level `apiError`, and puts the
+/// window and reset time in `apiErrorParams`. Its server errors and
+/// authentication failures are marked `error` instead, so they are not read.
 fn limit_in(value: &serde_json::Value) -> Option<Limit> {
     let error = value.get("apiError")?;
     let info = value
@@ -12499,8 +12500,9 @@ cache_write_5m = 0.625
     }
 
     /// A record is a limit when it carries `apiError`, whatever else is on
-    /// it. The window and reset time come from `rate_limit_info`, and an
-    /// error without one is still a limit, with an unknown window.
+    /// it. The window and reset time come from `rate_limit_info`, and a
+    /// reply without one is still a limit, with an unknown window. A reply
+    /// Claude Code marks `error` is not.
     #[test]
     fn a_record_with_an_api_error_is_a_limit() {
         let usage_limit = serde_json::json!({
@@ -12519,15 +12521,20 @@ cache_write_5m = 0.625
             })
         );
 
-        let overloaded = serde_json::json!({"type": "assistant", "apiError": "overloaded"});
+        let bare = serde_json::json!({"type": "assistant", "apiError": "rate_limited"});
         assert_eq!(
-            limit_in(&overloaded),
+            limit_in(&bare),
             Some(Limit {
                 window: "unknown".into(),
-                error: "overloaded".into(),
+                error: "rate_limited".into(),
                 resets_at: None,
             })
         );
+
+        let server_error = serde_json::json!({
+            "type": "assistant", "error": "server_error", "isApiErrorMessage": true
+        });
+        assert_eq!(limit_in(&server_error), None, "not marked `apiError`");
 
         let turn = serde_json::json!({"type": "assistant", "message": {"model": "claude-x"}});
         assert_eq!(limit_in(&turn), None, "an ordinary turn is not a limit");

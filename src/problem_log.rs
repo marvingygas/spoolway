@@ -117,7 +117,7 @@ kinds! {
     StepNoRun => "step.no-run", Condition,
         "A command step names no `run:`.";
     LaneLimit => "lane.limit", Condition,
-        "The agent answered with a usage limit, rate limit or API error.";
+        "The agent answered with a usage limit or a rate limit.";
     LaneNoReport => "lane.no-report", Event,
         "A lane reported, or was torn down, after one or more reminders. Carries the count.";
     LaneStuck => "lane.stuck", Event,
