@@ -1939,10 +1939,13 @@ impl LoadProblem {
         };
         // A file name with a space in it cannot be a field value, so such a
         // file leads the sentence instead.
-        match file.contains(char::is_whitespace) {
+        let problem = match file.contains(char::is_whitespace) {
             true => crate::problem_log::Problem::new(kind, format!("{file} {sentence}")),
             false => crate::problem_log::Problem::new(kind, sentence).field("file", file),
-        }
+        };
+        // The dispatcher's stdout has no `file=` field to read, so it keeps
+        // the whole line with the path in it.
+        problem.shown(self.skipped_line())
     }
 }
 
@@ -3111,6 +3114,9 @@ mod tests {
             "{}",
             problems[0].error
         );
+        // The dispatcher's stdout still names the whole path.
+        let shown = problems[0].skipped_problem().to_string();
+        assert_eq!(shown, problems[0].skipped_line());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3132,6 +3138,12 @@ mod tests {
             "{entry}"
         );
         assert!(!entry.contains(&dir.display().to_string()), "{entry}");
+        // The log leaves the path out, but the dispatcher's stdout keeps it.
+        let shown = problems[0].skipped_problem().to_string();
+        assert!(
+            shown.contains(&dir.join("broken.md").display().to_string()),
+            "{shown}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
