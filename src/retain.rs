@@ -32,6 +32,11 @@
 //! purpose, so nothing guards them: a copy goes once it is old enough, queued
 //! task or not.
 //!
+//! The problem log itself is trimmed under the same key on every sweep, by
+//! [`crate::problem_log::open`], which drops each entry older than the
+//! window. A running dispatcher trims it once a day as well, since its
+//! process sweeps only once.
+//!
 //! `archive/` is the third case. It holds tasks that reached `done`, it is
 //! what `spoolway eval` and `queue add` read, and it is kept by default. It
 //! ages out only under its own `housekeeping.archive_retention_days`, which
@@ -236,6 +241,10 @@ fn max_age(days: u64) -> Option<Duration> {
 }
 
 fn sweep_now(repo: &Repo) {
+    // One file, read and rewritten whole, so it takes nothing from the
+    // deletion budget. Here and not only at a dispatcher's start, so a
+    // project that is never dispatched still ages its log out.
+    crate::problem_log::open(repo);
     let mut budget = SWEEP_LIMIT;
     if let Some(max_age) = max_age(repo.config.housekeeping.retention_days) {
         budget -= sweep_byproducts(repo, max_age, budget);
@@ -843,6 +852,41 @@ mod tests {
         sweep_now(&repo);
         assert!(!old.exists(), "the aged kept log was kept");
         assert!(fresh.exists(), "a fresh kept log went with it");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Every sweep trims the problem log: an entry past `retention_days` goes
+    /// with the untimed line under it, a fresh one stays, and `0` keeps both.
+    #[test]
+    fn the_sweep_trims_the_problem_log_and_zero_keeps_it() {
+        let base = crate::scratch::root("retain-problem-log");
+        let _ = std::fs::remove_dir_all(&base);
+        let mut repo = Repo {
+            borrowed: false,
+            started_in_lane: false,
+            checkout: base.to_path_buf(),
+            root: base.to_path_buf(),
+            config: crate::config::Config::default(),
+            home: base.join(".home"),
+        };
+        let now = jiff::ZonedDateTime::now();
+        let old = crate::clock::rfc3339_local(&(&now - jiff::SignedDuration::from_hours(24 * 45)));
+        let fresh = crate::clock::rfc3339_local(&now);
+        let log = crate::problem_log::path(&repo);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let seed = format!("{old}  old\nhint: old's tail\n{fresh}  fresh\n");
+        std::fs::write(&log, &seed).unwrap();
+
+        repo.config.housekeeping.retention_days = 0;
+        sweep_now(&repo);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), seed);
+
+        repo.config.housekeeping.retention_days = 30;
+        sweep_now(&repo);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{fresh}  fresh\n")
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 
