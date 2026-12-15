@@ -7,6 +7,11 @@
 # budget to run out.
 set -u
 
+# The dispatcher asks each agent CLI its version when it starts, to name it on
+# its `dispatcher.started` line. That is not a lane: answer and leave before
+# anything below logs an argv, writes a transcript or reports.
+[ "${1:-}" = --version ] && { echo '2.0.0 (Claude Code stand-in)'; exit 0; }
+
 E2E_SOLUTIONS=${E2E_SOLUTIONS:-}
 E2E_CTL=${E2E_CTL:-}
 SPOOLWAY=${E2E_SPOOLWAY:-spoolway}

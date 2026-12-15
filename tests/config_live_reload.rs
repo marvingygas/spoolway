@@ -59,10 +59,13 @@ impl Project {
         fs::create_dir_all(base.join("bin")).expect("create bin");
         // Holds its lane open until `stop` appears, so the slot stays taken
         // for as long as the test needs it and nothing is left running after.
+        // It answers `--version` and leaves, as the real CLI does, because the
+        // dispatcher asks every agent CLI its version when it starts, and that
+        // question is not a lane: it must not take a slot or count as a launch.
         let stand_in = base.join("bin/claude");
         fs::write(
             &stand_in,
-            "#!/bin/sh\necho \"$SPOOLWAY_TASK\" >> \"$STAND_IN_LOG\"\n\
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo '9.9.9 (stand-in)'; exit 0; }\necho \"$SPOOLWAY_TASK\" >> \"$STAND_IN_LOG\"\n\
              while [ ! -e \"$STAND_IN_STOP\" ]; do\n\
              if [ -e \"$STAND_IN_STOP.report.$SPOOLWAY_TASK\" ]; then\n\
              \"$SPOOLWAY_UNDER_TEST\" report --pass -m done \
