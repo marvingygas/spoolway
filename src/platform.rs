@@ -1054,11 +1054,12 @@ pub(crate) mod test_env {
     use std::collections::HashMap;
 
     /// The variables [`super::env_var`] never reads from the real environment
-    /// in a test build: the three a dispatcher exports into a lane, and the
+    /// in a test build: the four a dispatcher exports into a lane, and the
     /// harness's backend choice, which a developer may export in the shell
     /// that runs the tests.
-    pub(crate) const LANE_VARS: [&str; 4] = [
+    pub(crate) const LANE_VARS: [&str; 5] = [
         crate::commands::TASK_ENV,
+        crate::dispatch::ENV_STEP,
         "SPOOLWAY_WORKTREE",
         "SPOOLWAY_HEAD",
         crate::headless::TEST_BACKEND_ENV,

@@ -56,6 +56,10 @@ fn key(kind: Kind, fields: &[(String, String)]) -> String {
 /// `model.unpriced` comes from banking a lane's spend, which a pass does only
 /// when a lane finishes, and is closed by the next row of that model that has
 /// a price, or by [`clear_where`] once the config prices the model.
+/// `config.broken`, `config.retired-key` and `doctor.finding` come from a
+/// command's own load or from the warnings gate before a start, and the next
+/// command or gate that no longer meets the trouble closes them.
+/// `publish.failed` comes from a publish, and a good publish closes it.
 pub fn raised_by_pass(kind: Kind) -> bool {
     kind.is_condition()
         && !matches!(
@@ -64,6 +68,10 @@ pub fn raised_by_pass(kind: Kind) -> bool {
                 | Kind::ConfigRecordFailed
                 | Kind::GitFetchFailed
                 | Kind::ModelUnpriced
+                | Kind::ConfigBroken
+                | Kind::ConfigRetiredKey
+                | Kind::DoctorFinding
+                | Kind::PublishFailed
         )
 }
 
@@ -223,6 +231,12 @@ pub fn clear_where(repo: &Repo, kind: Kind, field: &str, done: impl Fn(&str) -> 
 
 /// Closes every open condition of `kind`, writing a `cleared` line for each.
 pub fn clear_kind(repo: &Repo, kind: Kind) {
+    // Read first, as [`clear`] does: a command that loads a good config asks
+    // this every time, and a rewrite of a file that holds nothing of the kind
+    // would be a write per command.
+    if !any_open(repo, |_, entry| Kind::from_name(&entry.kind) == Some(kind)) {
+        return;
+    }
     update(repo, |open, lines| {
         close(open, lines, now(), |found, _| found == kind);
     });

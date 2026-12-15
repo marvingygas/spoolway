@@ -226,6 +226,26 @@ kinds! {
         "A cron job could not be read, locked, fired or recorded.";
     JobOpenStopped => "job.open-stopped", Event,
         "An `open` hook a stopped `queue add` left running was stopped.";
+    LaneRefusedCommand => "lane.refused-command", Event,
+        "A lane ran a command refused inside a lane, or misused `spoolway report`.";
+    ConfigBroken => "config.broken", Condition,
+        "A command stopped because `config.toml` or a pipeline did not parse. Carries `file=`.";
+    ConfigRetiredKey => "config.retired-key", Condition,
+        "The config holds a retired key, or an override that no longer applies. Carries `key=`.";
+    TaskRefused => "task.refused", Event,
+        "`task contract` or `queue add --from` refused a task file. Carries `file=`.";
+    DoctorFinding => "doctor.finding", Condition,
+        "The warnings gate showed a finding before a start. Carries `check=`.";
+    HookFailed => "hook.failed", Event,
+        "An issue hook failed during `queue add`.";
+    PublishFailed => "publish.failed", Condition,
+        "A publish failed. A good publish clears it.";
+    UpdateFailed => "update.failed", Event,
+        "`spoolway update` failed. Carries npm's or brew's own message.";
+    BoardError => "board.error", Event,
+        "The board dropped a key press's error, or a tab closed the screen.";
+    BoardRefused => "board.refused", Event,
+        "A board panel refused a resume, unqueue, restart or skip. Carries `panel=`.";
 }
 
 /// One line of the problem log, before it is written: a kind from the fixed

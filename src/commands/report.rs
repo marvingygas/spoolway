@@ -25,6 +25,15 @@ pub fn report(
 ) -> Result<()> {
     let id = resolve_task_id(args.task.as_deref())?;
 
+    // A report refused to a lane goes to the problem log under the command
+    // the lane typed. A person's own `spoolway report` has no `started_for`
+    // and is a typo to fix at the prompt, not a lane to find a prompt for.
+    let refused = |command: &str, why: &str| {
+        if let Some(step) = started_for {
+            note_lane_refused(repo, command, why, Some(&id), Some(step));
+        }
+    };
+
     // Held across this whole read-modify-write, so a dispatcher pass that
     // read this task file before the report cannot write a stale copy back
     // after it — the lost report of review finding 2. There is no
@@ -111,6 +120,10 @@ pub fn report(
         && !started_for.is_empty()
         && started_for != current
     {
+        refused(
+            "spoolway report",
+            &format!("the lane was started for `{started_for}` and the task is at `{current}`"),
+        );
         bail!(
             "this lane was started for `{started_for}`, but task `{id}` is at \
                  `{current}` now — so this report is about a step the task has already \
@@ -133,7 +146,10 @@ pub fn report(
         (_, true, _, _) => Outcome::Fail,
         (_, _, true, _) => Outcome::Block,
         (_, _, _, true) => Outcome::Pause,
-        _ => bail!("say what happened: --pass, --fail, --block, or --pause"),
+        _ => {
+            refused("spoolway report", "it named no outcome");
+            bail!("say what happened: --pass, --fail, --block, or --pause")
+        }
     };
 
     // `--pause` says nothing short of a person can clear this, which only
@@ -143,6 +159,10 @@ pub fn report(
     // have made of an outcome no other step's graph was ever asked to draw an
     // edge for.
     if outcome == Outcome::Pause && current != crate::pipeline::BLOCKED {
+        refused(
+            "spoolway report --pause",
+            &format!("the task is at `{current}`, not `blocked`"),
+        );
         bail!(
             "--pause only means anything on `{blocked}` — task `{id}` is at `{current}`, which \
              still has `--fail` and `--block` to say the same thing",
@@ -165,6 +185,10 @@ pub fn report(
     // "you are at blocked, but --stage only works from blocked" — so this
     // one names the *outcome* that is wrong instead.
     if args.stage.is_some() && current != crate::pipeline::BLOCKED {
+        refused(
+            "spoolway report --stage",
+            &format!("the task is at `{current}`, not `blocked`"),
+        );
         bail!(
             "--stage only means anything on a `--pass` from `{blocked}` — task `{id}` is at \
              `{current}`, which has no `--stage` to give: report a plain `--pass` instead",
@@ -172,6 +196,10 @@ pub fn report(
         );
     }
     if args.stage.is_some() && current == crate::pipeline::BLOCKED && outcome != Outcome::Pass {
+        refused(
+            "spoolway report --stage",
+            &format!("the report is a `--{outcome}`, not a `--pass`"),
+        );
         bail!(
             "--stage only means anything on a `--pass` from `{blocked}` — this report is a \
              `--{outcome}`, not a `--pass`",
@@ -183,6 +211,10 @@ pub fn report(
     // unblocker is told where a person does it, since that is what it should
     // advise when it judges a task cannot go on.
     if args.stage.as_deref() == Some(crate::pipeline::DONE) {
+        refused(
+            "spoolway report --stage",
+            "closing a task as `done` is a person's call",
+        );
         bail!(
             "only a person can close a task as `{done}`. pass, block, or name a step to run \
              instead; a person can close it from the board's resume popup or with \
@@ -273,6 +305,10 @@ pub fn report(
     // `UsageRefusal`, since the lane corrects it by reporting again, so it
     // reads under `error:` with its lines broken as given.
     if gated && handoffs.is_empty() {
+        refused(
+            "spoolway report",
+            "a report held for a person carried no `--handoff`",
+        );
         return Err(UsageRefusal(format!(
             "this {outcome} is held at `{}`'s gate for a person, and carries no\n\
              handoff for them. report again with at least one --handoff: what this step\n\
@@ -2531,10 +2567,17 @@ fn resume_checked(
 ) -> Result<()> {
     let from_blocked = from_step == Some(crate::pipeline::BLOCKED);
     if !from_blocked {
-        refuse_from_lane(&refusal::RESUME, from_step.is_some())?;
+        refuse_from_lane(repo, &refusal::RESUME, from_step.is_some())?;
     } else if args.stage.is_some()
         && refusal::RESUME_STAGE_ON_BLOCKED.applies_on(crate::pipeline::BLOCKED)
     {
+        note_lane_refused(
+            repo,
+            &refusal::RESUME_STAGE_ON_BLOCKED.spoken(),
+            "a task is rerouted by a lane on `blocked`",
+            None,
+            from_step,
+        );
         bail!(
             "a lane on `blocked` may resume another stopped task, but never with `--stage` — \
              that is a person's to decide."
@@ -2544,6 +2587,13 @@ fn resume_checked(
     // The lane on `blocked` is working on its own task's block; clearing it
     // would answer its own question for it. It may unblock others only.
     if from_blocked && crate::platform::env_var(TASK_ENV).is_ok_and(|own| own == args.task) {
+        note_lane_refused(
+            repo,
+            &refusal::RESUME.spoken(),
+            "a lane on `blocked` resumed its own task",
+            Some(&args.task),
+            from_step,
+        );
         bail!(
             "task `{}` is this lane's own — a lane on `blocked` may resume other stopped \
              tasks, never its own.",
@@ -2552,7 +2602,7 @@ fn resume_checked(
     }
     refuse_if_archived(repo, &task)?;
     if args.skip_hook {
-        refuse_from_lane(&refusal::RESUME_SKIP_HOOK, from_step.is_some())?;
+        refuse_from_lane(repo, &refusal::RESUME_SKIP_HOOK, from_step.is_some())?;
         return skip_hook(repo, pipelines, task, args);
     }
     // `--stage done` closes the task rather than resuming it: a live
@@ -3516,7 +3566,7 @@ pub fn restart(
     args: &RestartArgs,
     from_step: Option<&str>,
 ) -> Result<()> {
-    refuse_from_lane(&refusal::RESTART, from_step.is_some())?;
+    refuse_from_lane(repo, &refusal::RESTART, from_step.is_some())?;
     let mux = crate::mux::backend(repo)?;
     restart_with(repo, pipelines, args, mux.as_ref())
 }

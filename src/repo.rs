@@ -1930,16 +1930,23 @@ impl Repo {
     /// private too, and the workspace's setup folders in home mode. Like
     /// the tracked refusal, this one prints no `-C` line.
     ///
-    /// `_command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
-    /// command being refused. Its only job is to make every caller name its
-    /// entry, so the test in `src/commands/refusal.rs` finds an entry no
-    /// refusal reads.
+    /// `command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
+    /// command being refused. Every caller names its entry, so the test in
+    /// `src/commands/refusal.rs` finds an entry no refusal reads, and the
+    /// refusal is written to the problem log under the command's name.
     pub fn refuse_in_lane(
         &self,
-        _command: &crate::commands::LaneRefusal,
+        command: &crate::commands::LaneRefusal,
         owner: &str,
     ) -> Result<()> {
         if self.in_lane_worktree() {
+            crate::commands::note_lane_refused(
+                self,
+                &command.spoken(),
+                &format!("{owner} belongs to the project, not this worktree"),
+                None,
+                None,
+            );
             bail!(
                 "{owner} belongs to the project, not this worktree.\n  \
                  a lane does not change the project's setup. write the\n  \

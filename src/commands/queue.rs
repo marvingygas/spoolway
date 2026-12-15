@@ -599,7 +599,7 @@ pub fn queue_add(
     if args.from.is_empty() {
         return print_skeleton_task(repo, pipelines);
     }
-    refuse_from_lane(&refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane)?;
 
     let tasks = gather_tasks(&args.from)?;
     queue_add_gathered(repo, pipelines, args, &tasks)
@@ -626,7 +626,7 @@ pub fn queue_add_on(
         // now could actually run on, which is every one the dispatcher has.
         return print_skeleton_task(repo, &loaded.pipelines(&loaded.names())?);
     }
-    refuse_from_lane(&refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane)?;
 
     let tasks = gather_tasks(&args.from)?;
     let named: Vec<String> = tasks
@@ -671,9 +671,7 @@ fn queue_add_dry_run(
     // A typo in a group name is refused by a dry run too: it is the run a
     // person checks a command line with before they trust it.
     let mut asks = OriginAsks::default();
-    let tasks =
-        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
-    refuse_missing_start(repo, &tasks, &mut asks)?;
+    let tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
     println!("dry run — nothing written");
     println!("  project: {}", repo.root.display());
     println!("  home:    {}", repo.home.display());
@@ -2669,6 +2667,56 @@ pub(crate) fn based_on_note(tasks: &[Task], base: &str) -> String {
     }
 }
 
+/// Everything `queue add --from` and `task contract --from` check before they
+/// write or print anything: the batch itself, and then that every start branch
+/// exists. A refusal is written to the problem log as `task.refused` before it
+/// goes back to the caller, so a team sees which task files keep being turned
+/// away and why.
+pub(crate) fn validate_submission(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    base: Option<&str>,
+    submitted: &[(String, String)],
+    no_tracking: &[String],
+    asks: &mut OriginAsks,
+) -> Result<Vec<Task>> {
+    let checked =
+        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, asks).and_then(
+            |tasks| {
+                refuse_missing_start(repo, &tasks, asks)?;
+                Ok(tasks)
+            },
+        );
+    if let Err(err) = &checked {
+        crate::problem_log::append(
+            repo,
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::TaskRefused,
+                format!("{err:#}"),
+            )
+            .field("file", refused_files(submitted)),
+        );
+    }
+    checked
+}
+
+/// The files of a refused submission, as one `file=` value. The refusal is
+/// about the batch when it holds more than one file, and its message names
+/// the file at fault, so the value lists the first few and counts the rest
+/// instead of growing with a directory of a hundred tasks.
+fn refused_files(submitted: &[(String, String)]) -> String {
+    const LISTED: usize = 3;
+    let mut names: Vec<String> = submitted
+        .iter()
+        .take(LISTED)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if submitted.len() > LISTED {
+        names.push(format!("+{}", submitted.len() - LISTED));
+    }
+    names.join(",")
+}
+
 /// Validate every task as one set, then write all or none — the shape
 /// `queue add --from` needs, and the same all-or-nothing pass
 /// [`validate_batch_with`] runs, right before this saves what it validated.
@@ -2684,9 +2732,7 @@ fn queue_add_tasks(
     // named group's tasks are already `tracking: off` by the time
     // `open_tickets` looks, so it passes them by.
     let mut asks = OriginAsks::default();
-    let mut tasks =
-        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
-    refuse_missing_start(repo, &tasks, &mut asks)?;
+    let mut tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
     // `esc` from an interactive run — a real terminal on both ends of
     // `queue add --from` — is not a refusal: it means the same thing it
     // means on the queue screen, "go back", so it is caught here rather

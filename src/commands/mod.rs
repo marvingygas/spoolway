@@ -52,15 +52,61 @@ pub const TASK_ENV: &str = "SPOOLWAY_TASK";
 /// `refusal.what()` names the verb this refusal is about, so the message reads as a
 /// sentence: `"a gate is answered"`, `"a lane is answered"`, `"the queue is
 /// mutated"`.
-pub fn refuse_from_lane(refusal: &LaneRefusal, in_lane: bool) -> Result<()> {
+///
+/// A refusal is written to the problem log as `lane.refused-command`, so a
+/// team can find the prompt that taught a lane the command.
+pub fn refuse_from_lane(repo: &Repo, refusal: &LaneRefusal, in_lane: bool) -> Result<()> {
     if in_lane {
         let what = refusal.what();
+        note_lane_refused(
+            repo,
+            &refusal.spoken(),
+            &format!("{what} from outside the lane's own environment"),
+            None,
+            None,
+        );
         bail!(
             "this is a lane's own environment, and {what} from outside it. ask the person \
              watching the board."
         );
     }
     Ok(())
+}
+
+/// Writes `lane.refused-command` for `command`, which a lane ran and was
+/// refused for `why`.
+///
+/// `task` and `step` name the lane. A caller that does not know them leaves
+/// them `None`, and the lane's own environment answers: the dispatcher sets
+/// both on every lane it starts. Only the refused path reads them, so no
+/// command that is let through touches the environment. A line holds the
+/// command and the reason and nothing the lane printed, so a lane that
+/// retries a refused command adds short lines, which the command names for
+/// whoever fixes its prompt.
+pub(crate) fn note_lane_refused(
+    repo: &Repo,
+    command: &str,
+    why: &str,
+    task: Option<&str>,
+    step: Option<&str>,
+) {
+    let task = task
+        .map(str::to_string)
+        .or_else(|| crate::platform::env_var(TASK_ENV).ok());
+    let step = step
+        .map(str::to_string)
+        .or_else(|| crate::platform::env_var(crate::dispatch::ENV_STEP).ok());
+    let mut problem = crate::problem_log::Problem::new(
+        crate::problem_log::Kind::LaneRefusedCommand,
+        format!("`{command}` was refused: {why}"),
+    );
+    if let Some(task) = task {
+        problem = problem.task(task);
+    }
+    if let Some(step) = step {
+        problem = problem.step(step);
+    }
+    crate::problem_log::append(repo, &problem);
 }
 
 /// A refusal that is the caller's to correct rather than a failure:
