@@ -3619,9 +3619,9 @@ mod tests {
     }
 
     /// Each finding the warnings gate shows opens `doctor.finding` with its
-    /// check, shown again on the next start it adds no line, and once the
+    /// check. Shown again before the next start, it adds no line. Once the
     /// gate no longer shows it, a `cleared` line closes it. The retention
-    /// note is the mockup's own: `check=retention`.
+    /// note is named `retention`.
     #[test]
     fn the_warnings_gate_writes_each_finding_once_and_clears_it() {
         let (mut repo, _root_guard) = fixture("warnings-findings-logged");

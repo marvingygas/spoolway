@@ -1354,7 +1354,8 @@ impl Record {
 ///
 /// A good publish clears the last failure, so a record cannot go on naming a
 /// problem that has since been fixed. A sharing-off answer leaves the record
-/// as it is: nothing was tried.
+/// as it is: nothing was tried. A failure also opens `publish.failed` in the
+/// problem log, which the same good publish closes.
 ///
 /// The record is read and written under the same one-per-VM lock as the
 /// publish. Without that, the timer's publish and one run from a shell could
