@@ -100,11 +100,11 @@ A start that is refused writes `dispatcher.refused` with the refusal's sentence,
 
 The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price, or by a dispatcher pass that finds the config now prices it.
 
-A command that stops because `config.toml` or a pipeline does not parse opens `config.broken`, with `file=config.toml` or `file=pipelines`. The sentence holds the parse error. The next command that loads that file closes it. The line is written only once the project's home is known without the broken file, and a project with no home gets none.
+A command that finds `config.toml` or a pipeline does not parse opens `config.broken`, with `file=config.toml` or `file=pipelines`. Most commands go on without a pipeline that will not load, and still open it. The sentence holds the parse error. The next command that loads that file closes it. The line is written only once the project's home is known without the broken file, and a project with no home gets none.
 
-A retired key in `config.toml` and an override that no longer applies open `config.retired-key`, one for each `key=`. A key in the config is named by its dotted path. An override is named by its target, then the keys it set. The condition closes when a command loads the setup without it.
+A retired key in `config.toml` and an override that no longer applies open `config.retired-key`, one for each `key=`. A key in the config is named by its dotted path. An override is named by its target, then the keys it set. The overrides are read off the private layer itself: a pipeline patch, a whole-prompt replacement and a config patch that no longer fit the project. The condition closes when a command finds the setup without it. A command that cannot load the tracked config or pipelines cannot tell whether an override still fits, and closes nothing.
 
-The warnings gate that `spoolway dispatch` and the board show before a start opens `doctor.finding` for each finding it shows, with `check=` naming the check. The check of a failed check is its label. A note has its own name where it has one, such as `retention`, and otherwise the whole of its text, in lowercase words joined by `-`. The line closes when the gate no longer shows the finding.
+The warnings gate that `spoolway dispatch` and the board show before a start opens `doctor.finding` for each finding it shows, with `check=` naming the check. The check of a failed check is its label. A note has its own name where its text carries a count or a list that changes, such as `retention` or `sync-behind`, and otherwise the whole of its text, in lowercase words joined by `-`. The line closes when the gate no longer shows the finding.
 
 ```
 2026-12-15T17:21:09.913550210+01:00  doctor.finding  v=0.20.0 check=retention  housekeeping.retention_days is 0, so the problem log and every run log are kept forever — set a window: spoolway config set housekeeping.retention_days 30
@@ -116,7 +116,7 @@ The warnings gate that `spoolway dispatch` and the board show before a start ope
 
 `hook.failed` carries `task=` and `event=open`, and its sentence says how the open hook ended. It is written by `spoolway queue add`, and the add queues nothing.
 
-`publish.failed` is opened by a publish that fails, whether the timer or `spoolway publish` ran it. Further failures add no line. The next publish that works closes it. `update.failed` carries npm's or brew's last lines, and is written to the log of the project that `spoolway update` ran in, or nowhere when it ran outside any project.
+`publish.failed` is opened by a publish that fails, whether the timer or `spoolway publish` ran it. Further failures add no line. The next publish that works closes it, and so does turning sharing off. `update.failed` carries npm's first lines of its error, or brew's last lines. It is written to the log of the project that `spoolway update` ran in, or nowhere when it ran outside any project. The project is only looked up, so a git checkout that is not one yet is not made one.
 
 `board.error` carries `tab=`. It is written when the dispatch tab drops the error of a key press, and when a tab ends the screen with an error. `board.refused` carries `task=` and `panel=`, one of `resume`, `unqueue`, `restart` or `skip`, and its sentence is the refusal the panel shows.
 
@@ -237,7 +237,7 @@ line when it starts and a `cleared` line when it ends.
 | Kind | Type | Written when |
 |---|---|---|
 | `lane.refused-command` | event | A lane ran a command refused inside a lane, or misused `spoolway report`. |
-| `config.broken` | condition | A command stopped because `config.toml` or a pipeline did not parse. Carries `file=`. |
+| `config.broken` | condition | A command found that `config.toml` or a pipeline did not parse. Carries `file=`. |
 | `config.retired-key` | condition | The config holds a retired key, or an override that no longer applies. Carries `key=`. |
 | `task.refused` | event | `task contract` or `queue add --from` refused a task file. Carries `file=`. |
 | `doctor.finding` | condition | The warnings gate showed a finding before a start. Carries `check=`. |

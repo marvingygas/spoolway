@@ -229,7 +229,7 @@ kinds! {
     LaneRefusedCommand => "lane.refused-command", Event,
         "A lane ran a command refused inside a lane, or misused `spoolway report`.";
     ConfigBroken => "config.broken", Condition,
-        "A command stopped because `config.toml` or a pipeline did not parse. Carries `file=`.";
+        "A command found that `config.toml` or a pipeline did not parse. Carries `file=`.";
     ConfigRetiredKey => "config.retired-key", Condition,
         "The config holds a retired key, or an override that no longer applies. Carries `key=`.";
     TaskRefused => "task.refused", Event,

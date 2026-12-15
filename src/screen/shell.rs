@@ -2198,6 +2198,103 @@ mod tests {
         assert!(first.contains("dispatcher stopped"), "{first}");
     }
 
+    /// A script of keys that breaks the queue the first time the screen
+    /// waits for one, so the first frame has drawn its rows and the key that
+    /// follows meets a queue it cannot read.
+    struct BreaksTheQueue {
+        keys: std::io::Cursor<Vec<u8>>,
+        queue: std::path::PathBuf,
+        broken: std::cell::Cell<bool>,
+    }
+
+    impl std::io::Read for BreaksTheQueue {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.keys.read(buf)
+        }
+    }
+
+    impl PollableRead for BreaksTheQueue {
+        fn byte_pending(&self, timeout: Duration) -> bool {
+            if !self.broken.replace(true) {
+                // A file where the folder was: reading the queue now fails
+                // with an error, not with an empty queue.
+                std::fs::remove_dir_all(&self.queue).unwrap();
+                std::fs::write(&self.queue, "not a folder").unwrap();
+            }
+            self.keys.byte_pending(timeout)
+        }
+    }
+
+    /// The board drops an error its key handler returns, so a key that does
+    /// nothing leaves no word on screen. It is written to the problem log as
+    /// `board.error` instead, with the tab. Fails before the write: the
+    /// error was dropped with `let _ =` and nothing was kept.
+    #[test]
+    fn a_key_the_board_could_not_handle_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-key-error");
+        crate::status::testutil::add(&repo, "t1", &[], Some("queued"));
+        let mut input = BreaksTheQueue {
+            keys: std::io::Cursor::new(b"o".to_vec()),
+            queue: repo.queue_dir(),
+            broken: std::cell::Cell::new(false),
+        };
+        let mut out = Vec::new();
+        host(
+            &repo,
+            &Pipelines::builtin_with_plain_descriptions(),
+            &repo.root,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("  board.error  "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("tab=dispatch"), "{}", lines[0]);
+        assert!(lines[0].contains("a key press failed"), "{}", lines[0]);
+    }
+
+    /// A tab that ends the screen with an error has that error written to the
+    /// problem log as `board.error`, with the tab, because the board leaves
+    /// its terminal before the error reaches stderr. Fails before the write:
+    /// the error reached stderr only.
+    #[test]
+    fn a_tab_that_ends_the_screen_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-host-tab-error");
+        crate::status::testutil::add(&repo, "t1", &[], Some("queued"));
+        let mut input = BreaksTheQueue {
+            keys: std::io::Cursor::new(format!("{TO_QUEUE}j").into_bytes()),
+            queue: repo.queue_dir(),
+            broken: std::cell::Cell::new(false),
+        };
+        let mut out = Vec::new();
+        let ended = host(
+            &repo,
+            &Pipelines::builtin_with_plain_descriptions(),
+            &repo.root,
+            &mut input,
+            &mut out,
+        );
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        assert!(ended.is_err(), "the screen ended well: {log}");
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("  board.error  "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("tab=queue"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("the screen was closed by a tab"),
+            "{}",
+            lines[0]
+        );
+    }
+
     /// [`drive_host`] with the same queue-tab start, dropping the opening
     /// dispatch frame as [`drive_frames`] does. Keeps each frame's own bytes
     /// whole — colour codes, cursor moves and all — with its own start code

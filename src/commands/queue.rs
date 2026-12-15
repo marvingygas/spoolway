@@ -30260,6 +30260,40 @@ mod tests {
             assert_eq!(untouched, text);
         }
 
+        /// A failing open hook is written to the problem log as `hook.failed`
+        /// with the task and `event=open`, so a team can count them. Fails
+        /// before the append: the failure reached stderr only.
+        #[test]
+        fn a_failing_open_hook_is_written_to_the_problem_log() {
+            let (mut repo, _root_guard) = fixture("open-fails-problem-log");
+            with_hook(&mut repo, "exit 3");
+            let text = task_text(
+                "opens-logged",
+                "group: solo\ngroup_description: opens logged\n",
+                BODY,
+            );
+            let path = write_doc(&repo, "opens-logged.md", &text);
+
+            queue_add(
+                &repo,
+                &Pipelines::builtin(),
+                &from_args(&[&path]),
+                &repo.root,
+                false,
+            )
+            .unwrap_err();
+
+            let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+            let lines: Vec<&str> = log
+                .lines()
+                .filter(|line| line.contains("  hook.failed  "))
+                .collect();
+            assert_eq!(lines.len(), 1, "{log}");
+            assert!(lines[0].contains("task=opens-logged"), "{}", lines[0]);
+            assert!(lines[0].contains("event=open"), "{}", lines[0]);
+            assert!(lines[0].contains("nothing was queued"), "{}", lines[0]);
+        }
+
         /// However many tasks the prefix renames, the issue-hook pass lists
         /// the local branches once: six tasks run the git processes two do.
         #[test]

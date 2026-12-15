@@ -1,7 +1,8 @@
 //! A project's config trouble reaches its problem log, driven through the real
 //! binary: a `config.toml` that does not parse opens `config.broken` until a
 //! command loads it again, and a retired key opens `config.retired-key` until
-//! it is gone.
+//! it is gone. An override that no longer applies opens the same kind, found
+//! in the private layer and not only in what one command happened to load.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -55,6 +56,35 @@ impl Project {
             );
         }
         found
+    }
+}
+
+impl Project {
+    /// The project's home under the pinned `HOME`: the folder holding its
+    /// `project.toml`, where the private override layer lives.
+    fn project_home(&self) -> PathBuf {
+        std::fs::read_dir(self.0.join("home/.spoolway"))
+            .expect("the project has a home")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.join("project.toml").is_file())
+            .expect("a home holds its project.toml")
+    }
+
+    /// Writes one file of the private override layer, `relative` to it.
+    fn override_file(&self, relative: &str, text: &str) {
+        let path = self.project_home().join("overrides").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn init(&self) {
+        let init = self.run(&["init", "--yes", "--provider", "claude", "--tracker", "none"]);
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
     }
 }
 
@@ -145,4 +175,55 @@ fn a_retired_key_opens_a_problem_until_it_is_gone() {
         "{}",
         lines[1]
     );
+}
+
+/// A prompt replacement whose tracked prompt is gone opens `config.retired-key`
+/// at the first command, though the prompt is only looked up later, when a
+/// lane resolves it. Removing the replacement closes it. Fails before the
+/// layer is read: only the overrides a command's own loads had found were
+/// recorded, and a prompt is not among them.
+#[test]
+fn a_prompt_override_that_no_longer_applies_opens_a_problem_until_it_is_gone() {
+    let project = Project::new();
+    project.init();
+    project.override_file("prompts/ghost/PROMPT.md", "a prompt nobody tracks\n");
+    for _ in 0..2 {
+        assert!(project.run(&["queue", "list"]).status.success());
+    }
+    let opened = project.lines_of("config.retired-key");
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(opened[0].contains("key=prompts/ghost"), "{}", opened[0]);
+
+    std::fs::remove_dir_all(project.project_home().join("overrides/prompts/ghost")).unwrap();
+    assert!(project.run(&["queue", "list"]).status.success());
+    let lines = project.lines_of("config.retired-key");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[1].ends_with("cleared"), "{}", lines[1]);
+}
+
+/// A command whose pipelines did not load never read the overrides against
+/// them, so it cannot say that a stale one is fixed: the line stays open, and
+/// is closed by the command that does read them. Fails before: the line was
+/// written as `cleared` and opened again by the next good command.
+#[test]
+fn a_load_that_could_not_read_the_overrides_closes_none_of_them() {
+    let project = Project::new();
+    project.init();
+    project.override_file("pipelines/nope.yml", "description: x\n");
+    assert!(project.run(&["queue", "list"]).status.success());
+    assert_eq!(project.lines_of("config.retired-key").len(), 1);
+
+    let default = project.0.join(".spoolway/pipelines/default.yml");
+    let good = std::fs::read_to_string(&default).unwrap();
+    std::fs::write(&default, "garbage: [\n").unwrap();
+    assert!(!project.run(&["queue", "list"]).status.success());
+    assert_eq!(
+        project.lines_of("config.retired-key").len(),
+        1,
+        "a line for an override that still does not apply was closed"
+    );
+
+    std::fs::write(&default, good).unwrap();
+    assert!(project.run(&["queue", "list"]).status.success());
+    assert_eq!(project.lines_of("config.retired-key").len(), 1);
 }
