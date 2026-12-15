@@ -2384,10 +2384,15 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
         .collect();
     if !unresolved.is_empty() {
         for (model, steps) in &unresolved {
-            findings.push(Finding::Note(format!(
-                "model `{model}` resolves to nothing, and {} will run it",
-                steps.join(", ")
-            )));
+            // Named by the model, since the steps that run it come and go
+            // while the model still resolves to nothing.
+            findings.push(Finding::Named(
+                format!("model-unresolved-{}", check_name(model)),
+                format!(
+                    "model `{model}` resolves to nothing, and {} will run it",
+                    steps.join(", ")
+                ),
+            ));
         }
     }
 
@@ -2444,10 +2449,15 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
         }
     }
     for ((agent, model), steps) in &uncapped {
-        findings.push(Finding::Note(format!(
-            "nothing caps `{model}` on agent `{agent}`, and {} will run on it",
-            steps.join(", ")
-        )));
+        // Named by the pair, for the reason the pair keys the map: the step
+        // list grows and shrinks while the pair stays uncapped.
+        findings.push(Finding::Named(
+            format!("uncapped-{}-on-{}", check_name(model), check_name(agent)),
+            format!(
+                "nothing caps `{model}` on agent `{agent}`, and {} will run on it",
+                steps.join(", ")
+            ),
+        ));
     }
 
     // `slots` describes one card's worth of hardware, so a model carrying it
@@ -2507,10 +2517,19 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
     }
     for (agent, model) in &blocked_ceiling_unresolved {
         let ceiling = config.agents[*agent].session_blocked_ctx;
-        findings.push(Finding::Note(format!(
-            "agents.{agent}: session_blocked_ctx = {ceiling}, but `{model}` resolves to no \
-             context_window"
-        )));
+        // Named by the pair: the ceiling is a setting a person edits, and
+        // editing it leaves the finding as it was.
+        findings.push(Finding::Named(
+            format!(
+                "session-blocked-ctx-{}-{}",
+                check_name(agent),
+                check_name(model)
+            ),
+            format!(
+                "agents.{agent}: session_blocked_ctx = {ceiling}, but `{model}` resolves to no \
+                 context_window"
+            ),
+        ));
     }
 
     findings.extend(step_compaction_checks(pipelines, config, unattended));
@@ -4257,6 +4276,56 @@ mod tests {
             _ => None,
         })
         .collect()
+    }
+
+    /// The gate notes about one model carry the steps that run it, or the
+    /// ceiling a person set, and both change while the finding stays. Their
+    /// names hold the model and the agent and nothing else, so a step added
+    /// or a ceiling edited does not close the finding and open it again. Fails
+    /// before the names: each note was keyed by its whole text, step list
+    /// included.
+    #[test]
+    fn model_notes_keep_their_names_as_the_steps_and_ceiling_change() {
+        let names = |step_count: usize, ceiling: u8| {
+            let mut steps = String::new();
+            for i in 0..step_count {
+                steps.push_str(&format!(
+                    "  - id: s{i}\n    agent: claude\n    model: mystery-model\n    \
+                     on_pass: s{}\n",
+                    i + 1
+                ));
+            }
+            steps.push_str(&format!(
+                "  - id: s{step_count}\n    run: x\n    on_pass: done\n"
+            ));
+            let mut config = Config::default();
+            let profile = config.agents.get_mut("claude").expect("claude profile");
+            profile.concurrency = 0;
+            profile.session_blocked_ctx = ceiling;
+            model_health_checks(&single_step_pipelines(&steps), &config, false)
+                .into_iter()
+                .filter_map(|finding| match finding {
+                    Finding::Named(name, text) if name != "retention" => Some((name, text)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let few = names(1, 40);
+        let many = names(3, 90);
+        let keys = |found: &[(String, String)]| -> Vec<String> {
+            found.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(
+            keys(&few),
+            [
+                "model-unresolved-mystery-model",
+                "uncapped-mystery-model-on-claude",
+                "session-blocked-ctx-claude-mystery-model",
+            ],
+            "{few:#?}"
+        );
+        assert_eq!(keys(&few), keys(&many));
+        assert_ne!(few, many, "the texts should differ so the test means it");
     }
 
     /// Two hosted models no row covers are one note, naming the glob a person

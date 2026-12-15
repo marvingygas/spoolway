@@ -92,8 +92,58 @@ fn ignored_overrides(repo: &Repo) -> Option<Vec<Ignored>> {
     if !repo.overrides_dir().is_dir() {
         return Some(Vec::new());
     }
-    crate::config::Config::load_tracked(&repo.checkout).ok()?;
-    Pipelines::load_tracked(&repo.checkout, &repo.config).ok()?;
-    let rows = crate::commands::collect_override_rows(repo).ok()?;
+    // The layer is checked against the folder the command itself loads, which
+    // is `setup_source()`. In a lane of a project whose main checkout has a
+    // setup, `checkout` is the lane's own worktree, and a task branch that
+    // renames a step would make every report from that lane open a line for
+    // an override the project still applies.
+    let source = Repo {
+        checkout: repo.setup_source(),
+        ..repo.clone()
+    };
+    crate::config::Config::load_tracked(&source.checkout).ok()?;
+    Pipelines::load_tracked(&source.checkout, &source.config).ok()?;
+    let rows = crate::commands::collect_override_rows(&source).ok()?;
     Some(rows.into_iter().flat_map(|row| row.ignored).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pipeline that loads, so the setup under the project's root does.
+    const DEFAULT: &str = include_str!("../assets/pipelines/default.yml");
+
+    /// In a lane whose own branch no longer carries a prompt the project's
+    /// setup still has, the override of that prompt applies, and it is not
+    /// listed. The layer is checked against the folder the command loads, not
+    /// the lane's worktree. Fails before: the lane's worktree was the folder
+    /// checked, and the override read as one that no longer applies.
+    #[test]
+    fn an_override_is_checked_against_the_setup_the_command_loads() {
+        let (mut repo, _guard) = crate::commands::testutil::fixture("load-notes-lane");
+        let lane = repo.root.join("lane");
+        for checkout in [&repo.root, &lane] {
+            for (file, text) in [("config.toml", ""), ("pipelines/default.yml", DEFAULT)] {
+                let path = checkout.join(".spoolway").join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+        let ghost = repo.root.join(".spoolway/prompts/ghost");
+        std::fs::create_dir_all(&ghost).unwrap();
+        std::fs::write(ghost.join("PROMPT.md"), "tracked\n").unwrap();
+        let overridden = repo.overrides_dir().join("prompts/ghost");
+        std::fs::create_dir_all(&overridden).unwrap();
+        std::fs::write(overridden.join("PROMPT.md"), "replaced\n").unwrap();
+
+        repo.checkout = lane;
+        assert_eq!(repo.setup_source(), repo.root);
+
+        let found = ignored_overrides(&repo).expect("the setup loads");
+        assert!(
+            found.is_empty(),
+            "an override the project applies was listed: {found:#?}"
+        );
+    }
 }
