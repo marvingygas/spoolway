@@ -11,6 +11,11 @@
 # handover role) are one implementation, not one per kind.
 set -u
 
+# The dispatcher asks each agent CLI its version when it starts, to name it on
+# its `dispatcher.started` line. That is not a lane: answer and leave before
+# anything below logs an argv, writes a transcript or reports.
+[ "${1:-}" = --version ] && { echo 'codex-cli 1.0.0 (stand-in)'; exit 0; }
+
 # The home that pins this lane's session. Its existence is spoolway's doing —
 # `prepare_session_home` makes it before the lane starts — so this only
 # reports; a `mkdir` here would manufacture the very evidence the suite reads.

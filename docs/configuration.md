@@ -240,13 +240,14 @@ first. Run `spoolway init` there before working from a linked worktree of such a
 | `scratch/`, `headless/` (lane records, and lane logs in `headless/logs/`), `system-prompts/` | What finished runs left behind. An entry of a task still in the queue is kept, except in `system-prompts/`. | `retention_days` |
 | `commands/`, `tracking/`, `cuts/` | Run files of a task still in the queue | Deleted when the task is archived; `retention_days` sweeps only strays, and keeps an entry whose task is still in the queue |
 | `logs/<project>/` (beside the home, with the problem log) | A copy of the log of each command step that failed and sent its task anywhere but `done`, named `<task> · <step> · <YYYY-MM-DDTHH-MM>.log` | `retention_days`. A copy of a task still in the queue goes too. |
-| `project.toml`, `lanes.json`, `first-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
+| `project.toml`, `lanes.json`, `first-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `problems-open.json`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
 
 A lock file that a crashed process left behind gets an empty `<lock>.reap` file beside it the next
 time another process clears it. See [A lock left by a crashed process](dispatcher.md#a-lock-left-by-a-crashed-process).
 
 In home mode, `plans/` and `plans-since` sit in the workspace, not in a clone's home. The archive
-sweep deletes plan pages there as well, and `plans-since` is never swept. See
+sweep deletes plan pages there as well, and `plans-since` is never swept. The problem log and
+`logs/<project>/` sit in the workspace's own `logs/`, as `<dispatcher>.log` and `<dispatcher>/`. See
 [Home mode](concepts.md#home-mode).
 
 Every directory inside a home is created the first time something resolves it. `overrides/` is
@@ -564,7 +565,7 @@ archive_retention_days = 0
 |---|---|---|
 | `update_check` | `true` | Show a newer release in the dispatcher header when one is out. The header shows the published version in yellow. Only a binary that npm or Homebrew installed checks. It asks npm or `brew info`. The check reads a cached answer and refreshes it in the background once a day. `SPOOLWAY_SKIP_VERSION_CHECK=1` turns it off for one machine. |
 | `calibrate_window` | `14d` | How far back `/spoolway-calibrate` reads archived tasks and ledger rows. Takes `30d`, `36h` or `90m`. When `archive_retention_days` is set, keep it below that. |
-| `retention_days` | `30` | Days before an entry in `scratch/`, `headless/`, `commands/`, `tracking/`, `cuts/` or `system-prompts/` is deleted. `0` keeps everything. An entry in `scratch/`, `headless/`, `commands/`, `tracking/` or `cuts/` of a task still in the queue is kept. Lane logs in `headless/logs/` are deleted one file at a time; the `logs/` folder itself is never deleted. It also deletes the copies of failed command logs in `~/.spoolway/logs/<project>/`, whatever task they belong to, and trims lines older than that from the problem log `~/.spoolway/logs/<project>.log` when a dispatcher starts. It does not touch `archive/`. |
+| `retention_days` | `30` | Days before an entry in `scratch/`, `headless/`, `commands/`, `tracking/`, `cuts/` or `system-prompts/` is deleted. `0` keeps everything. An entry in `scratch/`, `headless/`, `commands/`, `tracking/` or `cuts/` of a task still in the queue is kept. Lane logs in `headless/logs/` are deleted one file at a time; the `logs/` folder itself is never deleted. It also deletes the copies of failed command logs in `~/.spoolway/logs/<project>/`, whatever task they belong to, and trims lines older than that from the problem log `~/.spoolway/logs/<project>.log` at the start of every command and once a day in a running dispatcher. A trim drops a timestamped line together with the lines under it that carry no timestamp. It does not touch `archive/`. |
 | `archive_retention_days` | `0` | Days before a finished task's file in `archive/` is deleted, together with its line in `archive/index.jsonl`. `0` keeps every finished task. Each task takes about 25 KB. The sweep never deletes `index.jsonl`. It also keeps a finished task, whatever its age, while a task in `queue/` lists it in `depends_on` or holds its id. The sweep skips `archive/` while a file in `queue/` does not parse, and runs again once that file is fixed. A deleted task can no longer be named in `depends_on`, and drops out of what `spoolway eval` and `calibrate_window` read. The sweep also deletes each plan page a deleted task named, once no task in `pending/`, `queue/` or `archive/` names it. In home mode no task in any clone may name it. It keeps every plan page while a task file in `pending/` or in another clone does not read or parse. The sweep also deletes each folder directly under `plans/` that a deleted task's text links to by path, such as `<plans>/board-focus/options.png`, once no task left links to it. A remaining task keeps the folder when its text spells the folder's path, with or without a trailing `/`. In home mode a task in `pending/` or `queue/` of any other clone also keeps it. The sweep reads the remaining tasks only when a deleted task linked a folder. If any of them cannot be read, every folder stays. It deletes no other plan page and no other folder in `plans/`. |
 
 Archiving a task removes its files under `tracking/`, `commands/`, `cuts/` and its session home at
@@ -990,13 +991,14 @@ publish_every = "1h"
 | `publish_every` | `1h` | How often a running dispatcher publishes the CSV and the task files. It reads the same spellings as `housekeeping.calibrate_window`. Less than `1m` is read as `1m`. |
 | `person` | blank | Whose rows these are. Blank reads `git config user.name`. |
 | `enabled` | `true` | `false` stops this host publishing, whatever `dir` says. |
+| `retention_days` | `180` | Days a line stays in this host's shared `problems.log`. A publish drops older lines and never copies an older local line back. `0` keeps every line, and doctor warns. |
 
 Sharing is on only when `dir` is set and `enabled` is not `false`. Every host running spoolway then
 writes its own ledger as one CSV file into `dir`. A team reads everyone's spend, pass rate and time
 in a spreadsheet, with no spoolway installed. Beside the CSV, each publish also copies the
 project's finished task files as written, with the lane text and absolute paths they hold, into
 `<repo>/tasks/`. It copies the project's problem log as written to `<repo>/problems.log` beside
-them, and that copy only gains lines: a line the local trim drops stays. There is no key for
+them. That copy keeps a line the local trim drops, until it is older than `retention_days`. There is no key for
 either: wherever sharing is on, the copy happens, and the first publish after an upgrade copies the
 whole archive. See [Published as CSV](cost.md#published-as-csv).
 

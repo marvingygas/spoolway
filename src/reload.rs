@@ -38,6 +38,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::pipeline::Pipelines;
+use crate::problem_log::{Kind, Problem};
 use crate::repo::Repo;
 
 /// How long an answer stays in the project home. Whoever asked reads it within
@@ -91,11 +92,11 @@ impl Answer {
         }
     }
 
-    /// A refusal on one line, for the problem log, which keeps one line per
-    /// problem. Every run of whitespace, a parse error's line breaks included,
-    /// becomes one space: a continuation line the log cannot read a timestamp
-    /// from is never trimmed. `None` for a good reload, which is no problem.
-    pub fn problem_line(&self) -> Option<String> {
+    /// A refusal as a problem-log entry. Every run of whitespace, a parse
+    /// error's line breaks included, becomes one space, so the sentence reads
+    /// the same in the log and on the screen. `None` for a good reload, which
+    /// is no problem.
+    pub fn problem(&self) -> Option<crate::problem_log::Problem> {
         let Outcome::Refused(reasons) = &self.outcome else {
             return None;
         };
@@ -104,7 +105,10 @@ impl Answer {
             .map(|reason| format!("{} {}", reason.what, reason.fix))
             .collect();
         let line = format!("reload refused, nothing changed: {}", reasons.join(" | "));
-        Some(line.split_whitespace().collect::<Vec<_>>().join(" "))
+        Some(Problem::new(
+            Kind::ReloadRefused,
+            line.split_whitespace().collect::<Vec<_>>().join(" "),
+        ))
     }
 }
 
@@ -183,7 +187,7 @@ fn pending(repo: &Repo) -> Vec<String> {
 /// A request is cleared only once its answer exists. One cleared without it
 /// would leave the asker waiting for nothing, so a request whose answer failed
 /// stays, and the next pass tries it again.
-fn settle(repo: &Repo, ids: &[String], outcome: &Outcome) -> Vec<String> {
+fn settle(repo: &Repo, ids: &[String], outcome: &Outcome) -> Vec<Problem> {
     let answers = answers_dir(repo);
     prune_answers(&answers);
     let mut problems = Vec::new();
@@ -200,10 +204,16 @@ fn settle(repo: &Repo, ids: &[String], outcome: &Outcome) -> Vec<String> {
             Ok(()) => {
                 let _ = std::fs::remove_file(requests_dir(repo).join(id));
             }
-            Err(err) => problems.push(format!(
-                "the answer to reload request {id} could not be written: {err:#}. the request \
-                 stays, and the next pass answers it again"
-            )),
+            Err(err) => problems.push(
+                Problem::new(
+                    Kind::ReloadAnswerFailed,
+                    format!(
+                        "the answer to reload request {id} could not be written: {err:#}. the \
+                         request stays, and the next pass answers it again"
+                    ),
+                )
+                .field("request", id),
+            ),
         }
     }
     problems
@@ -229,7 +239,7 @@ fn prune_answers(dir: &std::path::Path) {
 /// Called by a dispatcher right after it takes the lock. It has just loaded
 /// every file, so there is nothing more for those requests to ask for, and
 /// serving them as well would load twice.
-pub(crate) fn settle_left_behind(repo: &Repo) -> Vec<String> {
+pub(crate) fn settle_left_behind(repo: &Repo) -> Vec<Problem> {
     let ids = pending(repo);
     if ids.is_empty() {
         return Vec::new();
@@ -243,7 +253,7 @@ pub(crate) struct Served {
     /// gets the same one, differing only in the request it names.
     pub answer: Answer,
     /// Each answer that could not be written, as a sentence.
-    pub problems: Vec<String>,
+    pub problems: Vec<Problem>,
 }
 
 /// Serve the requests waiting, at the top of a pass.
@@ -295,7 +305,7 @@ fn apply(
     pipelines: &mut Pipelines,
     config: crate::config::Config,
     loaded: Pipelines,
-    problems: &mut Vec<String>,
+    problems: &mut Vec<Problem>,
 ) -> Outcome {
     let enabled = config.unattended.enabled;
     let switch = match crate::lock::Lock::switch_mode(&live.lock_file(), enabled) {
@@ -339,10 +349,13 @@ fn apply(
     live.config = config;
     *pipelines = loaded;
     if let Err(err) = crate::pipeline_snapshot::record_config(live, &live.config) {
-        problems.push(format!(
-            "the last good config could not be recorded under the run's new mode: {err:#}. a \
-             lane that reports while config.toml is broken fails until it is; reload again once \
-             the project home is writable"
+        problems.push(Problem::new(
+            Kind::ConfigRecordFailed,
+            format!(
+                "the last good config could not be recorded under the run's new mode: {err:#}. a \
+                 lane that reports while config.toml is broken fails until it is; reload again \
+                 once the project home is writable"
+            ),
         ));
     }
     Outcome::Loaded
@@ -657,8 +670,10 @@ mod tests {
             request: String::new(),
             outcome: Outcome::Refused(reasons.clone()),
         }
-        .problem_line()
-        .unwrap();
+        .problem()
+        .unwrap()
+        .sentence()
+        .to_string();
         assert!(
             reasons[0].what.contains('\n') && !line.contains('\n'),
             "{line}"
@@ -863,7 +878,7 @@ mod tests {
                 },
             ]),
         };
-        let line = refused.problem_line().unwrap();
+        let line = refused.problem().unwrap().sentence().to_string();
         assert!(!line.contains('\n'), "{line}");
         assert!(
             line.contains("a: gone") && line.contains("b: gone"),
@@ -873,6 +888,6 @@ mod tests {
             request: "1-1".to_string(),
             outcome: Outcome::Loaded,
         };
-        assert_eq!(loaded.problem_line(), None);
+        assert_eq!(loaded.problem(), None);
     }
 }

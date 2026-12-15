@@ -599,7 +599,7 @@ pub fn queue_add(
     if args.from.is_empty() {
         return print_skeleton_task(repo, pipelines);
     }
-    refuse_from_lane(&refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane, None)?;
 
     let tasks = gather_tasks(&args.from)?;
     queue_add_gathered(repo, pipelines, args, &tasks)
@@ -626,7 +626,7 @@ pub fn queue_add_on(
         // now could actually run on, which is every one the dispatcher has.
         return print_skeleton_task(repo, &loaded.pipelines(&loaded.names())?);
     }
-    refuse_from_lane(&refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane, None)?;
 
     let tasks = gather_tasks(&args.from)?;
     let named: Vec<String> = tasks
@@ -671,9 +671,7 @@ fn queue_add_dry_run(
     // A typo in a group name is refused by a dry run too: it is the run a
     // person checks a command line with before they trust it.
     let mut asks = OriginAsks::default();
-    let tasks =
-        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
-    refuse_missing_start(repo, &tasks, &mut asks)?;
+    let tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
     println!("dry run — nothing written");
     println!("  project: {}", repo.root.display());
     println!("  home:    {}", repo.home.display());
@@ -897,7 +895,7 @@ pub(crate) enum Said {
     /// carried or deleted.
     Line(String),
     /// Something the teardown could not do, named for a person to fix.
-    Problem(String),
+    Problem(crate::problem_log::Problem),
 }
 
 /// What [`unqueue_stopped`] asks under the task lock before it touches
@@ -2669,6 +2667,54 @@ pub(crate) fn based_on_note(tasks: &[Task], base: &str) -> String {
     }
 }
 
+/// Everything `queue add --from` and `task contract --from` check before they
+/// write or print anything: the batch itself, and then that every start branch
+/// exists. A refusal is written to the problem log as `task.refused` before it
+/// goes back to the caller, so a team sees which task files keep being turned
+/// away and why.
+pub(crate) fn validate_submission(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    base: Option<&str>,
+    submitted: &[(String, String)],
+    no_tracking: &[String],
+    asks: &mut OriginAsks,
+) -> Result<Vec<Task>> {
+    let checked = validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, asks)
+        .and_then(|tasks| {
+            refuse_missing_start(repo, &tasks, asks)?;
+            Ok(tasks)
+        });
+    if let Err(err) = &checked {
+        crate::problem_log::append(
+            repo,
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::TaskRefused,
+                format!("{err:#}"),
+            )
+            .field("file", refused_files(submitted)),
+        );
+    }
+    checked
+}
+
+/// The files of a refused submission, as one `file=` value. The refusal is
+/// about the batch when it holds more than one file, and its message names
+/// the file at fault, so the value lists the first few and counts the rest
+/// instead of growing with a directory of a hundred tasks.
+fn refused_files(submitted: &[(String, String)]) -> String {
+    const LISTED: usize = 3;
+    let mut names: Vec<String> = submitted
+        .iter()
+        .take(LISTED)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if submitted.len() > LISTED {
+        names.push(format!("+{}", submitted.len() - LISTED));
+    }
+    names.join(",")
+}
+
 /// Validate every task as one set, then write all or none — the shape
 /// `queue add --from` needs, and the same all-or-nothing pass
 /// [`validate_batch_with`] runs, right before this saves what it validated.
@@ -2684,9 +2730,7 @@ fn queue_add_tasks(
     // named group's tasks are already `tracking: off` by the time
     // `open_tickets` looks, so it passes them by.
     let mut asks = OriginAsks::default();
-    let mut tasks =
-        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
-    refuse_missing_start(repo, &tasks, &mut asks)?;
+    let mut tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
     // `esc` from an interactive run — a real terminal on both ends of
     // `queue add --from` — is not a refusal: it means the same thing it
     // means on the queue screen, "go back", so it is caught here rather
@@ -3920,6 +3964,15 @@ fn open_tickets(
                 let message = format!(
                     "the open hook {what} for `{}` — nothing was queued.\n\n{rows}",
                     tasks[i].id(),
+                );
+                crate::problem_log::append(
+                    repo,
+                    &crate::problem_log::Problem::new(
+                        crate::problem_log::Kind::HookFailed,
+                        format!("the open hook {what} — nothing was queued"),
+                    )
+                    .task(tasks[i].id())
+                    .field("event", "open"),
                 );
                 // Typed so a job firing can tell a hang from a failure: a
                 // job retries a failure on the next pass, and a hook that
@@ -22043,6 +22096,52 @@ mod tests {
         check(filled).expect("brackets the skeleton never wrote are the task's own");
     }
 
+    /// A task file `queue add --from` and `task contract --from` refuse is
+    /// written to the problem log as `task.refused`, with the files of the
+    /// submission and the refusal. Fails without the line: the refusal went
+    /// to stderr and nowhere else.
+    #[test]
+    fn a_refused_task_file_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = fixture("refused-task-file-logged");
+        let skeleton = crate::assets::task_template("default").unwrap();
+        let submitted = [(
+            "a.md".to_string(),
+            task_text("a", "group: demo\n", skeleton),
+        )];
+
+        validate_submission(
+            &repo,
+            &Pipelines::builtin(),
+            Some("plan/demo"),
+            &submitted,
+            &[],
+            &mut OriginAsks::default(),
+        )
+        .expect_err("the unfilled skeleton is refused");
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("task.refused"))
+            .unwrap_or_else(|| panic!("no task.refused line in:\n{log}"));
+        assert!(line.contains("file=a.md"), "{line}");
+        assert!(line.contains("`Context`"), "{line}");
+    }
+
+    /// A refused submission names its first three files and counts the rest,
+    /// so a directory of a hundred tasks is one short field.
+    #[test]
+    fn a_refused_submission_names_three_files_and_counts_the_rest() {
+        let named = |count: usize| -> Vec<(String, String)> {
+            (0..count)
+                .map(|n| (format!("t{n}.md"), String::new()))
+                .collect()
+        };
+        assert_eq!(refused_files(&named(1)), "t0.md");
+        assert_eq!(refused_files(&named(3)), "t0.md,t1.md,t2.md");
+        assert_eq!(refused_files(&named(5)), "t0.md,t1.md,t2.md,+2");
+    }
+
     /// One batch with roots in groups whose names share a lock file (`a.b`
     /// and `a_b`) saves both. Fails without the deduped lock paths: the
     /// second acquire waits on the first, which this same call holds, and the
@@ -30159,6 +30258,40 @@ mod tests {
             // untouched, since the hook never answered with anything.
             let untouched = std::fs::read_to_string(&path).unwrap();
             assert_eq!(untouched, text);
+        }
+
+        /// A failing open hook is written to the problem log as `hook.failed`
+        /// with the task and `event=open`, so a team can count them. Fails
+        /// before the append: the failure reached stderr only.
+        #[test]
+        fn a_failing_open_hook_is_written_to_the_problem_log() {
+            let (mut repo, _root_guard) = fixture("open-fails-problem-log");
+            with_hook(&mut repo, "exit 3");
+            let text = task_text(
+                "opens-logged",
+                "group: solo\ngroup_description: opens logged\n",
+                BODY,
+            );
+            let path = write_doc(&repo, "opens-logged.md", &text);
+
+            queue_add(
+                &repo,
+                &Pipelines::builtin(),
+                &from_args(&[&path]),
+                &repo.root,
+                false,
+            )
+            .unwrap_err();
+
+            let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+            let lines: Vec<&str> = log
+                .lines()
+                .filter(|line| line.contains("  hook.failed  "))
+                .collect();
+            assert_eq!(lines.len(), 1, "{log}");
+            assert!(lines[0].contains("task=opens-logged"), "{}", lines[0]);
+            assert!(lines[0].contains("event=open"), "{}", lines[0]);
+            assert!(lines[0].contains("nothing was queued"), "{}", lines[0]);
         }
 
         /// However many tasks the prefix renames, the issue-hook pass lists

@@ -142,6 +142,11 @@ impl TrackedWrite<'_> {
     }
 }
 
+/// The `file=` of a `config.broken` line for `config.toml`, which is read with
+/// the override layer merged onto it. A pipeline that does not parse is the
+/// other file, written by `main`.
+pub const CONFIG_BROKEN_FILE: &str = "config.toml";
+
 impl Repo {
     /// Find the project a command is operating on.
     ///
@@ -194,16 +199,49 @@ impl Repo {
         // `bind` makes one.
         let home = bind(&root)?;
         clear_source_once_merged(&root, &home);
-        let config = Config::load(&source)?;
         let started_in_lane = started_in_lane(&start, &home);
-        Ok(Repo {
+        let config = match Config::load(&source) {
+            Ok(config) => config,
+            Err(err) => {
+                // The home is known without the file that failed: `bind`
+                // settled it from the project's stamp above, so the line can
+                // be written where this project's own log lives. The `Repo`
+                // stands on the defaults only to name that log.
+                let stand_in = Repo {
+                    borrowed,
+                    started_in_lane,
+                    root,
+                    checkout,
+                    config: Config::default(),
+                    home,
+                };
+                crate::problem_open::raise(
+                    &stand_in,
+                    &crate::problem_log::Problem::new(
+                        crate::problem_log::Kind::ConfigBroken,
+                        format!("{err:#}"),
+                    )
+                    .field("file", CONFIG_BROKEN_FILE),
+                );
+                return Err(err);
+            }
+        };
+        let repo = Repo {
             borrowed,
             started_in_lane,
             root,
             checkout,
             config,
             home,
-        })
+        };
+        // A config that loads closes what the last command that could not
+        // load it opened.
+        crate::problem_open::clear(
+            &repo,
+            crate::problem_log::Kind::ConfigBroken,
+            &[("file".to_string(), CONFIG_BROKEN_FILE.to_string())],
+        );
+        Ok(repo)
     }
 
     /// [`Repo::discover`] for a command that runs inside a dispatched task
@@ -296,7 +334,7 @@ impl Repo {
         Repo::discover_lenient_as(start, Bind::Settle)
     }
 
-    fn discover_lenient_as(
+    pub(crate) fn discover_lenient_as(
         start: &Path,
         mode: Bind,
     ) -> Result<(Repo, Option<anyhow::Error>, Option<anyhow::Error>)> {
@@ -1077,6 +1115,12 @@ impl Repo {
     /// for this project.
     pub fn lanes_file(&self) -> PathBuf {
         self.home().join(crate::dispatch::LANES_FILE)
+    }
+
+    /// The conditions the problem log has opened and not yet closed. See
+    /// [`crate::problem_open`].
+    pub fn problems_open_file(&self) -> PathBuf {
+        self.home().join("problems-open.json")
     }
 
     /// Written once per dispatcher run, right after its first pass returns,
@@ -1924,16 +1968,23 @@ impl Repo {
     /// private too, and the workspace's setup folders in home mode. Like
     /// the tracked refusal, this one prints no `-C` line.
     ///
-    /// `_command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
-    /// command being refused. Its only job is to make every caller name its
-    /// entry, so the test in `src/commands/refusal.rs` finds an entry no
-    /// refusal reads.
+    /// `command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
+    /// command being refused. Every caller names its entry, so the test in
+    /// `src/commands/refusal.rs` finds an entry no refusal reads, and the
+    /// refusal is written to the problem log under the command's name.
     pub fn refuse_in_lane(
         &self,
-        _command: &crate::commands::LaneRefusal,
+        command: &crate::commands::LaneRefusal,
         owner: &str,
     ) -> Result<()> {
         if self.in_lane_worktree() {
+            crate::commands::note_lane_refused(
+                self,
+                &command.spoken(),
+                &format!("{owner} belongs to the project, not this worktree"),
+                None,
+                None,
+            );
             bail!(
                 "{owner} belongs to the project, not this worktree.\n  \
                  a lane does not change the project's setup. write the\n  \

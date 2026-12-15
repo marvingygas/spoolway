@@ -460,7 +460,8 @@ impl Default for IssueTrackingConfig {
 ///
 /// The tracked config says where the folder is and how often to publish, once
 /// for everyone. A person's overrides layer then changes only what is theirs:
-/// their name, the folder's path on their host, the interval, or `enabled`.
+/// their name, the folder's path on their host, the interval, `enabled`, or
+/// how long their shared problem log keeps a line (`retention_days`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SharedConfig {
@@ -484,6 +485,13 @@ pub struct SharedConfig {
     /// config switches sharing on for everyone, and this is how one person
     /// opts out from their own overrides.
     pub enabled: bool,
+
+    /// How many days a line stays in this host's shared `problems.log`. A
+    /// publish drops older entries there and never copies an older local one
+    /// back. `0` keeps every line. Longer than
+    /// [`HousekeepingConfig::retention_days`] by default, so the share keeps
+    /// what the local trim drops.
+    pub retention_days: u64,
 }
 
 impl SharedConfig {
@@ -508,6 +516,9 @@ impl Default for SharedConfig {
             publish_every: Duration::from_secs(3_600),
             person: String::new(),
             enabled: true,
+            // Half a year: long enough to compare one quarter with the last,
+            // short enough that the shared file does not grow without end.
+            retention_days: 180,
         }
     }
 }
@@ -1789,6 +1800,44 @@ pub(crate) fn is_retired_key(dotted: &str) -> bool {
                 .zip(&parts)
                 .all(|(want, got)| *want == "*" || want == got)
     })
+}
+
+/// Every retired key the tracked `config.toml` under `root` still holds, as
+/// the dotted path it is written at, sorted. A retired table is named by
+/// itself and a key inside a retired table by the table's path, so
+/// `[agents.claude.env]` and its entries are one key.
+///
+/// Read off the raw file, as `doctor`'s notes are: the loaded [`Config`] has
+/// already stripped every one of them. A file that is missing or does not
+/// parse holds none, since the load that cannot read it says so itself.
+pub(crate) fn retired_keys_held(root: &Path) -> Vec<String> {
+    fn walk(table: &toml::Table, prefix: &str, found: &mut Vec<String>) {
+        for (name, value) in table {
+            let dotted = match prefix.is_empty() {
+                true => name.clone(),
+                false => format!("{prefix}.{name}"),
+            };
+            let retired = match prefix.is_empty() {
+                true => is_retired_table(name) || is_retired_key(&dotted),
+                false => is_retired_key(&dotted),
+            };
+            match (retired, value.as_table()) {
+                (true, _) => found.push(dotted),
+                (false, Some(inner)) => walk(inner, &dotted, found),
+                (false, None) => {}
+            }
+        }
+    }
+    let Some(doc) = std::fs::read_to_string(Config::path_in(root))
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    walk(&doc, "", &mut found);
+    found.sort();
+    found
 }
 
 /// The note a `dispatch.keep_finished_lanes` in the file at `path` earns at

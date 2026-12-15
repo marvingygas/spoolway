@@ -312,6 +312,14 @@ else bad "the child is gone once the screen has ended"; fi
 PROBLEM_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
 has "the problem log names the stop enter asked for" \
   "stopped: asked by the board (enter on the dispatch tab); it exited with" "$PROBLEM_LOG"
+# The kind is the third space-separated field, which is what a team counts
+# across many users' logs, and the stop's pid sits in a field, not the words.
+if grep -E -q '^[^ ]+  dispatcher\.stopped  v=[^ ]+ pid=[0-9]+  stopped: asked by the board \(enter' \
+  "$PROBLEM_LOG" 2>/dev/null; then
+  ok "the stop line carries dispatcher.stopped, the version and the pid"
+else
+  bad "the stop line carries dispatcher.stopped, the version and the pid"; sed 's/^/        /' "$PROBLEM_LOG" 2>/dev/null | head -30
+fi
 # The child was started with `--from-screen`, so it leaves its own stop to the
 # board: one exit, one line.
 lacks "the board's dispatcher does not log its own stop as well" \

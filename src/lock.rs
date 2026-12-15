@@ -108,14 +108,50 @@ impl ModeSwitch {
 /// overwritten — because the reader's next step is the same: look at who
 /// else is running.
 pub fn lost_line(path: &Path) -> String {
-    let file = path.file_name().map_or_else(
+    format!(
+        "{} no longer names this dispatcher (pid {}); another one holds it. \
+         stopping, so two dispatchers never work one queue.",
+        lock_file_name(path),
+        std::process::id()
+    )
+}
+
+/// [`lost_line`] as a problem-log entry: the pid is a field, so the sentence
+/// does not repeat it.
+pub fn lost_problem(path: &Path) -> crate::problem_log::Problem {
+    crate::problem_log::Problem::new(
+        crate::problem_log::Kind::LockLost,
+        format!(
+            "{} no longer names this dispatcher; another one holds it. stopping, so two \
+             dispatchers never work one queue.",
+            lock_file_name(path)
+        ),
+    )
+    .pid(std::process::id())
+}
+
+/// [`reap_stale`], and the problem log's line for the lock when this call is
+/// the one that removed it. A waiter that judged the same file stale and
+/// arrives late finds it gone or replaced and says nothing, so one stale lock
+/// is one line.
+///
+/// The pid comes from `judged`, the text the waiter read, since the file that
+/// named it is gone by the time the line is written.
+fn clear_stale(path: &Path, judged: &str, deadline: std::time::Instant) -> Result<()> {
+    if reap_stale(path, judged, deadline)? {
+        let dead = judged
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<u32>().ok());
+        crate::problem_log::note_stale_lock(path, dead);
+    }
+    Ok(())
+}
+
+fn lock_file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
-    );
-    format!(
-        "{file} no longer names this dispatcher (pid {}); another one holds it. \
-         stopping, so two dispatchers never work one queue.",
-        std::process::id()
     )
 }
 
@@ -177,12 +213,12 @@ impl Lock {
                     Some((Some(pid), _)) => {
                         return Err(HeldBy { pid }.into());
                     }
-                    // Stale: nothing alive holds it. `reap_stale` clears it
+                    // Stale: nothing alive holds it. `clear_stale` clears it
                     // only for the waiter holding the claim, so a fresh lock
                     // another waiter linked after judging the same file is
                     // never deleted, and the retry below meets it.
                     Some((None, raw)) => {
-                        reap_stale(path, &raw, std::time::Instant::now() + REAP_WAIT)?
+                        clear_stale(path, &raw, std::time::Instant::now() + REAP_WAIT)?
                     }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
@@ -408,7 +444,7 @@ impl TaskLock {
                     // one of them delete it. A reaper stopped inside it
                     // reaches the caller as busy, like a live holder.
                     Some((None, raw)) => {
-                        if let Err(e) = reap_stale(path, &raw, deadline) {
+                        if let Err(e) = clear_stale(path, &raw, deadline) {
                             return Err(match e.downcast_ref::<ReapBusy>() {
                                 Some(_) => TaskLockHeld {
                                     path: path.to_path_buf(),
@@ -497,6 +533,10 @@ impl Drop for TaskLock {
 ///   across every session's transcript read and append, so it can legitimately
 ///   outlast the bound, and whoever holds the lock is running the same
 ///   catch-up. A later `eval` re-runs it.
+///
+/// The problem log takes the same lock on a file of its own, beside the log,
+/// so an append never lands in a file its trim is replacing; see
+/// `crate::problem_log::lock_path`.
 pub struct LedgerLock {
     path: PathBuf,
 }
@@ -536,7 +576,7 @@ impl LedgerLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => clear_stale(path, &raw, deadline)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -619,7 +659,7 @@ impl PublishLock {
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => clear_stale(path, &raw, deadline)?,
                 },
                 Err(e) => {
                     return Err(e).with_context(|| {
@@ -713,7 +753,7 @@ impl ArchiveIndexLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => clear_stale(path, &raw, deadline)?,
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -798,7 +838,9 @@ impl WorkspaceLock {
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => {
+                        reap_stale(path, &raw, deadline)?;
+                    }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -885,7 +927,9 @@ impl EditLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     // Stale: a file is there but nothing alive holds it.
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => {
+                        reap_stale(path, &raw, deadline)?;
+                    }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -965,7 +1009,9 @@ impl LaneAliasLock {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     // Stale: a file is there but nothing alive holds it.
-                    Some((None, raw)) => reap_stale(path, &raw, deadline)?,
+                    Some((None, raw)) => {
+                        reap_stale(path, &raw, deadline)?;
+                    }
                 },
                 Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
             }
@@ -1029,7 +1075,9 @@ impl std::error::Error for ReapBusy {}
 /// normally free again within microseconds. A holder that is stopped inside
 /// it, by a signal or a debugger, would hold every waiter past its own
 /// deadline, so the wait ends at `deadline` with an error instead.
-fn reap_stale(path: &Path, judged: &str, deadline: std::time::Instant) -> Result<()> {
+///
+/// `true` when this call is the one that deleted the file.
+fn reap_stale(path: &Path, judged: &str, deadline: std::time::Instant) -> Result<bool> {
     let mut claim_name = path.as_os_str().to_owned();
     claim_name.push(".reap");
     let claim = PathBuf::from(claim_name);
@@ -1053,11 +1101,10 @@ fn reap_stale(path: &Path, judged: &str, deadline: std::time::Instant) -> Result
             }
         }
     }
-    if std::fs::read_to_string(path).is_ok_and(|raw| raw == judged) {
-        let _ = std::fs::remove_file(path);
-    }
+    let removed = std::fs::read_to_string(path).is_ok_and(|raw| raw == judged)
+        && std::fs::remove_file(path).is_ok();
     // Dropping `guard` releases the claim.
-    Ok(())
+    Ok(removed)
 }
 
 /// Puts `contents` at `path`, but only if nothing is there yet — `true` on
@@ -1333,6 +1380,21 @@ mod tests {
         drop(lock);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         drop(dir);
+    }
+
+    /// The log's entry for the same stop carries the pid as a field, not in
+    /// its sentence.
+    #[test]
+    fn the_logged_stop_holds_the_pid_in_a_field() {
+        let line = lost_problem(Path::new("/x/dispatch.pid")).line();
+        assert!(
+            line.starts_with(&format!(
+                "lock.lost  v={} pid={}  dispatch.pid no longer names this dispatcher; ",
+                crate::release::current(),
+                std::process::id()
+            )),
+            "{line}"
+        );
     }
 
     /// The stop line is the one the dispatcher is documented to print.

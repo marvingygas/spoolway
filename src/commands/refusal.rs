@@ -67,6 +67,17 @@ impl LaneRefusal {
     pub fn applies_on(&self, step: &str) -> bool {
         self.on.applies_on(step)
     }
+
+    /// The command as a lane types it, as the problem log names it:
+    /// `spoolway queue add --from`, or `spoolway resume` where no flag
+    /// triggers the refusal.
+    pub fn spoken(&self) -> String {
+        let mut spoken = format!("spoolway {}", self.command.join(" "));
+        if let Some(flag) = self.flag {
+            spoken.push_str(&format!(" --{flag}"));
+        }
+        spoken
+    }
 }
 
 /// Builds one entry. The name is kept only for the test that looks for its

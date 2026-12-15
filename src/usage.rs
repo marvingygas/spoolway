@@ -1282,6 +1282,13 @@ pub fn harvest(
 /// are parsed: the reading so far is kept in [`TAIL_READS`], and a file that
 /// shrank or was replaced is read again from its start.
 fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
+    read_tail(kind_name, path)?.last
+}
+
+/// [`last_turn_at`]'s read, kept whole: the last turn and the usage limit the
+/// transcript ends in, if it does. One read answers both, so asking for the
+/// limit costs no second pass over a long transcript.
+fn read_tail(kind_name: &str, path: &Path) -> Option<TailRead> {
     // The guard `records_at` used to apply: an unresolvable kind reads as
     // "nothing yet" rather than as a transcript at `path`.
     kind(kind_name)?;
@@ -1295,7 +1302,7 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         .filter(|state| state.identity.continues_as(&identity))
         .unwrap_or_default();
     if state.offset == identity.len && state.identity == identity {
-        return state.last;
+        return Some(state);
     }
 
     let (text, whole) = new_whole_lines(path, state.offset, None)?;
@@ -1303,6 +1310,12 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        // A usage limit, which Claude Code writes as a record of its own with
+        // no `usage` block, so `read_turn` below never sees it.
+        if let Some(limit) = limit_in(&value) {
+            state.limit = Some(limit);
+            continue;
+        }
         // The same two-line dance `read_transcript` does: on a kind that names
         // its model beside the turn rather than on it, the turn alone does not
         // know what ran it.
@@ -1321,18 +1334,53 @@ fn last_turn_at(kind_name: &str, path: &Path) -> Option<Turn> {
                 continue;
             }
             state.last = Some(turn);
+            // The model spoke after the limit, so the limit is over.
+            state.limit = None;
         }
     }
     state.offset += whole;
     state.identity = identity;
-    let last = state.last.clone();
     if let Ok(mut reads) = TAIL_READS.lock() {
         if reads.len() >= MAX_REMEMBERED {
             reads.clear();
         }
-        reads.insert(key, state);
+        reads.insert(key, state.clone());
     }
-    last
+    Some(state)
+}
+
+/// A usage limit or rate limit the transcript ends in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    /// The limit's own name for the window it counts over, such as
+    /// `five_hour`. `unknown` for an error that carries none.
+    pub window: String,
+    /// What the harness said went wrong, such as `usage_limit_reached`.
+    pub error: String,
+    /// When the window opens again, in Unix seconds, if the reply says.
+    pub resets_at: Option<i64>,
+}
+
+/// The limit one transcript record reports, if it is one: Claude Code marks
+/// the reply it writes for a limit with a top-level `apiError`, and puts the
+/// window and reset time in `apiErrorParams`. Its server errors and
+/// authentication failures are marked `error` instead, so they are not read.
+fn limit_in(value: &serde_json::Value) -> Option<Limit> {
+    let error = value.get("apiError")?;
+    let info = value
+        .get("apiErrorParams")
+        .and_then(|params| params.get("rate_limit_info"));
+    Some(Limit {
+        window: info
+            .and_then(|info| info.get("rateLimitType"))
+            .and_then(|window| window.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        error: error.as_str().unwrap_or("api_error").to_string(),
+        resets_at: info
+            .and_then(|info| info.get("resetsAt"))
+            .and_then(|at| at.as_i64()),
+    })
 }
 
 /// Declares a process-wide memo: a `Mutex` around a map, read as
@@ -1430,6 +1478,9 @@ struct TailRead {
     last: Option<Turn>,
     /// The model a kind announced beside its turns, carried across reads.
     announced: String,
+    /// The limit the last record that carried one reported, until a turn the
+    /// model wrote comes after it.
+    limit: Option<Limit>,
 }
 
 process_memo!(
@@ -1538,18 +1589,26 @@ pub fn last_turn(kind: &str, session: &str) -> Option<u64> {
     Some(turn.tokens.input + turn.tokens.cache_read + turn.tokens.cache_write())
 }
 
-/// When the model last wrote a turn in `session`, in Unix seconds: the
-/// timestamp on the last assistant record that is not a harness's own reply.
+/// When the model last wrote a turn in `session`, in Unix seconds, and the
+/// usage limit the transcript ends in, from one read of it.
 ///
-/// This is what tells a lane that answered a reminder from one the harness
-/// answered on its behalf. A usage limit or an API error is written as a
-/// [`SYNTHETIC_MODEL`] turn half a second after the message that provoked it,
-/// and an interrupt as one when a person presses Escape. Each moves the
-/// transcript's modified time exactly as a real answer would. `None` when the transcript cannot be found or no turn
-/// carries a timestamp.
-pub fn last_model_turn(kind: &str, session: &str) -> Option<i64> {
-    let path = session_file(kind, session)?;
-    last_turn_at(kind, &path)?.at.map(|at| at.as_second())
+/// The time is the timestamp on the last assistant record that is not a
+/// harness's own reply. It tells a lane that answered a reminder from one the
+/// harness answered on its behalf. A usage limit or an API error is written
+/// as a [`SYNTHETIC_MODEL`] turn half a second after the message that
+/// provoked it, and an interrupt as one when a person presses Escape. Each
+/// moves the transcript's modified time exactly as a real answer would. It is
+/// `None` when the transcript cannot be found or no turn carries a timestamp.
+///
+/// The limit is `None` once the model has written a turn after it.
+pub fn last_model_turn_and_limit(kind: &str, session: &str) -> (Option<i64>, Option<Limit>) {
+    let Some(tail) = session_file(kind, session).and_then(|path| read_tail(kind, &path)) else {
+        return (None, None);
+    };
+    (
+        tail.last.and_then(|turn| turn.at).map(|at| at.as_second()),
+        tail.limit,
+    )
 }
 
 /// Whether this agent kind writes harness replies into its transcript as
@@ -2960,6 +3019,68 @@ pub fn append(repo: &Repo, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// [`append`], and a `ledger.write-failed` line in the problem log when it
+/// fails, with the entry's task and step when it has them. `None` for a line
+/// that was not written, which every caller already reads as "not banked".
+///
+/// A row that landed also settles `model.unpriced` for its model, here
+/// rather than in any one caller, because a lane's spend is banked from
+/// several places (a pass, a pause, the headless interrupt, a catch-up sweep)
+/// and a condition only the first of them settled would stay open after a
+/// priced row from another.
+pub fn append_or_say(repo: &Repo, entry: &Entry) -> Option<()> {
+    let Err(err) = append(repo, entry) else {
+        settle_unpriced(repo, entry);
+        return Some(());
+    };
+    let mut problem = crate::problem_log::Problem::new(
+        crate::problem_log::Kind::LedgerWriteFailed,
+        format!(
+            "a ledger line was not written, so that spend is missing from the CSV: {err:#}. \
+             check the permissions and free space of {}",
+            ledger_path(repo).display()
+        ),
+    );
+    if !entry.task.is_empty() {
+        problem = problem.task(&entry.task);
+    }
+    if !entry.step.is_empty() {
+        problem = problem.step(&entry.step);
+    }
+    crate::problem_log::append(repo, &problem);
+    None
+}
+
+/// Opens `model.unpriced` for the model of a row that has no `cost_usd`
+/// because no price covers it, and closes it once a row of that model is
+/// priced. The condition is keyed by model, so a model that stays unpriced
+/// is one line however many rows it has.
+fn settle_unpriced(repo: &Repo, entry: &Entry) {
+    if entry.model.is_empty() {
+        return;
+    }
+    let fields = [("model".to_string(), entry.model.clone())];
+    let priced = crate::models::resolve(&repo.config.models, &entry.model)
+        .price
+        .is_some();
+    match (entry.cost_usd.is_none(), priced) {
+        (true, false) => crate::problem_open::raise(
+            repo,
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::ModelUnpriced,
+                "no price covers this model, so its rows have no cost_usd — add a [models.\"<glob>\"] price in config.toml",
+            )
+            .field("model", &entry.model),
+        ),
+        (false, true) => crate::problem_open::clear(
+            repo,
+            crate::problem_log::Kind::ModelUnpriced,
+            &fields,
+        ),
+        _ => {}
+    }
+}
+
 /// Bank one command step run, unless the ledger already holds a line for that
 /// run. Answers whether a line was appended.
 ///
@@ -2968,11 +3089,25 @@ pub fn append(repo: &Repo, entry: &Entry) -> Result<()> {
 /// code on every pass, since no background code routes anywhere. Each read
 /// reaches this function, so the run's own id — see [`CommandRun::id`] — is
 /// what keeps one run from being banked once per pass.
+///
+/// A failed append writes `ledger.write-failed`. A caller that reports the
+/// failure itself, with a line of its own, asks [`bank_command_run_unsaid`]
+/// so one failure is not two lines.
 pub fn bank_command_run(repo: &Repo, entry: &Entry) -> bool {
-    let Some(run) = &entry.command else {
-        return false;
-    };
-    !command_run_banked(repo, &run.id) && append(repo, entry).is_ok()
+    run_unbanked(repo, entry) && append_or_say(repo, entry).is_some()
+}
+
+/// [`bank_command_run`] that says nothing when the append fails.
+pub fn bank_command_run_unsaid(repo: &Repo, entry: &Entry) -> bool {
+    run_unbanked(repo, entry) && append(repo, entry).is_ok()
+}
+
+/// Whether `entry` is a command run the ledger does not hold yet.
+fn run_unbanked(repo: &Repo, entry: &Entry) -> bool {
+    entry
+        .command
+        .as_ref()
+        .is_some_and(|run| !command_run_banked(repo, &run.id))
 }
 
 /// Whether the ledger already holds a line for the command run with this id.
@@ -3043,10 +3178,17 @@ pub(crate) fn ledger_parses() -> usize {
 ///
 /// A line that will not parse is skipped, as [`read`] always did. Bytes that
 /// are not UTF-8 are an error, as they were when the file was read whole.
-fn stream_entries(
+fn stream_entries(path: &Path, from: u64, each: impl FnMut(Entry)) -> std::io::Result<Option<u64>> {
+    stream_entries_counting(path, from, each, &mut 0)
+}
+
+/// [`stream_entries`], adding each line it skipped for not parsing to
+/// `skipped`, for the reader that tells the problem log.
+fn stream_entries_counting(
     path: &Path,
     from: u64,
     mut each: impl FnMut(Entry),
+    skipped: &mut u64,
 ) -> std::io::Result<Option<u64>> {
     use std::io::{BufRead, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
@@ -3067,10 +3209,64 @@ fn stream_entries(
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
-            each(entry);
+        match serde_json::from_str::<Entry>(&line) {
+            Ok(entry) => each(entry),
+            Err(_) => *skipped += 1,
         }
     }
+}
+
+/// Writes `ledger.write-failed` for what a read of the ledger could not use:
+/// lines that would not parse, or a file that could not be read.
+///
+/// Every process that reads the ledger from the top finds the same bad line
+/// again: the board, the dispatcher and each lane's `spoolway report`. What
+/// was already said is kept in `ledger-unreadable` in the project home, as a
+/// count of bad lines, so a full read says only what is more than that and a
+/// tail read, which holds only lines appended since, adds its own. A file
+/// that could not be read is kept as the largest count, so it is said once
+/// until a read works again.
+fn note_unreadable(repo: &Repo, skipped: u64, failed: Option<&std::io::Error>, whole: bool) {
+    let marker = repo.home().join("ledger-unreadable");
+    let said: u64 = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(0);
+    // The largest count only says that the last read failed. Once a read works
+    // nothing is known to have been said about its lines, so any bad line it
+    // finds is new, and counting from the marker's value would hide them all.
+    let said_lines = if said == u64::MAX && failed.is_none() {
+        0
+    } else {
+        said
+    };
+    let now = match (failed, whole) {
+        (Some(_), _) => u64::MAX,
+        (None, true) => skipped,
+        (None, false) => said_lines.saturating_add(skipped),
+    };
+    if now != said {
+        let _ = std::fs::write(&marker, now.to_string());
+    }
+    let sentence = match failed {
+        Some(_) if said == u64::MAX => return,
+        Some(err) => format!(
+            "the ledger could not be read, so its spend reads as zero: {err}. check the \
+             permissions of {}",
+            ledger_path(repo).display()
+        ),
+        None if now <= said_lines => return,
+        None => format!(
+            "{} ledger line(s) did not parse and were left out of every total: fix or \
+             delete them in {}",
+            now - said_lines,
+            ledger_path(repo).display()
+        ),
+    };
+    crate::problem_log::append(
+        repo,
+        &crate::problem_log::Problem::new(crate::problem_log::Kind::LedgerWriteFailed, sentence),
+    );
 }
 
 /// What one task has banked at one step, every round of it summed.
@@ -3409,9 +3605,14 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
             // the offset does not cover; the rebuild below then replaces the
             // whole entry rather than keeping them.
             let mut grown = std::mem::take(&mut cached.totals);
-            let folded = stream_entries(&path, cached.len, |entry| {
-                std::sync::Arc::make_mut(&mut grown).fold(&entry)
-            });
+            let mut skipped = 0;
+            let folded = stream_entries_counting(
+                &path,
+                cached.len,
+                |entry| std::sync::Arc::make_mut(&mut grown).fold(&entry),
+                &mut skipped,
+            );
+            note_unreadable(repo, skipped, folded.as_ref().err(), false);
             if let Ok(Some(len)) = folded {
                 cached.totals = grown;
                 cached.len = len;
@@ -3429,9 +3630,15 @@ pub fn totals(repo: &Repo) -> std::sync::Arc<LedgerTotals> {
     // The mtime stays the pre-read one — a write that lands between the two
     // costs one full re-read, never a duplicate.
     let mut built = LedgerTotals::default();
-    let len = stream_entries(&path, 0, |entry| built.fold(&entry))
-        .ok()
-        .flatten();
+    let mut skipped = 0;
+    let read = stream_entries_counting(&path, 0, |entry| built.fold(&entry), &mut skipped);
+    // A ledger that is not there yet is every new project's first read.
+    let unreadable = read
+        .as_ref()
+        .err()
+        .filter(|err| err.kind() != std::io::ErrorKind::NotFound);
+    note_unreadable(repo, skipped, unreadable, true);
+    let len = read.ok().flatten();
     let (built, len) = match len {
         Some(len) => (built, len),
         None => (LedgerTotals::default(), 0),
@@ -4021,7 +4228,7 @@ fn bank_lane_at(
         command: None,
         project: String::new(),
     };
-    append(repo, &entry).ok()?;
+    append_or_say(repo, &entry)?;
     Some(entry)
 }
 
@@ -5070,7 +5277,7 @@ fn bank_dir_session(
         command: None,
         project: String::new(),
     };
-    append(repo, &entry).ok()?;
+    append_or_say(repo, &entry)?;
     Some(entry)
 }
 
@@ -7697,6 +7904,144 @@ mod tests {
                 b.session(&session).tokens.output
             );
         }
+    }
+
+    /// A ledger line that will not parse stays out of the totals, and the
+    /// problem log says how many were left out. Fails while the line is
+    /// skipped without a word.
+    #[test]
+    fn an_unreadable_ledger_line_is_written_to_the_problem_log() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-line");
+        append(&repo, &spend_entry("first", "implement", 10, 1.0, 5)).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ledger_path(&repo))
+            .unwrap();
+        file.write_all(b"{not json}\nalso not\n").unwrap();
+        drop(file);
+
+        assert_eq!(totals(&repo).spent_at("first", "implement"), Some(10));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(log.contains("  ledger.write-failed  "), "{log}");
+        assert!(log.contains("2 ledger line(s) did not parse"), "{log}");
+    }
+
+    /// The same bad line read by one process after another is said once, and
+    /// a line appended after that is said once more. Fails while every full
+    /// read of the ledger writes its own line.
+    #[test]
+    fn a_bad_ledger_line_is_said_once_however_many_processes_read_it() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-once");
+        let said = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .matches("  ledger.write-failed  ")
+                .count()
+        };
+        note_unreadable(&repo, 2, None, true);
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 1);
+        note_unreadable(&repo, 1, None, false);
+        assert_eq!(said(&repo), 2);
+        note_unreadable(&repo, 3, None, true);
+        assert_eq!(said(&repo), 2, "three are known already");
+    }
+
+    /// Bad lines found by the first read that works after a failed one are
+    /// said, and the failure itself is said once. Fails while the marker a
+    /// failed read leaves hides every line a later read finds.
+    #[test]
+    fn bad_lines_found_after_a_failed_read_are_said() {
+        let (repo, _, _root_guard) = fixture("totals-unreadable-after-failure");
+        let said = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .matches("  ledger.write-failed  ")
+                .count()
+        };
+        let err = std::io::Error::other("denied");
+        note_unreadable(&repo, 0, Some(&err), true);
+        note_unreadable(&repo, 0, Some(&err), true);
+        assert_eq!(said(&repo), 1, "a failed read is said once");
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 2, "the two bad lines are new");
+        note_unreadable(&repo, 2, None, true);
+        assert_eq!(said(&repo), 2, "and said once");
+    }
+
+    /// A foreground command run whose ledger line cannot be written writes
+    /// `ledger.write-failed` with its task and step, and reads as not banked.
+    /// The ledger path is made a directory, which no append can open.
+    #[test]
+    fn a_command_run_that_cannot_be_banked_writes_ledger_write_failed() {
+        let (repo, _, _root_guard) = fixture("command-run-write-failed");
+        std::fs::create_dir_all(ledger_path(&repo)).unwrap();
+        let mut entry = minimal_entry("t");
+        entry.step = "test".into();
+        entry.command = Some(CommandRun {
+            id: "t · test@1".into(),
+            ended: CommandEnd::Exited,
+            exit: Some(0),
+        });
+        assert!(!bank_command_run(&repo, &entry));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("  ledger.write-failed  v=") && line.contains(" task=t "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains(" task=t step=test "), "{line}");
+    }
+
+    /// A model no price covers opens `model.unpriced` once, keyed by its name,
+    /// however many rows it banks, and a priced row of that model closes it.
+    /// Fails while nothing says a row's `cost_usd` is empty for want of a
+    /// price, and while the closing arm of `settle_unpriced` is missing.
+    #[test]
+    fn an_unpriced_model_opens_one_condition_and_a_priced_row_closes_it() {
+        let (mut repo, _, _root_guard) = fixture("unpriced-model-condition");
+        let row = |cost: Option<f64>| Entry {
+            model: "no-price-model-xyz".into(),
+            cost_usd: cost,
+            ..minimal_entry("t")
+        };
+        for _ in 0..3 {
+            append_or_say(&repo, &row(None)).unwrap();
+        }
+        let log_path = crate::problem_log::path(&repo);
+        let log = || std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log().matches("model.unpriced  ").count(), 1, "{}", log());
+        assert!(log().contains(" model=no-price-model-xyz "), "{}", log());
+        assert_eq!(log().matches("  cleared").count(), 0, "{}", log());
+
+        repo.config.models.insert(
+            "no-price-model-xyz".to_string(),
+            ModelPrice {
+                output: 1.0,
+                ..ModelPrice::default()
+            },
+        );
+        append_or_say(&repo, &row(Some(0.5))).unwrap();
+        assert_eq!(log().matches("  cleared").count(), 1, "{}", log());
+    }
+
+    /// A row banked by a path other than a lane's own pass, here a command
+    /// run's, opens the condition as well. Fails while only the dispatcher's
+    /// `record_usage` opened it.
+    #[test]
+    fn a_row_banked_outside_a_pass_opens_model_unpriced_too() {
+        let (repo, _, _root_guard) = fixture("unpriced-model-bank-lane");
+        let entry = Entry {
+            model: "no-price-model-xyz".into(),
+            command: Some(CommandRun {
+                id: "t · test@1".into(),
+                ended: CommandEnd::Exited,
+                exit: Some(0),
+            }),
+            ..minimal_entry("t")
+        };
+        assert!(bank_command_run(&repo, &entry));
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        assert!(log.contains("model.unpriced  "), "{log}");
     }
 
     /// `totals` reads the ledger once and folds in only what was appended
@@ -12438,5 +12783,46 @@ cache_write_5m = 0.625
         let typo = "[models.m]\ninptu = 1.0\n";
         let err = toml::from_str::<Models>(typo).unwrap_err().to_string();
         assert!(err.contains("inptu"), "{err}");
+    }
+
+    /// A record is a limit when it carries `apiError`, whatever else is on
+    /// it. The window and reset time come from `rate_limit_info`, and a
+    /// reply without one is still a limit, with an unknown window. A reply
+    /// Claude Code marks `error` is not.
+    #[test]
+    fn a_record_with_an_api_error_is_a_limit() {
+        let usage_limit = serde_json::json!({
+            "type": "assistant",
+            "apiError": "usage_limit_reached",
+            "apiErrorParams": {"rate_limit_info": {
+                "status": "rejected", "resetsAt": 1791680400, "rateLimitType": "five_hour"
+            }},
+        });
+        assert_eq!(
+            limit_in(&usage_limit),
+            Some(Limit {
+                window: "five_hour".into(),
+                error: "usage_limit_reached".into(),
+                resets_at: Some(1791680400),
+            })
+        );
+
+        let bare = serde_json::json!({"type": "assistant", "apiError": "rate_limited"});
+        assert_eq!(
+            limit_in(&bare),
+            Some(Limit {
+                window: "unknown".into(),
+                error: "rate_limited".into(),
+                resets_at: None,
+            })
+        );
+
+        let server_error = serde_json::json!({
+            "type": "assistant", "error": "server_error", "isApiErrorMessage": true
+        });
+        assert_eq!(limit_in(&server_error), None, "not marked `apiError`");
+
+        let turn = serde_json::json!({"type": "assistant", "message": {"model": "claude-x"}});
+        assert_eq!(limit_in(&turn), None, "an ordinary turn is not a limit");
     }
 }

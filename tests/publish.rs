@@ -129,6 +129,22 @@ impl Project {
         archive
     }
 
+    /// The project's problem log, beside its home under the scratch home.
+    /// Its folder is made; the file is not.
+    fn problem_log(&self) -> PathBuf {
+        let home = fs::read_dir(self.base.join("home/.spoolway"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
+            .expect("init made a project home");
+        let log = home.parent().unwrap().join("logs").join(format!(
+            "{}.log",
+            home.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        log
+    }
+
     fn bank_ledger_with(&self, ledger: &str) {
         let home = fs::read_dir(self.base.join("home/.spoolway"))
             .unwrap()
@@ -409,19 +425,14 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
     let tree = git_at(&bare, &["ls-tree", "-r", "--name-only", "main"]);
     assert!(!tree.contains("problems.log"), "{tree}");
 
-    let home = fs::read_dir(project.base.join("home/.spoolway"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "logs"))
-        .expect("init made a project home");
-    let log = home.parent().unwrap().join("logs").join(format!(
-        "{}.log",
-        home.file_name().unwrap().to_string_lossy()
-    ));
-    fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let old = "2026-11-01T10:00:00+00:00  old problem";
-    let same = "2026-11-02T10:00:00+00:00  first";
-    let twin = "2026-11-02T10:00:00+00:00  second";
+    let log = project.problem_log();
+    // Inside the local window, which every command's sweep trims to.
+    let old = format!(
+        "{}  git.branch-kept  v=0.20.0 task=a  old problem",
+        days_ago(3)
+    );
+    let same = format!("{}  git.branch-kept  v=0.20.0 task=b  first", days_ago(2));
+    let twin = format!("{}  git.branch-kept  v=0.20.0 task=b  second", days_ago(2));
     fs::write(&log, format!("{old}\n{same}\n")).unwrap();
 
     let said = project.ok(&["publish"]);
@@ -474,6 +485,79 @@ fn the_problem_log_is_copied_and_the_share_only_gains_lines() {
             ]
         ),
         format!("{old}\n{same}\n{twin}")
+    );
+}
+
+/// A publish drops entries older than `[shared] retention_days` from the
+/// share, an old entry's untimed line with it, says how many lines it dropped,
+/// and never copies the old local entry back. `0` keeps every line.
+#[test]
+fn the_share_drops_entries_older_than_its_window_and_never_takes_them_back() {
+    let project = Project::new(Some("git@github.com:acme/webshop.git"));
+    project.bank_ledger();
+    publish_into(&project, &project.shared);
+    // The local log keeps everything, so the old entry is there to copy.
+    project.ok(&["config", "set", "housekeeping.retention_days", "0"]);
+    let log = project.problem_log();
+    let ancient = format!(
+        "{}  git.branch-kept  v=0.20.0 task=a  ancient\nhint: its second line\n",
+        days_ago(200)
+    );
+    let recent = format!(
+        "{}  git.branch-kept  v=0.20.0 task=b  recent\n",
+        days_ago(1)
+    );
+    fs::write(&log, &recent).unwrap();
+    let said = project.ok(&["publish"]);
+    let copy = project
+        .shared
+        .join("alice")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("github.com-acme-webshop/problems.log");
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  1 line, 1 new", copy.display()),
+        "{said}"
+    );
+
+    // An earlier publish copied the old entry while it was young.
+    fs::write(&copy, format!("{ancient}{recent}")).unwrap();
+    fs::write(&log, format!("{ancient}{recent}")).unwrap();
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!(
+            "wrote   {}  1 line, 0 new, 2 older than 180 days dropped",
+            copy.display()
+        ),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), recent);
+
+    // The local log still holds it, and the next publish leaves it out.
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  1 line, 0 new", copy.display()),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), recent);
+
+    project.ok(&["config", "set", "shared.retention_days", "0"]);
+    let said = project.ok(&["publish"]);
+    assert_eq!(
+        said.lines().nth(2).unwrap(),
+        format!("wrote   {}  3 lines, 2 new", copy.display()),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{recent}{ancient}")
     );
 }
 
@@ -853,6 +937,13 @@ fn bad_values_are_refused() {
     );
 }
 
+/// The time `days` ago, written the way a problem log line starts.
+fn days_ago(days: i64) -> String {
+    (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days))
+        .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string()
+}
+
 /// `git` in `dir`, panicking with git's message when it refuses.
 fn git_at(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -1221,6 +1312,88 @@ fn a_failed_publish_is_a_doctor_note_until_a_good_one() {
     project.ok(&["publish"]);
     let said = doctor(&project);
     assert!(!said.contains("shared publish failed"), "{said}");
+}
+
+/// A publish into a share that is not mounted opens `publish.failed` in the
+/// problem log, a second failure adds no line, and the next good publish
+/// closes it with a `cleared` line.
+///
+/// Fails before the kind: the failure lived only in the record `doctor` reads,
+/// which the next good publish overwrote, so the log never heard of it.
+#[test]
+fn a_failed_publish_opens_a_problem_until_a_good_one_clears_it() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    // A folder under a regular file can never be made, whoever runs this.
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    let lines_of_kind = |kind: &str| -> Vec<String> {
+        fs::read_to_string(project.problem_log())
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&format!("  {kind}  ")))
+            .map(str::to_string)
+            .collect()
+    };
+
+    assert!(!project.spoolway(&["publish"]).status.success());
+    let opened = lines_of_kind("publish.failed");
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(
+        opened[0].contains(&format!("{} is not there", missing.display())),
+        "{}",
+        opened[0]
+    );
+    assert!(!opened[0].contains(" lasted="), "{}", opened[0]);
+
+    assert!(!project.spoolway(&["publish"]).status.success());
+    assert_eq!(lines_of_kind("publish.failed").len(), 1);
+
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["publish"]);
+    let lines = lines_of_kind("publish.failed");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(
+        lines[1].contains(" lasted=") && lines[1].ends_with("cleared"),
+        "{}",
+        lines[1]
+    );
+}
+
+/// Switching sharing off closes an open `publish.failed`: the share is often
+/// gone for good, and no publish that could close it runs once sharing is off.
+///
+/// Fails before the close on that path: a publish that answered "sharing is
+/// off" returned before it, and the line stayed open for good.
+#[test]
+fn turning_sharing_off_closes_a_failed_publish_problem() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    assert!(!project.spoolway(&["publish"]).status.success());
+
+    project.ok(&["config", "set", "shared.enabled", "false"]);
+    project.ok(&["publish"]);
+    let lines: Vec<String> = fs::read_to_string(project.problem_log())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("  publish.failed  "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[1].ends_with("cleared"), "{}", lines[1]);
 }
 
 /// A failure after a good publish names the time of the good one.

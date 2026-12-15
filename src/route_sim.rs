@@ -595,6 +595,7 @@ mod tests {
             current,
             proposed,
             ctx.unattended,
+            &mut Vec::new(),
         );
         branch.set_stage(&destination, None);
         path.push(format!("{current} --{label}--> {destination}"));

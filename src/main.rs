@@ -35,6 +35,7 @@ mod install;
 mod jobs;
 mod known_copies;
 mod lane_alias;
+mod load_notes;
 mod local;
 mod lock;
 mod memory;
@@ -45,6 +46,7 @@ mod pipeline;
 mod pipeline_snapshot;
 mod platform;
 mod problem_log;
+mod problem_open;
 mod prompt;
 mod publish;
 mod release;
@@ -70,6 +72,7 @@ mod task;
 mod task_template;
 mod teardown;
 mod tips;
+mod tool_versions;
 mod tracking;
 mod transcript_index;
 mod update;
@@ -411,6 +414,12 @@ fn run() -> Result<()> {
                 Repo::discover(&cwd)?
             };
 
+            // Before anything can take a lock, and apart from the sweep below:
+            // the sweep is skipped for `sync` and runs late on bare
+            // `spoolway`, and both clear stale locks the problem log should
+            // hear about.
+            problem_log::register_locks(&repo);
+
             // Byproducts older than `housekeeping.retention_days`, and archived
             // tasks older than `housekeeping.archive_retention_days` when that
             // is set, go, once per process — see `retain` for the fixed split
@@ -473,6 +482,12 @@ fn run() -> Result<()> {
             // certain to break every one of those at once than a rename
             // landing in a worktree before the project has it.
             let graph = Pipelines::load(&repo.setup_source(), &repo.config);
+            // Not for the lenient commands: their `repo.config` may be the
+            // defaults made up for a file that would not load, which says
+            // nothing about this project.
+            if !lenient {
+                load_notes::record(&repo, graph.as_ref().err());
+            }
 
             match command {
                 Command::Init(_)
@@ -724,9 +739,16 @@ fn run() -> Result<()> {
                     commands::refuse_json("dispatch reload", cli.json)?;
                     exit_dispatch(commands::dispatch_reload(&repo))
                 }
-                Command::Dispatch(args) => {
-                    exit_dispatch(commands::dispatch(&repo, routing(&graph)?, args))
-                }
+                Command::Dispatch(args) => match routing(&graph) {
+                    Ok(pipelines) => exit_dispatch(commands::dispatch(&repo, pipelines, args)),
+                    // Refused here, before `commands::dispatch` is reached, so
+                    // the line it writes for every other refusal is written
+                    // for this one too.
+                    Err(err) => {
+                        commands::log_refused(&repo, &err);
+                        Err(err)
+                    }
+                },
                 Command::Install(args) => {
                     // A home-mode project promises to write nothing into its
                     // checkout, and a project skill folder sits inside it, so

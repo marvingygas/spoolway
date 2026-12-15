@@ -60,6 +60,7 @@ use anyhow::{Context, Result};
 use crate::dispatch::{Dispatcher, LaneRecord, Report, measure_patch, now_secs, save_lane_records};
 use crate::mux::{Lane, lane_name};
 use crate::platform::PathExt;
+use crate::problem_log::{Kind, Problem};
 use crate::task::Task;
 
 /// How long a task reaching `done` waits for a lane still mid-turn to make
@@ -82,6 +83,23 @@ pub(crate) struct OffBranch {
     pub(crate) found: String,
     /// The hold's own reason, which the board's NEXT column shows.
     pub(crate) reason: String,
+}
+
+/// The `git.branch-left` line for a task branch cleanup found, decided to
+/// delete, and could not. Only a delete that runs once git has confirmed
+/// the branch exists is reported, by `show-ref` or by the listing the orphan
+/// sweep walks: a branch that is already gone is not trouble. The branch
+/// stays until a person deletes it, so the sentence says the command.
+pub(crate) fn branch_left(task: &str, branch: &str, err: &anyhow::Error) -> Problem {
+    Problem::new(
+        Kind::GitBranchLeft,
+        format!(
+            "could not delete branch `{branch}`, so it stays: {err:#}. to remove it, run \
+             `git branch -D {branch}`"
+        ),
+    )
+    .task(task)
+    .field("branch", branch)
 }
 
 /// The branch `task`'s worktree is meant to be on.
@@ -266,7 +284,9 @@ impl<'a> Dispatcher<'a> {
             task.id(),
             "carry on, because the task is archived either way",
         ) {
-            report.problems.push(format!("{e:#}"));
+            report
+                .problems
+                .push(Problem::new(Kind::TeardownStopFailed, format!("{e:#}")).task(task.id()));
         }
 
         // The worktree is about to be removed. If it still holds work
@@ -316,15 +336,21 @@ impl<'a> Dispatcher<'a> {
                     ),
                     &off.reason,
                 )?;
-                report.problems.push(format!(
-                    "{id}: {found} — held on `{blocked}`.\n    nothing was committed or \
-                     removed. put the work back on `{branch}` in {worktree}, then: \
-                     spoolway resume {id}",
-                    id = task.id(),
-                    blocked = crate::pipeline::BLOCKED,
-                    branch = task_branch(task),
-                    worktree = worktree.display(),
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::TeardownHeld,
+                        format!(
+                            "{found} — held on `{blocked}`. nothing was committed or \
+                             removed. put the work back on `{branch}` in {worktree}, then: \
+                             spoolway resume {id}",
+                            id = task.id(),
+                            blocked = crate::pipeline::BLOCKED,
+                            branch = task_branch(task),
+                            worktree = worktree.display(),
+                        ),
+                    )
+                    .task(task.id()),
+                );
                 return Ok(false);
             }
             let outcome =
@@ -346,15 +372,20 @@ impl<'a> Dispatcher<'a> {
                 // The reason travels with the line: a commit stopped by a
                 // hung git hook is otherwise named only in the task's
                 // `## Status Log`, and the dispatcher printed no cause.
-                report.problems.push(format!(
-                    "{}: held at `blocked` — uncommitted work could not be recorded before \
-                     cleanup{}",
-                    task.id(),
-                    outcome
-                        .note()
-                        .map(|why| format!(": {why}"))
-                        .unwrap_or_default()
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::TeardownHeld,
+                        format!(
+                            "held at `blocked` — uncommitted work could not be recorded before \
+                             cleanup{}",
+                            outcome
+                                .note()
+                                .map(|why| format!(": {why}"))
+                                .unwrap_or_default()
+                        ),
+                    )
+                    .task(task.id()),
+                );
                 return Ok(false);
             }
         }
@@ -422,10 +453,13 @@ impl<'a> Dispatcher<'a> {
             // pending (or, for a routine copy, deletes it) and
             // `discard_arm` deletes it, and nothing would try again for
             // either.
-            report.problems.push(format!(
-                "{}: stays at `done`; cleanup removes its worktree again on the next pass",
-                task.id()
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::TeardownRetry,
+                    "stays at `done`; cleanup removes its worktree again on the next pass",
+                )
+                .task(task.id()),
+            );
             //
             // The lanes were stopped and banked above and are gone from
             // `self.lanes`, so the retry cannot find their records again. The
@@ -495,10 +529,13 @@ impl<'a> Dispatcher<'a> {
                 crate::dispatch::now_secs(),
             )
         {
-            report.problems.push(format!(
-                "{}: archive index not updated, so its next read rebuilds it: {e:#}",
-                task.id()
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::ArchiveIndexStale,
+                    format!("archive index not updated, so its next read rebuilds it: {e:#}"),
+                )
+                .task(task.id()),
+            );
         }
         drop(index_guard);
 
@@ -534,7 +571,7 @@ impl<'a> Dispatcher<'a> {
         // lets a branch retained for *its* sake, earlier in the chain, be
         // freed the moment it turns out nothing needs it any more.
         let remaining = self.repo.tasks().unwrap_or_default();
-        self.sweep_orphaned_branches(&remaining);
+        self.sweep_orphaned_branches(&remaining, report);
 
         report
             .actions
@@ -552,10 +589,13 @@ impl<'a> Dispatcher<'a> {
     fn forget_lane_names(&self, task: &Task, report: &mut Report) {
         let owners: Vec<&str> = std::iter::once(task.id()).chain(task.routine()).collect();
         if let Err(e) = crate::lane_alias::remove_task(self.repo.home(), &owners) {
-            report.problems.push(format!(
-                "{}: its herdr lane names stay on record in lane_aliases.json: {e:#}",
-                task.id()
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::LaneAliasesKept,
+                    format!("its herdr lane names stay on record in lane_aliases.json: {e:#}"),
+                )
+                .task(task.id()),
+            );
         }
     }
 
@@ -704,11 +744,16 @@ impl<'a> Dispatcher<'a> {
             {
                 Ok(shared) => shared,
                 Err(err) => {
-                    report.problems.push(format!(
-                        "{}: could not tell whether workspace `{workspace}` is the shared \
-                         one, so it was left standing: {err:#}",
-                        task.id()
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::WorkspaceSharedUnknown,
+                            format!(
+                                "could not tell whether workspace `{workspace}` is the shared \
+                                 one, so it was left standing: {err:#}"
+                            ),
+                        )
+                        .task(task.id()),
+                    );
                     true
                 }
             },
@@ -806,13 +851,18 @@ impl<'a> Dispatcher<'a> {
                 let why = removal_error
                     .map(|e| format!(": {e:#}"))
                     .unwrap_or_default();
-                report.problems.push(format!(
-                    "{}: its worktree {} could not be removed{why}. to do it by hand, run \
-                     `{}`",
-                    task.id(),
-                    checkout.display(),
-                    crate::mux::remove_by_hand_command(&self.repo.root, checkout)
-                ));
+                report.problems.push(
+                    Problem::new(
+                        Kind::WorktreeRemoveFailed,
+                        format!(
+                            "its worktree {} could not be removed{why}. to do it by hand, run \
+                             `{}`",
+                            checkout.display(),
+                            crate::mux::remove_by_hand_command(&self.repo.root, checkout)
+                        ),
+                    )
+                    .task(task.id()),
+                );
                 return false;
             }
         }
@@ -880,21 +930,33 @@ impl<'a> Dispatcher<'a> {
                 // Nothing to delete and nothing to keep.
             } else if delete_branch {
                 if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
-                    report.problems.push(format!(
-                        "{}: could not delete branch `{branch}`: {e:#}. it may be checked \
-                         out in another worktree; to do it by hand, run `git branch -D {branch}`",
-                        task.id()
-                    ));
+                    report.problems.push(
+                        Problem::new(
+                            Kind::GitBranchUndeletable,
+                            format!(
+                                "could not delete branch `{branch}`: {e:#}. it may be checked \
+                                 out in another worktree; to do it by hand, run \
+                                 `git branch -D {branch}`"
+                            ),
+                        )
+                        .task(task.id()),
+                    );
                     return false;
                 }
             } else if task.front.trial.is_some() {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+                if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                    report.problems.push(branch_left(task.id(), &branch, &e));
+                }
             } else if let Some(why) = self.branch_keep_reason(&branch, task.front.base.as_deref()) {
-                report
-                    .problems
-                    .push(format!("{}: kept branch `{branch}` — {why}", task.id()));
-            } else {
-                let _ = self.repo.git(&["branch", "-D", &branch]);
+                report.problems.push(
+                    Problem::new(
+                        Kind::GitBranchKept,
+                        format!("kept branch `{branch}` — {why}"),
+                    )
+                    .task(task.id()),
+                );
+            } else if let Err(e) = self.repo.git(&["branch", "-D", &branch]) {
+                report.problems.push(branch_left(task.id(), &branch, &e));
             }
         }
         true
@@ -1091,7 +1153,7 @@ impl<'a> Dispatcher<'a> {
     /// the work it holds. Once it is pushed — or, with no remote, once its
     /// base branch contains it — this is what frees it; nothing re-visits an
     /// archived task's own cleanup to do it there.
-    fn sweep_orphaned_branches(&mut self, tasks: &[Task]) {
+    pub(super) fn sweep_orphaned_branches(&mut self, tasks: &[Task], report: &mut Report) {
         let Ok(listing) = self.repo.git(&[
             "for-each-ref",
             "--format=%(refname:short)",
@@ -1139,7 +1201,12 @@ impl<'a> Dispatcher<'a> {
             {
                 continue;
             }
-            let _ = self.repo.git(&["branch", "-D", branch]);
+            // The listing above just named this branch, so a refusal here is
+            // git's and not a branch already gone. This delete is the only
+            // thing that ever frees it, so a refusal is said.
+            if let Err(e) = self.repo.git(&["branch", "-D", branch]) {
+                report.problems.push(branch_left(id, branch, &e));
+            }
         }
     }
 
@@ -1295,7 +1362,11 @@ impl<'a> Dispatcher<'a> {
             if lock.is_err() {
                 crate::problem_log::append(
                     self.repo,
-                    &format!("{}: task lock still held, saving without it", task.id()),
+                    &Problem::new(
+                        Kind::LockTaskHeld,
+                        "task lock still held, saving without it",
+                    )
+                    .task(task.id()),
                 );
             }
             let mut fresh = Task::load(&task.path).unwrap_or_else(|_| task.clone());
@@ -1397,7 +1468,9 @@ impl<'a> Dispatcher<'a> {
             task.id(),
             "run the unqueue again once it has stopped",
         ) {
-            report.problems.push(format!("{e:#}"));
+            report
+                .problems
+                .push(Problem::new(Kind::TeardownStopFailed, format!("{e:#}")).task(task.id()));
             return false;
         }
 
@@ -1430,10 +1503,13 @@ impl<'a> Dispatcher<'a> {
         // `prune_stale_lane_records` keeps them once the same id is queued
         // again, so the new run would start beside the old run's records.
         if let Err(e) = save_lane_records(self.repo, &self.lanes) {
-            report.problems.push(format!(
-                "{}: could not save the lane records after the teardown: {e:#}",
-                task.id()
-            ));
+            report.problems.push(
+                Problem::new(
+                    Kind::LanesWriteFailed,
+                    format!("could not save the lane records after the teardown: {e:#}"),
+                )
+                .task(task.id()),
+            );
         }
         true
     }
@@ -1458,7 +1534,7 @@ impl<'a> Dispatcher<'a> {
     /// reclaimed. `record_usage` diffs against what the ledger already holds,
     /// so a dispatcher that banks the same lane later still writes nothing
     /// twice.
-    fn discard_arm(&mut self, task: &mut Task, lanes: &[Lane], report: &mut Report) {
+    pub(super) fn discard_arm(&mut self, task: &mut Task, lanes: &[Lane], report: &mut Report) {
         let pipeline = self
             .pipelines
             .for_task(task)
@@ -1515,7 +1591,9 @@ impl<'a> Dispatcher<'a> {
             task.id(),
             "carry on, because the arm is discarded either way",
         ) {
-            report.problems.push(format!("{e:#}"));
+            report
+                .problems
+                .push(Problem::new(Kind::TeardownStopFailed, format!("{e:#}")).task(task.id()));
         }
 
         self.tear_down_checkout(task, report);
@@ -1527,10 +1605,34 @@ impl<'a> Dispatcher<'a> {
         // else will free it either: `sweep_orphaned_branches` finds a
         // branch's owner by reading the task that recorded it, and a discard
         // has just removed that task. So the arm's own branch goes here, directly.
-        // A second delete of one `tear_down_checkout` already took is a git
-        // failure and nothing more.
+        // A branch `tear_down_checkout` already took is gone, and deleting it
+        // again would be a git failure and nothing more, so only a branch
+        // that still exists is deleted, and only its refusal is said.
         if let Some(branch) = task.front.branch.clone().filter(|_| !task.front.borrowed) {
-            let _ = self.repo.git(&["branch", "-D", &branch]);
+            let still_there = self
+                .repo
+                .git(&[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .is_ok();
+            // `tear_down_checkout` deletes a trial arm's branch itself when no
+            // sibling holds it, and says so when git refuses. Trying again
+            // would be refused the same way and say it twice.
+            let said = report.problems.iter().any(|p| {
+                p.kind() == Kind::GitBranchLeft
+                    && p.fields()
+                        .iter()
+                        .any(|(k, v)| k == "branch" && *v == branch)
+            });
+            if still_there
+                && !said
+                && let Err(e) = self.repo.git(&["branch", "-D", &branch])
+            {
+                report.problems.push(branch_left(task.id(), &branch, &e));
+            }
         }
 
         runs.reclaim_task(task.id());
@@ -1806,6 +1908,14 @@ pub fn discard_trial(
     println!("  read      spoolway eval --by task --trial {trial}");
     for problem in &report.problems {
         eprintln!("  {problem}");
+    }
+    // No dispatcher pass is carrying this report, so nothing else writes it to
+    // the problem log. The branch a discard could not delete is the one trouble
+    // that outlives the command, so it goes there too.
+    for problem in &report.problems {
+        if problem.kind() == Kind::GitBranchLeft {
+            crate::problem_log::append(repo, problem);
+        }
     }
     Ok(())
 }

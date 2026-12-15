@@ -725,13 +725,53 @@ fn status_within(command: &mut Command, deadline: Duration) -> Option<std::proce
     }
 }
 
-/// Run `brew upgrade` for the formula with its output going straight to the
-/// terminal, so the person sees brew's own progress and, on failure, brew's own
-/// error. Capturing it the way [`npm`] does would hide both.
-pub fn brew_upgrade() -> std::io::Result<std::process::ExitStatus> {
-    Command::new("brew")
+/// Run `brew upgrade` for the formula with its output going to the terminal as
+/// it arrives, so the person sees brew's own progress and, on failure, brew's
+/// own error. Capturing it the way [`npm`] does would hide both, so stderr is
+/// copied on instead, and the last of it comes back with the exit status for
+/// the problem log.
+pub fn brew_upgrade() -> std::io::Result<(std::process::ExitStatus, String)> {
+    let mut child = Command::new("brew")
         .args(["upgrade", BREW_FORMULA])
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // brew's stdout still goes straight to the terminal. Its stderr is passed
+    // on as it arrives, and also kept, so the failure that follows can say
+    // what brew said. The pipe is dropped before the wait below, so a read
+    // that failed leaves brew a broken pipe and not a full one to block on.
+    let said = match child.stderr.take() {
+        Some(stderr) => pass_on(stderr, std::io::stderr()),
+        None => Vec::new(),
+    };
+    let status = child.wait()?;
+    Ok((status, failure_said(&String::from_utf8_lossy(&said))))
+}
+
+/// Copies `from` to `to` as it arrives, byte for byte, and returns what was
+/// copied.
+///
+/// It is forwarded chunk by chunk rather than line by line: brew redraws its
+/// download bar with carriage returns and no newline, so a line reader would
+/// hold the bar back until the download ended. It is read to the end whatever
+/// it holds, because a pipe nobody drains stalls the process writing to it. A
+/// read that a signal cut short is tried again, since giving up on it would
+/// leave brew writing to a pipe nobody drains. Any other read error ends the
+/// copy.
+fn pass_on(mut from: impl std::io::Read, mut to: impl std::io::Write) -> Vec<u8> {
+    let mut copied = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = match from.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let _ = to.write_all(&chunk[..read]);
+        let _ = to.flush();
+        copied.extend_from_slice(&chunk[..read]);
+    }
+    copied
 }
 
 /// `formulae[0].versions.stable` out of `brew info --json=v2`, when it is a
@@ -758,6 +798,71 @@ fn npm(args: &[&str]) -> Option<String> {
     }
 }
 
+/// How many non-empty lines of a tool's stderr [`failure_said`] and
+/// [`npm_said`] keep.
+const SAID_LINES: usize = 3;
+
+/// What a failed tool said, for the problem log: the last [`SAID_LINES`]
+/// non-empty lines of its stderr, joined by ` / `. For brew the end is what
+/// names the fault: everything before it is progress, or a warning that came
+/// first. npm says it the other way round, see [`npm_said`].
+fn failure_said(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let from = lines.len().saturating_sub(SAID_LINES);
+    lines[from..].join(" / ")
+}
+
+/// What a failed npm said, for the problem log: the first [`SAID_LINES`] lines
+/// of its stderr that are not its own chatter, joined by ` / `.
+///
+/// npm opens with the fault, as `npm error code E404`, and goes on to explain
+/// it. What it ends with is a notice to update npm and a pointer to its log
+/// file, which name no cause, so the tail [`failure_said`] reads would name
+/// the wrong one. Notices, warnings, bare `npm error` lines and the log
+/// pointer are left out before the first lines are taken.
+fn npm_said(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let body = line
+                .strip_prefix("npm error")
+                .or_else(|| line.strip_prefix("npm ERR!"))
+                .unwrap_or(line)
+                .trim();
+            !body.is_empty()
+                && !line.starts_with("npm notice")
+                && !line.starts_with("npm warn")
+                && !line.starts_with("npm WARN")
+                && !body.starts_with("A complete log of this run")
+        })
+        .take(SAID_LINES)
+        .collect();
+    lines.join(" / ")
+}
+
+/// Run `npm install -g <target> --ignore-scripts`, and say why it failed when
+/// it did: what npm said, or why npm could not be run at all.
+fn npm_install(target: &str) -> Result<(), String> {
+    let out = Command::new("npm")
+        .args(["install", "-g", target, "--ignore-scripts"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("npm could not be run: {err}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = npm_said(&String::from_utf8_lossy(&out.stderr));
+    Err(match said.is_empty() {
+        true => format!("npm {}", out.status),
+        false => said,
+    })
+}
+
 /// What an attempt to take the newer binary did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upgrade {
@@ -765,8 +870,9 @@ pub enum Upgrade {
     Current,
     /// Installed, and the caller should hand over to the new binary.
     Installed(String),
-    /// A newer version exists and the npm install of it failed.
-    Unmanaged(String),
+    /// A newer version exists and the npm install of it failed. Carries the
+    /// version, then what npm said.
+    Unmanaged(String, String),
     /// A Homebrew install, a newer version exists and no dispatcher is
     /// running. Nothing is installed yet: the caller runs [`brew_upgrade`]
     /// itself, after telling the person what it is about to do, because brew's
@@ -803,9 +909,7 @@ pub fn upgrade(lock_file: &Path) -> Upgrade {
         Channel::Homebrew => brew_published_after_update(BREW_LOOKUP_DEADLINE - BREW_STOP_MARGIN),
         _ => published(),
     };
-    decide_upgrade(channel, lock_file, live, newer, |target| {
-        npm(&["install", "-g", target, "--ignore-scripts"])
-    })
+    decide_upgrade(channel, lock_file, live, newer, npm_install)
 }
 
 /// How long a lookup made on `update`'s behalf may run before it is treated
@@ -884,7 +988,7 @@ fn decide_upgrade(
     lock_file: &Path,
     live: impl FnOnce() -> Option<String> + Send + 'static,
     cached: impl FnOnce() -> Option<String>,
-    install: impl FnOnce(&str) -> Option<String>,
+    install: impl FnOnce(&str) -> Result<(), String>,
 ) -> Upgrade {
     // Before the notice and before `live`: a standalone binary must not so
     // much as announce a lookup, and a check placed after `bounded` would
@@ -931,8 +1035,8 @@ fn decide_upgrade(
     // place; the wrapper contains no lifecycle install script.
     let target = format!("{PACKAGE}@{version}");
     match install(&target) {
-        Some(_) => Upgrade::Installed(version),
-        None => Upgrade::Unmanaged(version),
+        Ok(()) => Upgrade::Installed(version),
+        Err(said) => Upgrade::Unmanaged(version, said),
     }
 }
 
@@ -1395,6 +1499,74 @@ pub(crate) mod test_dir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reader that fails once with `Interrupted` before it gives its bytes.
+    struct Interrupted {
+        interrupted: bool,
+        bytes: &'static [u8],
+    }
+
+    impl std::io::Read for Interrupted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = self.bytes.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.bytes[..n]);
+            self.bytes = &self.bytes[n..];
+            Ok(n)
+        }
+    }
+
+    /// A read cut short by a signal does not end the copy: brew would block
+    /// on the pipe once it filled. Fails before the retry: the copy stopped at
+    /// the first `Interrupted` and kept nothing.
+    #[test]
+    fn a_read_a_signal_cut_short_is_tried_again() {
+        let mut shown = Vec::new();
+        let copied = pass_on(
+            Interrupted {
+                interrupted: false,
+                bytes: b"Error: it broke\n",
+            },
+            &mut shown,
+        );
+        assert_eq!(copied, b"Error: it broke\n");
+        assert_eq!(shown, b"Error: it broke\n");
+    }
+
+    /// npm's own shape for a package it cannot find: the fault comes first,
+    /// and the notices and the pointer to its log come last. The fault is
+    /// what `update.failed` has to carry. Fails before `npm_said`: the last
+    /// three lines were the notices and the log pointer.
+    #[test]
+    fn npm_is_read_from_its_fault_not_from_its_notices() {
+        let stderr = "npm error code E404\n\
+            npm error 404 Not Found - GET https://registry.npmjs.org/nope - Not found\n\
+            npm error 404\n\
+            npm error 404  'nope@*' is not in this registry.\n\
+            npm notice\n\
+            npm notice New major version of npm available! 10.9.2 -> 11.0.0\n\
+            npm notice To update run: npm install -g npm@11.0.0\n\
+            npm notice\n\
+            npm error A complete log of this run can be found in: /home/u/.npm/_logs/debug-0.log\n";
+        assert_eq!(
+            npm_said(stderr),
+            "npm error code E404 / npm error 404 Not Found - GET \
+             https://registry.npmjs.org/nope - Not found / npm error 404"
+        );
+        let warned = "npm warn deprecated left-pad@1.0.0: gone\nnpm error code EACCES\n";
+        assert_eq!(npm_said(warned), "npm error code EACCES");
+        assert_eq!(npm_said("npm notice\nnpm warn x\n"), "");
+    }
+
+    /// brew's fault is at the end of what it printed, after its progress.
+    #[test]
+    fn brew_is_read_from_its_last_lines() {
+        let stderr = "==> Upgrading x\n==> Downloading\n\nError: a\nError: b\nError: c\n";
+        assert_eq!(failure_said(stderr), "Error: a / Error: b / Error: c");
+    }
 
     /// A folder holding an executable `spoolway` that prints `version`.
     fn fake_install(name: &str, version: &str) -> crate::scratch::ScratchRoot {
@@ -1939,13 +2111,16 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || Some(newer_than_current()),
             || panic!("the cache must not be consulted once npm has answered"),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
 
         // The stubbed install fails, so this is `Unmanaged` rather than
         // `Installed` — the point is which version it names: npm's live
         // answer, not a cache that has not caught up.
-        assert_eq!(result, Upgrade::Unmanaged(answered));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged(answered, "npm failed".to_string())
+        );
     }
 
     /// The other half of the same decision: a lookup that fails — offline, no
@@ -1958,9 +2133,12 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || None,
             || Some("0.4.0".to_string()),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string()));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string())
+        );
     }
 
     /// The third branch, and the one that keeps the cache from getting a
@@ -1975,7 +2153,7 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || Some(current().to_string()),
             || panic!("the cache must not get a second vote once npm has answered"),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
         assert_eq!(result, Upgrade::Current);
     }
@@ -2002,7 +2180,7 @@ mod tests {
                 Some("0.9.9".to_string())
             },
             || Some("0.4.0".to_string()),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
         assert!(
             start.elapsed() < Duration::from_secs(10),
@@ -2012,7 +2190,10 @@ mod tests {
         );
         // A lookup that gave up is exactly a failed lookup: the cache's
         // answer is what `update` should fall back to.
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string()));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string())
+        );
     }
 
     /// A standalone binary asks nothing: none of the lookup, the cache or the

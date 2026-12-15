@@ -123,6 +123,15 @@ impl Ignored {
         )
     }
 
+    /// What names this entry in the problem log's `key=`: its target, and the
+    /// keys it set when it set any.
+    pub(crate) fn key(&self) -> String {
+        match self.fields.is_empty() {
+            true => self.target.clone(),
+            false => format!("{}:{}", self.target, self.fields.replace(", ", ",")),
+        }
+    }
+
     /// `reason`, cut to its first clause — `override list`'s row has no room
     /// for a validation error's own trailing explanation, only for which
     /// rule it broke.
@@ -175,7 +184,7 @@ pub(crate) fn first_time_this_process(line: &str) -> bool {
 /// and one printed while the screen is up smears across it until the next.
 /// The child's stderr becomes the board's "the dispatcher did not start"
 /// popup, where a note stacked above the refusal buries it. Both still reach
-/// the person: `commands::doctor::cheap_findings` names each config and
+/// the person: `commands::doctor::checked_findings` names each config and
 /// workspace note in the "before dispatching" popup, and the overrides gate
 /// names each ignored override. Process-wide for the same reason
 /// [`printed_notices`] is: the loads that print run from every corner of the

@@ -32,7 +32,14 @@ enum Row {
     /// Something worth saying that is not a check: never counted, never a
     /// failure. `verbose_only` marks the ones that describe the machine this
     /// ran on rather than the project, which the short report leaves out.
-    Note { text: String, verbose_only: bool },
+    /// `check` names the finding for the problem log's `doctor.finding`, for a
+    /// note whose text carries a count or a list that changes while the finding
+    /// stays the same.
+    Note {
+        text: String,
+        verbose_only: bool,
+        check: Option<String>,
+    },
     /// A check that failed, and why.
     Fail { label: String, why: String },
 }
@@ -63,6 +70,17 @@ impl Report {
         self.rows.push(Row::Note {
             text: text.into(),
             verbose_only: false,
+            check: None,
+        });
+    }
+
+    /// Record a note that both modes print, under the name the problem log
+    /// gives its finding.
+    fn note_named(&mut self, check: String, text: impl Into<String>) {
+        self.rows.push(Row::Note {
+            text: text.into(),
+            verbose_only: false,
+            check: Some(check),
         });
     }
 
@@ -71,6 +89,7 @@ impl Report {
         self.rows.push(Row::Note {
             text: text.into(),
             verbose_only: true,
+            check: None,
         });
     }
 
@@ -166,6 +185,9 @@ pub(crate) enum Finding {
     Check(String, Result<Option<String>>),
     /// Becomes a `Row::Note` that both report modes print.
     Note(String),
+    /// A [`Finding::Note`] with a name of its own, which the problem log writes
+    /// as the finding's `check=`.
+    Named(String, String),
     /// Becomes a `Row::Note` that only the full listing prints.
     NoteVerbose(String),
 }
@@ -176,6 +198,7 @@ impl Report {
         match finding {
             Finding::Check(label, outcome) => self.check(&label, outcome),
             Finding::Note(text) => self.note(text),
+            Finding::Named(check, text) => self.note_named(check, text),
             Finding::NoteVerbose(text) => self.note_verbose(text),
         }
     }
@@ -208,10 +231,10 @@ fn finish(report: &Report, verbose: bool, json: bool) -> Result<()> {
     }
 }
 
-/// One of [`cheap_findings`]'s own rows, grouped for `dispatch`'s warnings
+/// One of [`checked_findings`]'s own rows, grouped for `dispatch`'s warnings
 /// screen rather than tagged with [`Row`] — see
 /// `commands::dispatch::warnings_gate_with`. `Setting` and `Problem` mirror
-/// [`Row::Note`] and [`Row::Fail`]; `File` is the one note [`cheap_findings`]
+/// [`Row::Note`] and [`Row::Fail`]; `File` is the one note [`checked_findings`]
 /// tells apart from any other on the way out — [`doctor_sync`]'s own notes
 /// about a file on disk being behind this spoolway or never written — because
 /// the screen's mockup gives that one case its own heading rather than
@@ -221,6 +244,21 @@ pub(crate) enum Warning {
     Setting(String),
     File(String),
     Problem(String),
+}
+
+/// [`checked_findings`] without the names, for a test that reads the findings
+/// alone.
+#[cfg(test)]
+pub(crate) fn cheap_findings(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    config: &Config,
+    unattended: bool,
+) -> Vec<Warning> {
+    checked_findings(repo, pipelines, config, unattended)
+        .into_iter()
+        .map(|(_, warning)| warning)
+        .collect()
 }
 
 /// Doctor's note- and failure-level findings, from the checks that never
@@ -260,12 +298,15 @@ pub(crate) enum Warning {
 /// - [`stack_deprecation`] is never called either: a step that still runs
 ///   `spoolway stack` still works, so its note is the report's to carry and
 ///   no reason to hold a run.
-pub(crate) fn cheap_findings(
+///
+/// Each finding comes with the name of its check, for the problem log's
+/// `doctor.finding`: see [`checked_warnings_from_rows`].
+pub(crate) fn checked_findings(
     repo: &Repo,
     pipelines: &Pipelines,
     config: &Config,
     unattended: bool,
-) -> Vec<Warning> {
+) -> Vec<(String, Warning)> {
     let mux = crate::mux::backend(repo);
     let tasks = repo.tasks().unwrap_or_default();
     let graph = Graph::build(&tasks, &repo.archive_dir());
@@ -274,6 +315,7 @@ pub(crate) fn cheap_findings(
     report.record_all(config_checks(repo, None, config, Some(pipelines)));
     report.record_all(issue_tracking_checks(repo, &config.issue_tracking));
     report.record_all(retired_key_notes(&repo.checkout, &tasks));
+    report.record_all(retention_notes(config));
     warmth_notes(repo, pipelines, config, &mut report);
     report.record_all(pipeline_graph_checks(pipelines, config, &graph));
     report.record_all(stale_gate_checks(&tasks, pipelines));
@@ -303,10 +345,10 @@ pub(crate) fn cheap_findings(
     report.record_all(task_template_checks(repo, pipelines));
     report.record_all(jobs_checks(repo, pipelines, false));
 
-    warnings_from_rows(report.rows, sync_start..sync_end)
+    checked_warnings_from_rows(report.rows, sync_start..sync_end)
 }
 
-/// [`cheap_findings`]'s own last step, pulled out on its own so a test can
+/// [`checked_findings`]'s own last step, pulled out on its own so a test can
 /// hand it a hand-built set of rows rather than a real project: every
 /// [`Row::Fail`] becomes a [`Warning::Problem`], every [`Row::Note`] a
 /// [`Warning::Setting`] unless its index falls in `sync_rows` (then
@@ -315,24 +357,63 @@ pub(crate) fn cheap_findings(
 /// the project says nothing a person needs before starting a run), and every
 /// [`Row::Ok`] dropped, since a screen for warnings has no room for a check
 /// that passed.
-fn warnings_from_rows(rows: Vec<Row>, sync_rows: std::ops::Range<usize>) -> Vec<Warning> {
+///
+/// Each warning comes with the name of the check it came from: a failed
+/// check's label, a named note's own name, and for any other note its whole
+/// text. A name is lowercase words joined by `-`, with no
+/// punctuation, so it is one word in a log line.
+fn checked_warnings_from_rows(
+    rows: Vec<Row>,
+    sync_rows: std::ops::Range<usize>,
+) -> Vec<(String, Warning)> {
     rows.into_iter()
         .enumerate()
         .filter_map(|(i, row)| match row {
             Row::Ok { .. } => None,
-            Row::Fail { label, why } => Some(Warning::Problem(format!("{label}: {why}"))),
+            Row::Fail { label, why } => Some((
+                check_name(&label),
+                Warning::Problem(format!("{label}: {why}")),
+            )),
             Row::Note {
                 verbose_only: true, ..
             } => None,
-            Row::Note { text, .. } if sync_rows.contains(&i) => Some(Warning::File(text)),
-            Row::Note { text, .. } => Some(Warning::Setting(text)),
+            Row::Note { text, check, .. } => {
+                let name = check.unwrap_or_else(|| check_name(&text));
+                match sync_rows.contains(&i) {
+                    true => Some((name, Warning::File(text))),
+                    false => Some((name, Warning::Setting(text))),
+                }
+            }
         })
         .collect()
 }
 
+/// `text` as a check name: all of it, lowercase, with every run of characters
+/// that are not letters or digits turned into one `-`.
+///
+/// The whole text is kept, not its opening words. A condition in the problem
+/// log is keyed by its check, and many findings open alike: every pipeline's
+/// missing task template, every agent with an uncapped model. Cut short, they
+/// would share one name, and all but the first would never open a line.
+///
+/// A note whose text carries a count, or a list that grows, is not named this
+/// way: its text changes while the finding stays the same, so the finding
+/// would close and open again. Such a note is a [`Finding::Named`].
+fn check_name(text: &str) -> String {
+    let mut name = String::new();
+    for c in text.chars() {
+        match c.is_ascii_alphanumeric() {
+            true => name.push(c.to_ascii_lowercase()),
+            false if !name.is_empty() && !name.ends_with('-') => name.push('-'),
+            false => {}
+        }
+    }
+    name.trim_end_matches('-').to_string()
+}
+
 /// [`branch_and_forge_checks`]'s own first check, alone: whether the branch
 /// (or branches) work is based on resolve at all. Its sibling checks in that
-/// function are the two [`cheap_findings`] leaves out — one `git ls-remote`
+/// function are the two [`checked_findings`] leaves out — one `git ls-remote`
 /// per base, and `gh auth status` — both reaching the network, which nothing
 /// on `dispatch`'s pre-run path may do.
 fn cheap_branch_checks(repo: &Repo, tasks: &[Task]) -> Vec<Finding> {
@@ -510,6 +591,7 @@ pub fn doctor(
             ));
             report.record_all(retired_key_notes(&repo.checkout, &tasks));
             report.record_all(override_layer_note(repo));
+            report.record_all(retention_notes(&config));
             report.record_all(orphaned_home_note());
             report.record(mux_finding(&mux));
             doctor_sync(repo, &mut report);
@@ -540,6 +622,7 @@ pub fn doctor(
     report.record_all(issue_tracking_checks(repo, &config.issue_tracking));
     report.record_all(retired_key_notes(&repo.checkout, &tasks));
     report.record_all(override_layer_note(repo));
+    report.record_all(retention_notes(&config));
     report.record_all(orphaned_home_note());
     warmth_notes(repo, pipelines, &config, &mut report);
     report.record_all(pipeline_graph_checks(pipelines, &config, &graph));
@@ -552,7 +635,7 @@ pub fn doctor(
         &config.issue_tracking,
     ));
     // Beside `gh_status` rather than inside `issue_tracking_checks`: a login
-    // check reaches the tracker's server, and `cheap_findings` — which calls
+    // check reaches the tracker's server, and `checked_findings` — which calls
     // `issue_tracking_checks` for `dispatch`'s start-up screen — must not.
     report.record_all(login_checks(
         &repo.checkout,
@@ -621,7 +704,7 @@ fn backend_without_panes(mux: &Result<Box<dyn Mux>>) -> Option<&'static str> {
 /// The editor the TUI's open will run, as one `ok` row, or as a note when the
 /// setting could not work.
 ///
-/// A note and never a failure, and never in [`cheap_findings`]: the editor
+/// A note and never a failure, and never in [`checked_findings`]: the editor
 /// only matters when a person presses open, and nothing about a run depends
 /// on it. The note carries open's own refusal, so the fix reads the same in
 /// both places.
@@ -1042,7 +1125,7 @@ fn config_checks(
 /// task hook run that exited non-zero (see [`hook_failure_checks`]).
 ///
 /// Also what `commands::dispatch::dispatch` runs once as it starts, through
-/// `cheap_findings`, which turns this function's own `FAIL` rows into a
+/// `checked_findings`, which turns this function's own `FAIL` rows into a
 /// warning read before the run rather than doctor's own refusal.
 pub(crate) fn issue_tracking_checks(
     repo: &Repo,
@@ -1445,7 +1528,7 @@ fn required_tool_checks(checkout: &Path, hook_name: &str) -> Vec<Finding> {
 /// the line to add. Nothing here runs the hook itself: the `check` event was
 /// removed on purpose, and the declared command is all that is executed.
 ///
-/// Only the full `doctor` run calls this. [`cheap_findings`] must not reach
+/// Only the full `doctor` run calls this. [`checked_findings`] must not reach
 /// the network.
 fn login_checks(checkout: &Path, hook_name: &str, gh_reported: bool) -> Vec<Finding> {
     let Some(path) = crate::tracking::hook_path_in(checkout, hook_name) else {
@@ -1570,14 +1653,39 @@ fn override_layer_note(repo: &Repo) -> Vec<Finding> {
         return Vec::new();
     }
     let names: Vec<&str> = rows.iter().map(|row| row.target.as_str()).collect();
-    let mut findings = vec![Finding::Note(format!(
-        "overrides are active: {}",
-        names.join(", ")
-    ))];
+    let mut findings = vec![Finding::Named(
+        "overrides-active".to_string(),
+        format!("overrides are active: {}", names.join(", ")),
+    )];
     for row in &rows {
         for item in &row.ignored {
             findings.push(Finding::Note(item.notice()));
         }
+    }
+    findings
+}
+
+/// A note for each retention window set to `0`, which keeps its log for
+/// ever. `0` is a real choice and nothing refuses it, but a log that is never
+/// trimmed grows until somebody notices the disk, so doctor and the warnings
+/// gate before each start name it and say how to set a window.
+fn retention_notes(config: &Config) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if config.housekeeping.retention_days == 0 {
+        findings.push(Finding::Named(
+            "retention".to_string(),
+            "housekeeping.retention_days is 0, so the problem log and every run log are kept \
+             forever — set a window: spoolway config set housekeeping.retention_days 30"
+                .to_string(),
+        ));
+    }
+    if config.shared.retention_days == 0 {
+        findings.push(Finding::Named(
+            "shared-retention".to_string(),
+            "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
+             window: spoolway config set shared.retention_days 180"
+                .to_string(),
+        ));
     }
     findings
 }
@@ -1598,12 +1706,15 @@ fn orphaned_home_note() -> Vec<Finding> {
     if gone.is_empty() {
         return Vec::new();
     }
-    vec![Finding::Note(format!(
-        "{} project home(s) under ~/.spoolway/ record a checkout that is gone; \
-         delete a folder to remove it: {}",
-        gone.len(),
-        gone.join(", ")
-    ))]
+    vec![Finding::Named(
+        "orphaned-project-homes".to_string(),
+        format!(
+            "{} project home(s) under ~/.spoolway/ record a checkout that is gone; \
+             delete a folder to remove it: {}",
+            gone.len(),
+            gone.join(", ")
+        ),
+    )]
 }
 
 /// One note naming every key the checkout's config holds that this binary
@@ -1625,12 +1736,15 @@ fn unknown_key_notes(checkout: &Path) -> Vec<Finding> {
     if names.is_empty() {
         return Vec::new();
     }
-    vec![Finding::Note(format!(
-        "this checkout's config holds {} key(s) this spoolway does not know: {} — they are \
-         kept and otherwise ignored; a newer spoolway may read them, and if not they are typos",
-        names.len(),
-        names.join(", "),
-    ))]
+    vec![Finding::Named(
+        "unknown-config-keys".to_string(),
+        format!(
+            "this checkout's config holds {} key(s) this spoolway does not know: {} — they are \
+             kept and otherwise ignored; a newer spoolway may read them, and if not they are typos",
+            names.len(),
+            names.join(", "),
+        ),
+    )]
 }
 
 /// Retired: the guard this used to size — how many times a lane may be
@@ -1784,7 +1898,7 @@ fn worktree_root_note(checkout: &Path, tasks: &[Task]) -> Vec<Finding> {
             still_there.join(", "),
         )
     };
-    vec![Finding::Note(note)]
+    vec![Finding::Named("retired-worktree-root".to_string(), note)]
 }
 
 /// `pipelines are valid` and `task dependency graph` bracket one note about
@@ -2156,7 +2270,7 @@ fn agent_checks(repo: &Repo, pipelines: &Pipelines, config: &Config) -> Vec<Find
 }
 
 /// The note for every `[models]` row no step routes to. Kept out of
-/// `model_health_checks` because that function also feeds `cheap_findings`,
+/// `model_health_checks` because that function also feeds `checked_findings`,
 /// and an unrouted row is dead config that costs nothing at run time: it is
 /// worth naming in the `spoolway doctor` report, but not worth stopping a
 /// person at the warnings popup before a run.
@@ -2188,7 +2302,7 @@ fn unrouted_model_notes(pipelines: &Pipelines, config: &Config) -> Vec<Finding> 
 /// while `doctor` joins them into one row.
 ///
 /// Recorded in a report only by `doctor()` and printed by `sync::run`, never
-/// by [`cheap_findings`]: the command still works, so the note is worth
+/// by [`checked_findings`]: the command still works, so the note is worth
 /// reading in a report but not worth stopping a run at the dispatcher's
 /// warnings screen, the same call [`unrouted_model_notes`] makes.
 pub(crate) fn stack_deprecation(checkout: &Path, pipelines: &Pipelines) -> Option<[String; 3]> {
@@ -2270,10 +2384,15 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
         .collect();
     if !unresolved.is_empty() {
         for (model, steps) in &unresolved {
-            findings.push(Finding::Note(format!(
-                "model `{model}` resolves to nothing, and {} will run it",
-                steps.join(", ")
-            )));
+            // Named by the model, since the steps that run it come and go
+            // while the model still resolves to nothing.
+            findings.push(Finding::Named(
+                format!("model-unresolved-{}", check_name(model)),
+                format!(
+                    "model `{model}` resolves to nothing, and {} will run it",
+                    steps.join(", ")
+                ),
+            ));
         }
     }
 
@@ -2330,10 +2449,15 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
         }
     }
     for ((agent, model), steps) in &uncapped {
-        findings.push(Finding::Note(format!(
-            "nothing caps `{model}` on agent `{agent}`, and {} will run on it",
-            steps.join(", ")
-        )));
+        // Named by the pair, for the reason the pair keys the map: the step
+        // list grows and shrinks while the pair stays uncapped.
+        findings.push(Finding::Named(
+            format!("uncapped-{}-on-{}", check_name(model), check_name(agent)),
+            format!(
+                "nothing caps `{model}` on agent `{agent}`, and {} will run on it",
+                steps.join(", ")
+            ),
+        ));
     }
 
     // `slots` describes one card's worth of hardware, so a model carrying it
@@ -2393,10 +2517,19 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
     }
     for (agent, model) in &blocked_ceiling_unresolved {
         let ceiling = config.agents[*agent].session_blocked_ctx;
-        findings.push(Finding::Note(format!(
-            "agents.{agent}: session_blocked_ctx = {ceiling}, but `{model}` resolves to no \
-             context_window"
-        )));
+        // Named by the pair: the ceiling is a setting a person edits, and
+        // editing it leaves the finding as it was.
+        findings.push(Finding::Named(
+            format!(
+                "session-blocked-ctx-{}-{}",
+                check_name(agent),
+                check_name(model)
+            ),
+            format!(
+                "agents.{agent}: session_blocked_ctx = {ceiling}, but `{model}` resolves to no \
+                 context_window"
+            ),
+        ));
     }
 
     findings.extend(step_compaction_checks(pipelines, config, unattended));
@@ -2769,7 +2902,7 @@ fn queue_id_checks(repo: &Repo) -> Vec<Finding> {
 ///
 /// `ask_origin` is whether a base that is not a local branch may be looked
 /// up on `origin`, which is a `git ls-remote`. [`doctor`] passes `true`.
-/// [`cheap_findings`] passes `false`: nothing on `dispatch`'s pre-run path
+/// [`checked_findings`] passes `false`: nothing on `dispatch`'s pre-run path
 /// may reach the network, so there a base only `origin` could have draws no
 /// row, and only a base that is plainly refused does.
 fn jobs_checks(repo: &Repo, pipelines: &Pipelines, ask_origin: bool) -> Vec<Finding> {
@@ -2992,9 +3125,7 @@ fn doctor_sync(repo: &Repo, report: &mut Report) {
     // `Repo::setup_source`, the folder this project's config is read from:
     // `repo.root`, except in a worktree that holds the only setup.
     let initialised = Config::path_in(&repo.setup_source()).is_file();
-    for note in sync_notes(&outcomes, initialised) {
-        report.note(note);
-    }
+    report.record_all(sync_findings(&outcomes, initialised));
 }
 
 /// The `pipelines load` row's own outcome, once loading has already failed
@@ -3014,7 +3145,7 @@ fn pipelines_load_outcome(root: &Path, err: anyhow::Error) -> Result<Option<Stri
     }
 }
 
-/// The notes [`doctor_sync`] records for a dry `sync` scan — one note
+/// The findings [`doctor_sync`] records for a dry `sync` scan — one note
 /// counting every file that is behind and naming `spoolway sync`, with the
 /// reason `sync` would rewrite each one left out: that reason is often a list
 /// of every setting a config has gained since it was written, which has no
@@ -3028,7 +3159,11 @@ fn pipelines_load_outcome(root: &Path, err: anyhow::Error) -> Result<Option<Stri
 /// keeps only what `sync` is actually for. In an initialised project a
 /// missing file is an ordinary thing for `sync` to restore, and stays where
 /// it was.
-fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<String> {
+///
+/// Each finding is named for the problem log by what it is about, never by
+/// its sentence: the count in the "behind" note changes as files fall behind
+/// and catch up, and the finding is the same one throughout.
+fn sync_findings(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<Finding> {
     let mut notes = Vec::new();
     let mut behind: Vec<&str> = Vec::new();
     let mut never_written: Vec<&str> = Vec::new();
@@ -3052,21 +3187,28 @@ fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<Strin
                 }
             }
             crate::sync::Outcome::Blocked { path, why } => {
-                notes.push(format!("{path}: {why}"));
+                notes.push(Finding::Named(
+                    format!("sync-refused-{}", check_name(path)),
+                    format!("{path}: {why}"),
+                ));
             }
             crate::sync::Outcome::Kept => {}
         }
     }
 
-    notes.extend(
-        never_written
-            .iter()
-            .map(|path| format!("{path} has never been written")),
-    );
+    notes.extend(never_written.iter().map(|path| {
+        Finding::Named(
+            format!("sync-never-written-{}", check_name(path)),
+            format!("{path} has never been written"),
+        )
+    }));
     if !behind.is_empty() {
-        notes.push(format!(
-            "{} file(s) are behind this spoolway — run spoolway sync to apply them",
-            behind.len()
+        notes.push(Finding::Named(
+            "sync-behind".to_string(),
+            format!(
+                "{} file(s) are behind this spoolway — run spoolway sync to apply them",
+                behind.len()
+            ),
         ));
     }
     notes
@@ -3115,17 +3257,27 @@ fn warmth_notes(repo: &Repo, pipelines: &Pipelines, config: &Config, report: &mu
                     let limit = crate::usage::ModelPrice::cache_ttl_limit(lifetime)?;
                     Some((model, limit))
                 });
+            // Named by the profile: the sentence carries the model and its
+            // age limit, which change with the config while the retired key
+            // stays the one finding.
+            let check = format!("session-reuse-uncached-{}", check_name(name));
             match limited {
-                Some((model, limit)) => report.note(format!(
-                    "agents.{name}.session_reuse_uncached is retired in this checkout's \
-                     config, and a carried session under '{model}' is now refused after {}; \
-                     set models.'{model}'.prompt_cache_ttl = \"0\" to resume however old",
-                    crate::config::human_duration::format(limit)
-                )),
-                None => report.note(format!(
-                    "agents.{name}.session_reuse_uncached is retired in this checkout's \
-                     config, and no model this profile runs has a prompt_cache_ttl limit"
-                )),
+                Some((model, limit)) => report.note_named(
+                    check,
+                    format!(
+                        "agents.{name}.session_reuse_uncached is retired in this checkout's \
+                         config, and a carried session under '{model}' is now refused after \
+                         {}; set models.'{model}'.prompt_cache_ttl = \"0\" to resume however old",
+                        crate::config::human_duration::format(limit)
+                    ),
+                ),
+                None => report.note_named(
+                    check,
+                    format!(
+                        "agents.{name}.session_reuse_uncached is retired in this checkout's \
+                         config, and no model this profile runs has a prompt_cache_ttl limit"
+                    ),
+                ),
             }
         }
     }
@@ -3245,7 +3397,7 @@ mod tests {
 
     fn note_text(findings: &[Finding]) -> &str {
         assert_eq!(findings.len(), 1, "{findings:?}");
-        let Finding::Note(text) = &findings[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &findings[0] else {
             panic!("expected a note: {findings:?}");
         };
         text
@@ -3388,6 +3540,48 @@ mod tests {
         );
     }
 
+    /// A window of `0` is a note in doctor's report, worded as the warnings
+    /// gate shows it too, and the default windows say nothing.
+    #[test]
+    fn a_zero_retention_window_is_a_note_with_the_command_that_sets_one() {
+        assert!(retention_notes(&Config::default()).is_empty());
+
+        let mut config = Config::default();
+        config.housekeeping.retention_days = 0;
+        config.shared.retention_days = 0;
+        let mut report = Report::default();
+        report.record_all(retention_notes(&config));
+        assert_eq!(
+            report.render(false),
+            "  note  housekeeping.retention_days is 0, so the problem log and every run log are \
+             kept forever — set a window: spoolway config set housekeeping.retention_days 30\n\
+             \x20 note  [shared] retention_days is 0, so the shared problem log keeps every line \
+             — set a window: spoolway config set shared.retention_days 180\n\n0 checks passed.\n"
+        );
+    }
+
+    /// The same two notes reach the warnings gate as settings.
+    #[test]
+    fn cheap_findings_names_a_zero_retention_window_as_a_setting() {
+        let (repo, _root_guard) = crate::commands::testutil::fixture("doctor-cheap-retention");
+        let pipelines = Pipelines::builtin();
+        let mut config = Config::default();
+        config.housekeeping.retention_days = 0;
+        config.shared.retention_days = 0;
+        let warnings = cheap_findings(&repo, &pipelines, &config, config.unattended.enabled);
+        for text in [
+            "housekeeping.retention_days is 0, so the problem log and every run log are kept \
+             forever — set a window: spoolway config set housekeeping.retention_days 30",
+            "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
+             window: spoolway config set shared.retention_days 180",
+        ] {
+            assert!(
+                warnings.contains(&Warning::Setting(text.to_string())),
+                "{warnings:?}"
+            );
+        }
+    }
+
     /// No layer at all is nothing to say: `override_layer_note` must not add
     /// a row to a project that has never touched `spoolway pipeline
     /// override` or its siblings.
@@ -3414,7 +3608,7 @@ mod tests {
 
         let findings = override_layer_note(&repo);
         assert_eq!(findings.len(), 1, "{findings:?}");
-        let Finding::Note(text) = &findings[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &findings[0] else {
             panic!("expected a note: {findings:?}");
         };
         assert!(text.contains("overrides are active"), "{text}");
@@ -3445,7 +3639,7 @@ mod tests {
         let texts: Vec<String> = findings
             .iter()
             .map(|f| match f {
-                Finding::Note(text) => text.clone(),
+                Finding::Note(text) | Finding::Named(_, text) => text.clone(),
                 other => panic!("expected a note: {other:?}"),
             })
             .collect();
@@ -4084,6 +4278,56 @@ mod tests {
         .collect()
     }
 
+    /// The gate notes about one model carry the steps that run it, or the
+    /// ceiling a person set, and both change while the finding stays. Their
+    /// names hold the model and the agent and nothing else, so a step added
+    /// or a ceiling edited does not close the finding and open it again. Fails
+    /// before the names: each note was keyed by its whole text, step list
+    /// included.
+    #[test]
+    fn model_notes_keep_their_names_as_the_steps_and_ceiling_change() {
+        let names = |step_count: usize, ceiling: u8| {
+            let mut steps = String::new();
+            for i in 0..step_count {
+                steps.push_str(&format!(
+                    "  - id: s{i}\n    agent: claude\n    model: mystery-model\n    \
+                     on_pass: s{}\n",
+                    i + 1
+                ));
+            }
+            steps.push_str(&format!(
+                "  - id: s{step_count}\n    run: x\n    on_pass: done\n"
+            ));
+            let mut config = Config::default();
+            let profile = config.agents.get_mut("claude").expect("claude profile");
+            profile.concurrency = 0;
+            profile.session_blocked_ctx = ceiling;
+            model_health_checks(&single_step_pipelines(&steps), &config, false)
+                .into_iter()
+                .filter_map(|finding| match finding {
+                    Finding::Named(name, text) if name != "retention" => Some((name, text)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let few = names(1, 40);
+        let many = names(3, 90);
+        let keys = |found: &[(String, String)]| -> Vec<String> {
+            found.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(
+            keys(&few),
+            [
+                "model-unresolved-mystery-model",
+                "uncapped-mystery-model-on-claude",
+                "session-blocked-ctx-claude-mystery-model",
+            ],
+            "{few:#?}"
+        );
+        assert_eq!(keys(&few), keys(&many));
+        assert_ne!(few, many, "the texts should differ so the test means it");
+    }
+
     /// Two hosted models no row covers are one note, naming the glob a person
     /// sets, also when an older file's blank `claude-*` row was dropped on
     /// load. Fails before the note is keyed by glob: it names each model.
@@ -4325,7 +4569,7 @@ mod tests {
 
         let notes = worktree_root_note(&root, &[]);
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("/old/worktrees"), "{text}");
@@ -4362,7 +4606,7 @@ mod tests {
 
         let notes = worktree_root_note(&root, &[still_queued, elsewhere]);
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("still-queued"), "{text}");
@@ -4397,7 +4641,7 @@ mod tests {
         .unwrap();
 
         let notes = worktree_root_note(&root, &[z1]);
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("z1"), "{text}");
@@ -6017,6 +6261,49 @@ mod tests {
         );
     }
 
+    /// The text of each finding `sync_findings` made, as the report prints it.
+    fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<String> {
+        sync_findings(outcomes, initialised)
+            .into_iter()
+            .map(|finding| match finding {
+                Finding::Note(text) | Finding::Named(_, text) => text,
+                other => panic!("a sync finding is a note: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The count in the "behind" finding changes as files fall behind and
+    /// catch up, and the finding does not: its name carries no number. Fails
+    /// before the name: the whole sentence was the name, so two files behind
+    /// and three were two findings.
+    #[test]
+    fn the_behind_finding_keeps_its_name_as_the_count_changes() {
+        use crate::sync::Outcome;
+        let wrote = |path: &str| Outcome::Wrote {
+            path: path.into(),
+            detail: "rewritten".into(),
+        };
+        let name = |outcomes: &[Outcome]| {
+            let rows: Vec<Row> = sync_findings(outcomes, true)
+                .into_iter()
+                .map(|finding| {
+                    let mut report = Report::default();
+                    report.record(finding);
+                    report.rows.remove(0)
+                })
+                .collect();
+            checked_warnings_from_rows(rows, 0..1)
+                .into_iter()
+                .map(|(check, _)| check)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(name(&[wrote("a"), wrote("b")]), vec!["sync-behind"]);
+        assert_eq!(
+            name(&[wrote("a"), wrote("b"), wrote("c")]),
+            vec!["sync-behind"]
+        );
+    }
+
     /// A file missing from a project `init` never wrote is not *behind* —
     /// `sync` has nothing to bring forward there — so it gets its own note
     /// naming that fact, one line per file, apart from the single count-based
@@ -6577,20 +6864,26 @@ mod tests {
             Row::Note {
                 text: "config.toml is behind".into(),
                 verbose_only: false,
+                check: None,
             },
             Row::Note {
                 text: "unattended has no ceiling".into(),
                 verbose_only: false,
+                check: None,
             },
             Row::Note {
                 text: "no dispatcher running".into(),
                 verbose_only: true,
+                check: None,
             },
         ];
         // Row 2 (index 2) is the one `doctor_sync` row in this hand-built
         // set — the range a real call gets from `report.rows.len()` either
         // side of its own `doctor_sync` call.
-        let warnings = warnings_from_rows(rows, 2..3);
+        let warnings: Vec<Warning> = checked_warnings_from_rows(rows, 2..3)
+            .into_iter()
+            .map(|(_, warning)| warning)
+            .collect();
         assert_eq!(
             warnings,
             vec![
@@ -6599,6 +6892,42 @@ mod tests {
                 Warning::Setting("unattended has no ceiling".into()),
             ]
         );
+    }
+
+    /// Findings that open alike still get distinct check names. Every
+    /// pipeline's missing task template reads the same up to its name, and a
+    /// problem-log condition is keyed by its check, so a shared name would
+    /// leave all but the first without a line. Before the name was the whole
+    /// text, both of these were `task-template-of-pipeline`.
+    #[test]
+    fn findings_that_open_alike_get_distinct_check_names() {
+        let rows = vec![
+            Row::Fail {
+                label: "task template of pipeline `alpha`".into(),
+                why: "missing".into(),
+            },
+            Row::Fail {
+                label: "task template of pipeline `beta`".into(),
+                why: "missing".into(),
+            },
+            Row::Note {
+                text: "nothing caps `m` on agent `a`, and x will run on it".into(),
+                verbose_only: false,
+                check: None,
+            },
+            Row::Note {
+                text: "nothing caps `m` on agent `b`, and x will run on it".into(),
+                verbose_only: false,
+                check: None,
+            },
+        ];
+        let names: Vec<String> = checked_warnings_from_rows(rows, 0..0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), 4, "check names collide: {names:?}");
+        assert_eq!(names[0], "task-template-of-pipeline-alpha");
     }
 
     /// Acceptance criterion 1: with an active override layer on top of an

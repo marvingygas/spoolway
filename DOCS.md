@@ -18,6 +18,7 @@ live in [`docs/`](docs/README.md).
 | [Planning](docs/planning.md) | The plan skills, the queue screen, trials, routines |
 | [The dispatcher](docs/dispatcher.md) | The board, scheduling, gates, pane layouts, stepping into a lane |
 | [Jobs](docs/jobs.md) | Running a routine on a cron schedule |
+| [The problem log](docs/problem-log.md) | The shape of a log line and every kind a line can have |
 
 ## Shaping the system
 

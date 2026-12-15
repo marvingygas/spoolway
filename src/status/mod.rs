@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 
 use crate::graph::Graph;
 use crate::pipeline::{Outcome, Pipelines};
+use crate::problem_log::{Kind, Problem};
 use crate::repo::Repo;
 
 #[cfg(test)]
@@ -1160,6 +1161,7 @@ impl Board {
         let Ok(task) = repo.task(id) else {
             return Ok(());
         };
+        note_refused(repo, "resume", id, &format!("{err:#}"));
         self.mode = BoardMode::ResumePicker(ResumePicker {
             id: id.to_string(),
             name: task.display_name().to_string(),
@@ -1202,6 +1204,7 @@ impl Board {
                 // in the meantime would otherwise be rewound, or moved under
                 // a lane still working it.
                 if let Some(refusal) = picker_gone_stale(repo, pipelines, &picker) {
+                    note_refused(repo, "resume", &picker.id, &refusal);
                     picker.error = Some(refusal);
                     self.mode = BoardMode::ResumePicker(picker);
                     return Ok(());
@@ -1231,7 +1234,10 @@ impl Board {
                 // the list instead.
                 match resumed {
                     Ok(()) => return Ok(()),
-                    Err(err) => picker.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "resume", &picker.id, &format!("{err:#}"));
+                        picker.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1400,6 +1406,9 @@ impl Board {
                 lane: crate::mux::lane_name(&step, &task),
             }
         };
+        if let Some(why) = &refused {
+            note_refused(repo, "restart", &id, why);
+        }
         self.mode = BoardMode::ConfirmRestart(RestartConfirm {
             id,
             name: task.display_name().to_string(),
@@ -1457,7 +1466,10 @@ impl Board {
                 // like it happened. It stays open with the refusal in it.
                 match restarted {
                     Ok(()) => return Ok(()),
-                    Err(err) => confirm.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "restart", &confirm.id, &format!("{err:#}"));
+                        confirm.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1500,6 +1512,7 @@ impl Board {
                 // to draw. The dispatch loop drops an `Err` out of `on_key`
                 // without a word; the refusal is shown instead.
                 Err(_) => {
+                    note_refused(repo, "skip", &id, &format!("{err:#}"));
                     self.mode = BoardMode::Outcome(crate::screen::Notice::new(
                         "skip hook",
                         format!("k: {err:#}"),
@@ -1508,6 +1521,9 @@ impl Board {
                 }
             },
         };
+        if let Some(why) = &error {
+            note_refused(repo, "skip", &id, why);
+        }
         self.mode = BoardMode::ConfirmSkipHook(SkipHookConfirm {
             id,
             event,
@@ -1558,7 +1574,10 @@ impl Board {
                 // it happened. It stays open with the refusal in it.
                 match skipped {
                     Ok(_) => return Ok(()),
-                    Err(err) => confirm.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "skip", &confirm.id, &format!("{err:#}"));
+                        confirm.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1617,8 +1636,14 @@ impl Board {
                     // panel and look like it happened. It stays open with
                     // the refusal in it.
                     Err(err) => match err.downcast::<Redrawn>() {
-                        Ok(Redrawn(fresh)) => self.mode = BoardMode::ConfirmUnqueue(fresh),
+                        Ok(Redrawn(fresh)) => {
+                            if let Some(why) = &fresh.error {
+                                note_refused(repo, "unqueue", head_id(&fresh), why);
+                            }
+                            self.mode = BoardMode::ConfirmUnqueue(fresh)
+                        }
                         Err(err) => {
+                            note_refused(repo, "unqueue", head_id(&confirm), &format!("{err:#}"));
                             self.mode = BoardMode::ConfirmUnqueue(UnqueueConfirm {
                                 error: Some(format!("{err:#}")),
                                 ..confirm
@@ -1746,7 +1771,8 @@ impl Board {
             }
             // Its refusal says "see above", so the problems go above it.
             Err(err) if !problems.is_empty() && err.downcast_ref::<Redrawn>().is_none() => {
-                Err(anyhow::anyhow!("{}\n{err:#}", problems.join("\n")))
+                let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                Err(anyhow::anyhow!("{}\n{err:#}", said.join("\n")))
             }
             Err(err) => Err(err),
         }
@@ -1757,6 +1783,18 @@ impl Board {
 /// it was open, so the `enter` that redrew it did nothing.
 const REDRAWN: &str = "this changed since it opened, so nothing was unqueued. \
                        read it again, then press enter.";
+
+/// Writes `board.refused`: the board's `panel` refused `why` for task `id`,
+/// and the panel shows it. The line is the only record once the panel is
+/// closed, and a panel that keeps refusing is a task a person keeps trying.
+fn note_refused(repo: &Repo, panel: &str, id: &str, why: &str) {
+    crate::problem_log::append(
+        repo,
+        &crate::problem_log::Problem::new(crate::problem_log::Kind::BoardRefused, why)
+            .task(id)
+            .field("panel", panel),
+    );
+}
 
 /// [`Board::answer_unqueue`]'s refusal when the panel no longer shows what
 /// `enter` would do: the panel to draw in its place.
@@ -2956,17 +2994,20 @@ pub(crate) fn queued_for_stop(repo: &Repo) -> Option<usize> {
 /// One task that will not resume does not hold the rest back, nor the start:
 /// each failure comes back as a problem line for the caller to report, and
 /// that task keeps its mark for the next start to try again.
-pub(crate) fn resume_stop_parked(repo: &Repo, pipelines: &Pipelines) -> Result<Vec<String>> {
+pub(crate) fn resume_stop_parked(repo: &Repo, pipelines: &Pipelines) -> Result<Vec<Problem>> {
     let mut problems = Vec::new();
     for task in repo.tasks()? {
         if task.stage() != crate::pipeline::PAUSED || !task.front.parked_by_stop {
             continue;
         }
         if let Err(err) = resume_task(repo, pipelines, task.id()) {
-            problems.push(format!(
-                "{}: could not resume what stopping interrupted: {err:#}",
-                task.id()
-            ));
+            problems.push(
+                Problem::new(
+                    Kind::ResumeFailed,
+                    format!("could not resume what stopping interrupted: {err:#}"),
+                )
+                .task(task.id()),
+            );
         }
     }
     Ok(problems)
@@ -3388,6 +3429,11 @@ struct UnqueueConfirm {
     error: Option<String>,
 }
 
+/// The task the `unqueue` panel is about: the head of its chain.
+fn head_id(confirm: &UnqueueConfirm) -> &str {
+    confirm.chain.first().map_or("", |head| head.id.as_str())
+}
+
 /// The first thing the `unqueue` panel says, about the task under the
 /// cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3754,9 +3800,11 @@ pub(crate) fn unqueue_in(repo: &Repo, id: &str, drafted: &[String]) -> Result<Un
         None => {
             crate::problem_log::append(
                 repo,
-                &format!(
-                    "did not unqueue `{id}`: a newer draft is already in the pending directory"
-                ),
+                &crate::problem_log::Problem::new(
+                    crate::problem_log::Kind::UnqueueSkipped,
+                    "did not unqueue: a newer draft is already in the pending directory",
+                )
+                .task(id),
             );
             Ok(Unqueued::NewerDraft)
         }
@@ -12988,6 +13036,7 @@ mod tests {
                     "test",
                     "suite".into(),
                     false,
+                    &mut Vec::new(),
                 );
                 task.set_stage(&to, None);
                 task.save().unwrap();
@@ -16061,6 +16110,35 @@ mod tests {
         let task = repo.task("release").unwrap();
         assert!(task.front.hook_skipped.is_none());
         assert_eq!(crate::tracking::exit_code(&repo, &task, DONE), None);
+    }
+
+    /// A refusal a board panel shows is also written to the problem log as
+    /// `board.refused`, with the task, the panel and the reason. Before the
+    /// kind existed it reached the panel and nothing else, so a refusal that
+    /// closed with the panel left no trace.
+    #[test]
+    fn a_refusal_a_panel_shows_is_written_to_the_problem_log() {
+        use crate::pipeline::DONE;
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("skip-hook-panel-refusal-logged");
+        let pipelines = Pipelines::builtin();
+        hook_failed_task(&repo, "release", DONE, None);
+        let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k')]);
+
+        let mut task = repo.task("release").unwrap();
+        task.front.hook_paused = None;
+        task.front.hook_error = None;
+        task.set_stage(DONE, Some("hook run forgotten by `spoolway resume`"));
+        task.save().unwrap();
+        board.on_key(&repo, &pipelines, Key::Enter).unwrap();
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        let line = log
+            .lines()
+            .find(|line| line.contains("board.refused"))
+            .unwrap_or_else(|| panic!("no board.refused line in:\n{log}"));
+        assert!(line.contains("task=release panel=skip"), "{line}");
+        assert!(line.contains("no longer held by its `done` hook"), "{line}");
     }
 
     /// A task stopped again by another hook while the panel was open — the

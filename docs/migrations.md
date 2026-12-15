@@ -77,11 +77,17 @@ with no setting changed.
   holds and how many this publish added. A script that expects one `wrote` line before `pushed`
   reads two.
 - The same publish copies the project's problem log as written to `<repo>/problems.log` beside the
-  task folder. The shared copy only gains lines, so a line the local trim drops stays in the share.
+  task folder. A line the local trim drops stays in the share until it is older than
+  `[shared] retention_days`, 180 days by default.
   `spoolway publish` prints a third `wrote` line for it, with how many lines it holds and how many
-  this publish added, when the project has a problem log.
+  this publish added, when the project has a problem log. The line ends with how many older lines
+  the publish dropped, when it dropped any.
 - In a git clone, the publish commits this host's CSV and `<repo>/` folder by path, and nothing
   else.
+- A home-mode clone writes its problem log and its copies of failed command logs into
+  `<workspace>/logs/` rather than `<workspace>/dispatchers/logs/`. Nothing reads the old folder
+  any more. Its lines are not carried over, so delete `dispatchers/logs/` once you no longer need
+  them.
 
 ## 0.19.0 to 0.20.0
 

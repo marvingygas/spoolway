@@ -60,7 +60,9 @@ Claude lane on this dialog as `blocked`, and spoolway reads that as a blocked la
 installs no herdr rule for this.
 
 herdr answers `agent start` with `agent_not_ready` while the dialog is up. spoolway reads that as
-a lane that has started. The pane stays open and the launch is not counted as a failure.
+a lane that has started. The pane stays open and the launch is not counted as a failure. While
+the lane waits there, the [problem log](problem-log.md) holds an open `lane.trust-dialog`
+condition for it.
 
 spoolway sends no key to the dialog and no opening message to the lane. It sends the opening
 messages once the person has answered the dialog and the lane is at its prompt. See [What a lane

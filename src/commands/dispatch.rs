@@ -4,6 +4,7 @@ use anyhow::anyhow;
 
 use super::*;
 use crate::dispatch::skip_wait;
+use crate::problem_log::{Kind, Problem};
 use crate::screen::PollableRead;
 
 /// An empty queue is an ordinary ending: nothing was there to dispatch, and
@@ -115,6 +116,46 @@ pub fn dispatch_reload(repo: &Repo) -> Result<i32> {
 /// still `Err` — see `crate::main` for where each of these becomes a
 /// process exit code.
 pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Result<i32> {
+    let mut started = false;
+    let outcome = run_dispatch(repo, pipelines, args, &mut started);
+    // A refusal is written here, in the one place every refusal passes, so a
+    // start from a terminal and one from the board leave the same line. The
+    // board only shows its child's stderr as the reason, and a terminal's
+    // scrolls away. An error once the run has started is not a refusal, and
+    // `dispatcher.exited` or the run's own lines say what happened to it.
+    match &outcome {
+        Err(err) if !started => log_refused(repo, err),
+        Ok(EXIT_ALREADY_RUNNING) => crate::problem_log::append(
+            repo,
+            &Problem::new(Kind::DispatcherRefused, ALREADY_RUNNING).pid(std::process::id()),
+        ),
+        _ => {}
+    }
+    outcome
+}
+
+/// Writes the `dispatcher.refused` line for a start that was turned away with
+/// `err`.
+///
+/// Public for `main`, which refuses a start before [`dispatch`] is reached
+/// when the project's pipeline files do not load, and must leave the same
+/// line as every other refusal.
+pub fn log_refused(repo: &Repo, err: &anyhow::Error) {
+    crate::problem_log::append(
+        repo,
+        &Problem::new(Kind::DispatcherRefused, format!("{err:#}")).pid(std::process::id()),
+    );
+}
+
+/// [`dispatch`]'s body. `started` is set once the run holds its lock and has
+/// written its snapshot, so the caller can tell a refusal from a failure of
+/// the run itself.
+fn run_dispatch(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    args: &DispatchArgs,
+    started: &mut bool,
+) -> Result<i32> {
     // The mode is settled here, and written into the lock — every lane's
     // own `spoolway report` reads it back from there, so a `--unattended` typed
     // on this command line reaches the processes that actually decide what a
@@ -305,6 +346,17 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // this run can report ahead of it.
     crate::pipeline_snapshot::write(repo, pipelines, &repo.config.unattended)
         .context("refusing to start")?;
+    *started = true;
+    // Every run opens its log on this line, so a line further down is read
+    // against the tools the run was started with.
+    crate::problem_log::append(
+        repo,
+        &Problem::new(
+            Kind::DispatcherStarted,
+            crate::tool_versions::start_sentence(repo, pipelines),
+        )
+        .pid(std::process::id()),
+    );
     // A request a dead dispatcher left is answered here, as loaded: this start
     // has just loaded every file, and serving it as well would load twice.
     for problem in crate::reload::settle_left_behind(repo) {
@@ -315,10 +367,6 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // Note this project once per run, so `spoolway eval --all` can find
     // its ledger later. A project that is dispatched in is a project that spends.
     crate::usage::registry::register(&repo.root);
-
-    // Trimmed once, here, rather than on every append below — see
-    // `crate::problem_log::open`.
-    crate::problem_log::open(repo);
 
     let interval = crate::dispatch::PROBE_INTERVAL;
 
@@ -333,6 +381,8 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // moment a pass finds nothing to move, so the count only ever measures
     // one unbroken streak, never the run's total.
     let mut consecutive_working: u32 = 0;
+    // Whether the queue is cycling: see [`crate::dispatch::cycling`].
+    let mut cycling = false;
 
     // Whatever the last stop interrupted — the dispatch tab's stop popup,
     // `interrupt them now` — goes back to work before the first pass, so
@@ -375,6 +425,10 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     // see `crate::dispatch::PublishTimer`. A failure is written to the
     // publish record for `spoolway doctor` and never stops the run.
     let mut publish_timer = crate::dispatch::PublishTimer::default();
+    // The start sweep trimmed the problem log once for this process; a run
+    // that lasts for weeks trims it again once a day, between passes, beside
+    // the publish. See `crate::problem_log::DailyTrim`.
+    let mut daily_trim = crate::problem_log::DailyTrim::new(std::time::Instant::now());
 
     // Whether the first pass has returned and said so in `first-pass`.
     let mut first_pass_stamped = false;
@@ -390,7 +444,7 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         // the dispatcher that owns them.
         if !lock.still_held() {
             let line = crate::lock::lost_line(&repo.lock_file());
-            crate::problem_log::append(repo, &line);
+            crate::problem_log::append(repo, &crate::lock::lost_problem(&repo.lock_file()));
             match args.screen {
                 true => eprintln!("{line}"),
                 false => println!("  ! {line}"),
@@ -412,9 +466,9 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         if let Some(served) = crate::reload::serve(&mut live, &mut live_pipelines) {
             // A refusal is a problem and goes in the log, on one line. A good
             // reload is only said.
-            match served.answer.problem_line() {
-                Some(line) => {
-                    crate::problem_log::append(repo, &line);
+            match served.answer.problem() {
+                Some(problem) => {
+                    crate::problem_log::append(repo, &problem);
                     for line in served.answer.render().lines() {
                         println!("  {line}");
                     }
@@ -422,10 +476,26 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 None => println!("  reload: {}", served.answer.render()),
             }
             for problem in &served.problems {
-                crate::problem_log::append(repo, problem);
+                crate::problem_open::raise(repo, problem);
                 println!("  ! {problem}");
             }
         }
+        // Closed before it is counted, so a price a reload just brought in
+        // ends the condition on this pass and not a pass later. Nothing else
+        // would: a model that is priced now banks no unpriced row to close it.
+        close_priced_models(&live);
+        // The config conditions are opened by a reload, a failed fetch by a
+        // cut, and an unpriced model by a banked lane, which nothing repeats
+        // while they hold, so each pass counts itself against them here.
+        crate::problem_open::count_open(
+            repo,
+            &[
+                Kind::ConfigReloadFailed,
+                Kind::ConfigRecordFailed,
+                Kind::GitFetchFailed,
+                Kind::ModelUnpriced,
+            ],
+        );
         let mut dispatcher = crate::dispatch::Dispatcher::new(&live, &live_pipelines, mux.as_ref())
             .with_memory(std::mem::take(&mut pass_memory));
 
@@ -443,9 +513,14 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
         publish_timer.tick(&live, std::time::Instant::now(), |repo| {
             let _ = crate::publish::publish_recorded(&repo);
         });
+        daily_trim.tick(&live, std::time::Instant::now());
         match outcome {
-            Ok(report) => {
+            Ok(mut report) => {
                 worked = skip_wait(&report, consecutive_working);
+                cycling = crate::dispatch::cycling(&report, consecutive_working, cycling);
+                if cycling {
+                    report.problems.push(crate::dispatch::cycling_problem());
+                }
                 // The ceiling drains rather than kills: the run is over, but not
                 // until whatever is mid-turn has had its chance to report. A
                 // lane torn down halfway spent its tokens and produced nothing.
@@ -454,9 +529,13 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
                 {
                     spent_out = Some(ceiling.clone());
                 }
-                for problem in &report.problems {
+                // Events are written each time. Conditions go through the
+                // open file, which writes one line when one appears and one
+                // when a pass stops raising it.
+                for problem in report.problems.iter().filter(|p| !p.kind().is_condition()) {
                     crate::problem_log::append(repo, problem);
                 }
+                crate::problem_open::settle_pass(repo, &report.problems);
                 for action in &report.actions {
                     println!("  {action}");
                 }
@@ -481,11 +560,17 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
             // A failed pass must not kill the loop: a transient herdr hiccup or
             // a half-written task file should cost one pass, not the run.
             Err(err) => {
-                let failure = format!("pass failed: {err:#}");
-                crate::problem_log::append(repo, &failure);
-                println!("  ! {failure}");
+                crate::problem_log::append(repo, &crate::problem_log::pass_failed(&err));
+                println!("  ! pass failed: {err:#}");
             }
         }
+
+        // Closed first, so a failure this pass just recorded is not opened
+        // and closed in the same breath.
+        close_unfetched_bases(repo);
+        // Taken after the pass whether or not it succeeded, since a cut that
+        // ran before an error still fetched.
+        settle_fetches(repo, crate::mux::take_fetches());
 
         // Spent, and nothing left running to spend more. The queue keeps its
         // place: every task is where its last lane left it, and the next run
@@ -603,22 +688,22 @@ pub fn dispatch(repo: &Repo, pipelines: &Pipelines, args: &DispatchArgs) -> Resu
     }
 }
 
-/// The problem-log line for a dispatcher started in a terminal that ends
-/// itself: its own pid, then why, then `detail` when there is any. The lost
-/// lock writes its own line, and a run the screen started writes none of
-/// these, since the screen logs every exit of its child.
-fn stop_line(why: &str, detail: &str) -> String {
-    let pid = std::process::id();
-    match detail.is_empty() {
-        true => format!("dispatcher {pid} {why}"),
-        false => format!("dispatcher {pid} {why}: {detail}"),
-    }
+/// The problem-log entry for a dispatcher started in a terminal that ends
+/// itself: why, then `detail` when there is any, and its own pid as a field.
+/// The lost lock writes its own entry, and a run the screen started writes
+/// none of these, since the screen logs every exit of its child.
+fn stop_line(why: &str, detail: &str) -> Problem {
+    let sentence = match detail.is_empty() {
+        true => why.to_string(),
+        false => format!("{why}: {detail}"),
+    };
+    Problem::new(Kind::DispatcherStopped, sentence).pid(std::process::id())
 }
 
-/// The problem-log line for a stop on `ctrl-c`, or none for a run the
+/// The problem-log entry for a stop on `ctrl-c`, or none for a run the
 /// screen started: the screen writes that one, since it knows who asked and
 /// is the only one that sees a kill. One exit, one line.
-fn ctrl_c_line(screen: bool) -> Option<String> {
+fn ctrl_c_line(screen: bool) -> Option<Problem> {
     (!screen).then(|| stop_line("stopped on ctrl-c", ""))
 }
 
@@ -705,33 +790,43 @@ fn reload_config(
     match crate::config::Config::load_present(&live.setup_source()) {
         Ok(config) => {
             match crate::pipeline_snapshot::record_config(live, &config) {
-                Ok(()) => *record_reported = None,
+                Ok(()) => {
+                    crate::problem_open::clear_kind(live, Kind::ConfigRecordFailed);
+                    *record_reported = None;
+                }
                 Err(err) => {
                     let message = format!("{err:#}");
                     if record_reported.as_deref() != Some(message.as_str()) {
-                        let problem = format!(
-                            "the last good config could not be recorded: {message}. a lane's \
-                             `spoolway report` or a `spoolway stack` step that meets a broken \
-                             config.toml will stop instead of running on it. make the project \
-                             home writable; the next pass tries again"
+                        let problem = Problem::new(
+                            Kind::ConfigRecordFailed,
+                            format!(
+                                "the last good config could not be recorded: {message}. a lane's \
+                                 `spoolway report` or a `spoolway stack` step that meets a broken \
+                                 config.toml will stop instead of running on it. make the project \
+                                 home writable; the next pass tries again"
+                            ),
                         );
-                        crate::problem_log::append(live, &problem);
+                        crate::problem_open::raise(live, &problem);
                         println!("  ! {problem}");
                         *record_reported = Some(message);
                     }
                 }
             }
             live.config = config;
+            crate::problem_open::clear_kind(live, Kind::ConfigReloadFailed);
             *reported = None;
         }
         Err(err) => {
             let message = format!("{err:#}");
             if reported.as_deref() != Some(message.as_str()) {
-                let problem = format!(
-                    "config did not reload, still running on the last good one: {message} \
-                     (fix the file; the next pass picks it up)"
+                let problem = Problem::new(
+                    Kind::ConfigReloadFailed,
+                    format!(
+                        "config did not reload, still running on the last good one: {message} \
+                         (fix the file; the next pass picks it up)"
+                    ),
                 );
-                crate::problem_log::append(live, &problem);
+                crate::problem_open::raise(live, &problem);
                 println!("  ! {problem}");
                 *reported = Some(message);
             }
@@ -1032,7 +1127,7 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 }
 
 /// The screen between the overrides gate and the run itself: doctor's cheap
-/// findings (see [`crate::commands::doctor::cheap_findings`]) under the
+/// findings (see [`crate::commands::doctor::checked_findings`]) under the
 /// mockup's own three headings — one of the two notices [`dispatch`] used to
 /// print with a bare `println!` and lose to `Board::draw`'s own clear screen
 /// a moment later (task `warnings-screen`).
@@ -1147,19 +1242,48 @@ fn cheap_sections(
     use crate::commands::doctor::Warning;
 
     let (mut settings, mut files, mut problems) = (Vec::new(), Vec::new(), Vec::new());
-    for warning in
-        crate::commands::doctor::cheap_findings(repo, pipelines, &repo.config, unattended)
+    let mut shown: Vec<(String, String)> = Vec::new();
+    for (check, warning) in
+        crate::commands::doctor::checked_findings(repo, pipelines, &repo.config, unattended)
     {
-        match warning {
-            Warning::Setting(text) => settings.push(text),
-            Warning::File(text) => files.push(text),
-            Warning::Problem(text) => problems.push(text),
-        }
+        let (text, section) = match warning {
+            Warning::Setting(text) => (text, &mut settings),
+            Warning::File(text) => (text, &mut files),
+            Warning::Problem(text) => (text, &mut problems),
+        };
+        shown.push((check, text.clone()));
+        section.push(text);
     }
     if let Err(why) = bin_dir {
+        shown.push((BIN_DIR_CHECK.to_string(), why.clone()));
         settings.push(why.clone());
     }
+    note_findings(repo, &shown);
     (settings, files, problems)
+}
+
+/// The `check=` of the finding that the dispatcher cannot say where its
+/// lanes will find their `spoolway`.
+const BIN_DIR_CHECK: &str = "dispatcher-bin";
+
+/// Writes a `doctor.finding` for each finding the warnings gate shows, and
+/// closes the ones it no longer shows.
+///
+/// A finding is a condition keyed by its check: the gate runs before every
+/// start, and the same finding on each of them is one line until it is gone.
+/// The gate and the board's popup both call this, so a person who answered
+/// either has been told and the log has the finding.
+fn note_findings(repo: &Repo, shown: &[(String, String)]) {
+    use crate::problem_log::{Kind, Problem};
+    for (check, text) in shown {
+        crate::problem_open::raise(
+            repo,
+            &Problem::new(Kind::DoctorFinding, text.as_str()).field("check", check),
+        );
+    }
+    let keep: std::collections::BTreeSet<String> =
+        shown.iter().map(|(check, _)| check.clone()).collect();
+    crate::problem_open::clear_unwanted(repo, Kind::DoctorFinding, "check", || Some(keep));
 }
 
 /// Fingerprinted on the body alone — never the header or the footer, both
@@ -1709,6 +1833,64 @@ fn check_task_bases(repo: &Repo, tasks: &[Task]) -> Result<()> {
     Ok(())
 }
 
+/// Opens or closes `git.fetch-failed` for each base a cut fetched: a failure
+/// opens it for its base, and the next success of that base closes it.
+fn settle_fetches(repo: &Repo, fetches: Vec<(String, Option<Problem>)>) {
+    for (base, failed) in fetches {
+        match failed {
+            Some(problem) => crate::problem_open::raise(repo, &problem),
+            None => crate::problem_open::clear(
+                repo,
+                Kind::GitFetchFailed,
+                &[("base".to_string(), base)],
+            ),
+        }
+    }
+}
+
+/// Closes each open `model.unpriced` whose model the config now prices.
+///
+/// A priced row of the model closes the condition too, but a price added to
+/// `config.toml` ends the need for one, and a model nothing banks again would
+/// otherwise count passes for good. Asked every pass, so it covers the run's
+/// start and a config reload alike. It reads the open conditions without a
+/// lock, and takes the lock to write only when a `model.unpriced` it finds
+/// priced is open.
+fn close_priced_models(repo: &Repo) {
+    crate::problem_open::clear_where(repo, Kind::ModelUnpriced, "model", |model| {
+        crate::models::resolve(&repo.config.models, model)
+            .price
+            .is_some()
+    });
+}
+
+/// Closes a `git.fetch-failed` whose base no queued task will cut from. Only
+/// a later fetch of the same base closes the condition, and nothing fetches a
+/// base again once its tasks are gone: the queue emptied while the machine was
+/// offline, the task was unqueued, or the branch it started from was merged
+/// and deleted. Left open, the condition would count passes for good.
+///
+/// A base counts as wanted when a queued task names it as its `base:` or
+/// `starts_from:`, or as the branch or base of a dependency. That is more than
+/// one cut fetches, which only delays closing a condition and never closes one
+/// a cut could still raise or clear. When the queue cannot be read nothing is
+/// closed.
+fn close_unfetched_bases(repo: &Repo) {
+    crate::problem_open::clear_unwanted(repo, Kind::GitFetchFailed, "base", || {
+        let tasks = repo.tasks().ok()?;
+        let mut wanted = std::collections::BTreeSet::new();
+        for task in &tasks {
+            wanted.extend(task.front.base.clone());
+            wanted.extend(task.front.starts_from.clone());
+            for dep in &task.front.depends_on {
+                wanted.extend(repo.dependency_own_branch(dep).ok());
+                wanted.extend(repo.task(dep).ok().and_then(|dep| dep.front.base));
+            }
+        }
+        Some(wanted)
+    });
+}
+
 /// Settle the books on what the run was holding.
 ///
 /// Both ways a dispatcher ends come through here — the queue emptying, and a
@@ -1781,10 +1963,13 @@ fn stamp_first_pass(repo: &Repo) {
     if let Err(err) = crate::task::write_atomic(&path, std::process::id().to_string()) {
         crate::problem_log::append(
             repo,
-            &format!(
-                "could not write {}: {err:#}. the dispatch tab's `starting dispatcher` popup \
-                 stays up until a lane is claimed. make the project home writable.",
-                path.display()
+            &Problem::new(
+                Kind::FirstPassUnwritten,
+                format!(
+                    "could not write {}: {err:#}. the dispatch tab's `starting dispatcher` popup \
+                     stays up until a lane is claimed. make the project home writable.",
+                    path.display()
+                ),
             ),
         );
     }
@@ -1795,6 +1980,109 @@ mod tests {
     use super::*;
     use crate::commands::testutil::fixture;
     use crate::screen::corner::TOP_LEFT;
+
+    /// The `git.fetch-failed` lines in the problem log, each as its text.
+    fn fetch_lines(repo: &Repo) -> Vec<String> {
+        std::fs::read_to_string(crate::problem_log::path(repo))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("  git.fetch-failed  "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn failed_fetch(base: &str) -> (String, Option<Problem>) {
+        let problem =
+            Problem::new(Kind::GitFetchFailed, "`git fetch` failed: offline").field("base", base);
+        (base.to_string(), Some(problem))
+    }
+
+    /// A recorded failure opens the condition for its base once, however many
+    /// passes record it again, and a later recorded success closes it with its
+    /// `cleared` line. A success for another base closes nothing.
+    #[test]
+    fn a_failed_fetch_opens_the_condition_and_a_good_one_clears_it() {
+        let (repo, _root) = fixture("settle-fetches");
+
+        settle_fetches(&repo, vec![failed_fetch("main")]);
+        settle_fetches(&repo, vec![failed_fetch("main")]);
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("base=main"), "{}", lines[0]);
+
+        settle_fetches(&repo, vec![("other".to_string(), None)]);
+        assert_eq!(fetch_lines(&repo).len(), 1, "another base's success");
+
+        settle_fetches(&repo, vec![("main".to_string(), None)]);
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("cleared") && lines[1].contains("base=main"),
+            "{}",
+            lines[1]
+        );
+    }
+
+    /// A failure for a base no queued task names can never be closed by a
+    /// later fetch, so it is closed once nothing is left to cut from it. One
+    /// a queued task still names stays open.
+    #[test]
+    fn a_failed_fetch_for_a_base_no_task_wants_is_closed() {
+        let (repo, _root) = fixture("close-unfetched-bases");
+        crate::commands::testutil::add(&repo, "demo", &[]);
+        settle_fetches(
+            &repo,
+            vec![failed_fetch("plan/demo"), failed_fetch("task/gone")],
+        );
+        assert_eq!(fetch_lines(&repo).len(), 2);
+
+        close_unfetched_bases(&repo);
+
+        let lines = fetch_lines(&repo);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("cleared") && lines[2].contains("base=task/gone"),
+            "{}",
+            lines[2]
+        );
+
+        std::fs::remove_file(repo.queue_dir().join("demo.md")).unwrap();
+        close_unfetched_bases(&repo);
+        assert_eq!(fetch_lines(&repo).len(), 4, "the last task's base closes");
+    }
+
+    /// A `model.unpriced` stays open while the config has no price for the
+    /// model, and closes once a price is added, though no row is banked.
+    /// Fails while only a priced row closes it.
+    #[test]
+    fn an_unpriced_model_closes_once_the_config_prices_it() {
+        let (mut repo, _root) = fixture("close-priced-models");
+        crate::problem_open::raise(
+            &repo,
+            &crate::problem_log::Problem::new(Kind::ModelUnpriced, "no price")
+                .field("model", "no-price-model-xyz"),
+        );
+        let log_path = crate::problem_log::path(&repo);
+        let lines = || {
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("model=no-price-model-xyz"))
+                .count()
+        };
+        close_priced_models(&repo);
+        assert_eq!(lines(), 1, "no price yet, so it stays open");
+
+        repo.config.models.insert(
+            "no-price-model-xyz".to_string(),
+            crate::usage::ModelPrice {
+                output: 1.0,
+                ..Default::default()
+            },
+        );
+        close_priced_models(&repo);
+        assert_eq!(lines(), 2, "the cleared line");
+    }
 
     /// A first pass that fails stamps `first-pass` all the same, and a later
     /// pass does not stamp again.
@@ -2014,6 +2302,35 @@ mod tests {
         }
     }
 
+    /// A refused start writes `dispatcher.refused` with the refusal's own
+    /// sentence, and a second start against a held lock writes the one line
+    /// it prints. Fails while a refusal reaches only stderr.
+    #[test]
+    fn a_refused_start_is_written_to_the_problem_log() {
+        let (mut repo, _root_guard) = fixture("refused-start-logged");
+        repo.config.unattended.blocked_model = String::new();
+        let args = DispatchArgs {
+            unattended: true,
+            ..DispatchArgs::default()
+        };
+        assert!(dispatch(&repo, &Pipelines::builtin(), &args).is_err());
+
+        let (held, _held_guard) = fixture("refused-held-logged");
+        let _lock = crate::lock::Lock::acquire(&held.lock_file(), false, None).unwrap();
+        let code = dispatch(&held, &Pipelines::builtin(), &DispatchArgs::default()).unwrap();
+        assert_eq!(code, EXIT_ALREADY_RUNNING);
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("  dispatcher.refused  "))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains("unattended.blocked_model is blank"), "{line}");
+        assert!(line.contains(" pid="), "{line}");
+        let log = std::fs::read_to_string(crate::problem_log::path(&held)).unwrap();
+        assert!(log.contains("  dispatcher already running"), "{log}");
+    }
+
     /// An empty queue is an ordinary ending, exit code 3 — distinct from a
     /// lock already held so a caller restarting this in a loop can tell the
     /// two apart.
@@ -2027,20 +2344,22 @@ mod tests {
         );
     }
 
-    /// The line a terminal dispatcher writes for its own stop names its pid,
-    /// then why, then the detail when there is one. The run loop itself is
-    /// too heavy to drive here, so the stop sites are read in review and the
-    /// line's shape is pinned here.
+    /// The line a terminal dispatcher writes for its own stop carries the
+    /// kind `dispatcher.stopped` and its pid as a field, then says why, then
+    /// the detail when there is one. The run loop itself is too heavy to
+    /// drive here, so the stop sites are read in review and the line's shape
+    /// is pinned here.
     #[test]
     fn a_terminal_dispatchers_stop_line_names_its_pid_and_why() {
         let pid = std::process::id();
+        let v = crate::release::current();
         assert_eq!(
-            stop_line("stopped on ctrl-c", ""),
-            format!("dispatcher {pid} stopped on ctrl-c")
+            stop_line("stopped on ctrl-c", "").line(),
+            format!("dispatcher.stopped  v={v} pid={pid}  stopped on ctrl-c")
         );
         assert_eq!(
-            stop_line("stopped on a spend ceiling", "max reached"),
-            format!("dispatcher {pid} stopped on a spend ceiling: max reached")
+            stop_line("stopped on a spend ceiling", "max reached").line(),
+            format!("dispatcher.stopped  v={v} pid={pid}  stopped on a spend ceiling: max reached")
         );
     }
 
@@ -2048,13 +2367,7 @@ mod tests {
     /// started leaves it to the screen, so the exit is not logged twice.
     #[test]
     fn only_a_terminal_dispatcher_logs_its_own_ctrl_c() {
-        assert_eq!(
-            ctrl_c_line(false),
-            Some(format!(
-                "dispatcher {} stopped on ctrl-c",
-                std::process::id()
-            ))
-        );
+        assert_eq!(ctrl_c_line(false), Some(stop_line("stopped on ctrl-c", "")));
         assert_eq!(ctrl_c_line(true), None);
     }
 
@@ -3168,6 +3481,26 @@ mod tests {
         }
     }
 
+    /// The zero-window note keeps doctor's words and wraps at the gate's 80
+    /// columns: the first line breaks before `kept`, and `30` wraps onto a
+    /// line of its own.
+    #[test]
+    fn the_zero_retention_note_wraps_at_80_columns_in_the_gate() {
+        let note = "housekeeping.retention_days is 0, so the problem log and every run log \
+                    are kept forever — set a window: spoolway config set \
+                    housekeeping.retention_days 30";
+        let lines = warnings_lines(&[note.to_string()], &[], &[]);
+        assert_eq!(
+            lines,
+            [
+                "settings",
+                "  housekeeping.retention_days is 0, so the problem log and every run log are",
+                "    kept forever — set a window: spoolway config set housekeeping.retention_days",
+                "    30",
+            ]
+        );
+    }
+
     /// The row `boxed` wraps a body line in, trimmed back to that line.
     fn popup_row(row: &str) -> &str {
         row.trim_matches(['│', ' '])
@@ -3282,6 +3615,52 @@ mod tests {
         assert!(
             settings.iter().all(|s| !s.contains("lanes use")),
             "{settings:?}"
+        );
+    }
+
+    /// Each finding the warnings gate shows opens `doctor.finding` with its
+    /// check. Shown again before the next start, it adds no line. Once the
+    /// gate no longer shows it, a `cleared` line closes it. The retention
+    /// note is named `retention`.
+    #[test]
+    fn the_warnings_gate_writes_each_finding_once_and_clears_it() {
+        let (mut repo, _root_guard) = fixture("warnings-findings-logged");
+        let pipelines = Pipelines::builtin();
+        repo.config.housekeeping.retention_days = 0;
+        let log = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("  doctor.finding  "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let first = log(&repo);
+        let retention: Vec<&String> = first
+            .iter()
+            .filter(|line| line.contains(" check=retention  "))
+            .collect();
+        assert_eq!(retention.len(), 1, "{first:#?}");
+        assert!(
+            retention[0].contains("housekeeping.retention_days is 0"),
+            "{}",
+            retention[0]
+        );
+
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        assert_eq!(log(&repo), first, "a finding shown again adds no line");
+
+        repo.config.housekeeping.retention_days = 30;
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let after = log(&repo);
+        assert_eq!(after.len(), first.len() + 1, "{after:#?}");
+        let closing = after.last().unwrap();
+        assert!(closing.contains(" check=retention "), "{closing}");
+        assert!(
+            closing.contains(" lasted=") && closing.ends_with("cleared"),
+            "{closing}"
         );
     }
 

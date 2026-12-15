@@ -31,6 +31,7 @@
 # `git fetch origin <base>` inside the dispatcher's pass, so a transport stuck
 # on a prompt used to hold every other task back with nothing printed. The
 # fetch is now given up on after a bound, and an unrelated task still starts.
+# The stopped fetch is also written to the problem log as `git.fetch-failed`.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../lib.sh
@@ -369,6 +370,20 @@ if drive free implement 60; then
   ok "an unrelated task starts while another task's fetch hangs"
 else
   bad "an unrelated task starts while another task's fetch hangs (at \`$(stage_of free)\`)"
+fi
+# The stopped fetch is written to the problem log, with the base it was for.
+# The dispatcher writes it once the pass that made the cut is over, which can
+# be after the task shows on `implement`, so it is waited for.
+PROBLEM_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
+hung_fetch_logged() {
+  grep -E -q "^[^ ]+  git\.fetch-failed  v=[^ ]+ base=$HUNG_BASE  .*did not finish within 10s" \
+    "$PROBLEM_LOG"
+}
+if poll_until 30 hung_fetch_logged; then
+  ok "the stopped fetch is in the problem log as git.fetch-failed, with its base"
+else
+  bad "the stopped fetch is in the problem log as git.fetch-failed, with its base"
+  sed 's/^/        /' "$PROBLEM_LOG" 2>/dev/null | head -20
 fi
 dispatcher_stop
 # The fetch runs in a process group of its own, so stopping the dispatcher

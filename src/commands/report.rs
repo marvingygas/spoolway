@@ -25,6 +25,15 @@ pub fn report(
 ) -> Result<()> {
     let id = resolve_task_id(args.task.as_deref())?;
 
+    // A report refused to a lane goes to the problem log under the command
+    // the lane typed. A person's own `spoolway report` has no `started_for`
+    // and is a typo to fix at the prompt, not a lane to find a prompt for.
+    let refused = |command: &str, why: &str| {
+        if let Some(step) = started_for {
+            note_lane_refused(repo, command, why, Some(&id), Some(step));
+        }
+    };
+
     // Held across this whole read-modify-write, so a dispatcher pass that
     // read this task file before the report cannot write a stale copy back
     // after it — the lost report of review finding 2. There is no
@@ -43,7 +52,11 @@ pub fn report(
     if task_lock.is_err() {
         crate::problem_log::append(
             repo,
-            &format!("{id}: task lock still held, reporting without it"),
+            &crate::problem_log::Problem::new(
+                crate::problem_log::Kind::LockTaskHeld,
+                "task lock still held, reporting without it",
+            )
+            .task(&id),
         );
     }
 
@@ -107,6 +120,10 @@ pub fn report(
         && !started_for.is_empty()
         && started_for != current
     {
+        refused(
+            "spoolway report",
+            &format!("the lane was started for `{started_for}` and the task is at `{current}`"),
+        );
         bail!(
             "this lane was started for `{started_for}`, but task `{id}` is at \
                  `{current}` now — so this report is about a step the task has already \
@@ -129,7 +146,10 @@ pub fn report(
         (_, true, _, _) => Outcome::Fail,
         (_, _, true, _) => Outcome::Block,
         (_, _, _, true) => Outcome::Pause,
-        _ => bail!("say what happened: --pass, --fail, --block, or --pause"),
+        _ => {
+            refused("spoolway report", "it named no outcome");
+            bail!("say what happened: --pass, --fail, --block, or --pause")
+        }
     };
 
     // `--pause` says nothing short of a person can clear this, which only
@@ -139,6 +159,10 @@ pub fn report(
     // have made of an outcome no other step's graph was ever asked to draw an
     // edge for.
     if outcome == Outcome::Pause && current != crate::pipeline::BLOCKED {
+        refused(
+            "spoolway report --pause",
+            &format!("the task is at `{current}`, not `blocked`"),
+        );
         bail!(
             "--pause only means anything on `{blocked}` — task `{id}` is at `{current}`, which \
              still has `--fail` and `--block` to say the same thing",
@@ -161,6 +185,10 @@ pub fn report(
     // "you are at blocked, but --stage only works from blocked" — so this
     // one names the *outcome* that is wrong instead.
     if args.stage.is_some() && current != crate::pipeline::BLOCKED {
+        refused(
+            "spoolway report --stage",
+            &format!("the task is at `{current}`, not `blocked`"),
+        );
         bail!(
             "--stage only means anything on a `--pass` from `{blocked}` — task `{id}` is at \
              `{current}`, which has no `--stage` to give: report a plain `--pass` instead",
@@ -168,6 +196,10 @@ pub fn report(
         );
     }
     if args.stage.is_some() && current == crate::pipeline::BLOCKED && outcome != Outcome::Pass {
+        refused(
+            "spoolway report --stage",
+            &format!("the report is a `--{outcome}`, not a `--pass`"),
+        );
         bail!(
             "--stage only means anything on a `--pass` from `{blocked}` — this report is a \
              `--{outcome}`, not a `--pass`",
@@ -179,6 +211,10 @@ pub fn report(
     // unblocker is told where a person does it, since that is what it should
     // advise when it judges a task cannot go on.
     if args.stage.as_deref() == Some(crate::pipeline::DONE) {
+        refused(
+            "spoolway report --stage",
+            "closing a task as `done` is a person's call",
+        );
         bail!(
             "only a person can close a task as `{done}`. pass, block, or name a step to run \
              instead; a person can close it from the board's resume popup or with \
@@ -241,6 +277,10 @@ pub fn report(
     };
 
     let dependents = crate::dispatch::queue_dependents(repo, pipelines, &task)?;
+    // `route` is where a `--stage` the task cannot take, and a report from
+    // `blocked` with nowhere to go, are refused. Its refusal is the lane's to
+    // read like any other, so it is written down here, under the flag the
+    // lane typed.
     let routed = route(
         &mut task,
         pipeline,
@@ -249,7 +289,16 @@ pub fn report(
         unattended,
         args.stage.as_deref(),
         dependents,
-    )?;
+    )
+    .inspect_err(|err| {
+        refused(
+            match args.stage {
+                Some(_) => "spoolway report --stage",
+                None => "spoolway report",
+            },
+            &format!("{err:#}"),
+        );
+    })?;
     let mut destination = routed.destination;
     let gated = routed.gated;
     let pause_note = routed.pause_note;
@@ -257,6 +306,7 @@ pub fn report(
     let paused_from_blocked = routed.paused_from_blocked;
     let lap_limited = routed.lap_limited;
     let gated_at = routed.gated_at;
+    let loop_spent = routed.loop_spent;
 
     // A held report is read by a person who opens this pane cold, so it must
     // carry an account for them: the contract asks for one (see
@@ -268,6 +318,10 @@ pub fn report(
     // `UsageRefusal`, since the lane corrects it by reporting again, so it
     // reads under `error:` with its lines broken as given.
     if gated && handoffs.is_empty() {
+        refused(
+            "spoolway report",
+            "a report held for a person carried no `--handoff`",
+        );
         return Err(UsageRefusal(format!(
             "this {outcome} is held at `{}`'s gate for a person, and carries no\n\
              handoff for them. report again with at least one --handoff: what this step\n\
@@ -370,6 +424,26 @@ pub fn report(
         ));
     }
     task.save()?;
+    // Written once the move is on disk, like the note below: a refused or
+    // failed report moves nothing, so it has spent no budget to log.
+    for problem in &loop_spent {
+        crate::problem_log::append(repo, problem);
+    }
+    // The lane's own `--block` in an unattended run with nobody on `blocked`
+    // is sent back the same way the dispatcher sends a stopped lane back, and
+    // is logged under the same kind. Written after the save for the same
+    // reason: a report that failed to save has sent nothing back.
+    if let Some(target) = &resumed {
+        crate::problem_log::append(
+            repo,
+            &crate::dispatch::sent_back(
+                &id,
+                &current,
+                target,
+                &format!("`{current}` reported `{outcome}`"),
+            ),
+        );
+    }
 
     // Printed only now the task file is on disk: a note about a commit that
     // was made, next to a save that then failed, would be a lie in the log
@@ -478,6 +552,10 @@ pub struct Routed {
     /// [`crate::dispatch::land_past_hidden`]. [`report`] puts it on the
     /// arrival line, after any message the move carries.
     pub walked_past: Option<String>,
+    /// A `route.loop-spent` line for each spent `loop:` this move was cut
+    /// short by, for [`report`] to write. [`route`] has no `Repo` to write
+    /// them with.
+    pub loop_spent: Vec<crate::problem_log::Problem>,
 }
 
 /// How many times an unattended unblocker's `--pass` may send the task back
@@ -563,6 +641,7 @@ pub fn route(
     let paused_from_blocked = current == crate::pipeline::BLOCKED && outcome != Outcome::Pass;
     let mut gated_at = None;
     let mut walked_past = None;
+    let mut loop_spent = Vec::new();
 
     let mut destination = if current == crate::pipeline::BLOCKED && outcome == Outcome::Pass {
         // A pass from a lane that was already running when the pipeline lost
@@ -835,6 +914,7 @@ pub fn route(
                     lap_limited: true,
                     gated_at: None,
                     walked_past: None,
+                    loop_spent: Vec::new(),
                 });
             }
             task.front.unblock_laps.insert(counted, laps + 1);
@@ -852,7 +932,14 @@ pub fn route(
         // unblocker keeps sending it back onto a command step that keeps
         // failing.
         task.reset_loop_counts();
-        let routed_target = apply_loop_budget(pipeline, task, current, target.clone(), unattended);
+        let routed_target = apply_loop_budget(
+            pipeline,
+            task,
+            current,
+            target.clone(),
+            unattended,
+            &mut loop_spent,
+        );
         // `gate_at: blocked` is about to hold this pass, and the resume that
         // lets it go finds the step the task stopped at through
         // `blocked_from`. Clearing it here would leave that resume nothing to
@@ -922,12 +1009,26 @@ pub fn route(
                 .to_string(),
             dependents,
         );
-        spend_walked_past(pipeline, task, &mut landing, current, unattended);
+        spend_walked_past(
+            pipeline,
+            task,
+            &mut landing,
+            current,
+            unattended,
+            &mut loop_spent,
+        );
         walked_past = landing.note();
         landing.destination
     };
 
-    destination = apply_loop_budget(pipeline, task, current, destination, unattended);
+    destination = apply_loop_budget(
+        pipeline,
+        task,
+        current,
+        destination,
+        unattended,
+        &mut loop_spent,
+    );
 
     // Record the step it stopped on, exactly as the dispatcher's own escalation
     // does, whatever put it there — an explicit `--block`, an `on_fail` that
@@ -1081,6 +1182,7 @@ pub fn route(
         lap_limited: false,
         gated_at,
         walked_past,
+        loop_spent,
     })
 }
 
@@ -1128,12 +1230,18 @@ pub fn route(
 /// not fill with arrivals bought by a wall the run can only walk into.
 /// [`resume_at`] refunds nothing itself, but a task leaving `blocked` has its
 /// counts reset before this is asked, so this is the whole of the carve-out.
+///
+/// When the budget turns the move aside, a `route.loop-spent` problem is added
+/// to `spent` as well as the Status Log line. The caller writes it: routing
+/// holds no `Repo`. A caller that only asks the question, such as the route
+/// simulation, hands in a list it drops.
 pub fn apply_loop_budget(
     pipeline: &Pipeline,
     task: &mut Task,
     current: &str,
     destination: String,
     unattended: bool,
+    spent: &mut Vec<crate::problem_log::Problem>,
 ) -> String {
     let Some((exit, limit, count)) = spent_loop_exit(pipeline, task, &destination, unattended)
     else {
@@ -1142,12 +1250,31 @@ pub fn apply_loop_budget(
 
     // The move it is not making, counted the way a reader counts: the budget
     // is spent, so the one being refused is the next arrival after it.
-    task.log_status(&format!(
+    let sentence = format!(
         "`{current}` may not send this to `{destination}` a {} time — `{destination}` has \
          `loop: {limit}`; carrying on to `{exit}`",
         ordinal(count + 1)
-    ));
+    );
+    task.log_status(&sentence);
+    spent.push(loop_spent_problem(task.id(), &destination, &exit, sentence));
     exit
+}
+
+/// The `route.loop-spent` line for `step`, whose `loop:` is spent, sending
+/// its task on to `exit`. The sentence is the Status Log's, which leads with
+/// the step the move came from. `step=` names the step whose budget is spent,
+/// so it is set as a field and not through [`Problem::step`], which would
+/// take a leading mention of the wrong step off the sentence.
+fn loop_spent_problem(
+    task: &str,
+    step: &str,
+    exit: &str,
+    sentence: String,
+) -> crate::problem_log::Problem {
+    crate::problem_log::Problem::new(crate::problem_log::Kind::RouteLoopSpent, sentence)
+        .task(task)
+        .field("step", step)
+        .field("to", exit)
 }
 
 /// Where a move to `destination` really goes: its [`Step::loop_exit`] when
@@ -1220,6 +1347,7 @@ pub(crate) fn walked_past_budgets(
     landing: &mut crate::dispatch::Landing,
     current: &str,
     unattended: bool,
+    spent: &mut Vec<crate::problem_log::Problem>,
 ) -> Vec<String> {
     let mut banked = Vec::new();
     for index in 0..landing.passed.len() {
@@ -1232,11 +1360,13 @@ pub(crate) fn walked_past_budgets(
         }
         if let Some((limit, count)) = spent_budget(pipeline, task, step, unattended) {
             let exit = step.loop_exit().to_string();
-            task.log_status(&format!(
+            let sentence = format!(
                 "`{current}` may not send this past `{id}` a {} time — `{id}` has \
                  `loop: {limit}`; carrying on to `{exit}`",
                 ordinal(count + 1)
-            ));
+            );
+            task.log_status(&sentence);
+            spent.push(loop_spent_problem(task.id(), &id, &exit, sentence));
             landing.passed.truncate(index);
             landing.destination = exit;
             return banked;
@@ -1264,8 +1394,9 @@ pub(crate) fn spend_walked_past(
     landing: &mut crate::dispatch::Landing,
     current: &str,
     unattended: bool,
+    spent: &mut Vec<crate::problem_log::Problem>,
 ) {
-    let ids = walked_past_budgets(pipeline, task, landing, current, unattended);
+    let ids = walked_past_budgets(pipeline, task, landing, current, unattended, spent);
     bank_walked_past(task, &ids);
 }
 
@@ -2449,10 +2580,17 @@ fn resume_checked(
 ) -> Result<()> {
     let from_blocked = from_step == Some(crate::pipeline::BLOCKED);
     if !from_blocked {
-        refuse_from_lane(&refusal::RESUME, from_step.is_some())?;
+        refuse_from_lane(repo, &refusal::RESUME, from_step.is_some(), from_step)?;
     } else if args.stage.is_some()
         && refusal::RESUME_STAGE_ON_BLOCKED.applies_on(crate::pipeline::BLOCKED)
     {
+        note_lane_refused(
+            repo,
+            &refusal::RESUME_STAGE_ON_BLOCKED.spoken(),
+            "a task is rerouted by a lane on `blocked`",
+            None,
+            from_step,
+        );
         bail!(
             "a lane on `blocked` may resume another stopped task, but never with `--stage` — \
              that is a person's to decide."
@@ -2462,6 +2600,13 @@ fn resume_checked(
     // The lane on `blocked` is working on its own task's block; clearing it
     // would answer its own question for it. It may unblock others only.
     if from_blocked && crate::platform::env_var(TASK_ENV).is_ok_and(|own| own == args.task) {
+        note_lane_refused(
+            repo,
+            &refusal::RESUME.spoken(),
+            "a lane on `blocked` resumed its own task",
+            Some(&args.task),
+            from_step,
+        );
         bail!(
             "task `{}` is this lane's own — a lane on `blocked` may resume other stopped \
              tasks, never its own.",
@@ -2470,7 +2615,12 @@ fn resume_checked(
     }
     refuse_if_archived(repo, &task)?;
     if args.skip_hook {
-        refuse_from_lane(&refusal::RESUME_SKIP_HOOK, from_step.is_some())?;
+        refuse_from_lane(
+            repo,
+            &refusal::RESUME_SKIP_HOOK,
+            from_step.is_some(),
+            from_step,
+        )?;
         return skip_hook(repo, pipelines, task, args);
     }
     // `--stage done` closes the task rather than resuming it: a live
@@ -2540,7 +2690,7 @@ fn resume_checked(
             let dependents = crate::dispatch::queue_dependents(repo, pipelines, &task)?;
             let landing =
                 crate::dispatch::land_past_hidden(pipeline, &task, destination, dependents);
-            let (destination, walked_past) =
+            let (destination, walked_past, spent) =
                 land_resume(repo, pipeline, &mut task, &gated, landing);
             let task = past_the_gate(
                 task,
@@ -2551,6 +2701,9 @@ fn resume_checked(
                 destination,
                 walked_past,
             )?;
+            for problem in &spent {
+                crate::problem_log::append(repo, problem);
+            }
             // The gate road lands the task on a step a settled lane of its
             // own may already sit on, the same as the other roads out of a
             // stop, and the dispatcher would wait on that lane forever. It
@@ -2915,24 +3068,43 @@ fn steps_a_close_skips(
 /// it refunds nothing and checks nothing. One that walked past a hidden step
 /// is the move the dispatcher's fall-through used to make a tick later, and
 /// that one answered to the landing step's `loop:`, so it still does.
+///
+/// The `route.loop-spent` lines for the budgets it spent come back as the
+/// third part. The caller writes them once the task is saved, because a save
+/// that fails moves nothing and a line for a move that never happened would
+/// be false.
 fn land_resume(
     repo: &Repo,
     pipeline: &Pipeline,
     task: &mut Task,
     from: &str,
     mut landing: crate::dispatch::Landing,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Vec<crate::problem_log::Problem>) {
     if landing.passed.is_empty() {
-        return (landing.destination, None);
+        return (landing.destination, None, Vec::new());
     }
-    spend_walked_past(pipeline, task, &mut landing, from, repo.unattended());
+    let mut spent = Vec::new();
+    spend_walked_past(
+        pipeline,
+        task,
+        &mut landing,
+        from,
+        repo.unattended(),
+        &mut spent,
+    );
     let note = landing.note();
-    let destination =
-        apply_loop_budget(pipeline, task, from, landing.destination, repo.unattended());
+    let destination = apply_loop_budget(
+        pipeline,
+        task,
+        from,
+        landing.destination,
+        repo.unattended(),
+        &mut spent,
+    );
     if destination == crate::pipeline::BLOCKED {
         set_blocked_from(task, from);
     }
-    (destination, note)
+    (destination, note, spent)
 }
 
 /// Refuse a task whose record is in the archive: it has finished and left the
@@ -3190,7 +3362,7 @@ fn back_onto_its_step(
     // After that reset, so a walk-past from `blocked` meets the landing
     // step's `loop:` with its counts started again.
     let current = task.stage().to_string();
-    let (target, walked_past) = land_resume(repo, pipeline, &mut task, &current, landing);
+    let (target, walked_past, spent) = land_resume(repo, pipeline, &mut task, &current, landing);
     resume_at(&mut task, &target);
     // Whatever gate it was waiting on, it is not waiting on it here any more.
     task.front.paused_at = None;
@@ -3204,6 +3376,9 @@ fn back_onto_its_step(
     let arrival = crate::dispatch::with_walk_note(Some(&message), walked_past);
     task.set_stage(&target, arrival.as_deref());
     task.save()?;
+    for problem in &spent {
+        crate::problem_log::append(repo, problem);
+    }
 
     free_stale_lanes(repo, pipelines, &task);
 
@@ -3409,7 +3584,7 @@ pub fn restart(
     args: &RestartArgs,
     from_step: Option<&str>,
 ) -> Result<()> {
-    refuse_from_lane(&refusal::RESTART, from_step.is_some())?;
+    refuse_from_lane(repo, &refusal::RESTART, from_step.is_some(), from_step)?;
     let mux = crate::mux::backend(repo)?;
     restart_with(repo, pipelines, args, mux.as_ref())
 }
@@ -4850,6 +5025,67 @@ mod tests {
         assert_eq!(queued(&repo, "stale").stage(), "done");
     }
 
+    /// A lane's refused `spoolway report` and a refused `spoolway resume` each
+    /// leave a `lane.refused-command` line naming the lane's task and step and
+    /// the command, and a person's own refused report leaves none. Before the
+    /// kind existed the refusal reached the lane's stderr and nothing else.
+    #[test]
+    fn a_lane_s_refused_commands_are_written_to_the_problem_log() {
+        let (repo, _root_guard) = fixture("report-lane-refusals-logged");
+        add(&repo, "stale", &[]);
+        let pipelines = work_pipelines();
+        let mut task = queued(&repo, "stale");
+        task.set_stage("work", None);
+        task.save().unwrap();
+        let args = ReportArgs {
+            task: Some("stale".into()),
+            stage: None,
+            pass: false,
+            fail: false,
+            block: false,
+            pause: true,
+            message: None,
+            handoff: vec![],
+        };
+        let log = || std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+
+        // By hand: refused, and nobody to find a prompt for.
+        report(&repo, &pipelines, &args, None).expect_err("--pause is refused off `blocked`");
+        assert!(!log().contains("lane.refused-command"), "{}", log());
+
+        report(&repo, &pipelines, &args, Some("work")).expect_err("a lane's --pause is refused");
+        let line = log()
+            .lines()
+            .find(|line| line.contains("lane.refused-command"))
+            .expect("the lane's refusal is written")
+            .to_string();
+        assert!(line.contains("task=stale step=work"), "{line}");
+        assert!(line.contains("`spoolway report --pause`"), "{line}");
+
+        let err = crate::platform::test_env::with_env(TASK_ENV, "stale", || {
+            resume(
+                &repo,
+                &pipelines,
+                &ResumeArgs {
+                    task: "stale".into(),
+                    stage: None,
+                    message: None,
+                    skip_hook: false,
+                },
+                Some("work"),
+            )
+        })
+        .expect_err("a lane may not resume");
+        assert!(err.to_string().contains("ask the person"), "{err}");
+        let log = log();
+        let line = log
+            .lines()
+            .find(|line| line.contains("`spoolway resume`"))
+            .expect("the refused resume is written");
+        assert!(line.contains("lane.refused-command"), "{line}");
+        assert!(line.contains("task=stale step=work"), "{line}");
+    }
+
     /// A lane started for `work` reports in after a person's own Escape (or
     /// the board's `pause`) has already parked its task on `paused`, with
     /// `parked_from: work` and `escalated: false`. The lane never knew any of
@@ -6075,6 +6311,52 @@ mod tests {
              `spoolway resume b-noop --stage done`."
         );
         assert_eq!(std::fs::read_to_string(&task.path).unwrap(), before);
+    }
+
+    /// A lane's `--stage` that `route` refuses is written to the problem log
+    /// like the refusals before it. Before this, only the checks ahead of
+    /// `route` wrote `lane.refused-command`, and this one reached the lane's
+    /// stderr alone.
+    #[test]
+    fn a_lane_s_refused_stage_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = unattended_fixture("staged-pass-refused-logged");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "confirm-dialog", &[]);
+        let pipelines = three_step_staffed_pipelines();
+
+        let mut task = queued(&repo, "confirm-dialog");
+        task.bank_launch(crate::pipeline::QUEUED, "implement");
+        task.set_stage(crate::pipeline::BLOCKED, None);
+        task.front.blocked_from = Some("implement".into());
+        task.save().unwrap();
+        let args = ReportArgs {
+            task: Some("confirm-dialog".into()),
+            stage: Some("handover".into()),
+            pass: true,
+            fail: false,
+            block: false,
+            pause: false,
+            message: Some("done".into()),
+            handoff: vec![],
+        };
+        let log = || std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+
+        report(&repo, &pipelines, &args, None).expect_err("a stage never run is refused");
+        assert!(!log().contains("lane.refused-command"), "{}", log());
+
+        report(&repo, &pipelines, &args, Some(crate::pipeline::BLOCKED))
+            .expect_err("a lane's stage never run is refused");
+        let log = log();
+        let line = log
+            .lines()
+            .find(|line| line.contains("lane.refused-command"))
+            .expect("the lane's refusal is written");
+        assert!(line.contains("task=confirm-dialog step=blocked"), "{line}");
+        assert!(line.contains("`spoolway report --stage`"), "{line}");
+        assert!(line.contains("has never been at `handover`"), "{line}");
     }
 
     /// The other half of the mockup: naming a step this task has never run a
@@ -8029,6 +8311,43 @@ mod tests {
             task.rounds_via("review", "implement"),
             1,
             "nobody decided this loop deserved another go, so its one spent round stands"
+        );
+    }
+
+    /// A lane's own `--block` in an unattended run with nobody on `blocked` is
+    /// answered by sending the task back to its step. The problem log says so
+    /// as a `route.sent-back` naming the task and the step it stopped on, the
+    /// same line the dispatcher writes for a lane it stopped itself.
+    #[test]
+    fn a_lane_block_the_run_answers_itself_logs_route_sent_back() {
+        let (repo, _root_guard) = unattended_fixture("unattended-sent-back-logged");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "stuck", &[]);
+
+        let mut pipelines = Pipelines::builtin();
+        for pipeline in pipelines.pipelines.values_mut() {
+            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
+        }
+        let mut task = queued(&repo, "stuck");
+        task.set_stage("review", None);
+        task.save().unwrap();
+
+        report_outcome(&repo, &pipelines, "stuck", Outcome::Block);
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|l| l.contains("route.sent-back"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(
+            lines[0].contains(" task=stuck step=review ")
+                && lines[0].contains("went back to `review`"),
+            "{}",
+            lines[0]
         );
     }
 
@@ -11765,6 +12084,55 @@ mod tests {
         assert_eq!(task.front.blocked_from.as_deref(), Some("work"));
     }
 
+    /// A step that has used its `loop:` budget sends the task to its loop
+    /// exit, and says so as a `route.loop-spent` problem naming the task, the
+    /// spent step and where the task went. A move with budget left adds none.
+    #[test]
+    fn a_spent_loop_budget_adds_a_route_loop_spent_problem() {
+        let pipeline = walk_past_pipeline("");
+        let (repo, _root_guard) = fixture("route-loop-spent-problem");
+        add(&repo, "demo", &[]);
+        let mut task = queued(&repo, "demo");
+        task.set_stage("work", None);
+        task.front.arrivals.insert("after".into(), 1);
+        let mut spent = Vec::new();
+
+        let exit = apply_loop_budget(
+            &pipeline,
+            &mut task,
+            "work",
+            "after".into(),
+            false,
+            &mut spent,
+        );
+
+        assert_eq!(exit, crate::pipeline::BLOCKED);
+        assert_eq!(spent.len(), 1, "{spent:?}");
+        let line = spent[0].to_string();
+        assert_eq!(spent[0].kind(), crate::problem_log::Kind::RouteLoopSpent);
+        let fields: Vec<_> = spent[0]
+            .fields()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        assert_eq!(fields, ["task=demo", "step=after", "to=blocked"], "{line}");
+        assert!(spent[0].contains("`work` may not send this to `after` a 2nd time"));
+
+        let mut fresh = task.clone();
+        fresh.front.arrivals.clear();
+        let mut none = Vec::new();
+        let kept = apply_loop_budget(
+            &pipeline,
+            &mut fresh,
+            "work",
+            "after".into(),
+            false,
+            &mut none,
+        );
+        assert_eq!(kept, "after");
+        assert!(none.is_empty(), "{none:?}");
+    }
+
     /// An unblocker's pass is carried one step past where the task stopped,
     /// and that step is walked past too when it is hidden.
     #[test]
@@ -12029,6 +12397,62 @@ mod tests {
         );
     }
 
+    /// A resume that is refused for a spent `loop:` writes `route.loop-spent`
+    /// once the task is saved, and writes nothing when the save fails: the
+    /// task did not move, so a line saying it was turned aside would be false.
+    #[test]
+    fn a_resume_logs_a_spent_loop_only_once_the_task_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _root_guard) = fixture("resume-spent-after-save");
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .insert("default".into(), walk_past_pipeline("loop: 1"));
+        add(&repo, "demo", &[]);
+        let mut task = queued(&repo, "demo");
+        task.set_stage("work", None);
+        task.front.skip = vec!["mid".into()];
+        task.front.arrivals.insert("mid".into(), 1);
+        task.front.paused_at = Some("work".into());
+        task.front.paused_by = Some("schedule".into());
+        task.set_stage(crate::pipeline::PAUSED, None);
+        task.save().unwrap();
+        let args = crate::cli::ResumeArgs {
+            task: "demo".into(),
+            stage: None,
+            message: None,
+            skip_hook: false,
+        };
+        let loop_spent_lines = || {
+            std::fs::read_to_string(crate::problem_log::path(&repo))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("  route.loop-spent  "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let queue = repo.queue_dir();
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refused = resume(&repo, &pipelines, &args, None);
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if refused.is_ok() {
+            // A caller that can write through a read-only folder, such as
+            // root, cannot make the save fail; the check below still holds.
+            return;
+        }
+        assert!(loop_spent_lines().is_empty(), "{:?}", loop_spent_lines());
+
+        resume(&repo, &pipelines, &args, None).unwrap();
+        let lines = loop_spent_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("task=demo") && lines[0].contains("step=mid"),
+            "{}",
+            lines[0]
+        );
+    }
+
     /// Checking the budgets of the steps a move passes counts nothing: the
     /// arrival is banked where the stage is written, or a launch that is
     /// refused and retried would count it again on every pass.
@@ -12043,7 +12467,14 @@ mod tests {
         let mut landing = crate::dispatch::land_past_hidden(&pipeline, &task, "mid".into(), 0);
         assert_eq!(landing.destination, "after");
 
-        let ids = walked_past_budgets(&pipeline, &mut task, &mut landing, "work", false);
+        let ids = walked_past_budgets(
+            &pipeline,
+            &mut task,
+            &mut landing,
+            "work",
+            false,
+            &mut Vec::new(),
+        );
 
         assert_eq!(ids, vec!["mid".to_string()]);
         assert_eq!(task.rounds_at("mid"), 0);

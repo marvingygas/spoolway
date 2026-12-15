@@ -192,6 +192,24 @@ else
   printf '        old holder: %s, lock now: %s\n' "$OLD_LOCK_PID" "$(cat "$LOCKFILE" 2>/dev/null)"
 fi
 
+# The takeover is in the project's problem log with the pid the killed
+# dispatcher left in the lock, and the restart opened its own run with a
+# `dispatcher.started` line naming its pid and herdr. The OS is not matched:
+# the line names it the way Rust does (`macos`), not the way `uname` does.
+RESTART_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
+restart_logged() {
+  local p
+  p=$(head -1 "$LOCKFILE" 2>/dev/null) || return 1
+  grep -aq "lock.taken-over .*dead=$OLD_LOCK_PID " "$RESTART_LOG" 2>/dev/null \
+    && grep -aq "dispatcher.started .*pid=$p .*herdr " "$RESTART_LOG" 2>/dev/null
+}
+if poll_until 10 restart_logged; then
+  ok "a restart over a killed dispatcher's lock logs the takeover and its own start"
+else
+  bad "a restart over a killed dispatcher's lock logs the takeover and its own start"
+  grep -a 'lock\.\|dispatcher\.' "$RESTART_LOG" 2>/dev/null | sed 's/^/        log: /'
+fi
+
 # ------------------------------------------------ a restart, over a live lane
 # The dispatcher just (re)started above is running now, with `hang`'s lane
 # from the very first case still alive and unreported. Its own reconciliation
@@ -406,7 +424,7 @@ task_doc "$LIVE/problem-log.md" problem-log "$BODY" "group: problem-log"
 must "problem-log queues" "$SPOOLWAY" queue add --from "$LIVE/problem-log.md"
 # A stage no pipeline defines is the cheapest real problem to manufacture:
 # `Dispatcher::pass` hits it on the very first pass, with nothing else to set
-# up first — the "sitting on `stage`, which pipeline ... does not define" arm
+# up first — the "sitting on a step that pipeline ... does not define" arm
 # in `src/dispatch.rs`.
 sed -i 's/^stage: .*/stage: not-a-real-step/' "$SPOOLWAY_PROJECT_HOME/queue/problem-log.md"
 
@@ -424,6 +442,8 @@ screen_start "$BOARD_LOG"
 screen_dispatch
 if wait_for_text 20 "$PROJECT_LOG" 'not-a-real-step'; then
   ok "a pass problem is appended to the project's own log"
+  has "and it leads with its kind, the version and the task" \
+    "  task.step-undefined  v=" "$PROJECT_LOG"
 else
   bad "a pass problem is appended to the project's own log"
 fi
@@ -459,8 +479,25 @@ else
     "$(stage_of survivor)" "${SURVIVOR_PID:-none}"
   grep -i broken "$PROJECT_LOG" 2>/dev/null | sed 's/^/        log: /'
 fi
-one_shot_stop "$BROKEN_PID"
+# The file stays broken for several passes, yet the log holds one open line
+# for it. Removing it makes the next pass write the one `cleared` line.
+# Waits for the dispatcher's own count of passes, not for a time.
+poll_until 40 bash -c "jq -e '[.[] | select(.fields | map(.[1]) | index(\"broken.md\")) | select(.passes >= 2)] | length > 0' \"\$1\" >/dev/null 2>&1" _ "$SPOOLWAY_PROJECT_HOME/problems-open.json"
+if [ "$(grep -ac 'task.unparsable .*file=broken.md' "$PROJECT_LOG")" = 1 ]; then
+  ok "a broken queue file writes one open line while it stays broken"
+else
+  bad "a broken queue file writes one open line while it stays broken"
+  grep -a broken "$PROJECT_LOG" | sed 's/^/        log: /'
+fi
 rm -f "$SPOOLWAY_PROJECT_HOME/queue/broken.md"
+if poll_until 20 grep -aq 'file=broken.md lasted=.* passes=.*  cleared' "$PROJECT_LOG" \
+  && [ "$(grep -ac 'file=broken.md' "$PROJECT_LOG")" = 2 ]; then
+  ok "and one cleared line once the file is removed"
+else
+  bad "and one cleared line once the file is removed"
+  grep -a broken "$PROJECT_LOG" | sed 's/^/        log: /'
+fi
+one_shot_stop "$BROKEN_PID"
 forget survivor
 
 # --------- the retention sweep spares a queued task's scratch and headless state
@@ -845,8 +882,10 @@ done
 wait
 works "four publishes at once all succeed" \
   bash -c '! grep -il "error" "$@"' _ "$LIVE"/pub-?.log
+# The dead lock above was cleared, which the project's problem log now says, so
+# a publish also copies that log beside the CSV. The CSVs are what is counted.
 works "they leave one id folder, one CSV, and no .tmp or lock behind" \
-  bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/* | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
+  bash -c '[ "$(ls "$1"/ada | wc -l)" -eq 1 ] && [ "$(ls "$1"/ada/*/*.csv | wc -l)" -eq 1 ] && ! ls "$1"/ada/*/*.tmp >/dev/null 2>&1 && [ ! -e "$2/.spoolway/publish.lock" ]' _ "$PUB_DIR" "$HOME"
 works "the rewritten CSV is whole" \
   bash -c '[ "$(wc -l < "$1")" -eq 3 ] && ! grep -q "half a row" "$1"' _ "$PUB_CSV"
 # The same lock covers the record `spoolway doctor` reads, so four publishes
