@@ -725,13 +725,34 @@ fn status_within(command: &mut Command, deadline: Duration) -> Option<std::proce
     }
 }
 
-/// Run `brew upgrade` for the formula with its output going straight to the
-/// terminal, so the person sees brew's own progress and, on failure, brew's own
-/// error. Capturing it the way [`npm`] does would hide both.
-pub fn brew_upgrade() -> std::io::Result<std::process::ExitStatus> {
-    Command::new("brew")
+/// Run `brew upgrade` for the formula with its output going to the terminal as
+/// it arrives, so the person sees brew's own progress and, on failure, brew's
+/// own error. Capturing it the way [`npm`] does would hide both, so stderr is
+/// copied on instead, and the last of it comes back with the exit status for
+/// the problem log.
+pub fn brew_upgrade() -> std::io::Result<(std::process::ExitStatus, String)> {
+    use std::io::{BufRead, Write};
+
+    let mut child = Command::new("brew")
         .args(["upgrade", BREW_FORMULA])
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // brew's stdout still goes straight to the terminal. Its stderr is passed
+    // on as it arrives, byte for byte, and also kept, so the failure that
+    // follows can say what brew said. It is read to the end whatever it holds:
+    // a pipe nobody drains stalls brew itself.
+    let mut said = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let mut stderr = std::io::BufReader::new(stderr);
+        let mut line = Vec::new();
+        while stderr.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+            let _ = std::io::stderr().write_all(&line);
+            said.extend_from_slice(&line);
+            line.clear();
+        }
+    }
+    let status = child.wait()?;
+    Ok((status, failure_said(&String::from_utf8_lossy(&said))))
 }
 
 /// `formulae[0].versions.stable` out of `brew info --json=v2`, when it is a
@@ -758,6 +779,41 @@ fn npm(args: &[&str]) -> Option<String> {
     }
 }
 
+/// How many of the last non-empty lines of a tool's stderr [`failure_said`]
+/// keeps.
+const SAID_LINES: usize = 3;
+
+/// What a failed tool said, for the problem log: the last [`SAID_LINES`]
+/// non-empty lines of its stderr, joined by ` / `. The end is what names the
+/// fault. Everything before it is progress, or a warning that came first.
+fn failure_said(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let from = lines.len().saturating_sub(SAID_LINES);
+    lines[from..].join(" / ")
+}
+
+/// Run `npm install -g <target> --ignore-scripts`, and say why it failed when
+/// it did: npm's own last words, or why npm could not be run at all.
+fn npm_install(target: &str) -> Result<(), String> {
+    let out = Command::new("npm")
+        .args(["install", "-g", target, "--ignore-scripts"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("npm could not be run: {err}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = failure_said(&String::from_utf8_lossy(&out.stderr));
+    Err(match said.is_empty() {
+        true => format!("npm {}", out.status),
+        false => said,
+    })
+}
+
 /// What an attempt to take the newer binary did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upgrade {
@@ -765,8 +821,9 @@ pub enum Upgrade {
     Current,
     /// Installed, and the caller should hand over to the new binary.
     Installed(String),
-    /// A newer version exists and the npm install of it failed.
-    Unmanaged(String),
+    /// A newer version exists and the npm install of it failed. Carries the
+    /// version, then what npm said.
+    Unmanaged(String, String),
     /// A Homebrew install, a newer version exists and no dispatcher is
     /// running. Nothing is installed yet: the caller runs [`brew_upgrade`]
     /// itself, after telling the person what it is about to do, because brew's
@@ -803,9 +860,7 @@ pub fn upgrade(lock_file: &Path) -> Upgrade {
         Channel::Homebrew => brew_published_after_update(BREW_LOOKUP_DEADLINE - BREW_STOP_MARGIN),
         _ => published(),
     };
-    decide_upgrade(channel, lock_file, live, newer, |target| {
-        npm(&["install", "-g", target, "--ignore-scripts"])
-    })
+    decide_upgrade(channel, lock_file, live, newer, npm_install)
 }
 
 /// How long a lookup made on `update`'s behalf may run before it is treated
@@ -884,7 +939,7 @@ fn decide_upgrade(
     lock_file: &Path,
     live: impl FnOnce() -> Option<String> + Send + 'static,
     cached: impl FnOnce() -> Option<String>,
-    install: impl FnOnce(&str) -> Option<String>,
+    install: impl FnOnce(&str) -> Result<(), String>,
 ) -> Upgrade {
     // Before the notice and before `live`: a standalone binary must not so
     // much as announce a lookup, and a check placed after `bounded` would
@@ -931,8 +986,8 @@ fn decide_upgrade(
     // place; the wrapper contains no lifecycle install script.
     let target = format!("{PACKAGE}@{version}");
     match install(&target) {
-        Some(_) => Upgrade::Installed(version),
-        None => Upgrade::Unmanaged(version),
+        Ok(()) => Upgrade::Installed(version),
+        Err(said) => Upgrade::Unmanaged(version, said),
     }
 }
 
@@ -1939,13 +1994,13 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || Some(newer_than_current()),
             || panic!("the cache must not be consulted once npm has answered"),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
 
         // The stubbed install fails, so this is `Unmanaged` rather than
         // `Installed` — the point is which version it names: npm's live
         // answer, not a cache that has not caught up.
-        assert_eq!(result, Upgrade::Unmanaged(answered));
+        assert_eq!(result, Upgrade::Unmanaged(answered, "npm failed".to_string()));
     }
 
     /// The other half of the same decision: a lookup that fails — offline, no
@@ -1958,9 +2013,9 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || None,
             || Some("0.4.0".to_string()),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string()));
+        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string()));
     }
 
     /// The third branch, and the one that keeps the cache from getting a
@@ -1975,7 +2030,7 @@ mod tests {
             Path::new("/does/not/exist/lock"),
             || Some(current().to_string()),
             || panic!("the cache must not get a second vote once npm has answered"),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
         assert_eq!(result, Upgrade::Current);
     }
@@ -2002,7 +2057,7 @@ mod tests {
                 Some("0.9.9".to_string())
             },
             || Some("0.4.0".to_string()),
-            |_| None,
+            |_| Err("npm failed".to_string()),
         );
         assert!(
             start.elapsed() < Duration::from_secs(10),
@@ -2012,7 +2067,7 @@ mod tests {
         );
         // A lookup that gave up is exactly a failed lookup: the cache's
         // answer is what `update` should fall back to.
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string()));
+        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string()));
     }
 
     /// A standalone binary asks nothing: none of the lookup, the cache or the

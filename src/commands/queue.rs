@@ -3967,6 +3967,15 @@ fn open_tickets(
                     "the open hook {what} for `{}` — nothing was queued.\n\n{rows}",
                     tasks[i].id(),
                 );
+                crate::problem_log::append(
+                    repo,
+                    &crate::problem_log::Problem::new(
+                        crate::problem_log::Kind::HookFailed,
+                        format!("the open hook {what} — nothing was queued"),
+                    )
+                    .task(tasks[i].id())
+                    .field("event", "open"),
+                );
                 // Typed so a job firing can tell a hang from a failure: a
                 // job retries a failure on the next pass, and a hook that
                 // hangs would cost the dispatcher its full limit again on

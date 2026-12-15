@@ -113,7 +113,7 @@ fn install_upgrade<B, F>(
     hand_over: F,
 ) -> Result<Option<std::process::ExitStatus>>
 where
-    B: FnOnce() -> std::io::Result<std::process::ExitStatus>,
+    B: FnOnce() -> std::io::Result<(std::process::ExitStatus, String)>,
     F: FnOnce(&[String], &str) -> Result<std::process::ExitStatus>,
 {
     use crate::release::Upgrade;
@@ -139,7 +139,8 @@ where
             println!("Installing spoolway {version}");
             println!("  {command}");
             println!();
-            let status = brew_upgrade().map_err(|err| {
+            let (status, said) = brew_upgrade().map_err(|err| {
+                note_failed(cwd, &format!("brew could not be started: {err}"));
                 anyhow::anyhow!(
                     "could not start brew ({err}), so spoolway {} is still installed; \
                      run `{command}` yourself once brew works",
@@ -147,6 +148,13 @@ where
                 )
             })?;
             if !status.success() {
+                note_failed(
+                    cwd,
+                    &match said.is_empty() {
+                        true => format!("`{command}` failed: {status}"),
+                        false => format!("`{command}` failed: {said}"),
+                    },
+                );
                 // brew has already printed its own error. Its exit status is
                 // handed back so `update` exits with it rather than 0.
                 println!();
@@ -178,7 +186,8 @@ where
             Ok(None)
         }
 
-        Upgrade::Unmanaged(version) => {
+        Upgrade::Unmanaged(version, said) => {
+            note_failed(cwd, &format!("installing spoolway {version} failed: {said}"));
             println!(
                 "spoolway {version} is out. This binary was not installed by npm, so upgrade it"
             );
@@ -194,6 +203,19 @@ where
             println!();
             Ok(None)
         }
+    }
+}
+
+/// Writes `update.failed` into the problem log of the project `cwd` sits in,
+/// saying what npm or brew said. `update` runs from any directory, so a `cwd`
+/// that is no project writes nothing: there is no log to put it in, and none
+/// is made up.
+fn note_failed(cwd: &Path, said: &str) {
+    if let Ok((repo, _, _)) = crate::repo::Repo::discover_lenient(cwd) {
+        crate::problem_log::append(
+            &repo,
+            &crate::problem_log::Problem::new(crate::problem_log::Kind::UpdateFailed, said),
+        );
     }
 }
 
@@ -256,7 +278,7 @@ mod tests {
         assert!(
             install_upgrade(
                 &cwd,
-                Upgrade::Unmanaged("0.2.0".into()),
+                Upgrade::Unmanaged("0.2.0".into(), "npm failed".into()),
                 no_brew,
                 |_, _| panic!("no handover")
             )
@@ -289,7 +311,7 @@ mod tests {
         assert!(status.success());
     }
 
-    fn no_brew() -> std::io::Result<std::process::ExitStatus> {
+    fn no_brew() -> std::io::Result<(std::process::ExitStatus, String)> {
         panic!("no brew upgrade")
     }
 
@@ -308,7 +330,7 @@ mod tests {
         let status = install_upgrade(
             &cwd,
             Upgrade::Homebrew("0.2.0".into()),
-            || Ok(successful_status()),
+            || Ok((successful_status(), String::new())),
             |args, version| {
                 assert_eq!(args, relaunch(&cwd));
                 assert_eq!(version, "0.2.0");
@@ -322,7 +344,7 @@ mod tests {
         let status = install_upgrade(
             &cwd,
             Upgrade::Homebrew("0.2.0".into()),
-            || Ok(exit_status(3)),
+            || Ok((exit_status(3), "Error: it broke".to_string())),
             |_, _| panic!("no handover after a failed brew upgrade"),
         )
         .unwrap()

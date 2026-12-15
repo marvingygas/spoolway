@@ -536,7 +536,8 @@ fn host(
                     super::overrides::tab(repo, &mut overrides, &mut writer, input, out)
                 }
                 Tab::Eval => crate::eval::tab(repo, pipelines, &mut eval, &mut writer, input, out),
-            })?
+            })
+            .inspect_err(|err| note_board_error(repo, tab, "the screen was closed by a tab", err))?
         };
         // A caught `ctrl-c` ends every tab's own wait with `None` — see
         // `wait_key` — which each reads as `Quit` already; checked here too
@@ -550,6 +551,20 @@ fn host(
             Leave::Open(next) => tab = next,
         }
     }
+}
+
+/// Writes `board.error` for `err`, which `tab` returned or dropped: `what`
+/// says which. The board leaves its terminal before the error reaches stderr,
+/// and a dropped one reaches nothing, so this line is where either is kept.
+fn note_board_error(repo: &Repo, tab: Tab, what: &str, err: &anyhow::Error) {
+    crate::problem_log::append(
+        repo,
+        &crate::problem_log::Problem::new(
+            crate::problem_log::Kind::BoardError,
+            format!("{what}: {err:#}"),
+        )
+        .field("tab", tab.label().to_lowercase()),
+    );
 }
 
 /// `line` with every escape code taken out — the colour a tab's own
@@ -1521,8 +1536,11 @@ fn dispatch_tab(
         }
         // Best-effort, the same as the dispatch loop's own `on_key`: a key
         // that failed against a queue being rewritten under it is lost, not a
-        // reason to close the screen.
-        let _ = board.on_key_under_spool(repo, pipelines, key, writer, out, input);
+        // reason to close the screen. It is written to the problem log, so a
+        // key that does nothing leaves a line saying why.
+        if let Err(err) = board.on_key_under_spool(repo, pipelines, key, writer, out, input) {
+            note_board_error(repo, Tab::Dispatch, "a key press failed", &err);
+        }
     }
 }
 

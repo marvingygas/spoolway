@@ -1384,9 +1384,21 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
         Ok(Outcome::Wrote { .. }) => {
             record.last_good = Some(now);
             record.failure = None;
+            crate::problem_open::clear_kind(repo, crate::problem_log::Kind::PublishFailed);
         }
         Err(err) => {
             let (cause, fix) = failure_of(repo, err);
+            // Opened once and kept while publishes go on failing, so the
+            // timer's hourly attempts on a share that is not mounted write
+            // one line, and the first good publish closes it. The record
+            // above keeps the latest cause for `doctor`.
+            crate::problem_open::raise(
+                repo,
+                &crate::problem_log::Problem::new(
+                    crate::problem_log::Kind::PublishFailed,
+                    format!("{cause}. {fix}"),
+                ),
+            );
             record.failure = Some(Failure {
                 at: now,
                 cause,

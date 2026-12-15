@@ -1161,6 +1161,7 @@ impl Board {
         let Ok(task) = repo.task(id) else {
             return Ok(());
         };
+        note_refused(repo, "resume", id, &format!("{err:#}"));
         self.mode = BoardMode::ResumePicker(ResumePicker {
             id: id.to_string(),
             name: task.display_name().to_string(),
@@ -1203,6 +1204,7 @@ impl Board {
                 // in the meantime would otherwise be rewound, or moved under
                 // a lane still working it.
                 if let Some(refusal) = picker_gone_stale(repo, pipelines, &picker) {
+                    note_refused(repo, "resume", &picker.id, &refusal);
                     picker.error = Some(refusal);
                     self.mode = BoardMode::ResumePicker(picker);
                     return Ok(());
@@ -1232,7 +1234,10 @@ impl Board {
                 // the list instead.
                 match resumed {
                     Ok(()) => return Ok(()),
-                    Err(err) => picker.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "resume", &picker.id, &format!("{err:#}"));
+                        picker.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1401,6 +1406,9 @@ impl Board {
                 lane: crate::mux::lane_name(&step, &task),
             }
         };
+        if let Some(why) = &refused {
+            note_refused(repo, "restart", &id, why);
+        }
         self.mode = BoardMode::ConfirmRestart(RestartConfirm {
             id,
             name: task.display_name().to_string(),
@@ -1458,7 +1466,10 @@ impl Board {
                 // like it happened. It stays open with the refusal in it.
                 match restarted {
                     Ok(()) => return Ok(()),
-                    Err(err) => confirm.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "restart", &confirm.id, &format!("{err:#}"));
+                        confirm.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1501,6 +1512,7 @@ impl Board {
                 // to draw. The dispatch loop drops an `Err` out of `on_key`
                 // without a word; the refusal is shown instead.
                 Err(_) => {
+                    note_refused(repo, "skip", &id, &format!("{err:#}"));
                     self.mode = BoardMode::Outcome(crate::screen::Notice::new(
                         "skip hook",
                         format!("k: {err:#}"),
@@ -1509,6 +1521,9 @@ impl Board {
                 }
             },
         };
+        if let Some(why) = &error {
+            note_refused(repo, "skip", &id, why);
+        }
         self.mode = BoardMode::ConfirmSkipHook(SkipHookConfirm {
             id,
             event,
@@ -1559,7 +1574,10 @@ impl Board {
                 // it happened. It stays open with the refusal in it.
                 match skipped {
                     Ok(_) => return Ok(()),
-                    Err(err) => confirm.error = Some(format!("{err:#}")),
+                    Err(err) => {
+                        note_refused(repo, "skip", &confirm.id, &format!("{err:#}"));
+                        confirm.error = Some(format!("{err:#}"));
+                    }
                 }
             }
             _ => {}
@@ -1618,8 +1636,19 @@ impl Board {
                     // panel and look like it happened. It stays open with
                     // the refusal in it.
                     Err(err) => match err.downcast::<Redrawn>() {
-                        Ok(Redrawn(fresh)) => self.mode = BoardMode::ConfirmUnqueue(fresh),
+                        Ok(Redrawn(fresh)) => {
+                            if let Some(why) = &fresh.error {
+                                note_refused(repo, "unqueue", head_id(&fresh), why);
+                            }
+                            self.mode = BoardMode::ConfirmUnqueue(fresh)
+                        }
                         Err(err) => {
+                            note_refused(
+                                repo,
+                                "unqueue",
+                                head_id(&confirm),
+                                &format!("{err:#}"),
+                            );
                             self.mode = BoardMode::ConfirmUnqueue(UnqueueConfirm {
                                 error: Some(format!("{err:#}")),
                                 ..confirm
@@ -1759,6 +1788,18 @@ impl Board {
 /// it was open, so the `enter` that redrew it did nothing.
 const REDRAWN: &str = "this changed since it opened, so nothing was unqueued. \
                        read it again, then press enter.";
+
+/// Writes `board.refused`: the board's `panel` refused `why` for task `id`,
+/// and the panel shows it. The line is the only record once the panel is
+/// closed, and a panel that keeps refusing is a task a person keeps trying.
+fn note_refused(repo: &Repo, panel: &str, id: &str, why: &str) {
+    crate::problem_log::append(
+        repo,
+        &crate::problem_log::Problem::new(crate::problem_log::Kind::BoardRefused, why)
+            .task(id)
+            .field("panel", panel),
+    );
+}
 
 /// [`Board::answer_unqueue`]'s refusal when the panel no longer shows what
 /// `enter` would do: the panel to draw in its place.
@@ -3391,6 +3432,11 @@ struct UnqueueConfirm {
     skipped_last: Vec<SkippedLast>,
     /// Why `enter` did nothing, when it did nothing.
     error: Option<String>,
+}
+
+/// The task the `unqueue` panel is about: the head of its chain.
+fn head_id(confirm: &UnqueueConfirm) -> &str {
+    confirm.chain.first().map_or("", |head| head.id.as_str())
 }
 
 /// The first thing the `unqueue` panel says, about the task under the
