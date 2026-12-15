@@ -338,7 +338,7 @@ pub struct Config {
     /// field order is `config.toml`'s section order (see [`Config::render`]),
     /// so this is declared here rather than after every open-ended table.
     pub issue_tracking: IssueTrackingConfig,
-    /// Where this VM publishes its ledger as CSV, and its finished task
+    /// Where this host publishes its ledger as CSV, and its finished task
     /// files, for the rest of a team to read. See [`SharedConfig`] and [`crate::publish`].
     pub shared: SharedConfig,
     /// Agent profiles, referenced by name from a pipeline step's `agent:`.
@@ -454,13 +454,13 @@ impl Default for IssueTrackingConfig {
     }
 }
 
-/// `[shared]`: publishing this VM's ledger as CSV, and its finished task
+/// `[shared]`: publishing this host's ledger as CSV, and its finished task
 /// files, into a folder a team shares. Nothing is published until `dir` is set,
 /// so a project that never names it behaves exactly as before.
 ///
 /// The tracked config says where the folder is and how often to publish, once
 /// for everyone. A person's overrides layer then changes only what is theirs:
-/// their name, the folder's path on their VM, the interval, or `enabled`.
+/// their name, the folder's path on their host, the interval, or `enabled`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SharedConfig {
@@ -480,7 +480,7 @@ pub struct SharedConfig {
     /// the file path, so it is what keeps two people's files apart.
     pub person: String,
 
-    /// `false` stops this VM publishing whatever `dir` says. The tracked
+    /// `false` stops this host publishing whatever `dir` says. The tracked
     /// config switches sharing on for everyone, and this is how one person
     /// opts out from their own overrides.
     pub enabled: bool,

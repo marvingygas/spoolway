@@ -816,10 +816,10 @@ rm -f "$SPOOLWAY_PROJECT_HOME"/queue/race-*.md
 
 # ---------------- a publish that died mid-write, then two at once
 # `spoolway publish` writes `<file>.tmp` and renames it over the CSV, under a
-# per-VM lock in `~/.spoolway/publish.lock`. A publish killed between the two
+# per-host lock in `~/.spoolway/publish.lock`. A publish killed between the two
 # leaves a half `.tmp` and a lock whose holder is gone, and the next pass has
 # to reap the one and overwrite the other. Two publishes started together must
-# also settle on one file: a second id folder would count the VM's rows twice
+# also settle on one file: a second id folder would count the host's rows twice
 # in a spreadsheet's folder import. A real dead pid, not an invented one.
 new_repo "$LIVE/pub"
 configure_project plan/pub
@@ -853,6 +853,23 @@ works "the rewritten CSV is whole" \
 # at once must leave it whole: a last good time and no failure.
 works "the publish record is whole after four at once, with a good time and no failure" \
   python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("last_good") and not r.get("failure")' "$PUB_HOME/shared-publish.json"
+
+# A second checkout of the same repository on this host shares the CSV's path,
+# so the host's `~/.spoolway/shared-claims.json` refuses it before it writes,
+# and the first checkout's rows stay. Moving the files out hands the path over.
+PUB_SUM=$(cksum < "$PUB_CSV")
+new_repo "$LIVE/pub2"
+configure_project plan/pub2
+must "an origin to name the second checkout by" git remote add origin https://github.com/acme/webshop.git
+must "the second checkout names the same shared folder" "$SPOOLWAY" config set shared.dir "$PUB_DIR"
+must "and the same person" "$SPOOLWAY" config set shared.person ada
+refuses "a second checkout of one repository on this host is refused" "already publishes" "$SPOOLWAY" publish
+works "the refusal left the first checkout's CSV as it was" \
+  bash -c '[ "$(cksum < "$1")" = "$2" ]' _ "$PUB_CSV" "$PUB_SUM"
+says "the refusal names the files to move out of the share" "$PUB_CSV" "$SPOOLWAY" publish
+mkdir -p "$LIVE/moved"
+must "the first checkout's files are moved out of the share" mv "$PUB_CSV" "$LIVE/moved/"
+works "the second checkout publishes once the path is free" "$SPOOLWAY" publish
 
 # ---------------- a home deleted by hand refuses, naming both files
 # `binding-record`'s own Goal names three ways the checkout's stamp and its

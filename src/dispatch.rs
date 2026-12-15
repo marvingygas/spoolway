@@ -748,7 +748,7 @@ impl PassMemory {
     }
 }
 
-/// Publishes this VM's ledger for the team on a timer, off the dispatcher's
+/// Publishes this host's ledger for the team on a timer, off the dispatcher's
 /// own thread.
 ///
 /// A slow mount or a slow push can take a minute, and a pass that waited for

@@ -196,13 +196,13 @@ pub const REFERENCE: &[Reference] = &[
     Reference {
         key: "shared.dir",
         values: "folder, or blank",
-        sentence: "The folder every VM publishes its ledger into as CSV, with its finished task \
+        sentence: "The folder every host publishes its ledger into as CSV, with its finished task \
                     files beside it, absolute or starting with ~. Blank = publish nothing.",
     },
     Reference {
         key: "shared.publish_every",
         values: "time, e.g. 1h",
-        sentence: "How often a running dispatcher publishes this VM's CSV and task files. \
+        sentence: "How often a running dispatcher publishes this host's CSV and task files. \
                     Less than 1m is read as 1m.",
     },
     Reference {
@@ -213,7 +213,7 @@ pub const REFERENCE: &[Reference] = &[
     Reference {
         key: "shared.enabled",
         values: "true, false",
-        sentence: "false = this VM publishes nothing, whatever dir says.",
+        sentence: "false = this host publishes nothing, whatever dir says.",
     },
     Reference {
         key: "agents.<profile>.kind",
