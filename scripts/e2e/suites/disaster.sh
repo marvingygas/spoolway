@@ -895,7 +895,9 @@ works "the publish record is whole after four at once, with a good time and no f
 
 # A second checkout of the same repository on this host shares the CSV's path,
 # so the host's `~/.spoolway/shared-claims.json` refuses it before it writes,
-# and the first checkout's rows stay. Moving the files out hands the path over.
+# and the first checkout's rows stay. Moving the files out hands the path over:
+# the CSV, and the `<repo>/` folder beside it, which holds the problem log the
+# cleared lock above wrote into.
 PUB_SUM=$(cksum < "$PUB_CSV")
 new_repo "$LIVE/pub2"
 configure_project plan/pub2
@@ -906,8 +908,10 @@ refuses "a second checkout of one repository on this host is refused" "already p
 works "the refusal left the first checkout's CSV as it was" \
   bash -c '[ "$(cksum < "$1")" = "$2" ]' _ "$PUB_CSV" "$PUB_SUM"
 says "the refusal names the files to move out of the share" "$PUB_CSV" "$SPOOLWAY" publish
+says "and the folder beside them" "${PUB_CSV%.csv}/" "$SPOOLWAY" publish
 mkdir -p "$LIVE/moved"
-must "the first checkout's files are moved out of the share" mv "$PUB_CSV" "$LIVE/moved/"
+must "the first checkout's files are moved out of the share" \
+  mv "$PUB_CSV" "${PUB_CSV%.csv}" "$LIVE/moved/"
 works "the second checkout publishes once the path is free" "$SPOOLWAY" publish
 
 # ---------------- a home deleted by hand refuses, naming both files
