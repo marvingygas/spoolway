@@ -33,11 +33,12 @@ enum Row {
     /// failure. `verbose_only` marks the ones that describe the machine this
     /// ran on rather than the project, which the short report leaves out.
     /// `check` names the finding for the problem log's `doctor.finding`, for a
-    /// note whose whole text would make a poor name.
+    /// note whose text carries a count or a list that changes while the finding
+    /// stays the same.
     Note {
         text: String,
         verbose_only: bool,
-        check: Option<&'static str>,
+        check: Option<String>,
     },
     /// A check that failed, and why.
     Fail { label: String, why: String },
@@ -75,7 +76,7 @@ impl Report {
 
     /// Record a note that both modes print, under the name the problem log
     /// gives its finding.
-    fn note_named(&mut self, check: &'static str, text: impl Into<String>) {
+    fn note_named(&mut self, check: String, text: impl Into<String>) {
         self.rows.push(Row::Note {
             text: text.into(),
             verbose_only: false,
@@ -186,7 +187,7 @@ pub(crate) enum Finding {
     Note(String),
     /// A [`Finding::Note`] with a name of its own, which the problem log writes
     /// as the finding's `check=`.
-    Named(&'static str, String),
+    Named(String, String),
     /// Becomes a `Row::Note` that only the full listing prints.
     NoteVerbose(String),
 }
@@ -377,7 +378,7 @@ fn checked_warnings_from_rows(
                 verbose_only: true, ..
             } => None,
             Row::Note { text, check, .. } => {
-                let name = check.map_or_else(|| check_name(&text), str::to_string);
+                let name = check.unwrap_or_else(|| check_name(&text));
                 match sync_rows.contains(&i) {
                     true => Some((name, Warning::File(text))),
                     false => Some((name, Warning::Setting(text))),
@@ -394,6 +395,10 @@ fn checked_warnings_from_rows(
 /// log is keyed by its check, and many findings open alike: every pipeline's
 /// missing task template, every agent with an uncapped model. Cut short, they
 /// would share one name, and all but the first would never open a line.
+///
+/// A note whose text carries a count, or a list that grows, is not named this
+/// way: its text changes while the finding stays the same, so the finding
+/// would close and open again. Such a note is a [`Finding::Named`].
 fn check_name(text: &str) -> String {
     let mut name = String::new();
     for c in text.chars() {
@@ -1648,10 +1653,10 @@ fn override_layer_note(repo: &Repo) -> Vec<Finding> {
         return Vec::new();
     }
     let names: Vec<&str> = rows.iter().map(|row| row.target.as_str()).collect();
-    let mut findings = vec![Finding::Note(format!(
-        "overrides are active: {}",
-        names.join(", ")
-    ))];
+    let mut findings = vec![Finding::Named(
+        "overrides-active".to_string(),
+        format!("overrides are active: {}", names.join(", ")),
+    )];
     for row in &rows {
         for item in &row.ignored {
             findings.push(Finding::Note(item.notice()));
@@ -1668,7 +1673,7 @@ fn retention_notes(config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
     if config.housekeeping.retention_days == 0 {
         findings.push(Finding::Named(
-            "retention",
+            "retention".to_string(),
             "housekeeping.retention_days is 0, so the problem log and every run log are kept \
              forever — set a window: spoolway config set housekeeping.retention_days 30"
                 .to_string(),
@@ -1676,7 +1681,7 @@ fn retention_notes(config: &Config) -> Vec<Finding> {
     }
     if config.shared.retention_days == 0 {
         findings.push(Finding::Named(
-            "shared-retention",
+            "shared-retention".to_string(),
             "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
              window: spoolway config set shared.retention_days 180"
                 .to_string(),
@@ -1701,12 +1706,15 @@ fn orphaned_home_note() -> Vec<Finding> {
     if gone.is_empty() {
         return Vec::new();
     }
-    vec![Finding::Note(format!(
-        "{} project home(s) under ~/.spoolway/ record a checkout that is gone; \
-         delete a folder to remove it: {}",
-        gone.len(),
-        gone.join(", ")
-    ))]
+    vec![Finding::Named(
+        "orphaned-project-homes".to_string(),
+        format!(
+            "{} project home(s) under ~/.spoolway/ record a checkout that is gone; \
+             delete a folder to remove it: {}",
+            gone.len(),
+            gone.join(", ")
+        ),
+    )]
 }
 
 /// One note naming every key the checkout's config holds that this binary
@@ -1728,12 +1736,15 @@ fn unknown_key_notes(checkout: &Path) -> Vec<Finding> {
     if names.is_empty() {
         return Vec::new();
     }
-    vec![Finding::Note(format!(
-        "this checkout's config holds {} key(s) this spoolway does not know: {} — they are \
-         kept and otherwise ignored; a newer spoolway may read them, and if not they are typos",
-        names.len(),
-        names.join(", "),
-    ))]
+    vec![Finding::Named(
+        "unknown-config-keys".to_string(),
+        format!(
+            "this checkout's config holds {} key(s) this spoolway does not know: {} — they are \
+             kept and otherwise ignored; a newer spoolway may read them, and if not they are typos",
+            names.len(),
+            names.join(", "),
+        ),
+    )]
 }
 
 /// Retired: the guard this used to size — how many times a lane may be
@@ -1887,7 +1898,7 @@ fn worktree_root_note(checkout: &Path, tasks: &[Task]) -> Vec<Finding> {
             still_there.join(", "),
         )
     };
-    vec![Finding::Note(note)]
+    vec![Finding::Named("retired-worktree-root".to_string(), note)]
 }
 
 /// `pipelines are valid` and `task dependency graph` bracket one note about
@@ -3095,9 +3106,7 @@ fn doctor_sync(repo: &Repo, report: &mut Report) {
     // `Repo::setup_source`, the folder this project's config is read from:
     // `repo.root`, except in a worktree that holds the only setup.
     let initialised = Config::path_in(&repo.setup_source()).is_file();
-    for note in sync_notes(&outcomes, initialised) {
-        report.note(note);
-    }
+    report.record_all(sync_findings(&outcomes, initialised));
 }
 
 /// The `pipelines load` row's own outcome, once loading has already failed
@@ -3117,7 +3126,7 @@ fn pipelines_load_outcome(root: &Path, err: anyhow::Error) -> Result<Option<Stri
     }
 }
 
-/// The notes [`doctor_sync`] records for a dry `sync` scan — one note
+/// The findings [`doctor_sync`] records for a dry `sync` scan — one note
 /// counting every file that is behind and naming `spoolway sync`, with the
 /// reason `sync` would rewrite each one left out: that reason is often a list
 /// of every setting a config has gained since it was written, which has no
@@ -3131,7 +3140,11 @@ fn pipelines_load_outcome(root: &Path, err: anyhow::Error) -> Result<Option<Stri
 /// keeps only what `sync` is actually for. In an initialised project a
 /// missing file is an ordinary thing for `sync` to restore, and stays where
 /// it was.
-fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<String> {
+///
+/// Each finding is named for the problem log by what it is about, never by
+/// its sentence: the count in the "behind" note changes as files fall behind
+/// and catch up, and the finding is the same one throughout.
+fn sync_findings(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<Finding> {
     let mut notes = Vec::new();
     let mut behind: Vec<&str> = Vec::new();
     let mut never_written: Vec<&str> = Vec::new();
@@ -3155,21 +3168,28 @@ fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<Strin
                 }
             }
             crate::sync::Outcome::Blocked { path, why } => {
-                notes.push(format!("{path}: {why}"));
+                notes.push(Finding::Named(
+                    format!("sync-refused-{}", check_name(path)),
+                    format!("{path}: {why}"),
+                ));
             }
             crate::sync::Outcome::Kept => {}
         }
     }
 
-    notes.extend(
-        never_written
-            .iter()
-            .map(|path| format!("{path} has never been written")),
-    );
+    notes.extend(never_written.iter().map(|path| {
+        Finding::Named(
+            format!("sync-never-written-{}", check_name(path)),
+            format!("{path} has never been written"),
+        )
+    }));
     if !behind.is_empty() {
-        notes.push(format!(
-            "{} file(s) are behind this spoolway — run spoolway sync to apply them",
-            behind.len()
+        notes.push(Finding::Named(
+            "sync-behind".to_string(),
+            format!(
+                "{} file(s) are behind this spoolway — run spoolway sync to apply them",
+                behind.len()
+            ),
         ));
     }
     notes
@@ -3218,17 +3238,27 @@ fn warmth_notes(repo: &Repo, pipelines: &Pipelines, config: &Config, report: &mu
                     let limit = crate::usage::ModelPrice::cache_ttl_limit(lifetime)?;
                     Some((model, limit))
                 });
+            // Named by the profile: the sentence carries the model and its
+            // age limit, which change with the config while the retired key
+            // stays the one finding.
+            let check = format!("session-reuse-uncached-{}", check_name(name));
             match limited {
-                Some((model, limit)) => report.note(format!(
-                    "agents.{name}.session_reuse_uncached is retired in this checkout's \
-                     config, and a carried session under '{model}' is now refused after {}; \
-                     set models.'{model}'.prompt_cache_ttl = \"0\" to resume however old",
-                    crate::config::human_duration::format(limit)
-                )),
-                None => report.note(format!(
-                    "agents.{name}.session_reuse_uncached is retired in this checkout's \
-                     config, and no model this profile runs has a prompt_cache_ttl limit"
-                )),
+                Some((model, limit)) => report.note_named(
+                    check,
+                    format!(
+                        "agents.{name}.session_reuse_uncached is retired in this checkout's \
+                         config, and a carried session under '{model}' is now refused after \
+                         {}; set models.'{model}'.prompt_cache_ttl = \"0\" to resume however old",
+                        crate::config::human_duration::format(limit)
+                    ),
+                ),
+                None => report.note_named(
+                    check,
+                    format!(
+                        "agents.{name}.session_reuse_uncached is retired in this checkout's \
+                         config, and no model this profile runs has a prompt_cache_ttl limit"
+                    ),
+                ),
             }
         }
     }
@@ -3348,7 +3378,7 @@ mod tests {
 
     fn note_text(findings: &[Finding]) -> &str {
         assert_eq!(findings.len(), 1, "{findings:?}");
-        let Finding::Note(text) = &findings[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &findings[0] else {
             panic!("expected a note: {findings:?}");
         };
         text
@@ -3559,7 +3589,7 @@ mod tests {
 
         let findings = override_layer_note(&repo);
         assert_eq!(findings.len(), 1, "{findings:?}");
-        let Finding::Note(text) = &findings[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &findings[0] else {
             panic!("expected a note: {findings:?}");
         };
         assert!(text.contains("overrides are active"), "{text}");
@@ -3590,7 +3620,7 @@ mod tests {
         let texts: Vec<String> = findings
             .iter()
             .map(|f| match f {
-                Finding::Note(text) => text.clone(),
+                Finding::Note(text) | Finding::Named(_, text) => text.clone(),
                 other => panic!("expected a note: {other:?}"),
             })
             .collect();
@@ -4470,7 +4500,7 @@ mod tests {
 
         let notes = worktree_root_note(&root, &[]);
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("/old/worktrees"), "{text}");
@@ -4507,7 +4537,7 @@ mod tests {
 
         let notes = worktree_root_note(&root, &[still_queued, elsewhere]);
         assert_eq!(notes.len(), 1, "{notes:#?}");
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("still-queued"), "{text}");
@@ -4542,7 +4572,7 @@ mod tests {
         .unwrap();
 
         let notes = worktree_root_note(&root, &[z1]);
-        let Finding::Note(text) = &notes[0] else {
+        let (Finding::Note(text) | Finding::Named(_, text)) = &notes[0] else {
             panic!("{notes:#?}")
         };
         assert!(text.contains("z1"), "{text}");
@@ -6159,6 +6189,49 @@ mod tests {
                 format!("{shown}: {why}"),
                 "1 file(s) are behind this spoolway — run spoolway sync to apply them".to_string()
             ]
+        );
+    }
+
+    /// The text of each finding `sync_findings` made, as the report prints it.
+    fn sync_notes(outcomes: &[crate::sync::Outcome], initialised: bool) -> Vec<String> {
+        sync_findings(outcomes, initialised)
+            .into_iter()
+            .map(|finding| match finding {
+                Finding::Note(text) | Finding::Named(_, text) => text,
+                other => panic!("a sync finding is a note: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The count in the "behind" finding changes as files fall behind and
+    /// catch up, and the finding does not: its name carries no number. Fails
+    /// before the name: the whole sentence was the name, so two files behind
+    /// and three were two findings.
+    #[test]
+    fn the_behind_finding_keeps_its_name_as_the_count_changes() {
+        use crate::sync::Outcome;
+        let wrote = |path: &str| Outcome::Wrote {
+            path: path.into(),
+            detail: "rewritten".into(),
+        };
+        let name = |outcomes: &[Outcome]| {
+            let rows: Vec<Row> = sync_findings(outcomes, true)
+                .into_iter()
+                .map(|finding| {
+                    let mut report = Report::default();
+                    report.record(finding);
+                    report.rows.remove(0)
+                })
+                .collect();
+            checked_warnings_from_rows(rows, 0..1)
+                .into_iter()
+                .map(|(check, _)| check)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(name(&[wrote("a"), wrote("b")]), vec!["sync-behind"]);
+        assert_eq!(
+            name(&[wrote("a"), wrote("b"), wrote("c")]),
+            vec!["sync-behind"]
         );
     }
 

@@ -213,8 +213,14 @@ where
 /// saying what npm or brew said. `update` runs from any directory, so a `cwd`
 /// that is no project writes nothing: there is no log to put it in, and none
 /// is made up.
+///
+/// The project is only looked up, never settled. Settling a git checkout
+/// that no spoolway has stamped would mint an id in its `.git` and a home
+/// under `~/.spoolway`, and a failed update run from any repository would
+/// make a project of it to hold one line.
 fn note_failed(cwd: &Path, said: &str) {
-    if let Ok((repo, _, _)) = crate::repo::Repo::discover_lenient(cwd) {
+    use crate::repo::{Bind, Repo};
+    if let Ok((repo, _, None)) = Repo::discover_lenient_as(cwd, Bind::Peek) {
         crate::problem_log::append(
             &repo,
             &crate::problem_log::Problem::new(crate::problem_log::Kind::UpdateFailed, said),
@@ -361,6 +367,96 @@ mod tests {
             |_, _| panic!("no handover without brew"),
         );
         assert!(missing.is_err());
+    }
+
+    /// A git checkout that carries a `.spoolway/` no spoolway has stamped yet,
+    /// and a scratch home for it to be bound in. The guards come back with the
+    /// paths: each directory goes when its guard drops.
+    fn checkout_in_scratch_home(
+        name: &str,
+    ) -> (PathBuf, PathBuf, [crate::scratch::ScratchRoot; 2]) {
+        let cwd = crate::scratch::root(&format!("update-failed-{name}"));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(&cwd).unwrap();
+        crate::scratch::git_init(&cwd, &["-b", "main"]);
+        std::fs::create_dir_all(cwd.join(crate::config::STATE_DIR)).unwrap();
+        std::fs::write(cwd.join(crate::config::STATE_DIR).join("config.toml"), "").unwrap();
+        crate::repo::run(&cwd, "git", &["add", "."]).unwrap();
+        crate::repo::run(&cwd, "git", &["commit", "-q", "-m", "init"]).unwrap();
+        let home = crate::scratch::root(&format!("update-failed-home-{name}"));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        (cwd.to_path_buf(), home.canonicalize().unwrap(), [cwd, home])
+    }
+
+    /// The `update.failed` lines of the log the project at `cwd` keeps.
+    fn update_failed_lines(cwd: &Path) -> Vec<String> {
+        let (repo, _, _) =
+            crate::repo::Repo::discover_lenient_as(cwd, crate::repo::Bind::Peek).unwrap();
+        std::fs::read_to_string(crate::problem_log::path(&repo))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("  update.failed  "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A failed `brew upgrade`, and an install of a binary npm did not make,
+    /// each write `update.failed` with what the tool said, in the project the
+    /// command runs in. Fails before the append: nothing reached the log.
+    #[test]
+    fn a_failed_update_writes_what_the_tool_said_to_the_project_log() {
+        use crate::release::Upgrade;
+
+        let (cwd, home, _guard) = checkout_in_scratch_home("said");
+        crate::platform::test_home::with_home(&home, || {
+            crate::repo::bind(&cwd).unwrap();
+            install_upgrade(
+                &cwd,
+                Upgrade::Homebrew("0.2.0".into()),
+                || Ok((exit_status(3), "Error: it broke".to_string())),
+                |_, _| panic!("no handover after a failed brew upgrade"),
+            )
+            .unwrap();
+            install_upgrade(
+                &cwd,
+                Upgrade::Unmanaged("0.2.0".into(), "npm error code E404".into()),
+                no_brew,
+                |_, _| panic!("no handover"),
+            )
+            .unwrap();
+            let lines = update_failed_lines(&cwd);
+            assert_eq!(lines.len(), 2, "{lines:#?}");
+            assert!(lines[0].contains("Error: it broke"), "{}", lines[0]);
+            assert!(lines[1].contains("npm error code E404"), "{}", lines[1]);
+        });
+    }
+
+    /// A failed update run inside a git checkout no spoolway has stamped
+    /// writes nothing, and does not make a project of it: no id in its `.git`
+    /// and no home under `~/.spoolway`. Fails before the lookup: settling the
+    /// checkout minted both to hold one line.
+    #[test]
+    fn a_failed_update_outside_a_project_makes_no_project_of_it() {
+        use crate::release::Upgrade;
+
+        let (cwd, home, _guard) = checkout_in_scratch_home("no-project");
+        crate::platform::test_home::with_home(&home, || {
+            install_upgrade(
+                &cwd,
+                Upgrade::Homebrew("0.2.0".into()),
+                || Ok((exit_status(3), "Error: it broke".to_string())),
+                |_, _| panic!("no handover after a failed brew upgrade"),
+            )
+            .unwrap();
+            assert!(!crate::mux::state_root().exists());
+        });
+        let stamped: Vec<_> = std::fs::read_dir(cwd.join(".git"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("spoolway-"))
+            .collect();
+        assert!(stamped.is_empty(), "{stamped:?}");
     }
 
     /// `-C <dir> update` has to still target that directory after the

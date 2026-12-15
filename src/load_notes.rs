@@ -9,12 +9,20 @@
 //!
 //! The `config.toml` that does not parse is written by [`crate::repo::Repo`]'s
 //! own discovery, which is where that file is read and the project's home is
-//! first known. This module covers the rest, once the command has loaded
-//! everything it will load: the pipelines, and the keys and overrides the
-//! loads set aside.
+//! first known. This module covers the rest: the pipelines, the retired keys
+//! of the tracked `config.toml`, and every override the private layer holds
+//! that no longer applies. The overrides are read off the layer itself, as
+//! `spoolway override list` reads them, and not off what this process
+//! happened to load. A prompt override is only found when a prompt is
+//! resolved, and that comes after this runs, so a record of what was loaded
+//! would miss it. A load that failed would also say nothing about the
+//! overrides it never reached, and a line closed on that say-so would open
+//! again with the next good load.
 
 use std::collections::BTreeSet;
 
+use crate::overrides::Ignored;
+use crate::pipeline::Pipelines;
 use crate::problem_log::{Kind, Problem};
 use crate::problem_open;
 use crate::repo::Repo;
@@ -45,12 +53,27 @@ pub fn record(repo: &Repo, pipelines: Option<&anyhow::Error>) {
             (key, said)
         })
         .collect();
-    held.extend(crate::overrides::ignored_seen());
+    let ignored = pipelines
+        .is_none()
+        .then(|| ignored_overrides(repo))
+        .flatten();
+    held.extend(
+        ignored
+            .iter()
+            .flatten()
+            .map(|item| (item.key(), item.notice())),
+    );
     for (key, said) in &held {
         problem_open::raise(
             repo,
             &Problem::new(Kind::ConfigRetiredKey, said.as_str()).field("key", key),
         );
+    }
+    // Nothing is closed on a load that could not read every override: the
+    // lines that still hold would be reported fixed and opened again by the
+    // next good load.
+    if ignored.is_none() {
+        return;
     }
     // Closed by key, so one that was fixed is one `cleared` line, and one that
     // is still held is not written twice. `field` rewrites whitespace in a
@@ -60,4 +83,17 @@ pub fn record(repo: &Repo, pipelines: Option<&anyhow::Error>) {
         .map(|(key, _)| key.split_whitespace().collect::<Vec<_>>().join("_"))
         .collect();
     problem_open::clear_unwanted(repo, Kind::ConfigRetiredKey, "key", || Some(keep));
+}
+
+/// Every override in the private layer that no longer applies, or `None` when
+/// that cannot be told: the tracked config or pipelines the layer is checked
+/// against do not load, so an override that looks fine may be stale.
+fn ignored_overrides(repo: &Repo) -> Option<Vec<Ignored>> {
+    if !repo.overrides_dir().is_dir() {
+        return Some(Vec::new());
+    }
+    crate::config::Config::load_tracked(&repo.checkout).ok()?;
+    Pipelines::load_tracked(&repo.checkout, &repo.config).ok()?;
+    let rows = crate::commands::collect_override_rows(repo).ok()?;
+    Some(rows.into_iter().flat_map(|row| row.ignored).collect())
 }

@@ -180,6 +180,12 @@ pub fn clear_unwanted(
     field: &str,
     keep: impl FnOnce() -> Option<std::collections::BTreeSet<String>>,
 ) {
+    // Read first, as [`clear_kind`] does: a command that loads the setup asks
+    // this every time, and taking the lock to rewrite a file that holds
+    // nothing of the kind would be a write per command.
+    if !any_open(repo, |_, entry| Kind::from_name(&entry.kind) == Some(kind)) {
+        return;
+    }
     update(repo, |open, lines| {
         let of_kind: Vec<(&String, &Entry)> = open
             .iter()
@@ -578,6 +584,28 @@ mod tests {
         clear_kind(&repo, Kind::ConfigReloadFailed);
         let lines = log(&repo);
         assert!(lines[1].contains(" passes=3  cleared"), "{}", lines[1]);
+    }
+
+    /// A command that finds nothing of a kind open does not touch the file
+    /// that holds the open conditions. Fails before the read: the call took
+    /// the lock and wrote `problems-open.json` on every command.
+    #[test]
+    fn clearing_a_kind_that_is_not_open_writes_nothing() {
+        let repo = fixture("problem-open-clear-unwanted-idle");
+        std::fs::create_dir_all(repo.home()).unwrap();
+        clear_unwanted(&repo, Kind::ConfigRetiredKey, "key", || {
+            Some(Default::default())
+        });
+        assert!(!repo.problems_open_file().exists());
+        raise(&repo, &Problem::new(Kind::ConfigReloadFailed, "bad"));
+        let before = std::fs::read_to_string(repo.problems_open_file()).unwrap();
+        clear_unwanted(&repo, Kind::ConfigRetiredKey, "key", || {
+            Some(Default::default())
+        });
+        assert_eq!(
+            std::fs::read_to_string(repo.problems_open_file()).unwrap(),
+            before
+        );
     }
 
     /// A killed writer's temp file is gone after the next change.

@@ -334,7 +334,7 @@ impl Repo {
         Repo::discover_lenient_as(start, Bind::Settle)
     }
 
-    fn discover_lenient_as(
+    pub(crate) fn discover_lenient_as(
         start: &Path,
         mode: Bind,
     ) -> Result<(Repo, Option<anyhow::Error>, Option<anyhow::Error>)> {
