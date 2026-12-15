@@ -243,7 +243,8 @@ first. Run `spoolway init` there before working from a linked worktree of such a
 | `project.toml`, `lanes.json`, `first-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `problems-open.json`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
 
 In home mode, `plans/` and `plans-since` sit in the workspace, not in a clone's home. The archive
-sweep deletes plan pages there as well, and `plans-since` is never swept. See
+sweep deletes plan pages there as well, and `plans-since` is never swept. The problem log and
+`logs/<project>/` sit in the workspace's own `logs/`, as `<dispatcher>.log` and `<dispatcher>/`. See
 [Home mode](concepts.md#home-mode).
 
 Every directory inside a home is created the first time something resolves it. `overrides/` is

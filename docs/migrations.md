@@ -84,6 +84,10 @@ with no setting changed.
   the publish dropped, when it dropped any.
 - In a git clone, the publish commits this VM's CSV and `<repo>/` folder by path, and nothing
   else.
+- A home-mode clone writes its problem log and its copies of failed command logs into
+  `<workspace>/logs/` rather than `<workspace>/dispatchers/logs/`. Nothing reads the old folder
+  any more. Its lines are not carried over, so delete `dispatchers/logs/` once you no longer need
+  them.
 
 ## 0.19.0 to 0.20.0
 

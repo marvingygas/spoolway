@@ -9,8 +9,9 @@ The problem log is the file where spoolway records every problem that points at 
 
 ## Overview
 
-Each project has one log, `~/.spoolway/logs/<project>.log`. The dispatcher, the board and the
-commands append to it. Each line carries a kind from a fixed list, so a team can count the kinds
+Each project has one log, `~/.spoolway/logs/<project>.log`. A home-mode clone's log is
+`<workspace>/logs/<dispatcher>.log`, one per clone, beside the workspace's `config/` and
+`dispatchers/`. The dispatcher, the board and the commands append to it. Each line carries a kind from a fixed list, so a team can count the kinds
 across many users' logs. The log is trimmed at the start of every command and once a day in a running dispatcher, as described in
 [The dispatcher](dispatcher.md#the-problem-log).
 

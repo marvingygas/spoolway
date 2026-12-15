@@ -505,6 +505,11 @@ fn fold(text: &str) -> String {
 /// id never changes under an ordinary rename, so a renamed checkout keeps
 /// writing to the one log file it always has, rather than starting a
 /// second one under its new basename. See the `binding-record` task.
+///
+/// A home-mode clone's home is `<workspace>/dispatchers/<dispatcher>/`, and
+/// its parent holds one folder per clone and nothing else. Its log goes in
+/// `<workspace>/logs/<dispatcher>.log` instead, beside `config/`, `plans/`
+/// and `dispatchers/`, so no clone's dispatcher folder is ever `logs`.
 pub fn path(repo: &Repo) -> PathBuf {
     let (logs, name) = logs_and_name(repo);
     logs.join(format!("{name}.log"))
@@ -523,9 +528,8 @@ fn logs_and_name(repo: &Repo) -> (PathBuf, String) {
     // that skips that convention cannot panic this; the real `~/.spoolway`
     // is the nearest thing to a sane answer left.
     let state_root = repo
-        .home
-        .parent()
-        .map(Path::to_path_buf)
+        .workspace_dir()
+        .or_else(|| repo.home.parent().map(Path::to_path_buf))
         .unwrap_or_else(crate::mux::state_root);
     (state_root.join("logs"), name)
 }
@@ -1297,6 +1301,26 @@ mod tests {
         assert!(log.contains(" lock=demo.lock  "), "{log}");
         assert!(log.contains(" lock=usage.jsonl.lock  "), "{log}");
         assert!(!log.contains("other.lock"), "{log}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A home-mode clone writes its log and its kept command logs into the
+    /// workspace's own `logs/`, not beside its home, where `dispatchers/`
+    /// would gain a `logs` folder that reads as a clone's. Fails while the
+    /// home's parent decides the folder.
+    #[test]
+    fn a_workspace_clone_logs_beside_dispatchers_not_inside_it() {
+        let (mut repo, base) = kept_fixture("problem-log-workspace-logs");
+        let workspace = base.join("ws");
+        repo.home = workspace.join("dispatchers").join("api");
+        append(&repo, &Problem::new(Kind::LaunchFailed, "it did not start"));
+        let log = base.join("run.log");
+        std::fs::write(&log, "failed").unwrap();
+        let kept = keep_command_log_at(&repo, "t", "test", &log, "2026-12-15T17-40").unwrap();
+        assert_eq!(path(&repo), workspace.join("logs").join("api.log"));
+        assert!(path(&repo).is_file());
+        assert_eq!(kept.parent().unwrap(), workspace.join("logs").join("api"));
+        assert!(!workspace.join("dispatchers").join("logs").exists());
         std::fs::remove_dir_all(&base).ok();
     }
 
