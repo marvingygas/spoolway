@@ -1802,6 +1802,44 @@ pub(crate) fn is_retired_key(dotted: &str) -> bool {
     })
 }
 
+/// Every retired key the tracked `config.toml` under `root` still holds, as
+/// the dotted path it is written at, sorted. A retired table is named by
+/// itself and a key inside a retired table by the table's path, so
+/// `[agents.claude.env]` and its entries are one key.
+///
+/// Read off the raw file, as `doctor`'s notes are: the loaded [`Config`] has
+/// already stripped every one of them. A file that is missing or does not
+/// parse holds none, since the load that cannot read it says so itself.
+pub(crate) fn retired_keys_held(root: &Path) -> Vec<String> {
+    fn walk(table: &toml::Table, prefix: &str, found: &mut Vec<String>) {
+        for (name, value) in table {
+            let dotted = match prefix.is_empty() {
+                true => name.clone(),
+                false => format!("{prefix}.{name}"),
+            };
+            let retired = match prefix.is_empty() {
+                true => is_retired_table(name) || is_retired_key(&dotted),
+                false => is_retired_key(&dotted),
+            };
+            match (retired, value.as_table()) {
+                (true, _) => found.push(dotted),
+                (false, Some(inner)) => walk(inner, &dotted, found),
+                (false, None) => {}
+            }
+        }
+    }
+    let Some(doc) = std::fs::read_to_string(Config::path_in(root))
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    walk(&doc, "", &mut found);
+    found.sort();
+    found
+}
+
 /// The note a `dispatch.keep_finished_lanes` in the file at `path` earns at
 /// load, whether that file is the tracked `config.toml` or the private
 /// override layer. `beside` is the `dispatch.visible_lanes` the same file sets,

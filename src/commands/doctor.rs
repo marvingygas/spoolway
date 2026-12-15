@@ -32,7 +32,13 @@ enum Row {
     /// Something worth saying that is not a check: never counted, never a
     /// failure. `verbose_only` marks the ones that describe the machine this
     /// ran on rather than the project, which the short report leaves out.
-    Note { text: String, verbose_only: bool },
+    /// `check` names the finding for the problem log's `doctor.finding`, for a
+    /// note whose first words would make a poor name.
+    Note {
+        text: String,
+        verbose_only: bool,
+        check: Option<&'static str>,
+    },
     /// A check that failed, and why.
     Fail { label: String, why: String },
 }
@@ -63,6 +69,17 @@ impl Report {
         self.rows.push(Row::Note {
             text: text.into(),
             verbose_only: false,
+            check: None,
+        });
+    }
+
+    /// Record a note that both modes print, under the name the problem log
+    /// gives its finding.
+    fn note_named(&mut self, check: &'static str, text: impl Into<String>) {
+        self.rows.push(Row::Note {
+            text: text.into(),
+            verbose_only: false,
+            check: Some(check),
         });
     }
 
@@ -71,6 +88,7 @@ impl Report {
         self.rows.push(Row::Note {
             text: text.into(),
             verbose_only: true,
+            check: None,
         });
     }
 
@@ -166,6 +184,9 @@ pub(crate) enum Finding {
     Check(String, Result<Option<String>>),
     /// Becomes a `Row::Note` that both report modes print.
     Note(String),
+    /// A [`Finding::Note`] with a name of its own, which the problem log writes
+    /// as the finding's `check=`.
+    Named(&'static str, String),
     /// Becomes a `Row::Note` that only the full listing prints.
     NoteVerbose(String),
 }
@@ -176,6 +197,7 @@ impl Report {
         match finding {
             Finding::Check(label, outcome) => self.check(&label, outcome),
             Finding::Note(text) => self.note(text),
+            Finding::Named(check, text) => self.note_named(check, text),
             Finding::NoteVerbose(text) => self.note_verbose(text),
         }
     }
@@ -208,10 +230,10 @@ fn finish(report: &Report, verbose: bool, json: bool) -> Result<()> {
     }
 }
 
-/// One of [`cheap_findings`]'s own rows, grouped for `dispatch`'s warnings
+/// One of [`checked_findings`]'s own rows, grouped for `dispatch`'s warnings
 /// screen rather than tagged with [`Row`] — see
 /// `commands::dispatch::warnings_gate_with`. `Setting` and `Problem` mirror
-/// [`Row::Note`] and [`Row::Fail`]; `File` is the one note [`cheap_findings`]
+/// [`Row::Note`] and [`Row::Fail`]; `File` is the one note [`checked_findings`]
 /// tells apart from any other on the way out — [`doctor_sync`]'s own notes
 /// about a file on disk being behind this spoolway or never written — because
 /// the screen's mockup gives that one case its own heading rather than
@@ -221,6 +243,21 @@ pub(crate) enum Warning {
     Setting(String),
     File(String),
     Problem(String),
+}
+
+/// [`checked_findings`] without the names, for a test that reads the findings
+/// alone.
+#[cfg(test)]
+pub(crate) fn cheap_findings(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    config: &Config,
+    unattended: bool,
+) -> Vec<Warning> {
+    checked_findings(repo, pipelines, config, unattended)
+        .into_iter()
+        .map(|(_, warning)| warning)
+        .collect()
 }
 
 /// Doctor's note- and failure-level findings, from the checks that never
@@ -260,12 +297,15 @@ pub(crate) enum Warning {
 /// - [`stack_deprecation`] is never called either: a step that still runs
 ///   `spoolway stack` still works, so its note is the report's to carry and
 ///   no reason to hold a run.
-pub(crate) fn cheap_findings(
+///
+/// Each finding comes with the name of its check, for the problem log's
+/// `doctor.finding`: see [`checked_warnings_from_rows`].
+pub(crate) fn checked_findings(
     repo: &Repo,
     pipelines: &Pipelines,
     config: &Config,
     unattended: bool,
-) -> Vec<Warning> {
+) -> Vec<(String, Warning)> {
     let mux = crate::mux::backend(repo);
     let tasks = repo.tasks().unwrap_or_default();
     let graph = Graph::build(&tasks, &repo.archive_dir());
@@ -304,10 +344,10 @@ pub(crate) fn cheap_findings(
     report.record_all(task_template_checks(repo, pipelines));
     report.record_all(jobs_checks(repo, pipelines, false));
 
-    warnings_from_rows(report.rows, sync_start..sync_end)
+    checked_warnings_from_rows(report.rows, sync_start..sync_end)
 }
 
-/// [`cheap_findings`]'s own last step, pulled out on its own so a test can
+/// [`checked_findings`]'s own last step, pulled out on its own so a test can
 /// hand it a hand-built set of rows rather than a real project: every
 /// [`Row::Fail`] becomes a [`Warning::Problem`], every [`Row::Note`] a
 /// [`Warning::Setting`] unless its index falls in `sync_rows` (then
@@ -316,24 +356,65 @@ pub(crate) fn cheap_findings(
 /// the project says nothing a person needs before starting a run), and every
 /// [`Row::Ok`] dropped, since a screen for warnings has no room for a check
 /// that passed.
-fn warnings_from_rows(rows: Vec<Row>, sync_rows: std::ops::Range<usize>) -> Vec<Warning> {
+///
+/// Each warning comes with the name of the check it came from: a failed
+/// check's label, a named note's own name, and for any other note the words
+/// it opens with. A name is lowercase words joined by `-`, with no
+/// punctuation, so it is one word in a log line.
+fn checked_warnings_from_rows(
+    rows: Vec<Row>,
+    sync_rows: std::ops::Range<usize>,
+) -> Vec<(String, Warning)> {
     rows.into_iter()
         .enumerate()
         .filter_map(|(i, row)| match row {
             Row::Ok { .. } => None,
-            Row::Fail { label, why } => Some(Warning::Problem(format!("{label}: {why}"))),
+            Row::Fail { label, why } => Some((
+                check_name(&label),
+                Warning::Problem(format!("{label}: {why}")),
+            )),
             Row::Note {
                 verbose_only: true, ..
             } => None,
-            Row::Note { text, .. } if sync_rows.contains(&i) => Some(Warning::File(text)),
-            Row::Note { text, .. } => Some(Warning::Setting(text)),
+            Row::Note { text, check, .. } => {
+                let name = check.map_or_else(|| check_name(&text), str::to_string);
+                match sync_rows.contains(&i) {
+                    true => Some((name, Warning::File(text))),
+                    false => Some((name, Warning::Setting(text))),
+                }
+            }
         })
         .collect()
 }
 
+/// How many words of a finding's text name its check, when it has no name of
+/// its own.
+const CHECK_NAME_WORDS: usize = 4;
+
+/// `text` as a check name: its first [`CHECK_NAME_WORDS`] words, lowercase,
+/// with everything but letters and digits turned into `-`.
+fn check_name(text: &str) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .take(CHECK_NAME_WORDS)
+        .map(|word| {
+            word.chars()
+                .map(|c| match c.is_ascii_alphanumeric() {
+                    true => c.to_ascii_lowercase(),
+                    false => '-',
+                })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string()
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join("-")
+}
+
 /// [`branch_and_forge_checks`]'s own first check, alone: whether the branch
 /// (or branches) work is based on resolve at all. Its sibling checks in that
-/// function are the two [`cheap_findings`] leaves out — one `git ls-remote`
+/// function are the two [`checked_findings`] leaves out — one `git ls-remote`
 /// per base, and `gh auth status` — both reaching the network, which nothing
 /// on `dispatch`'s pre-run path may do.
 fn cheap_branch_checks(repo: &Repo, tasks: &[Task]) -> Vec<Finding> {
@@ -555,7 +636,7 @@ pub fn doctor(
         &config.issue_tracking,
     ));
     // Beside `gh_status` rather than inside `issue_tracking_checks`: a login
-    // check reaches the tracker's server, and `cheap_findings` — which calls
+    // check reaches the tracker's server, and `checked_findings` — which calls
     // `issue_tracking_checks` for `dispatch`'s start-up screen — must not.
     report.record_all(login_checks(
         &repo.checkout,
@@ -624,7 +705,7 @@ fn backend_without_panes(mux: &Result<Box<dyn Mux>>) -> Option<&'static str> {
 /// The editor the TUI's open will run, as one `ok` row, or as a note when the
 /// setting could not work.
 ///
-/// A note and never a failure, and never in [`cheap_findings`]: the editor
+/// A note and never a failure, and never in [`checked_findings`]: the editor
 /// only matters when a person presses open, and nothing about a run depends
 /// on it. The note carries open's own refusal, so the fix reads the same in
 /// both places.
@@ -1045,7 +1126,7 @@ fn config_checks(
 /// task hook run that exited non-zero (see [`hook_failure_checks`]).
 ///
 /// Also what `commands::dispatch::dispatch` runs once as it starts, through
-/// `cheap_findings`, which turns this function's own `FAIL` rows into a
+/// `checked_findings`, which turns this function's own `FAIL` rows into a
 /// warning read before the run rather than doctor's own refusal.
 pub(crate) fn issue_tracking_checks(
     repo: &Repo,
@@ -1448,7 +1529,7 @@ fn required_tool_checks(checkout: &Path, hook_name: &str) -> Vec<Finding> {
 /// the line to add. Nothing here runs the hook itself: the `check` event was
 /// removed on purpose, and the declared command is all that is executed.
 ///
-/// Only the full `doctor` run calls this. [`cheap_findings`] must not reach
+/// Only the full `doctor` run calls this. [`checked_findings`] must not reach
 /// the network.
 fn login_checks(checkout: &Path, hook_name: &str, gh_reported: bool) -> Vec<Finding> {
     let Some(path) = crate::tracking::hook_path_in(checkout, hook_name) else {
@@ -1592,14 +1673,16 @@ fn override_layer_note(repo: &Repo) -> Vec<Finding> {
 fn retention_notes(config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
     if config.housekeeping.retention_days == 0 {
-        findings.push(Finding::Note(
+        findings.push(Finding::Named(
+            "retention",
             "housekeeping.retention_days is 0, so the problem log and every run log are kept \
              forever — set a window: spoolway config set housekeeping.retention_days 30"
                 .to_string(),
         ));
     }
     if config.shared.retention_days == 0 {
-        findings.push(Finding::Note(
+        findings.push(Finding::Named(
+            "shared-retention",
             "[shared] retention_days is 0, so the shared problem log keeps every line — set a \
              window: spoolway config set shared.retention_days 180"
                 .to_string(),
@@ -2182,7 +2265,7 @@ fn agent_checks(repo: &Repo, pipelines: &Pipelines, config: &Config) -> Vec<Find
 }
 
 /// The note for every `[models]` row no step routes to. Kept out of
-/// `model_health_checks` because that function also feeds `cheap_findings`,
+/// `model_health_checks` because that function also feeds `checked_findings`,
 /// and an unrouted row is dead config that costs nothing at run time: it is
 /// worth naming in the `spoolway doctor` report, but not worth stopping a
 /// person at the warnings popup before a run.
@@ -2214,7 +2297,7 @@ fn unrouted_model_notes(pipelines: &Pipelines, config: &Config) -> Vec<Finding> 
 /// while `doctor` joins them into one row.
 ///
 /// Recorded in a report only by `doctor()` and printed by `sync::run`, never
-/// by [`cheap_findings`]: the command still works, so the note is worth
+/// by [`checked_findings`]: the command still works, so the note is worth
 /// reading in a report but not worth stopping a run at the dispatcher's
 /// warnings screen, the same call [`unrouted_model_notes`] makes.
 pub(crate) fn stack_deprecation(checkout: &Path, pipelines: &Pipelines) -> Option<[String; 3]> {
@@ -2795,7 +2878,7 @@ fn queue_id_checks(repo: &Repo) -> Vec<Finding> {
 ///
 /// `ask_origin` is whether a base that is not a local branch may be looked
 /// up on `origin`, which is a `git ls-remote`. [`doctor`] passes `true`.
-/// [`cheap_findings`] passes `false`: nothing on `dispatch`'s pre-run path
+/// [`checked_findings`] passes `false`: nothing on `dispatch`'s pre-run path
 /// may reach the network, so there a base only `origin` could have draws no
 /// row, and only a base that is plainly refused does.
 fn jobs_checks(repo: &Repo, pipelines: &Pipelines, ask_origin: bool) -> Vec<Finding> {
@@ -6645,20 +6728,26 @@ mod tests {
             Row::Note {
                 text: "config.toml is behind".into(),
                 verbose_only: false,
+                check: None,
             },
             Row::Note {
                 text: "unattended has no ceiling".into(),
                 verbose_only: false,
+                check: None,
             },
             Row::Note {
                 text: "no dispatcher running".into(),
                 verbose_only: true,
+                check: None,
             },
         ];
         // Row 2 (index 2) is the one `doctor_sync` row in this hand-built
         // set — the range a real call gets from `report.rows.len()` either
         // side of its own `doctor_sync` call.
-        let warnings = warnings_from_rows(rows, 2..3);
+        let warnings: Vec<Warning> = checked_warnings_from_rows(rows, 2..3)
+            .into_iter()
+            .map(|(_, warning)| warning)
+            .collect();
         assert_eq!(
             warnings,
             vec![

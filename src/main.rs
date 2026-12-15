@@ -36,6 +36,7 @@ mod jobs;
 mod known_copies;
 mod lane_alias;
 mod local;
+mod load_notes;
 mod lock;
 mod memory;
 mod models;
@@ -474,6 +475,12 @@ fn run() -> Result<()> {
             // certain to break every one of those at once than a rename
             // landing in a worktree before the project has it.
             let graph = Pipelines::load(&repo.setup_source(), &repo.config);
+            // Not for the lenient commands: their `repo.config` may be the
+            // defaults made up for a file that would not load, which says
+            // nothing about this project.
+            if !lenient {
+                load_notes::record(&repo, graph.as_ref().err());
+            }
 
             match command {
                 Command::Init(_)

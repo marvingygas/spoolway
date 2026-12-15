@@ -142,6 +142,11 @@ impl TrackedWrite<'_> {
     }
 }
 
+/// The `file=` of a `config.broken` line for `config.toml`, which is read with
+/// the override layer merged onto it. A pipeline that does not parse is the
+/// other file, written by `main`.
+pub const CONFIG_BROKEN_FILE: &str = "config.toml";
+
 impl Repo {
     /// Find the project a command is operating on.
     ///
@@ -194,16 +199,49 @@ impl Repo {
         // `bind` makes one.
         let home = bind(&root)?;
         clear_source_once_merged(&root, &home);
-        let config = Config::load(&source)?;
         let started_in_lane = started_in_lane(&start, &home);
-        Ok(Repo {
+        let config = match Config::load(&source) {
+            Ok(config) => config,
+            Err(err) => {
+                // The home is known without the file that failed: `bind`
+                // settled it from the project's stamp above, so the line can
+                // be written where this project's own log lives. The `Repo`
+                // stands on the defaults only to name that log.
+                let stand_in = Repo {
+                    borrowed,
+                    started_in_lane,
+                    root,
+                    checkout,
+                    config: Config::default(),
+                    home,
+                };
+                crate::problem_open::raise(
+                    &stand_in,
+                    &crate::problem_log::Problem::new(
+                        crate::problem_log::Kind::ConfigBroken,
+                        format!("{err:#}"),
+                    )
+                    .field("file", CONFIG_BROKEN_FILE),
+                );
+                return Err(err);
+            }
+        };
+        let repo = Repo {
             borrowed,
             started_in_lane,
             root,
             checkout,
             config,
             home,
-        })
+        };
+        // A config that loads closes what the last command that could not
+        // load it opened.
+        crate::problem_open::clear(
+            &repo,
+            crate::problem_log::Kind::ConfigBroken,
+            &[("file".to_string(), CONFIG_BROKEN_FILE.to_string())],
+        );
+        Ok(repo)
     }
 
     /// [`Repo::discover`] for a command that runs inside a dispatched task

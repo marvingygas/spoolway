@@ -1127,7 +1127,7 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 }
 
 /// The screen between the overrides gate and the run itself: doctor's cheap
-/// findings (see [`crate::commands::doctor::cheap_findings`]) under the
+/// findings (see [`crate::commands::doctor::checked_findings`]) under the
 /// mockup's own three headings — one of the two notices [`dispatch`] used to
 /// print with a bare `println!` and lose to `Board::draw`'s own clear screen
 /// a moment later (task `warnings-screen`).
@@ -1242,19 +1242,48 @@ fn cheap_sections(
     use crate::commands::doctor::Warning;
 
     let (mut settings, mut files, mut problems) = (Vec::new(), Vec::new(), Vec::new());
-    for warning in
-        crate::commands::doctor::cheap_findings(repo, pipelines, &repo.config, unattended)
+    let mut shown: Vec<(String, String)> = Vec::new();
+    for (check, warning) in
+        crate::commands::doctor::checked_findings(repo, pipelines, &repo.config, unattended)
     {
-        match warning {
-            Warning::Setting(text) => settings.push(text),
-            Warning::File(text) => files.push(text),
-            Warning::Problem(text) => problems.push(text),
-        }
+        let (text, section) = match warning {
+            Warning::Setting(text) => (text, &mut settings),
+            Warning::File(text) => (text, &mut files),
+            Warning::Problem(text) => (text, &mut problems),
+        };
+        shown.push((check, text.clone()));
+        section.push(text);
     }
     if let Err(why) = bin_dir {
+        shown.push((BIN_DIR_CHECK.to_string(), why.clone()));
         settings.push(why.clone());
     }
+    note_findings(repo, &shown);
     (settings, files, problems)
+}
+
+/// The `check=` of the finding that the dispatcher cannot say where its
+/// lanes will find their `spoolway`.
+const BIN_DIR_CHECK: &str = "dispatcher-bin";
+
+/// Writes a `doctor.finding` for each finding the warnings gate shows, and
+/// closes the ones it no longer shows.
+///
+/// A finding is a condition keyed by its check: the gate runs before every
+/// start, and the same finding on each of them is one line until it is gone.
+/// The gate and the board's popup both call this, so a person who answered
+/// either has been told and the log has the finding.
+fn note_findings(repo: &Repo, shown: &[(String, String)]) {
+    use crate::problem_log::{Kind, Problem};
+    for (check, text) in shown {
+        crate::problem_open::raise(
+            repo,
+            &Problem::new(Kind::DoctorFinding, text.as_str()).field("check", check),
+        );
+    }
+    let keep: std::collections::BTreeSet<String> =
+        shown.iter().map(|(check, _)| check.clone()).collect();
+    crate::problem_open::clear_unwanted(repo, Kind::DoctorFinding, "check", || Some(keep));
 }
 
 /// Fingerprinted on the body alone — never the header or the footer, both
