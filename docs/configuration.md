@@ -242,6 +242,9 @@ first. Run `spoolway init` there before working from a linked worktree of such a
 | `logs/<project>/` (beside the home, with the problem log) | A copy of the log of each command step that failed and sent its task anywhere but `done`, named `<task> · <step> · <YYYY-MM-DDTHH-MM>.log` | `retention_days`. A copy of a task still in the queue goes too. |
 | `project.toml`, `lanes.json`, `first-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
 
+A lock file that a crashed process left behind gets an empty `<lock>.reap` file beside it the next
+time another process clears it. See [A lock left by a crashed process](dispatcher.md#a-lock-left-by-a-crashed-process).
+
 In home mode, `plans/` and `plans-since` sit in the workspace, not in a clone's home. The archive
 sweep deletes plan pages there as well, and `plans-since` is never swept. See
 [Home mode](concepts.md#home-mode).
