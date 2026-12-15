@@ -2567,7 +2567,7 @@ fn resume_checked(
 ) -> Result<()> {
     let from_blocked = from_step == Some(crate::pipeline::BLOCKED);
     if !from_blocked {
-        refuse_from_lane(repo, &refusal::RESUME, from_step.is_some())?;
+        refuse_from_lane(repo, &refusal::RESUME, from_step.is_some(), from_step)?;
     } else if args.stage.is_some()
         && refusal::RESUME_STAGE_ON_BLOCKED.applies_on(crate::pipeline::BLOCKED)
     {
@@ -2602,7 +2602,12 @@ fn resume_checked(
     }
     refuse_if_archived(repo, &task)?;
     if args.skip_hook {
-        refuse_from_lane(repo, &refusal::RESUME_SKIP_HOOK, from_step.is_some())?;
+        refuse_from_lane(
+            repo,
+            &refusal::RESUME_SKIP_HOOK,
+            from_step.is_some(),
+            from_step,
+        )?;
         return skip_hook(repo, pipelines, task, args);
     }
     // `--stage done` closes the task rather than resuming it: a live
@@ -3566,7 +3571,7 @@ pub fn restart(
     args: &RestartArgs,
     from_step: Option<&str>,
 ) -> Result<()> {
-    refuse_from_lane(repo, &refusal::RESTART, from_step.is_some())?;
+    refuse_from_lane(repo, &refusal::RESTART, from_step.is_some(), from_step)?;
     let mux = crate::mux::backend(repo)?;
     restart_with(repo, pipelines, args, mux.as_ref())
 }
@@ -5005,6 +5010,67 @@ mod tests {
         task.save().unwrap();
         report_outcome(&repo, &pipelines, "stale", Outcome::Pass);
         assert_eq!(queued(&repo, "stale").stage(), "done");
+    }
+
+    /// A lane's refused `spoolway report` and a refused `spoolway resume` each
+    /// leave a `lane.refused-command` line naming the lane's task and step and
+    /// the command, and a person's own refused report leaves none. Before the
+    /// kind existed the refusal reached the lane's stderr and nothing else.
+    #[test]
+    fn a_lane_s_refused_commands_are_written_to_the_problem_log() {
+        let (repo, _root_guard) = fixture("report-lane-refusals-logged");
+        add(&repo, "stale", &[]);
+        let pipelines = work_pipelines();
+        let mut task = queued(&repo, "stale");
+        task.set_stage("work", None);
+        task.save().unwrap();
+        let args = ReportArgs {
+            task: Some("stale".into()),
+            stage: None,
+            pass: false,
+            fail: false,
+            block: false,
+            pause: true,
+            message: None,
+            handoff: vec![],
+        };
+        let log = || std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+
+        // By hand: refused, and nobody to find a prompt for.
+        report(&repo, &pipelines, &args, None).expect_err("--pause is refused off `blocked`");
+        assert!(!log().contains("lane.refused-command"), "{}", log());
+
+        report(&repo, &pipelines, &args, Some("work")).expect_err("a lane's --pause is refused");
+        let line = log()
+            .lines()
+            .find(|line| line.contains("lane.refused-command"))
+            .expect("the lane's refusal is written")
+            .to_string();
+        assert!(line.contains("task=stale step=work"), "{line}");
+        assert!(line.contains("`spoolway report --pause`"), "{line}");
+
+        let err = crate::platform::test_env::with_env(TASK_ENV, "stale", || {
+            resume(
+                &repo,
+                &pipelines,
+                &ResumeArgs {
+                    task: "stale".into(),
+                    stage: None,
+                    message: None,
+                    skip_hook: false,
+                },
+                Some("work"),
+            )
+        })
+        .expect_err("a lane may not resume");
+        assert!(err.to_string().contains("ask the person"), "{err}");
+        let log = log();
+        let line = log
+            .lines()
+            .find(|line| line.contains("`spoolway resume`"))
+            .expect("the refused resume is written");
+        assert!(line.contains("lane.refused-command"), "{line}");
+        assert!(line.contains("task=stale step=work"), "{line}");
     }
 
     /// A lane started for `work` reports in after a person's own Escape (or

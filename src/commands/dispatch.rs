@@ -3618,6 +3618,52 @@ mod tests {
         );
     }
 
+    /// Each finding the warnings gate shows opens `doctor.finding` with its
+    /// check, shown again on the next start it adds no line, and once the
+    /// gate no longer shows it, a `cleared` line closes it. The retention
+    /// note is the mockup's own: `check=retention`.
+    #[test]
+    fn the_warnings_gate_writes_each_finding_once_and_clears_it() {
+        let (mut repo, _root_guard) = fixture("warnings-findings-logged");
+        let pipelines = Pipelines::builtin();
+        repo.config.housekeeping.retention_days = 0;
+        let log = |repo: &Repo| {
+            std::fs::read_to_string(crate::problem_log::path(repo))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("  doctor.finding  "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let first = log(&repo);
+        let retention: Vec<&String> = first
+            .iter()
+            .filter(|line| line.contains(" check=retention  "))
+            .collect();
+        assert_eq!(retention.len(), 1, "{first:#?}");
+        assert!(
+            retention[0].contains("housekeeping.retention_days is 0"),
+            "{}",
+            retention[0]
+        );
+
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        assert_eq!(log(&repo), first, "a finding shown again adds no line");
+
+        repo.config.housekeeping.retention_days = 30;
+        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let after = log(&repo);
+        assert_eq!(after.len(), first.len() + 1, "{after:#?}");
+        let closing = after.last().unwrap();
+        assert!(closing.contains(" check=retention "), "{closing}");
+        assert!(
+            closing.contains(" lasted=") && closing.ends_with("cleared"),
+            "{closing}"
+        );
+    }
+
     /// The warnings screen judges the `blocked` step for the mode the run
     /// settled on: a `--unattended` flag with `unattended.enabled` left off
     /// names the missing unblocker prompt, and an attended run does not.

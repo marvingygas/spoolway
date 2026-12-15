@@ -1,6 +1,6 @@
 ---
 domain: problem-log
-covers: ["src/problem_log.rs", "src/problem_open.rs", "src/tool_versions.rs"]
+covers: ["src/problem_log.rs", "src/problem_open.rs", "src/load_notes.rs", "src/tool_versions.rs"]
 ---
 
 # The problem log
@@ -43,9 +43,13 @@ The fields are:
 | The process | `pid=` |
 | The dispatcher process that died | `dead=` |
 | The lock file that was cleared | `lock=` |
-| The queue file | `file=` |
+| The queue file, or the task files a refused submission named | `file=` |
 | The cron job | `job=` |
 | The hook event | `event=` |
+| The retired key or ignored override | `key=` |
+| The warnings gate finding's check | `check=` |
+| The board panel that refused | `panel=` |
+| The board tab that failed | `tab=` |
 | The reload request | `request=` |
 | The model | `model=` |
 | The usage limit's window | `window=` |
@@ -76,7 +80,7 @@ A condition writes one line when it first appears. It writes no more lines while
 
 Two conditions are the same condition when their kind and fields match. The sentence is not compared. The open conditions are kept in `problems-open.json` in the project home. A dispatcher that starts reads that file, so it does not write the open lines again. The first pass of a dispatcher also clears every open condition that pass does not raise.
 
-The two `config.` kinds are opened when a config reload fails. A good reload clears them.
+`config.reload-failed` and `config.record-failed` are opened when a config reload fails. A good reload clears them.
 
 The `lane.limit` kind is opened when a lane's transcript ends in a usage limit or rate limit reply. It carries `model=` and `window=`, and the sentence reads `resets <time>`. It is cleared when the model writes a turn after the reply.
 
@@ -95,6 +99,26 @@ Every dispatcher start opens its run with `dispatcher.started`. Its `pid=` is th
 A start that is refused writes `dispatcher.refused` with the refusal's sentence, whether it was started in a terminal or from the board. The `lock.taken-over` kind carries `dead=` with the pid the stale `dispatch.pid` named, when it named one. The `lock.cleared` kind carries `lock=` with the file name of the task, ledger, publish or archive lock.
 
 The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price, or by a dispatcher pass that finds the config now prices it.
+
+A command that stops because `config.toml` or a pipeline does not parse opens `config.broken`, with `file=config.toml` or `file=pipelines`. The sentence holds the parse error. The next command that loads that file closes it. The line is written only once the project's home is known without the broken file, and a project with no home gets none.
+
+A retired key in `config.toml` and an override that no longer applies open `config.retired-key`, one for each `key=`. A key in the config is named by its dotted path. An override is named by its target, then the keys it set. The condition closes when a command loads the setup without it.
+
+The warnings gate that `spoolway dispatch` and the board show before a start opens `doctor.finding` for each finding it shows, with `check=` naming the check. The check of a failed check is its label. A note has its own name where it has one, such as `retention`, and otherwise the first four words of its text. The line closes when the gate no longer shows the finding.
+
+```
+2026-12-15T17:21:09.913550210+01:00  doctor.finding  v=0.20.0 check=retention  housekeeping.retention_days is 0, so the problem log and every run log are kept forever — set a window: spoolway config set housekeeping.retention_days 30
+```
+
+`lane.refused-command` carries `task=` and `step=` from the lane's environment, and its sentence names the command, such as `spoolway queue add --from`, and why it was refused. It is written for a command a lane may not run, and for a `spoolway report` the lane got wrong. It holds no output of the lane. A person's own `spoolway report` is not logged.
+
+`task.refused` carries `file=` with the first three files of the refused submission, then `+N` for the rest, and its sentence is the refusal. It is written by `spoolway queue add --from`, with or without `--dry-run`, and by `spoolway task contract --from`.
+
+`hook.failed` carries `task=` and `event=open`, and its sentence says how the open hook ended. It is written by `spoolway queue add`, and the add queues nothing.
+
+`publish.failed` is opened by a publish that fails, whether the timer or `spoolway publish` ran it. Further failures add no line. The next publish that works closes it. `update.failed` carries npm's or brew's last lines, and is written to the log of the project that `spoolway update` ran in, or nowhere when it ran outside any project.
+
+`board.error` carries `tab=`. It is written when the dispatch tab drops the error of a key press, and when a tab ends the screen with an error. `board.refused` carries `task=` and `panel=`, one of `resume`, `unqueue`, `restart` or `skip`, and its sentence is the refusal the panel shows.
 
 The dispatcher prints the same problems on its own output. There the line starts with the task's id
 when it has one, as `<task>: <sentence>`, and the other fields are left out.
@@ -207,6 +231,21 @@ line when it starts and a `cleared` line when it ends.
 | `teardown.stop-failed` | event | A task's worktree cut could not be stopped before its cleanup or unqueue. |
 | `resume.failed` | event | A task a stopping dispatcher parked could not be resumed at the next start. |
 | `unqueue.skipped` | event | The board did not unqueue a task because a newer draft is already pending. |
+
+### Commands, config and the board
+
+| Kind | Type | Written when |
+|---|---|---|
+| `lane.refused-command` | event | A lane ran a command refused inside a lane, or misused `spoolway report`. |
+| `config.broken` | condition | A command stopped because `config.toml` or a pipeline did not parse. Carries `file=`. |
+| `config.retired-key` | condition | The config holds a retired key, or an override that no longer applies. Carries `key=`. |
+| `task.refused` | event | `task contract` or `queue add --from` refused a task file. Carries `file=`. |
+| `doctor.finding` | condition | The warnings gate showed a finding before a start. Carries `check=`. |
+| `hook.failed` | event | An issue hook failed during `queue add`. |
+| `publish.failed` | condition | A publish failed. A good publish clears it. |
+| `update.failed` | event | `spoolway update` failed. Carries npm's or brew's own message. |
+| `board.error` | event | The board dropped a key press's error, or a tab closed the screen. |
+| `board.refused` | event | A board panel refused a resume, unqueue, restart or skip. Carries `panel=`. |
 
 ### Cron jobs
 

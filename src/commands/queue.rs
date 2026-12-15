@@ -599,7 +599,7 @@ pub fn queue_add(
     if args.from.is_empty() {
         return print_skeleton_task(repo, pipelines);
     }
-    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane, None)?;
 
     let tasks = gather_tasks(&args.from)?;
     queue_add_gathered(repo, pipelines, args, &tasks)
@@ -626,7 +626,7 @@ pub fn queue_add_on(
         // now could actually run on, which is every one the dispatcher has.
         return print_skeleton_task(repo, &loaded.pipelines(&loaded.names())?);
     }
-    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane)?;
+    refuse_from_lane(repo, &refusal::QUEUE_ADD_FROM, in_lane, None)?;
 
     let tasks = gather_tasks(&args.from)?;
     let named: Vec<String> = tasks
@@ -2680,13 +2680,11 @@ pub(crate) fn validate_submission(
     no_tracking: &[String],
     asks: &mut OriginAsks,
 ) -> Result<Vec<Task>> {
-    let checked =
-        validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, asks).and_then(
-            |tasks| {
-                refuse_missing_start(repo, &tasks, asks)?;
-                Ok(tasks)
-            },
-        );
+    let checked = validate_batch_untracking(repo, pipelines, base, submitted, no_tracking, asks)
+        .and_then(|tasks| {
+            refuse_missing_start(repo, &tasks, asks)?;
+            Ok(tasks)
+        });
     if let Err(err) = &checked {
         crate::problem_log::append(
             repo,
@@ -22096,6 +22094,52 @@ mod tests {
 
         let filled = "## Intend\n\nPrint `a[[0]]` for the index.\n";
         check(filled).expect("brackets the skeleton never wrote are the task's own");
+    }
+
+    /// A task file `queue add --from` and `task contract --from` refuse is
+    /// written to the problem log as `task.refused`, with the files of the
+    /// submission and the refusal. Fails without the line: the refusal went
+    /// to stderr and nowhere else.
+    #[test]
+    fn a_refused_task_file_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = fixture("refused-task-file-logged");
+        let skeleton = crate::assets::task_template("default").unwrap();
+        let submitted = [(
+            "a.md".to_string(),
+            task_text("a", "group: demo\n", skeleton),
+        )];
+
+        validate_submission(
+            &repo,
+            &Pipelines::builtin(),
+            Some("plan/demo"),
+            &submitted,
+            &[],
+            &mut OriginAsks::default(),
+        )
+        .expect_err("the unfilled skeleton is refused");
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap();
+        let line = log
+            .lines()
+            .find(|line| line.contains("task.refused"))
+            .unwrap_or_else(|| panic!("no task.refused line in:\n{log}"));
+        assert!(line.contains("file=a.md"), "{line}");
+        assert!(line.contains("`Context`"), "{line}");
+    }
+
+    /// A refused submission names its first three files and counts the rest,
+    /// so a directory of a hundred tasks is one short field.
+    #[test]
+    fn a_refused_submission_names_three_files_and_counts_the_rest() {
+        let named = |count: usize| -> Vec<(String, String)> {
+            (0..count)
+                .map(|n| (format!("t{n}.md"), String::new()))
+                .collect()
+        };
+        assert_eq!(refused_files(&named(1)), "t0.md");
+        assert_eq!(refused_files(&named(3)), "t0.md,t1.md,t2.md");
+        assert_eq!(refused_files(&named(5)), "t0.md,t1.md,t2.md,+2");
     }
 
     /// One batch with roots in groups whose names share a lock file (`a.b`

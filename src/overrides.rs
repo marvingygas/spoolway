@@ -225,9 +225,8 @@ pub(crate) fn print_note(line: &str) {
 /// the problem log reads the set once the command's own loads are done: see
 /// [`ignored_seen`].
 fn ignored_seen_cell() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, String>> {
-    static SEEN: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    > = std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, String>>> =
+        std::sync::OnceLock::new();
     SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 

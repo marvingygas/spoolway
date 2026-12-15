@@ -745,7 +745,10 @@ pub fn brew_upgrade() -> std::io::Result<(std::process::ExitStatus, String)> {
     if let Some(stderr) = child.stderr.take() {
         let mut stderr = std::io::BufReader::new(stderr);
         let mut line = Vec::new();
-        while stderr.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        while stderr
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
             let _ = std::io::stderr().write_all(&line);
             said.extend_from_slice(&line);
             line.clear();
@@ -2000,7 +2003,10 @@ mod tests {
         // The stubbed install fails, so this is `Unmanaged` rather than
         // `Installed` — the point is which version it names: npm's live
         // answer, not a cache that has not caught up.
-        assert_eq!(result, Upgrade::Unmanaged(answered, "npm failed".to_string()));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged(answered, "npm failed".to_string())
+        );
     }
 
     /// The other half of the same decision: a lookup that fails — offline, no
@@ -2015,7 +2021,10 @@ mod tests {
             || Some("0.4.0".to_string()),
             |_| Err("npm failed".to_string()),
         );
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string()));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string())
+        );
     }
 
     /// The third branch, and the one that keeps the cache from getting a
@@ -2067,7 +2076,10 @@ mod tests {
         );
         // A lookup that gave up is exactly a failed lookup: the cache's
         // answer is what `update` should fall back to.
-        assert_eq!(result, Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string()));
+        assert_eq!(
+            result,
+            Upgrade::Unmanaged("0.4.0".to_string(), "npm failed".to_string())
+        );
     }
 
     /// A standalone binary asks nothing: none of the lookup, the cache or the

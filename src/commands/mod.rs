@@ -54,8 +54,15 @@ pub const TASK_ENV: &str = "SPOOLWAY_TASK";
 /// mutated"`.
 ///
 /// A refusal is written to the problem log as `lane.refused-command`, so a
-/// team can find the prompt that taught a lane the command.
-pub fn refuse_from_lane(repo: &Repo, refusal: &LaneRefusal, in_lane: bool) -> Result<()> {
+/// team can find the prompt that taught a lane the command. `step` is the
+/// lane's step where the caller read it, as `resume` and `restart` do; the
+/// others pass `None`, and the line takes it from the lane's environment.
+pub fn refuse_from_lane(
+    repo: &Repo,
+    refusal: &LaneRefusal,
+    in_lane: bool,
+    step: Option<&str>,
+) -> Result<()> {
     if in_lane {
         let what = refusal.what();
         note_lane_refused(
@@ -63,7 +70,7 @@ pub fn refuse_from_lane(repo: &Repo, refusal: &LaneRefusal, in_lane: bool) -> Re
             &refusal.spoken(),
             &format!("{what} from outside the lane's own environment"),
             None,
-            None,
+            step,
         );
         bail!(
             "this is a lane's own environment, and {what} from outside it. ask the person \

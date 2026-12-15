@@ -1277,6 +1277,60 @@ fn a_failed_publish_is_a_doctor_note_until_a_good_one() {
     assert!(!said.contains("shared publish failed"), "{said}");
 }
 
+/// A publish into a share that is not mounted opens `publish.failed` in the
+/// problem log, a second failure adds no line, and the next good publish
+/// closes it with a `cleared` line.
+///
+/// Fails before the kind: the failure lived only in the record `doctor` reads,
+/// which the next good publish overwrote, so the log never heard of it.
+#[test]
+fn a_failed_publish_opens_a_problem_until_a_good_one_clears_it() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    // A folder under a regular file can never be made, whoever runs this.
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    let lines_of_kind = |kind: &str| -> Vec<String> {
+        fs::read_to_string(project.problem_log())
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&format!("  {kind}  ")))
+            .map(str::to_string)
+            .collect()
+    };
+
+    assert!(!project.spoolway(&["publish"]).status.success());
+    let opened = lines_of_kind("publish.failed");
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(
+        opened[0].contains(&format!("{} is not there", missing.display())),
+        "{}",
+        opened[0]
+    );
+    assert!(!opened[0].contains(" lasted="), "{}", opened[0]);
+
+    assert!(!project.spoolway(&["publish"]).status.success());
+    assert_eq!(lines_of_kind("publish.failed").len(), 1);
+
+    project.ok(&[
+        "config",
+        "set",
+        "shared.dir",
+        project.shared.to_str().unwrap(),
+    ]);
+    project.ok(&["publish"]);
+    let lines = lines_of_kind("publish.failed");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(
+        lines[1].contains(" lasted=") && lines[1].ends_with("cleared"),
+        "{}",
+        lines[1]
+    );
+}
+
 /// A failure after a good publish names the time of the good one.
 #[test]
 fn a_failure_names_the_last_good_publish() {

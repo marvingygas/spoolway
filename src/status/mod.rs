@@ -1643,12 +1643,7 @@ impl Board {
                             self.mode = BoardMode::ConfirmUnqueue(fresh)
                         }
                         Err(err) => {
-                            note_refused(
-                                repo,
-                                "unqueue",
-                                head_id(&confirm),
-                                &format!("{err:#}"),
-                            );
+                            note_refused(repo, "unqueue", head_id(&confirm), &format!("{err:#}"));
                             self.mode = BoardMode::ConfirmUnqueue(UnqueueConfirm {
                                 error: Some(format!("{err:#}")),
                                 ..confirm
@@ -16115,6 +16110,35 @@ mod tests {
         let task = repo.task("release").unwrap();
         assert!(task.front.hook_skipped.is_none());
         assert_eq!(crate::tracking::exit_code(&repo, &task, DONE), None);
+    }
+
+    /// A refusal a board panel shows is also written to the problem log as
+    /// `board.refused`, with the task, the panel and the reason. Before the
+    /// kind existed it reached the panel and nothing else, so a refusal that
+    /// closed with the panel left no trace.
+    #[test]
+    fn a_refusal_a_panel_shows_is_written_to_the_problem_log() {
+        use crate::pipeline::DONE;
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("skip-hook-panel-refusal-logged");
+        let pipelines = Pipelines::builtin();
+        hook_failed_task(&repo, "release", DONE, None);
+        let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k')]);
+
+        let mut task = repo.task("release").unwrap();
+        task.front.hook_paused = None;
+        task.front.hook_error = None;
+        task.set_stage(DONE, Some("hook run forgotten by `spoolway resume`"));
+        task.save().unwrap();
+        board.on_key(&repo, &pipelines, Key::Enter).unwrap();
+
+        let log = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        let line = log
+            .lines()
+            .find(|line| line.contains("board.refused"))
+            .unwrap_or_else(|| panic!("no board.refused line in:\n{log}"));
+        assert!(line.contains("task=release panel=skip"), "{line}");
+        assert!(line.contains("no longer held by its `done` hook"), "{line}");
     }
 
     /// A task stopped again by another hook while the panel was open — the

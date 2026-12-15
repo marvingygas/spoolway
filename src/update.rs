@@ -187,7 +187,10 @@ where
         }
 
         Upgrade::Unmanaged(version, said) => {
-            note_failed(cwd, &format!("installing spoolway {version} failed: {said}"));
+            note_failed(
+                cwd,
+                &format!("installing spoolway {version} failed: {said}"),
+            );
             println!(
                 "spoolway {version} is out. This binary was not installed by npm, so upgrade it"
             );
