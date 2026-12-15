@@ -45,14 +45,19 @@ pub(crate) enum Key {
     /// character without a mode that reads literal characters mistaking it
     /// for one typed on purpose.
     Backspace,
+    /// A key the screens have no meaning for, such as Delete, Home or End,
+    /// read whole so none of its bytes arrive as typed text. A screen that
+    /// matches keys exhaustively should treat it as no key at all.
+    Unknown,
     Char(char),
 }
 
-/// How long [`read_escape`] waits for a second byte before deciding a lone
-/// `Esc` was the whole thing. Long enough that a real `\x1b[X` sequence,
-/// whose bytes a terminal sends back to back, is never mistaken for two
-/// separate keys; short enough that nobody perceives the wait after an
-/// actual Escape press.
+/// How long [`read_escape`] waits for each byte after an escape, and
+/// [`read_utf8_tail`] for each continuation byte of a multi-byte character,
+/// before deciding the key has ended. Long enough that a real
+/// `\x1b[X` sequence, whose bytes a terminal sends back to back, is never
+/// mistaken for two separate keys; short enough that nobody perceives the wait
+/// after an actual Escape press.
 const ESCAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A reader that can say whether its next byte is already there, so
@@ -458,18 +463,84 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
         Ok(_) => {}
     }
     Some(match byte[0] {
-        0x1b => read_escape(input).unwrap_or(Key::Esc),
+        0x1b => match read_escape(input) {
+            Escape::Key(key) => key,
+            Escape::Lone => Key::Esc,
+            // Reported rather than skipped. Reading on for the next key here
+            // would block with no bound, and a live screen only calls
+            // `read_key` once a byte is ready, so it would stop refreshing
+            // until another key was pressed. `None` stays the end of input.
+            Escape::Unknown => Key::Unknown,
+        },
         b'\r' | b'\n' => Key::Enter,
         b'\t' => Key::Tab,
         0x7f => Key::Backspace,
+        c @ (0xc2..=0xf4) => read_utf8_tail(input, c),
         c => Key::Char(c as char),
     })
 }
 
-/// The rest of a `\x1b[X` arrow sequence, or a `\x1b[N~` page sequence, once
-/// the leading escape has already been read. `None` for anything else escape
-/// can start — including the escape simply running out at end of input —
-/// which `read_key` reads back as a bare `Esc`.
+/// The rest of a multi-byte UTF-8 character whose first byte `lead` has
+/// already been read, as one `Key::Char`. Without this each byte of `ä` came
+/// back as its own Latin-1 key and a text box showed `Ã¤`.
+///
+/// Each continuation byte is waited for with [`PollableRead::byte_pending`]
+/// rather than a plain read, for the reason [`read_escape`] gives: a first
+/// byte whose followers never arrive must not freeze the screen. A character
+/// that is cut short, or whose followers are not continuation bytes, reads as
+/// U+FFFD. Reading stops at the first byte that is not a continuation byte.
+/// That one byte is consumed with the broken character, because the reader
+/// cannot look at a byte without taking it, but nothing after it is touched.
+///
+/// Only `0xC2..=0xF4` reach here, the bytes that can start a valid character.
+/// `0xC0`, `0xC1` and `0xF5` upward can never start one, and a lone
+/// `0x80..=0xBF` continuation byte starts nothing, so `read_key` keeps
+/// decoding those as it always did.
+fn read_utf8_tail(input: &mut impl PollableRead, lead: u8) -> Key {
+    let len = match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    let mut bytes = vec![lead];
+    while bytes.len() < len {
+        let Some(byte) = read_pending_byte(input) else {
+            break;
+        };
+        if byte & 0xc0 != 0x80 {
+            // Not a continuation byte: the character is broken here, and
+            // reading on would swallow keys that were never part of it.
+            break;
+        }
+        bytes.push(byte);
+    }
+    let decoded = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.chars().next());
+    Key::Char(decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+/// What follows an escape byte.
+enum Escape {
+    /// A sequence the screens know: an arrow or a page key.
+    Key(Key),
+    /// A whole sequence no screen knows, such as Delete, Home or End. It has
+    /// been read to its last byte so none of it is left to be typed.
+    Unknown,
+    /// No sequence at all: a bare `Esc`.
+    Lone,
+}
+
+/// The rest of an escape sequence, once the leading escape has already been
+/// read: an arrow (`\x1b[A`), a page key (`\x1b[5~`), or any other sequence
+/// of the `\x1b[` or `\x1bO` families, which is read whole and reported as
+/// [`Escape::Unknown`]. [`Escape::Lone`] is anything else escape can start,
+/// including the escape simply running out at end of input, which `read_key`
+/// reads back as a bare `Esc`.
+///
+/// Reading an unknown sequence to its end matters because its tail is made of
+/// printable bytes. Delete is `\x1b[3~`, and stopping after the `3` left a
+/// `~` to be typed into a text box; Home as `\x1bOH` left an `H`.
 ///
 /// The read that used to sit here first, unconditionally, is exactly what
 /// froze the screen on a lone Escape press: on a real tty that read blocks
@@ -477,42 +548,69 @@ pub(crate) fn read_key(input: &mut impl PollableRead) -> Option<Key> {
 /// `Esc`. Worse, the next key the person actually meant — typed once the
 /// screen looked frozen — landed in that same blocked read and was thrown
 /// away here as "not `[`", never reaching the caller as its own keystroke.
-/// Waiting on [`PollableRead::byte_pending`] first turns that indefinite
-/// block into a bounded one: nothing arrives inside `ESCAPE_TIMEOUT`, this
-/// gives up and reads back as a bare `Esc`, and the very next keystroke is
+/// Every byte here is therefore waited for with [`PollableRead::byte_pending`]
+/// first. That turns an indefinite block into a bounded one: nothing arrives
+/// inside `ESCAPE_TIMEOUT`, this gives up, and the very next keystroke is
 /// still sitting unread for the next call to pick up.
-pub(crate) fn read_escape(input: &mut impl PollableRead) -> Option<Key> {
-    if !input.byte_pending(ESCAPE_TIMEOUT) {
-        return None;
+fn read_escape(input: &mut impl PollableRead) -> Escape {
+    let Some(introducer) = read_pending_byte(input) else {
+        return Escape::Lone;
+    };
+    match introducer {
+        // `\x1bO` carries exactly one more byte: Home and End on many
+        // terminals, and F1 to F4.
+        b'O' => match read_pending_byte(input) {
+            Some(_) => Escape::Unknown,
+            None => Escape::Lone,
+        },
+        b'[' => read_csi(input),
+        _ => Escape::Lone,
     }
-    let mut byte = [0u8; 1];
-    if input.read(&mut byte).unwrap_or(0) == 0 || byte[0] != b'[' {
-        return None;
-    }
-    if input.read(&mut byte).unwrap_or(0) == 0 {
-        return None;
-    }
-    match byte[0] {
-        b'A' => Some(Key::Up),
-        b'B' => Some(Key::Down),
-        b'C' => Some(Key::Right),
-        b'D' => Some(Key::Left),
-        // Page up (`\x1b[5~`) and page down (`\x1b[6~`) carry one more byte
-        // than an arrow does — the tilde that closes a numbered CSI
-        // sequence — so it has to be read and checked before the digit
-        // ahead of it can be trusted to mean either key.
-        digit @ (b'5' | b'6') => {
-            if input.read(&mut byte).unwrap_or(0) == 0 || byte[0] != b'~' {
-                return None;
-            }
-            Some(if digit == b'5' {
-                Key::PageUp
+}
+
+/// The rest of a `\x1b[` sequence. A CSI sequence is parameter bytes
+/// (`0x30..=0x3f`, the digits and `;`), then intermediate bytes
+/// (`0x20..=0x2f`), then one final byte (`0x40..=0x7e`) that ends it. Reading
+/// stops after the final byte, which is consumed with the rest.
+fn read_csi(input: &mut impl PollableRead) -> Escape {
+    let mut params = Vec::new();
+    loop {
+        let Some(byte) = read_pending_byte(input) else {
+            // Cut short. With nothing after the `[` it is a bare `Esc` as it
+            // always was; with parameters read it is an unknown key, whose
+            // bytes must not be typed.
+            return if params.is_empty() {
+                Escape::Lone
             } else {
-                Key::PageDown
-            })
+                Escape::Unknown
+            };
+        };
+        match byte {
+            0x20..=0x3f => params.push(byte),
+            b'A' if params.is_empty() => return Escape::Key(Key::Up),
+            b'B' if params.is_empty() => return Escape::Key(Key::Down),
+            b'C' if params.is_empty() => return Escape::Key(Key::Right),
+            b'D' if params.is_empty() => return Escape::Key(Key::Left),
+            // Page up (`\x1b[5~`) and page down (`\x1b[6~`): the tilde closes
+            // a numbered CSI sequence, so the digit before it only means a
+            // page key once the tilde is seen.
+            b'~' if params == b"5" => return Escape::Key(Key::PageUp),
+            b'~' if params == b"6" => return Escape::Key(Key::PageDown),
+            // Any other final byte ends an unknown key, such as Delete's `~`
+            // after a `3` or Home's `H`. A byte outside the CSI grammar is
+            // taken as the end too, rather than read on past it.
+            _ => return Escape::Unknown,
         }
-        _ => None,
     }
+}
+
+/// One byte of `input`, if it arrives within `ESCAPE_TIMEOUT`.
+fn read_pending_byte(input: &mut impl PollableRead) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    if !input.byte_pending(ESCAPE_TIMEOUT) || input.read(&mut byte).unwrap_or(0) == 0 {
+        return None;
+    }
+    Some(byte[0])
 }
 
 /// The fallback pane size every redrawing screen already falls back to for
@@ -2710,6 +2808,144 @@ mod tests {
             read_key(&mut input),
             Some(Key::Down),
             "a burst \\x1b[B must decode as Down, not a bare Esc with the rest dropped"
+        );
+    }
+
+    /// A key the screens give no meaning to is read whole. Delete, Home and
+    /// End, in both the `ESC [` and the `ESC O` forms a terminal may send,
+    /// never reach a screen as `Esc` (which would back out of it) or as the
+    /// typed characters left over from the sequence (`~`, `H`, `F`). The
+    /// key that follows is still read as its own key.
+    #[test]
+    fn an_unknown_key_sequence_is_read_whole_and_reaches_no_screen_as_esc_or_text() {
+        for (name, sequence) in [
+            ("Delete", "\x1b[3~"),
+            ("Home", "\x1b[H"),
+            ("Home", "\x1bOH"),
+            ("End", "\x1b[F"),
+            ("End", "\x1bOF"),
+        ] {
+            let mut input = keys(&format!("{sequence}x"));
+            let mut read = Vec::new();
+            while let Some(key) = read_key(&mut input) {
+                read.push(key);
+            }
+            assert!(
+                !read.contains(&Key::Esc),
+                "{name} {sequence:?} must not read as Esc: {read:?}"
+            );
+            let typed: Vec<_> = read
+                .iter()
+                .filter(|key| matches!(key, Key::Char(_)))
+                .collect();
+            assert_eq!(
+                typed,
+                [&Key::Char('x')],
+                "{name} {sequence:?} must leave only the following 'x' as typed text: {read:?}"
+            );
+            assert_eq!(
+                read.last(),
+                Some(&Key::Char('x')),
+                "{name} {sequence:?} must leave the following key readable: {read:?}"
+            );
+        }
+    }
+
+    /// An unknown key comes back as a key of its own, not as a wait for the
+    /// next one. A live screen calls `read_key` only once a byte is ready, so
+    /// reading on past Delete would stop its refresh until another key was
+    /// pressed. The input here ends right after the sequence, so a reader that
+    /// skipped it would return `None` instead.
+    #[test]
+    fn an_unknown_key_sequence_returns_without_waiting_for_the_next_key() {
+        let mut input = keys("\x1b[3~");
+        assert_eq!(read_key(&mut input), Some(Key::Unknown));
+        assert_eq!(read_key(&mut input), None);
+    }
+
+    /// A sequence that stops part-way is still one key. With parameters read
+    /// (`ESC [ 3`, a Delete cut short) it is unknown, so its digit is not
+    /// typed. With nothing after the bracket or the `O` it is a bare `Esc`, as
+    /// it was before unknown keys were read whole.
+    #[test]
+    fn a_cut_short_escape_sequence_is_unknown_or_a_bare_esc() {
+        let mut input = keys("\x1b[3");
+        assert_eq!(read_key(&mut input), Some(Key::Unknown));
+        assert_eq!(read_key(&mut input), None);
+        for sequence in ["\x1b[", "\x1bO"] {
+            let mut input = keys(sequence);
+            assert_eq!(read_key(&mut input), Some(Key::Esc), "{sequence:?}");
+            assert_eq!(read_key(&mut input), None, "{sequence:?}");
+        }
+    }
+
+    /// A character outside ASCII arrives as one key, whatever its width in
+    /// bytes: two for `ä`, three for `€`, four for `🙂`. A text box then
+    /// shows what was typed, not one stray character per byte.
+    #[test]
+    fn a_multi_byte_utf8_character_is_read_as_one_key() {
+        for c in ['ä', '€', '🙂'] {
+            let mut input = keys(&c.to_string());
+            assert_eq!(
+                read_key(&mut input),
+                Some(Key::Char(c)),
+                "{c:?} ({} bytes) must be one key",
+                c.len_utf8()
+            );
+            assert_eq!(read_key(&mut input), None, "{c:?} must leave no extra keys");
+        }
+    }
+
+    /// A multi-byte character in the middle of typing does not disturb the
+    /// keys around it.
+    #[test]
+    fn a_multi_byte_utf8_character_between_ascii_keys_leaves_them_intact() {
+        let mut input = keys("a€b");
+        assert_eq!(read_key(&mut input), Some(Key::Char('a')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('€')));
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte followed by bytes that are not continuation bytes breaks
+    /// only the one character and the byte that broke it: the keys after
+    /// that are still read.
+    #[test]
+    fn a_stray_utf8_first_byte_does_not_swallow_the_keys_after_it() {
+        let mut input = std::io::Cursor::new(vec![0xE2, b'a', b'b']);
+        assert_eq!(
+            read_key(&mut input),
+            Some(Key::Char(char::REPLACEMENT_CHARACTER))
+        );
+        assert_eq!(read_key(&mut input), Some(Key::Char('b')));
+    }
+
+    /// A first byte of a multi-byte character whose continuation bytes never
+    /// arrive does not block the screen: the read returns a key anyway.
+    #[test]
+    fn a_utf8_first_byte_with_no_continuation_does_not_block_the_screen() {
+        use std::os::unix::io::FromRawFd;
+        let (read_end, write_end) = pipe();
+        // SAFETY: `read_end` is a pipe read fd this test owns and hands off
+        // to `File`, which becomes responsible for closing it.
+        let mut input = PipeRead(unsafe { std::fs::File::from_raw_fd(read_end) });
+        // SAFETY: `write_end` is this test's own live pipe fd, kept open so
+        // the reader sees a quiet terminal rather than end of input.
+        unsafe {
+            libc::write(write_end, [0xE2u8].as_ptr().cast(), 1);
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let key = read_key(&mut input);
+            let _ = tx.send(key);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        close(write_end);
+        reader.join().unwrap();
+
+        assert!(
+            matches!(got, Ok(Some(Key::Char(_)))),
+            "a lone first byte must still come back as a key, got {got:?}"
         );
     }
 
