@@ -1,6 +1,6 @@
 ---
 domain: problem-log
-covers: ["src/problem_log.rs", "src/problem_open.rs"]
+covers: ["src/problem_log.rs", "src/problem_open.rs", "src/tool_versions.rs"]
 ---
 
 # The problem log
@@ -86,7 +86,13 @@ The `route.loop-spent` kind carries `step=` with the step whose `loop:` budget i
 
 The `git.fetch-failed` kind carries `base=`. Its sentence holds git's message, or says the fetch was stopped, and says what the cut uses instead: the base as last fetched, the local branch, or that this checkout has no such branch. It is opened by a failed or stopped fetch of a base. It is cleared by the next fetch of that base that works, or once no queued task names that base any more. A checkout with no `origin` never opens it, and neither does a base that `origin` does not have, such as a branch that only this checkout holds.
 
-Every dispatcher start opens its run with `dispatcher.started`. Its `pid=` is the new dispatcher, and its sentence names the tools the run uses: herdr, each agent CLI a step of a loaded pipeline runs, and the operating system with its kernel. A tool that does not answer `--version` within three seconds is written as `unknown`. A start that is refused writes `dispatcher.refused` with the refusal's sentence, whether it was started in a terminal or from the board. The `lock.taken-over` kind carries `dead=` with the pid the stale `dispatch.pid` named, when it named one. The `lock.cleared` kind carries `lock=` with the file name of the task, ledger, publish or archive lock.
+Every dispatcher start opens its run with `dispatcher.started`. Its `pid=` is the new dispatcher, and its sentence names the tools the run uses: herdr, each agent CLI a step of a loaded pipeline runs, and the operating system with its kernel. A tool that does not answer `--version` within three seconds is written as `unknown`.
+
+```
+2026-12-15T17:21:09.412903551+01:00  dispatcher.started  v=0.20.0 pid=3479300  herdr 0.9.5, claude 2.1.294, linux 6.18.33.2-microsoft-standard-WSL2
+```
+
+A start that is refused writes `dispatcher.refused` with the refusal's sentence, whether it was started in a terminal or from the board. The `lock.taken-over` kind carries `dead=` with the pid the stale `dispatch.pid` named, when it named one. The `lock.cleared` kind carries `lock=` with the file name of the task, ledger, publish or archive lock.
 
 The `ledger.unbanked` kind carries `task=` and `step=`, and its sentence says whether the lane had no session or no transcript. The `model.unpriced` kind carries `model=`. It is opened by the first row of that model with no `cost_usd`, and cleared by the next row of the model that has a price, or by a dispatcher pass that finds the config now prices it.
 

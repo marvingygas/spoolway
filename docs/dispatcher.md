@@ -569,7 +569,8 @@ write them again.
 ```
 
 These are the lines a dispatcher's stop leaves. The table shows the kind, the fields and the
-sentence of each.
+sentence of each. A dispatcher also writes `dispatcher.started` when it starts, and
+`dispatcher.refused` when `spoolway dispatch` refuses to start. See [The problem log](problem-log.md).
 
 | Who writes it | When | The line reads |
 |---|---|---|
