@@ -1331,6 +1331,34 @@ fn a_failed_publish_opens_a_problem_until_a_good_one_clears_it() {
     );
 }
 
+/// Switching sharing off closes an open `publish.failed`: the share is often
+/// gone for good, and no publish that could close it runs once sharing is off.
+///
+/// Fails before the close on that path: a publish that answered "sharing is
+/// off" returned before it, and the line stayed open for good.
+#[test]
+fn turning_sharing_off_closes_a_failed_publish_problem() {
+    let project = Project::new(Some("https://github.com/acme/webshop"));
+    project.bank_ledger();
+    let blocker = project.base.join("blocker");
+    fs::write(&blocker, "a file").unwrap();
+    let missing = blocker.join("team");
+    project.ok(&["config", "set", "shared.dir", missing.to_str().unwrap()]);
+    project.ok(&["config", "set", "shared.person", "alice"]);
+    assert!(!project.spoolway(&["publish"]).status.success());
+
+    project.ok(&["config", "set", "shared.enabled", "false"]);
+    project.ok(&["publish"]);
+    let lines: Vec<String> = fs::read_to_string(project.problem_log())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("  publish.failed  "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[1].ends_with("cleared"), "{}", lines[1]);
+}
+
 /// A failure after a good publish names the time of the good one.
 #[test]
 fn a_failure_names_the_last_good_publish() {

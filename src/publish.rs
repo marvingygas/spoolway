@@ -1355,7 +1355,8 @@ impl Record {
 /// A good publish clears the last failure, so a record cannot go on naming a
 /// problem that has since been fixed. A sharing-off answer leaves the record
 /// as it is: nothing was tried. A failure also opens `publish.failed` in the
-/// problem log, which the same good publish closes.
+/// problem log, which the same good publish closes, and so does sharing being
+/// off.
 ///
 /// The record is read and written under the same one-per-VM lock as the
 /// publish. Without that, the timer's publish and one run from a shell could
@@ -1363,6 +1364,7 @@ impl Record {
 /// result written over by the other's older answer.
 pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
     if let Some(why) = off_reason(repo) {
+        close_failure_line(repo);
         return Ok(Outcome::Off(why));
     }
     let now = crate::clock::rfc3339(jiff::Timestamp::now());
@@ -1381,11 +1383,14 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
     // note about it comes from `notes`, which reads it before any publish.
     let mut record = Record::read(repo).unwrap_or_default();
     match &result {
-        Ok(Outcome::Off(_)) => return result,
+        Ok(Outcome::Off(_)) => {
+            close_failure_line(repo);
+            return result;
+        }
         Ok(Outcome::Wrote { .. }) => {
             record.last_good = Some(now);
             record.failure = None;
-            crate::problem_open::clear_kind(repo, crate::problem_log::Kind::PublishFailed);
+            close_failure_line(repo);
         }
         Err(err) => {
             let (cause, fix) = failure_of(repo, err);
@@ -1409,6 +1414,13 @@ pub fn publish_recorded(repo: &Repo) -> Result<Outcome> {
     }
     record.write(repo);
     result
+}
+
+/// Closes the `publish.failed` line, if one is open. Sharing turned off closes
+/// it as a good publish does: a person switches sharing off when the share is
+/// gone, and no publish that could close it runs after that.
+fn close_failure_line(repo: &Repo) {
+    crate::problem_open::clear_kind(repo, crate::problem_log::Kind::PublishFailed);
 }
 
 /// How every fix [`failure_of`] gives ends. The eval tab swaps it for the
