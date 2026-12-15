@@ -277,6 +277,10 @@ pub fn report(
     };
 
     let dependents = crate::dispatch::queue_dependents(repo, pipelines, &task)?;
+    // `route` is where a `--stage` the task cannot take, and a report from
+    // `blocked` with nowhere to go, are refused. Its refusal is the lane's to
+    // read like any other, so it is written down here, under the flag the
+    // lane typed.
     let routed = route(
         &mut task,
         pipeline,
@@ -285,7 +289,16 @@ pub fn report(
         unattended,
         args.stage.as_deref(),
         dependents,
-    )?;
+    )
+    .inspect_err(|err| {
+        refused(
+            match args.stage {
+                Some(_) => "spoolway report --stage",
+                None => "spoolway report",
+            },
+            &format!("{err:#}"),
+        );
+    })?;
     let mut destination = routed.destination;
     let gated = routed.gated;
     let pause_note = routed.pause_note;
@@ -6298,6 +6311,52 @@ mod tests {
              `spoolway resume b-noop --stage done`."
         );
         assert_eq!(std::fs::read_to_string(&task.path).unwrap(), before);
+    }
+
+    /// A lane's `--stage` that `route` refuses is written to the problem log
+    /// like the refusals before it. Before this, only the checks ahead of
+    /// `route` wrote `lane.refused-command`, and this one reached the lane's
+    /// stderr alone.
+    #[test]
+    fn a_lane_s_refused_stage_is_written_to_the_problem_log() {
+        let (repo, _root_guard) = unattended_fixture("staged-pass-refused-logged");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "confirm-dialog", &[]);
+        let pipelines = three_step_staffed_pipelines();
+
+        let mut task = queued(&repo, "confirm-dialog");
+        task.bank_launch(crate::pipeline::QUEUED, "implement");
+        task.set_stage(crate::pipeline::BLOCKED, None);
+        task.front.blocked_from = Some("implement".into());
+        task.save().unwrap();
+        let args = ReportArgs {
+            task: Some("confirm-dialog".into()),
+            stage: Some("handover".into()),
+            pass: true,
+            fail: false,
+            block: false,
+            pause: false,
+            message: Some("done".into()),
+            handoff: vec![],
+        };
+        let log = || std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+
+        report(&repo, &pipelines, &args, None).expect_err("a stage never run is refused");
+        assert!(!log().contains("lane.refused-command"), "{}", log());
+
+        report(&repo, &pipelines, &args, Some(crate::pipeline::BLOCKED))
+            .expect_err("a lane's stage never run is refused");
+        let log = log();
+        let line = log
+            .lines()
+            .find(|line| line.contains("lane.refused-command"))
+            .expect("the lane's refusal is written");
+        assert!(line.contains("task=confirm-dialog step=blocked"), "{line}");
+        assert!(line.contains("`spoolway report --stage`"), "{line}");
+        assert!(line.contains("has never been at `handover`"), "{line}");
     }
 
     /// The other half of the mockup: naming a step this task has never run a

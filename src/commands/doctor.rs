@@ -33,7 +33,7 @@ enum Row {
     /// failure. `verbose_only` marks the ones that describe the machine this
     /// ran on rather than the project, which the short report leaves out.
     /// `check` names the finding for the problem log's `doctor.finding`, for a
-    /// note whose first words would make a poor name.
+    /// note whose whole text would make a poor name.
     Note {
         text: String,
         verbose_only: bool,
@@ -358,8 +358,8 @@ pub(crate) fn checked_findings(
 /// that passed.
 ///
 /// Each warning comes with the name of the check it came from: a failed
-/// check's label, a named note's own name, and for any other note the words
-/// it opens with. A name is lowercase words joined by `-`, with no
+/// check's label, a named note's own name, and for any other note its whole
+/// text. A name is lowercase words joined by `-`, with no
 /// punctuation, so it is one word in a log line.
 fn checked_warnings_from_rows(
     rows: Vec<Row>,
@@ -387,29 +387,23 @@ fn checked_warnings_from_rows(
         .collect()
 }
 
-/// How many words of a finding's text name its check, when it has no name of
-/// its own.
-const CHECK_NAME_WORDS: usize = 4;
-
-/// `text` as a check name: its first [`CHECK_NAME_WORDS`] words, lowercase,
-/// with everything but letters and digits turned into `-`.
+/// `text` as a check name: all of it, lowercase, with every run of characters
+/// that are not letters or digits turned into one `-`.
+///
+/// The whole text is kept, not its opening words. A condition in the problem
+/// log is keyed by its check, and many findings open alike: every pipeline's
+/// missing task template, every agent with an uncapped model. Cut short, they
+/// would share one name, and all but the first would never open a line.
 fn check_name(text: &str) -> String {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .take(CHECK_NAME_WORDS)
-        .map(|word| {
-            word.chars()
-                .map(|c| match c.is_ascii_alphanumeric() {
-                    true => c.to_ascii_lowercase(),
-                    false => '-',
-                })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_string()
-        })
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.join("-")
+    let mut name = String::new();
+    for c in text.chars() {
+        match c.is_ascii_alphanumeric() {
+            true => name.push(c.to_ascii_lowercase()),
+            false if !name.is_empty() && !name.ends_with('-') => name.push('-'),
+            false => {}
+        }
+    }
+    name.trim_end_matches('-').to_string()
 }
 
 /// [`branch_and_forge_checks`]'s own first check, alone: whether the branch
@@ -6756,6 +6750,42 @@ mod tests {
                 Warning::Setting("unattended has no ceiling".into()),
             ]
         );
+    }
+
+    /// Findings that open alike still get distinct check names. Every
+    /// pipeline's missing task template reads the same up to its name, and a
+    /// problem-log condition is keyed by its check, so a shared name would
+    /// leave all but the first without a line. Before the name was the whole
+    /// text, both of these were `task-template-of-pipeline`.
+    #[test]
+    fn findings_that_open_alike_get_distinct_check_names() {
+        let rows = vec![
+            Row::Fail {
+                label: "task template of pipeline `alpha`".into(),
+                why: "missing".into(),
+            },
+            Row::Fail {
+                label: "task template of pipeline `beta`".into(),
+                why: "missing".into(),
+            },
+            Row::Note {
+                text: "nothing caps `m` on agent `a`, and x will run on it".into(),
+                verbose_only: false,
+                check: None,
+            },
+            Row::Note {
+                text: "nothing caps `m` on agent `b`, and x will run on it".into(),
+                verbose_only: false,
+                check: None,
+            },
+        ];
+        let names: Vec<String> = checked_warnings_from_rows(rows, 0..0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let distinct: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(distinct.len(), 4, "check names collide: {names:?}");
+        assert_eq!(names[0], "task-template-of-pipeline-alpha");
     }
 
     /// Acceptance criterion 1: with an active override layer on top of an

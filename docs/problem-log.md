@@ -104,7 +104,7 @@ A command that stops because `config.toml` or a pipeline does not parse opens `c
 
 A retired key in `config.toml` and an override that no longer applies open `config.retired-key`, one for each `key=`. A key in the config is named by its dotted path. An override is named by its target, then the keys it set. The condition closes when a command loads the setup without it.
 
-The warnings gate that `spoolway dispatch` and the board show before a start opens `doctor.finding` for each finding it shows, with `check=` naming the check. The check of a failed check is its label. A note has its own name where it has one, such as `retention`, and otherwise the first four words of its text. The line closes when the gate no longer shows the finding.
+The warnings gate that `spoolway dispatch` and the board show before a start opens `doctor.finding` for each finding it shows, with `check=` naming the check. The check of a failed check is its label. A note has its own name where it has one, such as `retention`, and otherwise the whole of its text, in lowercase words joined by `-`. The line closes when the gate no longer shows the finding.
 
 ```
 2026-12-15T17:21:09.913550210+01:00  doctor.finding  v=0.20.0 check=retention  housekeeping.retention_days is 0, so the problem log and every run log are kept forever — set a window: spoolway config set housekeeping.retention_days 30

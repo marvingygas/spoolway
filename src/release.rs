@@ -731,7 +731,7 @@ fn status_within(command: &mut Command, deadline: Duration) -> Option<std::proce
 /// copied on instead, and the last of it comes back with the exit status for
 /// the problem log.
 pub fn brew_upgrade() -> std::io::Result<(std::process::ExitStatus, String)> {
-    use std::io::{BufRead, Write};
+    use std::io::{Read, Write};
 
     let mut child = Command::new("brew")
         .args(["upgrade", BREW_FORMULA])
@@ -739,19 +739,22 @@ pub fn brew_upgrade() -> std::io::Result<(std::process::ExitStatus, String)> {
         .spawn()?;
     // brew's stdout still goes straight to the terminal. Its stderr is passed
     // on as it arrives, byte for byte, and also kept, so the failure that
-    // follows can say what brew said. It is read to the end whatever it holds:
-    // a pipe nobody drains stalls brew itself.
+    // follows can say what brew said. It is forwarded chunk by chunk rather
+    // than line by line: brew redraws its download bar with carriage returns
+    // and no newline, so a line reader would hold the bar back until the
+    // download ended. It is read to the end whatever it holds: a pipe nobody
+    // drains stalls brew itself.
     let mut said = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let mut stderr = std::io::BufReader::new(stderr);
-        let mut line = Vec::new();
-        while stderr
-            .read_until(b'\n', &mut line)
-            .is_ok_and(|read| read > 0)
-        {
-            let _ = std::io::stderr().write_all(&line);
-            said.extend_from_slice(&line);
-            line.clear();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut chunk = [0u8; 4096];
+        while let Ok(read) = stderr.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            let mut out = std::io::stderr();
+            let _ = out.write_all(&chunk[..read]);
+            let _ = out.flush();
+            said.extend_from_slice(&chunk[..read]);
         }
     }
     let status = child.wait()?;
