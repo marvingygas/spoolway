@@ -19377,6 +19377,51 @@ mod tests {
         assert!(read("uncut").unwrap().contains("starts_from: main"));
     }
 
+    /// A `starts_from:` a person wrote into the task they queued survives
+    /// the cut and the unqueue, so the redo is cut from the branch they chose.
+    /// A task queued with none, whose cut stamped one, comes back with none.
+    #[test]
+    fn unqueue_of_a_cut_task_keeps_the_starts_from_its_person_wrote() {
+        let (repo, _root_guard) = fixture("unqueue-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-x"]).unwrap();
+        let path = repo.root.join(".given-doc.md");
+        std::fs::write(
+            &path,
+            "---\nid: given\ntitle: given, done\ngroup: demo\npipeline: default\n\
+             starts_from: feature-x\n---\n## Goal\n\nDo the thing.\n",
+        )
+        .unwrap();
+        let args = crate::cli::QueueAddArgs {
+            from: vec![path.display().to_string()],
+            base: Some("group/demo".to_string()),
+            dry_run: false,
+            no_tracking: Vec::new(),
+        };
+        crate::commands::queue_add(&repo, &Pipelines::builtin(), &args, &repo.root, false)
+            .unwrap();
+        add_to(&repo, "stamped", &[], None, Some("stamped"));
+        // The cut: a run and a base commit, and `starts_from:` recorded as the
+        // branch used. A person's own value is left as it was written.
+        let mut given = repo.task("given").unwrap();
+        given.front.run = Some("run-given".into());
+        given.front.base_commit = Some("abc123".into());
+        given.save().unwrap();
+        let mut stamped = repo.task("stamped").unwrap();
+        stamped.front.run = Some("run-stamped".into());
+        stamped.front.base_commit = Some("abc123".into());
+        stamped.front.starts_from = Some("group/demo".into());
+        stamped.save().unwrap();
+
+        unqueue_task(&repo, "given").unwrap();
+        unqueue_task(&repo, "stamped").unwrap();
+
+        let read = |id: &str| {
+            std::fs::read_to_string(repo.pending_dir().join(format!("{id}.md"))).unwrap()
+        };
+        assert!(read("given").contains("starts_from: feature-x"));
+        assert!(!read("stamped").contains("starts_from"));
+    }
+
     /// A task unqueued while it sits at the pause its own `gate_at:` raised
     /// goes back to pending still carrying `gate_at:`, so the redo stops at
     /// the same step again. A task paused for any other reason, or never gated,
