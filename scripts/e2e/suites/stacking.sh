@@ -693,10 +693,12 @@ fi
 PENDING="$SPOOLWAY_PROJECT_HOME/pending"
 mkdir -p "$PENDING"
 task_doc "$PENDING/menu-head.md" menu-head "$BODY" "group: menu-stack" "base: plan/live"
-depends_on_open() { screen_last_frame | grep -qF "╭─ depends on for menu-head"; }
-depends_on_listed() {
-  depends_on_open && ! screen_last_frame | grep -qF "checking pull requests…"
-}
+# Waited for by the `sibb` row itself, not by `checking pull requests…` going
+# missing: a frame repaints only what changed, so a frame drawn while the
+# picker still waits can leave that row out, and an `enter` sent then lands on
+# an empty list and picks nothing. The row replaces the waiting line, so a
+# frame showing it was drawn after the list came back.
+depends_on_listed() { screen_last_frame | grep -qE "sibb +sib-b"; }
 MENU_LOG="$LIVE/depends-on.out"
 screen_start "$MENU_LOG"
 # `→` onto the tasks pane, `o`, `↓` three times past edit pipeline and
