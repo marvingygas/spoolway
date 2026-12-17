@@ -112,4 +112,16 @@ unblocker_laps=$(grep -c "→ \`blocked\`" "$SPOOLWAY_PROJECT_HOME/queue/strayed
 if [ "${unblocker_laps:-0}" -eq 1 ]; then ok "and the unblocker was sent only once"
 else bad "and the unblocker was sent only once ($unblocker_laps arrivals at \`blocked\`)"; fi
 
+# The park is still a cleanup hold, so only cleanup is left. Once the worktree
+# is back on its branch, the plain resume the hold prints sends the task to
+# `done`, and `create-pr` does not run a second time.
+strayed_branch=$(grep '^branch:' "$SPOOLWAY_PROJECT_HOME/queue/strayed.md" | awk '{print $2}')
+git -C "$(worktree_of strayed)" checkout -q "$strayed_branch"
+says "a plain resume of the hold goes back to done" "strayed: -> done" "$SPOOLWAY" resume strayed
+if drive_and_hold strayed gone 120; then ok "and cleanup archives the task"
+else bad "and cleanup archives the task (at \`$(stage_of strayed)\`)"; front strayed | tail -25 | sed 's/^/        /'; fi
+create_pr_runs=$(grep -c "→ \`create-pr\`" "$SPOOLWAY_PROJECT_HOME/archive/strayed.md" 2>/dev/null)
+if [ "${create_pr_runs:-0}" -eq 1 ]; then ok "and create-pr ran only once"
+else bad "and create-pr ran only once ($create_pr_runs arrivals at \`create-pr\`)"; fi
+
 finish

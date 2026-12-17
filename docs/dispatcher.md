@@ -2388,8 +2388,11 @@ that reason is already there below the last `Cleared` line. A resume writes a `C
 so the same hold met after a resume sends the unblocker again. A pipeline with no `blocked`
 step, and an attended run, hold on `blocked` every time.
 
-Put the work on `task/<id>`, or finish or abort the operation, then resume the task. Cleanup
-runs again when the task reaches `done`. A borrowed checkout is not checked, because it is yours.
+Put the work on `task/<id>`, or finish or abort the operation, then resume the task. A plain
+`spoolway resume <task>` sends it straight back to `done`, held on `blocked` or parked on
+`paused`, because every step already passed. Cleanup then runs again, and no lane starts.
+`spoolway resume <task> --stage <step>` sends it to the step named instead. An unblocker's plain
+pass from the hold also goes to `done`. A borrowed checkout is not checked, because it is yours.
 
 ### A task cut without its parent's commits
 
