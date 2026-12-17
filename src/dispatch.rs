@@ -1819,7 +1819,10 @@ impl<'a> Dispatcher<'a> {
     /// between units of work — every test here included — passes `&mut ||
     /// {}`.
     pub fn pass(&mut self, tick: &mut dyn FnMut()) -> Result<Report> {
+        let runs = crate::command_step::Runs::new(&self.repo.commands_dir());
+        runs.note_pass();
         let outcome = self.run_pass(tick);
+        runs.note_pass();
         // The records are saved whatever came of the pass — error paths
         // included; the write itself is skipped when the file already holds
         // them, so a pass that changed nothing writes nothing. A `?` partway
@@ -6473,7 +6476,7 @@ impl<'a> Dispatcher<'a> {
                 // them apart is the number the step wrote down — and without it
                 // the task would sit here for as long as the dispatcher runs.
                 let limit = step.command_timeout();
-                let elapsed = runs.elapsed(&key).unwrap_or_default();
+                let elapsed = runs.awake_for(&key).unwrap_or_default();
                 if elapsed < limit {
                     return Ok(None);
                 }
@@ -7418,10 +7421,10 @@ impl<'a> Dispatcher<'a> {
             match runs.state(key) {
                 crate::command_step::RunState::Running => {
                     let limit = step.command_timeout();
-                    if runs.elapsed(key).unwrap_or_default() < limit {
+                    let elapsed = runs.awake_for(key).unwrap_or_default();
+                    if elapsed < limit {
                         continue;
                     }
-                    let elapsed = runs.elapsed(key).unwrap_or_default();
                     // The run is stopped only once its end is saved. A stopped
                     // run no longer reads as `Running`, so a line dropped by a
                     // write that lost to another would never be retried with
@@ -34262,7 +34265,7 @@ mod tests {
             }
         }
         let back = std::time::SystemTime::now() - by;
-        walk(&repo.home(), back);
+        walk(repo.home(), back);
     }
 
     /// A laptop that sleeps while a command step runs does not cost the step
@@ -34319,6 +34322,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A hung command is still stopped at its `timeout:` when the dispatcher
+    /// was awake all along. Passes ten seconds apart open no gap, so none of
+    /// the run's age is set aside, however many of them there are.
+    #[test]
+    fn passes_ten_seconds_apart_leave_a_hung_commands_timeout_alone() {
+        let (repo, _root_guard) = fixture("command-hung-awake");
+        add_task_with_worktree(&repo, "demo", "implement");
+        let mux = FakeMux::new(vec![]);
+        let pipelines = pipelines_running_for("sleep 300", false, Duration::from_secs(600));
+
+        Dispatcher::new(&repo, &pipelines, &mux)
+            .pass(&mut || {})
+            .unwrap();
+        let key = crate::command_step::Runs::key("implement", "demo");
+        let runs = crate::command_step::Runs::new(&repo.commands_dir());
+        let pid = runs.read_pid(&key).expect("the command is running");
+
+        // The run is eleven minutes old, but every pass since it started
+        // came ten seconds after the one before, so the last-pass record is
+        // fresh and only the pid file has aged.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.commands_dir().join(format!("{key}.pid")))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+        drop(file);
+        Dispatcher::new(&repo, &pipelines, &mux)
+            .pass(&mut || {})
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = crate::headless::alive(pid);
+        crate::headless::kill_group(pid);
+        assert!(!alive, "the hung command outlived its timeout");
     }
 
     // ------------------------------------------------------- serial command steps

@@ -271,6 +271,83 @@ impl Runs {
         Some(started.elapsed().unwrap_or(Duration::ZERO))
     }
 
+    /// A gap between two dispatch passes longer than this is read as the
+    /// machine having been asleep, not as a slow pass. Passes run at most a
+    /// minute apart while the dispatcher is awake (see
+    /// `dispatch::BUSY_POLL_CEILING`), so two minutes leaves a slow pass
+    /// room and still catches any suspend worth the name.
+    const SLEEP_GAP: Duration = Duration::from_secs(120);
+
+    /// Where the time of the last dispatch pass is kept: the modification
+    /// time of this file. It has no extension, so no listing of runs takes it
+    /// for one.
+    fn last_pass_path(&self) -> PathBuf {
+        self.dir.join(".last-pass")
+    }
+
+    /// Where the time a run spent with the dispatcher not running is kept, in
+    /// whole seconds. [`Runs::forget`] and [`Runs::prepare`] clear it, so a
+    /// later run of the same key starts with none.
+    fn slept_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.slept"))
+    }
+
+    fn slept(&self, key: &str) -> Duration {
+        let text = std::fs::read_to_string(self.slept_path(key)).unwrap_or_default();
+        Duration::from_secs(text.trim().parse().unwrap_or(0))
+    }
+
+    /// Record that a dispatch pass is running now, and set aside any gap
+    /// since the one before it as time no run was watched.
+    ///
+    /// A laptop that sleeps while a command runs wakes to a pid file that
+    /// looks hours old, and [`Runs::elapsed`] would read a healthy run as past
+    /// its `timeout:`. Only a gap *between* passes is set aside, never time
+    /// inside one, and only up to the run's own age, so a run that started
+    /// after the last pass is credited nothing for the part before it. A hung
+    /// command still times out: passes ten seconds apart never open a gap.
+    ///
+    /// Called at the start and at the end of a pass, so a long pass does not
+    /// read as a gap to the next one. A record that cannot be written costs
+    /// nothing worse than the old behaviour.
+    pub fn note_pass(&self) {
+        let last = std::fs::metadata(self.last_pass_path())
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if std::fs::create_dir_all(&self.dir).is_ok() {
+            let _ = std::fs::write(self.last_pass_path(), b"");
+        }
+        let Some(last) = last else { return };
+        let Ok(gap) = last.elapsed() else { return };
+        if gap <= Self::SLEEP_GAP {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "pid") {
+                continue;
+            }
+            let Some(key) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let Some(age) = self.elapsed(&key) else {
+                continue;
+            };
+            let credit = self.slept(&key) + gap.min(age);
+            let _ = std::fs::write(self.slept_path(&key), credit.as_secs().to_string());
+        }
+    }
+
+    /// How long this run has been going while the dispatcher was awake: its
+    /// [`Runs::elapsed`] less the gaps [`Runs::note_pass`] set aside. This is
+    /// the age a step's `timeout:` is read against.
+    pub fn awake_for(&self, key: &str) -> Option<Duration> {
+        Some(self.elapsed(key)?.saturating_sub(self.slept(key)))
+    }
+
     /// When this run started, as the pid file's timestamp, or the exit file's
     /// when only that is left. `None` if neither is on disk.
     fn started_at(&self, key: &str) -> Option<std::time::SystemTime> {
@@ -329,6 +406,7 @@ impl Runs {
         // be spawned into a dirty one, because the code it would be read by is
         // the one the last arrival left.
         self.files.clear(key)?;
+        let _ = std::fs::remove_file(self.slept_path(key));
         // Rolled aside rather than deleted — see [`Runs::prev_log_path`]. The
         // rename also leaves no log at `log_path`, which is what the wrapper's
         // `>>` append below needs: a fresh run must not open onto the tail of
@@ -752,6 +830,7 @@ impl Runs {
     pub fn forget(&self, key: &str) -> Result<()> {
         self.keep_the_group(key);
         self.files.clear(key)?;
+        let _ = std::fs::remove_file(self.slept_path(key));
         self.clear_kept(key);
         self.clear_kills(key)
     }
