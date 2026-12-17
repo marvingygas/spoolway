@@ -30160,6 +30160,64 @@ mod tests {
         });
     }
 
+    /// A cleanup hold stops a task at `done`, so a plain `spoolway resume`
+    /// of it goes back to `done` and runs only cleanup. It does not send the
+    /// task to the step it last reported from, which would start a new lane
+    /// for work that already passed.
+    #[test]
+    fn a_plain_resume_of_a_cleanup_hold_goes_back_to_done() {
+        let (repo, _root_guard) = fixture("cleanup-hold-resume");
+        let worktree = crate::scratch::root("dispatch-cleanup-hold-resume-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: publish\n  \
+                     - id: publish\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "publish".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
+
+        let resume = crate::cli::ResumeArgs {
+            task: "demo".into(),
+            stage: None,
+            message: None,
+            skip_hook: false,
+        };
+        crate::commands::resume_held_row(&repo, &pipelines, &resume).unwrap();
+
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::DONE,
+            "a plain resume of a cleanup hold goes to `done`, not the last step: {}",
+            reload(&path).body
+        );
+    }
+
     /// An unblocker's pass from `blocked` that goes to `done`, where cleanup
     /// then finds work it cannot commit, holds the task on `blocked` still
     /// naming the step it first stopped at (`document`). Held with the
