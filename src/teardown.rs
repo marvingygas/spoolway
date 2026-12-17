@@ -325,20 +325,20 @@ impl<'a> Dispatcher<'a> {
             // report` shares that, and a step may legitimately report mid-way.
             if let Some(off) = off_branch(task, Path::new(&worktree)) {
                 let found = &off.found;
-                let held = |at: &str| {
-                    format!(
-                        "reached `{}` but {found} in {} — held at `{at}` rather than \
-                         committing or removing anything",
-                        task.stage(),
-                        worktree.display(),
-                    )
-                };
-                let parked = self.hold_before_cleanup(
-                    task,
-                    &held(crate::pipeline::BLOCKED),
-                    &held(crate::pipeline::PAUSED),
-                    &off.reason,
-                )?;
+                let log = format!(
+                    "reached `{}` but {found} in {} — held at `{}` rather than \
+                     committing or removing anything",
+                    task.stage(),
+                    worktree.display(),
+                    crate::pipeline::BLOCKED,
+                );
+                let advice = format!(
+                    "put the work back on `{}` in {}, then: spoolway resume {}",
+                    task_branch(task),
+                    worktree.display(),
+                    task.id(),
+                );
+                let parked = self.hold_before_cleanup(task, &log, &advice, &off.reason)?;
                 let at = task.stage().to_string();
                 report.problems.push(
                     Problem::new(
@@ -367,17 +367,17 @@ impl<'a> Dispatcher<'a> {
                 task.log_status(note);
             }
             if outcome.is_unrecorded() {
-                let held = |at: &str| {
-                    format!(
-                        "reached `{}` with work that could not be committed — held at `{at}` \
-                         rather than tearing the worktree down",
-                        task.stage(),
-                    )
-                };
+                let log = format!(
+                    "reached `{}` with work that could not be committed — held at `{}` \
+                     rather than tearing the worktree down",
+                    task.stage(),
+                    crate::pipeline::BLOCKED,
+                );
+                let advice = crate::commands::unrecorded_hold_advice(task, &worktree);
                 let parked = self.hold_before_cleanup(
                     task,
-                    &held(crate::pipeline::BLOCKED),
-                    &held(crate::pipeline::PAUSED),
+                    &log,
+                    &advice,
                     crate::commands::UNRECORDED_HOLD_REASON,
                 )?;
                 let at = task.stage().to_string();
@@ -990,12 +990,13 @@ impl<'a> Dispatcher<'a> {
     /// parks the task on `paused` instead, and the answer is `true`: another
     /// unblocker would pass without fixing the git state and cleanup would
     /// hold again, every lap. `log` is the status line for a hold on
-    /// `blocked` and `parked_log` the one for the park.
+    /// `blocked`. The park writes `<id>: parked at `paused` — <reason>` with
+    /// `advice`, what a person does about it, indented beneath.
     fn hold_before_cleanup(
         &self,
         task: &mut Task,
         log: &str,
-        parked_log: &str,
+        advice: &str,
         reason: &str,
     ) -> Result<bool> {
         let back = self
@@ -1029,8 +1030,12 @@ impl<'a> Dispatcher<'a> {
         );
         if parked {
             crate::commands::park_repeated_hold(task, &back);
-            task.log_status(parked_log);
-            task.set_stage(crate::pipeline::PAUSED, Some(reason));
+            let entry = format!(
+                "{}: parked at `{}` — {reason}\n  {advice}",
+                task.id(),
+                crate::pipeline::PAUSED,
+            );
+            task.set_stage_with_entry(crate::pipeline::PAUSED, &entry);
         } else {
             task.log_status(log);
             task.set_stage(crate::pipeline::BLOCKED, Some(reason));

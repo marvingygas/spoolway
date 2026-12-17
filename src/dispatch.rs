@@ -30128,6 +30128,14 @@ mod tests {
             "no further unblocker starts"
         );
         assert!(worktree.join("left.txt").exists());
+        // The park says what stopped the task and what to do, in the log.
+        assert!(
+            task.body.contains("demo: parked at `paused` — ")
+                && task.body.contains("\n  ")
+                && task.body.contains("then: spoolway resume demo"),
+            "the park is logged with its advice: {}",
+            task.body
+        );
     }
 
     #[test]

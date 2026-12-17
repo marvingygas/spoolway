@@ -1248,6 +1248,29 @@ impl Task {
     /// relaunch after a lane died before saying anything calls that again
     /// without calling this again, and costs a prompt rather than a round.
     pub fn set_stage(&mut self, stage: &str, message: Option<&str>) {
+        self.enter_stage(stage);
+        let line = match message {
+            Some(m) if !m.trim().is_empty() => {
+                format!("→ `{}`: {}", stage, m.trim().replace('\n', " "))
+            }
+            _ => format!("→ `{stage}`"),
+        };
+        self.log_status(&line);
+    }
+
+    /// [`Task::set_stage`] with `entry` as the whole `## Status Log` entry
+    /// instead of the arrival line.
+    ///
+    /// For a park that says in its own words, and with advice under it, why
+    /// the task stopped where it did: the arrow line would only repeat it.
+    /// The move banks the same round and clears the same marks.
+    pub fn set_stage_with_entry(&mut self, stage: &str, entry: &str) {
+        self.enter_stage(stage);
+        self.log_status(entry);
+    }
+
+    /// The bookkeeping of a move to `stage`, shared by the two writers above.
+    fn enter_stage(&mut self, stage: &str) {
         let from = std::mem::replace(&mut self.front.stage, stage.to_string());
         *self
             .front
@@ -1283,14 +1306,6 @@ impl Task {
         // A new visit to `stage`: the next `save` clears its old run. See
         // [`Task::save`].
         self.arrived_at.set(stage);
-
-        let line = match message {
-            Some(m) if !m.trim().is_empty() => {
-                format!("→ `{}`: {}", stage, m.trim().replace('\n', " "))
-            }
-            _ => format!("→ `{stage}`"),
-        };
-        self.log_status(&line);
     }
 
     /// Move to `stage` and log why, without banking a lap.

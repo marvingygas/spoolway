@@ -375,11 +375,19 @@ pub fn report(
         } else {
             crate::pipeline::BLOCKED
         };
-        task.log_status(&format!(
-            "`{current}` reported `{outcome}`, but the worktree holds work that could \
-             not be committed — holding at `{held_at}` rather than letting `{destination}` \
-             tear it down",
-        ));
+        if repeated {
+            let worktree = task.front.worktree_path.clone().unwrap_or_default();
+            let advice = unrecorded_hold_advice(&task, &worktree);
+            task.log_status(&format!(
+                "{id}: parked at `{held_at}` — {UNRECORDED_HOLD_REASON}\n  {advice}"
+            ));
+        } else {
+            task.log_status(&format!(
+                "`{current}` reported `{outcome}`, but the worktree holds work that could \
+                 not be committed — holding at `{held_at}` rather than letting \
+                 `{destination}` tear it down",
+            ));
+        }
         destination = held_at.to_string();
         set_blocked_from(&mut task, &current);
         // An unblocker's own pass leaves `current` as `blocked`, which the
@@ -1482,6 +1490,17 @@ pub fn cleanup_hold_repeated(
         task.append_to_section("## Blocker", &line);
     }
     repeated && unattended && pipeline.is_some_and(|p| p.blocked_is_staffed(unattended))
+}
+
+/// What a person does about a park for [`UNRECORDED_HOLD_REASON`]: the
+/// task's own checkout holds work git would not record.
+pub fn unrecorded_hold_advice(task: &Task, worktree: &std::path::Path) -> String {
+    format!(
+        "get the work in {} committed (a git hook may be rejecting it), then: \
+         spoolway resume {}",
+        worktree.display(),
+        task.id(),
+    )
 }
 
 /// Record where a task parked on `paused` by [`cleanup_hold_repeated`] goes
