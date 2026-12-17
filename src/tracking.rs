@@ -2633,6 +2633,17 @@ mod tests {
             open_ticket(&repo, &t, 1, "", "", "", "", OpenWait::Poll).unwrap(),
             OpenResult::Pending { started: true }
         );
+        // The hook runs in the background, so on a slow runner it can be
+        // stopped before its shell has written the child's pid. Wait for
+        // that pid first: a stop that comes sooner has no child to take.
+        let began = std::time::Instant::now();
+        while !std::fs::read_to_string(&child_pid).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "the hook never wrote its child's pid"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let key = Runs::key("open", t.id());
         std::fs::File::options()
             .write(true)
