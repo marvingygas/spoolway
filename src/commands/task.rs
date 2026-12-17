@@ -103,17 +103,16 @@ const IGNORED_KEYS: &[&str] = &[
 
 /// What a task does with a key none of the four groups above name.
 const PASSTHROUGH: &str = "any key not named here survives untouched, for a project's own \
-     metadata — except one that reads as a named key with its case or its hyphens \
-     changed (`gate-at`, `ID`, `gateAt`), which is refused with the key it means";
+     metadata — except one that reads as a named key once case, `-` and `_` are \
+     ignored (`gate-at`, `ID`, `gateAt`), which is refused with the key it means";
 
 /// The named key `key` is a misspelling of, if it is one, and whether that
 /// key is one a task may set.
 ///
-/// A misspelling is the same key in another case, with `-` where it has
-/// `_`, or with the `_` left out as camelCase does: `gate-at`, `Gate_At` and
-/// `gateAt` are all `gate_at`. Left alone they land in
-/// the task's passthrough metadata and the intent behind them is lost
-/// without a word. A key spelt exactly right, or one that reads as none of
+/// A misspelling is the same letters in any case, with `-` and `_` anywhere
+/// or nowhere: `gate-at`, `Gate_At` and `gateAt` are all `gate_at`. Left
+/// alone they land in the task's passthrough metadata and the intent behind
+/// them is lost without a word. A key spelt exactly right, or one that reads as none of
 /// the four groups, gives `None`, so a project's own metadata key is never
 /// refused.
 ///
@@ -1290,8 +1289,10 @@ mod tests {
         .expect("a key spelt right and a key of the project's own are accepted");
     }
 
-    /// Every known key with an underscore is refused only in its own
-    /// spellings: the exact key and a key that merely shares a prefix pass.
+    /// Every known key is accepted spelt right, and every one with an
+    /// underscore is refused only in its other spellings: a key that merely
+    /// shares a prefix passes. Checking the plain keys too catches two known
+    /// keys that fold alike, which would refuse one of them on every task.
     #[test]
     fn misspelt_key_refuses_only_the_spellings_of_each_underscore_key() {
         let groups: [&[&str]; 4] = [
@@ -1300,6 +1301,9 @@ mod tests {
             super::super::queue::RESERVED_KEYS,
             IGNORED_KEYS,
         ];
+        for known in groups.iter().flat_map(|g| g.iter()) {
+            assert_eq!(misspelt_key(known), None, "{known} is spelt right");
+        }
         let mut seen = 0;
         for known in groups
             .iter()
