@@ -10006,8 +10006,9 @@ fn prepare_boot(
 
     // A scratch directory outside the worktree, for the short-lived worktrees
     // a rebase needs. Every lane gets one: it is named after this task,
-    // reclaimed when the task is archived or unqueued, and reachable by nothing else — so
-    // there was never a decision here to gate, only a directory to make.
+    // reclaimed when the task is archived or unqueued, and reachable by nothing
+    // else — so there was never a decision here to gate, only a directory to
+    // make.
     let scratch = repo.scratch_dir().join(&task.front.id);
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
     // Asked on every launch; it records only for a directory nothing has
@@ -34956,7 +34957,7 @@ mod tests {
         let left = repo.git(&["branch", "--list", "demo-rebase"]).unwrap();
         assert!(left.trim().is_empty(), "{left:?}");
         let kept = repo.git(&["branch", "--list", "proto-login"]).unwrap();
-        assert!(!kept.trim().is_empty());
+        assert!(!kept.trim().is_empty(), "a branch on the record must stay");
     }
 
     /// A launch cut short after the directory was made, or whose branch
@@ -34968,10 +34969,31 @@ mod tests {
         repo.git(&["branch", "proto-login"]).unwrap();
         let scratch = repo.scratch_dir().join("demo");
         std::fs::create_dir_all(&scratch).unwrap();
+        add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]);
+
+        run_pass(&repo, &mux);
+
+        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches"))
+            .expect("the launch wrote no record into the empty directory");
+        assert!(record.lines().any(|b| b == "proto-login"), "{record:?}");
+    }
+
+    /// A record write that failed or was killed part way leaves its temp file
+    /// in the directory. That file is not a lane's work, so the next launch
+    /// still writes the record instead of keeping every branch for good.
+    #[test]
+    fn a_leftover_record_temp_file_does_not_stop_the_record() {
+        let (repo, _root_guard) = fixture("record-temp-file");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("..spoolway-prior-branches.1-0.tmp"), "pro").unwrap();
 
         crate::teardown::record_prior_branches(&repo, &scratch);
 
-        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches")).unwrap();
+        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches"))
+            .expect("a leftover temp file stopped the record");
         assert!(record.lines().any(|b| b == "proto-login"), "{record:?}");
     }
 

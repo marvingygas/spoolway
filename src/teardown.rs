@@ -1999,13 +1999,21 @@ const PRIOR_BRANCHES: &str = ".spoolway-prior-branches";
 /// and nothing in it. A directory with something in it already belongs to an
 /// earlier launch, and a record taken then would count that launch's own
 /// branches as a person's. A launch that was cut short before the record
-/// landed leaves the directory empty, so the next one writes it.
+/// landed leaves the directory empty, so the next one writes it. The temp
+/// file of a write that failed or was killed part way is not something in it:
+/// it stays behind in the directory, and counting it would stop that retry.
 ///
 /// The record lands whole or not at all: a short one would read as a complete
 /// list, and teardown would delete the branches missing from it. A failure
 /// leaves no record, which keeps every branch.
 pub(crate) fn record_prior_branches(repo: &crate::repo::Repo, scratch: &Path) {
-    let untouched = std::fs::read_dir(scratch).is_ok_and(|mut entries| entries.next().is_none());
+    let temp_prefix = format!(".{PRIOR_BRANCHES}.");
+    let untouched = std::fs::read_dir(scratch).is_ok_and(|entries| {
+        entries.flatten().all(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&temp_prefix) && name.ends_with(".tmp")
+        })
+    });
     if !untouched {
         return;
     }
