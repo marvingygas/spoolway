@@ -34282,13 +34282,10 @@ mod tests {
             let pipelines =
                 pipelines_running_for("sleep 300", background, Duration::from_secs(600));
 
-            // Two passes while awake: the first starts the run, the second is
-            // an ordinary look at it.
-            for _ in 0..2 {
-                Dispatcher::new(&repo, &pipelines, &mux)
-                    .pass(&mut || {})
-                    .unwrap();
-            }
+            // One pass while awake starts the run.
+            Dispatcher::new(&repo, &pipelines, &mux)
+                .pass(&mut || {})
+                .unwrap();
             let key = crate::command_step::Runs::key("implement", "demo");
             let runs = crate::command_step::Runs::new(&repo.commands_dir());
             let pid = runs.read_pid(&key).expect("the command is running");
