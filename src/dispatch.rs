@@ -8834,10 +8834,12 @@ fn ensure_checkout(
                     // person wrote, including a value they added or changed
                     // after `queue add` to get past a missing start branch.
                     // Recorded here so unqueue can tell it from the stamp the
-                    // cut writes below. A retry of a failed first cut has
-                    // `run` on record but no checkout and no branch, and
-                    // records again, so a value the person changed in between
-                    // is the one kept. A re-cut of a worktree that was
+                    // cut writes below. A retry of a first cut that failed
+                    // before git made the branch has `run` on record but no
+                    // checkout and no branch, and records again, so a value
+                    // the person changed in between is the one kept. One
+                    // stopped after git made the branch keeps what the first
+                    // try recorded. A re-cut of a worktree that was
                     // deleted reuses the branch its first cut made, and its
                     // `starts_from` is the stamp, so it is left alone: on
                     // entry, or, once a failed re-cut has cleared the
