@@ -1663,6 +1663,7 @@ mod tests {
             base: None,
             run: None,
             starts_from: None,
+            starts_from_given: None,
             base_commit: None,
             patch: None,
             skip: Vec::new(),

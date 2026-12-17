@@ -581,7 +581,9 @@ It prints `cart-totals: -> queued`. A pass that still finds no start branch paus
 
 Once a task is cut, its `starts_from:` holds the branch it was cut from. `spoolway queue unqueue`
 removes that value from a task it tears down, so a task sent again is cut again from its start
-branch. A `starts_from:` you set before the cut stays.
+branch. A `starts_from:` you wrote in the task file stays: `queue add` remembers it, and unqueue
+writes it back. A task queued before that was remembered, or queued without a `starts_from:`,
+comes back without one.
 
 A task that a `gate_at:` has paused, at the step `gate_at:` named, goes back with that `gate_at:`
 written again. Queued again, it pauses after the same step. A task paused any other way goes back

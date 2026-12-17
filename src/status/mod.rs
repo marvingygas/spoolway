@@ -3900,15 +3900,21 @@ pub(crate) fn carry_to_pending(repo: &Repo, task: &crate::task::Task) -> Result<
         for key in crate::commands::RESERVED_KEYS {
             map.remove(*key);
         }
-        // `starts_from:` is a person's to set, so it is not reserved, but once
-        // a worktree has been cut spoolway has stamped it with the branch it
-        // used and nothing tells that apart from a person's value. Carried
-        // back, the stamp would outrank a `base:` or `depends_on:` the person
-        // edits in the pending copy, and pause the task over a branch they
-        // never chose. An uncut task has neither `run` nor `base_commit`, so a
-        // value a person set before the cut survives.
+        // `starts_from:` is a person's to set, but once a worktree has been
+        // cut spoolway has stamped it with the branch it used, and nothing
+        // tells that apart from a person's value. Carried back, the stamp
+        // would outrank a `base:` or `depends_on:` the person edits in the
+        // pending copy, and pause the task over a branch they never chose.
+        // `queue add` kept the person's own value in `starts_from_given`, so
+        // that is what goes back, and the stamp is dropped. A task with none,
+        // queued before the field existed or without a `starts_from:`, comes
+        // back with none. An uncut task has neither `run` nor `base_commit`,
+        // so its value was never stamped and survives as it is.
         if task.front.run.is_some() || task.front.base_commit.is_some() {
             map.remove("starts_from");
+            if let Some(given) = &task.front.starts_from_given {
+                map.insert("starts_from".into(), given.as_str().into());
+            }
         }
         // The dispatcher's records of why it paused this task, and the mark a
         // skipped hook leaves. They describe the run being left behind, and a
@@ -19397,8 +19403,7 @@ mod tests {
             dry_run: false,
             no_tracking: Vec::new(),
         };
-        crate::commands::queue_add(&repo, &Pipelines::builtin(), &args, &repo.root, false)
-            .unwrap();
+        crate::commands::queue_add(&repo, &Pipelines::builtin(), &args, &repo.root, false).unwrap();
         add_to(&repo, "stamped", &[], None, Some("stamped"));
         // The cut: a run and a base commit, and `starts_from:` recorded as the
         // branch used. A person's own value is left as it was written.

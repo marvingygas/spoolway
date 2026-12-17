@@ -573,6 +573,11 @@ pub(crate) fn longest_agent_step(pipeline: &crate::pipeline::Pipeline) -> &str {
 /// [`validate_batch_with`] (see [`stamp_routines`]), never into the text it
 /// reads. Being reserved also makes unqueueing drop it, so a copy carried
 /// back to pending and queued again is an ordinary task.
+///
+/// `starts_from_given` is here because it is how unqueue tells a person's
+/// `starts_from:` from the branch the cut stamped. Only `queue add` copies
+/// it, from the `starts_from:` the person wrote; a task that set it could
+/// make a stamped value pass as theirs.
 pub(crate) const RESERVED_KEYS: &[&str] = &[
     "stage",
     "run",
@@ -582,6 +587,7 @@ pub(crate) const RESERVED_KEYS: &[&str] = &[
     "trial_group",
     "branch",
     "routine",
+    "starts_from_given",
 ];
 
 pub fn queue_add(
@@ -1428,6 +1434,12 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     front.resume = None;
     front.restart = None;
     front.branch = Some(format!("task/{}", front.id));
+    // The cut overwrites `starts_from` with the branch it used, so the
+    // person's own value is kept apart for unqueue to give back.
+    front.starts_from_given = front
+        .starts_from
+        .clone()
+        .filter(|own| !own.trim().is_empty());
     // A task that names its own `base:` keeps it — a task cut for a
     // branch other than the one `--base` named for the rest of the
     // submission — and `validate_batch` checks that branch is real before
