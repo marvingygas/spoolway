@@ -285,7 +285,7 @@ lane without a session, set `blocked_session = false` in the config.
 - A `--pass` carries the task past the blocked step to that step's `on_pass` for an agent step,
   and back to itself for a command step. The fourth pass in a row onto the same command step
   parks the task on `paused`. See [Loops](#loops). `--pass --stage <step>` sends it to `<step>`
-  instead, bounded by the steps this task has already run.
+  instead. It must be a step this task has already run or the step it is blocked at.
 - If the step this task blocked on has `gate: on_pass` or `gate: always` and is an agent step, a plain `--pass` lands on
   `paused` at that step's own gate, as if that step's own lane had reported the pass. A
   command step is handed back to itself and runs again, because its command never exited 0.
