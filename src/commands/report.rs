@@ -799,6 +799,11 @@ pub fn route(
                 }
                 named.to_string()
             }
+            // Cleanup held the task at `done`, after every step had passed,
+            // so a pass goes back there to run cleanup again: not onto
+            // `origin`'s gate, and not onto `origin` itself when it is a
+            // command.
+            None if task.front.cleanup_hold => crate::pipeline::DONE.to_string(),
             // No `--stage` named: the unblocker's pass is taken at its word
             // for `origin` itself, so `origin`'s own gate is what answers for
             // it — not the step `cleared_block_target` would carry it to,
@@ -812,11 +817,6 @@ pub fn route(
             // hands it back to itself; holding it here would let `resume` read
             // the pause as a caught pass and send a command that never exited
             // 0 down its `on_pass`.
-            // Cleanup held the task at `done`, after every step had passed,
-            // so a pass goes back there to run cleanup again: not onto
-            // `origin`'s gate, and not onto `origin` itself when it is a
-            // command.
-            None if task.front.cleanup_hold => crate::pipeline::DONE.to_string(),
             None if pipeline.step(&origin).is_some_and(|step| {
                 step.gates_pass() && step.kind() == crate::pipeline::StepKind::Agent
             }) =>
@@ -2508,9 +2508,11 @@ impl ResumeRoad {
 /// the strength of a destination that was never the real one. `--stage` is
 /// not a road here; naming a step by hand is a person overriding all of this.
 ///
-/// The roads are tried in the order [`resume`] has always tried them: a gate,
-/// then a park, then a hook stop on `done`, then [`resume_target`], whose
-/// `queued` answer is a task that never started.
+/// A cleanup hold is answered first, since a hold met twice parks with
+/// `paused_at` set and the gate would run its step again. The rest are tried
+/// in the order [`resume`] has always tried them: a gate, then a park, then a
+/// hook stop on `done`, then [`resume_target`], whose `queued` answer is a
+/// task that never started.
 ///
 /// A task whose recorded step the pipeline no longer has, whether it stands
 /// on it, is parked on it, is held at its gate or blocked on it, is refused
@@ -3429,9 +3431,16 @@ fn back_onto_its_step(
     if road == ResumeRoad::HeldDone {
         // Back to `done` to run cleanup again. The step the hold names in
         // `blocked_from` already passed, so nothing sends the task to it.
-        task.front.blocked_from = None;
+        // The marks of every stop the hold can have met are spent as on the
+        // ordinary road: a `pause` taken on the held task leaves
+        // `parked_from`, and a lane `escalate_clock` gave up on leaves
+        // `escalated`. Left set, a second hold would read as that park, or
+        // show on the board as an escalation.
+        resume_at(&mut task, crate::pipeline::DONE);
         task.front.paused_at = None;
         task.front.paused_by = None;
+        task.front.parked_from = None;
+        task.front.escalated = false;
         task.front.unblock_laps.clear();
         let message = args
             .message
@@ -5355,6 +5364,12 @@ mod tests {
                 .unwrap_or_default()
                 .contains("could not be committed"),
             "the record must say why the pass did not land"
+        );
+        // The held step already passed, so a plain resume only runs cleanup.
+        assert!(task.front.cleanup_hold);
+        assert_eq!(
+            resume_road(&task, &pipelines).unwrap(),
+            ResumeRoad::HeldDone
         );
     }
 

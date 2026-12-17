@@ -485,6 +485,20 @@ fn stands_in_for_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> Str
         return String::new();
     };
 
+    // Every step passed and cleanup held the task at `done`, so a plain pass
+    // goes back there and runs nothing again: the command or prompt of
+    // `origin` is no craft of this pass, and sending the task back to it
+    // would spend a lane on work that is done.
+    if task.front.cleanup_hold {
+        return format!(
+            "`{task}` finished its steps, the last of them `{origin}`, and cleanup then held it \
+             at `done`. A plain pass sends it back to `done`, where only cleanup runs again: \
+             no step runs a second time.",
+            task = task.id(),
+            origin = origin.id,
+        );
+    }
+
     let craft = match origin.run.as_deref() {
         Some(run) => format!(
             "Its craft is the command `{run}`, which runs again once your pass carries this \
@@ -967,6 +981,8 @@ pub(crate) fn report_contract(
     // exception, naming `blocked` itself: it holds whatever the unblocker
     // reports, so it is asked first.
     let whatever = "This report is held here for a person, whatever it is.";
+    // A cleanup hold's pass goes straight back to `done`, so `origin`'s gate
+    // holds nothing: it already let the task through.
     let held = match &origin {
         Some(origin) => (task.front.gate_at.as_deref() == Some(crate::pipeline::BLOCKED))
             .then_some(whatever)
@@ -974,7 +990,9 @@ pub(crate) fn report_contract(
                 pipeline
                     .step(origin)
                     .filter(|step| {
-                        step.gates_pass() && step.kind() == crate::pipeline::StepKind::Agent
+                        !task.front.cleanup_hold
+                            && step.gates_pass()
+                            && step.kind() == crate::pipeline::StepKind::Agent
                     })
                     .map(|_| "A pass is held here for a person.")
             }),
@@ -1305,6 +1323,31 @@ mod tests {
         let plain = gated_contract("description: x", "look", "");
         assert!(!plain.contains("held here"), "{plain}");
         assert!(!plain.contains("in this order"), "{plain}");
+    }
+
+    /// An unblocker standing in for a cleanup hold is told its plain pass
+    /// goes back to `done`: it is not held at the gate of the step the task
+    /// stopped at, and it sends no step to run a second time.
+    #[test]
+    fn an_unblocker_for_a_cleanup_hold_is_told_a_pass_goes_back_to_done() {
+        let front = "blocked_from: look\ncleanup_hold: true\n";
+        let contract = gated_contract("gate: on_pass", "blocked", front);
+        assert!(!contract.contains("held here"), "{contract}");
+
+        let yaml = "steps:\n  \
+                    - id: look\n    agent: pi\n    on_pass: done\n  \
+                    - id: blocked\n    agent: pi\n    session: true\n";
+        let pipeline = Pipeline::parse("demo", yaml).unwrap();
+        let task = Task::parse(
+            std::path::PathBuf::from("example.md"),
+            &format!("---\nid: example\nstage: blocked\n{front}---\n"),
+        )
+        .unwrap();
+        let paragraph =
+            stands_in_for_paragraph(&task, &pipeline, pipeline.step("blocked").unwrap());
+        assert!(paragraph.contains("sends it back to `done`"), "{paragraph}");
+        assert!(!paragraph.contains("--stage"), "{paragraph}");
+        assert!(!paragraph.contains("craft"), "{paragraph}");
     }
 
     /// Attended runs end `--block` with the sentence that tells a lane how to

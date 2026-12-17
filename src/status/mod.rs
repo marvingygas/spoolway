@@ -5671,6 +5671,10 @@ fn onward(
         // now reads the same destination a cleared block would, and nothing
         // else. Not resumable: a lane is already working this step, so there
         // is no `[r]` action to offer here.
+        // A cleanup hold's pass goes back to `done`, whatever step it names.
+        if task.front.cleanup_hold {
+            return "→ done".to_string();
+        }
         let target = crate::commands::cleared_block_target(task, pipeline, true);
         format!("→ {}", landed(pipeline, task, target, dependents))
     } else {
@@ -5774,6 +5778,15 @@ fn blocked_next(
             false => reason,
         };
     }
+    // A cleanup hold resumes at `done`, whatever step `blocked_from` names:
+    // the step already passed and only cleanup is left, so a step the
+    // pipeline lost strands nothing either.
+    if task.front.cleanup_hold {
+        return match resumable {
+            true => "[r] → done".to_string(),
+            false => "→ done".to_string(),
+        };
+    }
     if let Some(missing) = crate::commands::stranded_step(task, pipeline) {
         let note = format!("pick a step — `{missing}` is gone");
         return match resumable {
@@ -5819,6 +5832,11 @@ fn paused_next(
     pipeline: &crate::pipeline::Pipeline,
     dependents: usize,
 ) -> Option<String> {
+    // A cleanup hold's park resumes at `done`, ahead of the gate it names —
+    // see `resume_road`.
+    if task.front.cleanup_hold {
+        return Some(crate::pipeline::DONE.to_string());
+    }
     if let Some(gated) = task.front.paused_at.as_deref() {
         let step = pipeline.step(gated)?;
         let caught = crate::commands::caught_at(task, gated);
@@ -17796,6 +17814,43 @@ mod tests {
             blocked_next(&task, pipeline, true, 0),
             "[r] → handover",
             "a block from a step is not teardown's hold"
+        );
+    }
+
+    /// The NEXT column of a cleanup hold names `done`, where a plain resume
+    /// goes, for the hold, for its park on `paused` and for the unblocker's
+    /// own pass, whichever step `blocked_from` records and whether or not
+    /// the task arrived from `done`.
+    #[test]
+    fn the_next_column_of_a_cleanup_hold_names_done() {
+        let (repo, _root_guard) = fixture("cleanup-hold-next-column");
+        let pipelines = Pipelines::builtin();
+        let pipeline = pipelines.pipelines.get("default").unwrap();
+        add(&repo, "login", &[], Some("implement"));
+        let mut task = repo.task("login").unwrap();
+        task.front.worktree_path = Some("/tmp/spoolway-fake-worktree".into());
+        task.front.blocked_from = Some("implement".into());
+        task.front.last_report = Some(crate::task::LastReport {
+            step: "implement".into(),
+            outcome: "pass".into(),
+            at: 1,
+            ..crate::task::LastReport::neutral()
+        });
+        assert_eq!(blocked_next(&task, pipeline, true, 0), "[r] → implement");
+
+        task.front.cleanup_hold = true;
+        assert_eq!(blocked_next(&task, pipeline, true, 0), "[r] → done");
+        assert_eq!(blocked_next(&task, pipeline, false, 0), "→ done");
+        assert_eq!(
+            onward(&task, pipeline, crate::pipeline::BLOCKED, 0),
+            "→ done"
+        );
+
+        task.front.paused_at = Some("implement".into());
+        assert_eq!(
+            paused_next(&task, pipeline, 0).as_deref(),
+            Some("done"),
+            "the park of a hold resumes at `done`, not at the gate it names"
         );
     }
 

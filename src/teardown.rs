@@ -981,12 +981,15 @@ impl<'a> Dispatcher<'a> {
         true
     }
 
-    /// Park the task on `blocked`, resumable at [`crate::commands::resume_target`]'s
-    /// answer, because cleanup found something it must not tear down over.
-    /// That is the step the task last reported from, or the pipeline's entry
-    /// when the steps that carried it to `done` were commands, which report
-    /// nothing. The log line goes in the status log and `reason` is the stage
-    /// change's own.
+    /// Park the task on `blocked`, because cleanup found something it must not
+    /// tear down over. A plain resume sends it back to `done`, where only
+    /// cleanup is left: the hold sets `cleanup_hold` for that.
+    /// `blocked_from` records [`crate::commands::resume_target`]'s answer, the
+    /// step the task last reported from or the pipeline's entry when the steps
+    /// that carried it to `done` were commands, which report nothing. It is
+    /// what the unblocker's brief names and what `--stage` can send back to.
+    /// The log line goes in the status log and `reason` is the stage change's
+    /// own.
     ///
     /// An unattended run that already sent an unblocker for this same `reason`
     /// parks the task on `paused` instead, and the answer is `true`: another
