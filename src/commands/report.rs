@@ -5238,6 +5238,77 @@ mod tests {
         );
     }
 
+    /// The hold at report time, met again after an unblocker passed without
+    /// recording the work, parks the task on `paused` in an unattended run
+    /// rather than handing it to another unblocker.
+    #[test]
+    fn a_dirty_hold_met_again_after_an_unblockers_pass_parks_on_paused() {
+        let (mut repo, _root_guard) = fixture("held-dirty-twice");
+        repo.config.dispatch.auto_commit = false;
+        repo.config.unattended.enabled = true;
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(repo.root.join("tracked"), "as committed").unwrap();
+        git(&["add", "tracked"]);
+        git(&["commit", "-q", "-m", "root"]);
+        add(&repo, "twice", &[]);
+        let mut pipelines = work_pipelines();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse(
+                "default",
+                "steps:\n  - id: work\n    agent: pi\n    on_pass: done\n  \
+                 - id: blocked\n    agent: pi\n    session: true\n",
+            )
+            .unwrap(),
+        );
+
+        let mut task = queued(&repo, "twice");
+        task.set_stage("work", None);
+        task.save().unwrap();
+        std::fs::write(repo.root.join("tracked"), "uncommitted").unwrap();
+        let worktree = repo.root.to_str().unwrap().to_string();
+
+        let pass_from = |step: &str| {
+            crate::platform::test_env::with_env("SPOOLWAY_WORKTREE", &worktree, || {
+                report(
+                    &repo,
+                    &pipelines,
+                    &ReportArgs {
+                        task: Some("twice".into()),
+                        stage: None,
+                        pass: true,
+                        fail: false,
+                        block: false,
+                        pause: false,
+                        message: None,
+                        handoff: vec![],
+                    },
+                    Some(step),
+                )
+            })
+            .unwrap();
+        };
+
+        pass_from("work");
+        assert_eq!(
+            queued(&repo, "twice").stage(),
+            crate::pipeline::BLOCKED,
+            "the first time the hold is met the task goes to the unblocker"
+        );
+
+        // The unblocker passes without recording the work.
+        pass_from(crate::pipeline::BLOCKED);
+        let task = queued(&repo, "twice");
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the same hold met again parks the task: {}",
+            task.body
+        );
+    }
+
     /// A leftover `unblocked_from` does not replace the step a dirty hold
     /// records for a report from any step other than `blocked`.
     #[test]

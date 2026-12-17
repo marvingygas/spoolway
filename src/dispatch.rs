@@ -30048,6 +30048,110 @@ mod tests {
         assert_held_for(&task, "the worktree is on `elsewhere`, not `task/demo`");
     }
 
+    /// Cleanup of a task in an unattended run whose worktree `spoil` leaves
+    /// unfit to tear down. The first meeting holds it on `blocked` for the
+    /// unblocker. After the unblocker passes without fixing the worktree,
+    /// the second meeting parks it on `paused` and starts no lane.
+    fn cleanup_hold_met_twice(name: &str, spoil: impl Fn(&std::path::Path)) {
+        let (repo, _root_guard) = unattended_fixture(name);
+        let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        spoil(&worktree);
+        std::fs::write(worktree.join("left.txt"), "work nobody recorded").unwrap();
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::BLOCKED,
+            "the first time the hold is met the task goes to the unblocker"
+        );
+
+        // The unblocker passes without fixing the worktree.
+        crate::commands::report(
+            &repo,
+            &pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reload(&path).stage(), crate::pipeline::DONE);
+
+        let starts_before = mux.did("start ").len();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let task = reload(&path);
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the same hold met again after an unblocker pass parks the task: {}",
+            task.body
+        );
+        assert_eq!(
+            mux.did("start ").len(),
+            starts_before,
+            "no further unblocker starts"
+        );
+        assert!(worktree.join("left.txt").exists());
+    }
+
+    #[test]
+    fn an_off_branch_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
+        cleanup_hold_met_twice("cleanup-twice-detached", |wt| {
+            crate::repo::run(wt, "git", &["checkout", "-q", "--detach"]).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_unrecordable_work_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
+        use std::os::unix::fs::PermissionsExt;
+        cleanup_hold_met_twice("cleanup-twice-hook", |wt| {
+            let hooks = wt.join(".git/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(
+                hooks.join("pre-commit"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        });
+    }
+
     /// An unblocker's pass from `blocked` that goes to `done`, where cleanup
     /// then finds work it cannot commit, holds the task on `blocked` still
     /// naming the step it first stopped at (`document`). Held with the
