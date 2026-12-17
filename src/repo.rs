@@ -981,7 +981,7 @@ impl Repo {
     }
 
     /// The file whose modification time is when the last dispatch pass ran —
-    /// see [`crate::command_step::Runs::note_pass`]. Kept in the project home
+    /// see [`crate::command_step::Runs::begin_pass`]. Kept in the project home
     /// itself, not in [`Repo::commands_dir`], which the dispatcher watches.
     pub fn last_pass_record(&self) -> PathBuf {
         self.home().join("last-pass")

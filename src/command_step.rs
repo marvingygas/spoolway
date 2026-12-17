@@ -362,7 +362,7 @@ impl Runs {
     }
 
     /// How long this run has been going while the dispatcher was awake: its
-    /// [`Runs::elapsed`] less the gaps [`Runs::note_pass`] set aside. This is
+    /// [`Runs::elapsed`] less the gaps [`Runs::begin_pass`] set aside. This is
     /// the age a step's `timeout:` is read against.
     pub fn awake_for(&self, key: &str) -> Option<Duration> {
         Some(self.elapsed(key)?.saturating_sub(self.slept(key)))
