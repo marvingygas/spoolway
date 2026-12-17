@@ -402,6 +402,7 @@ pub fn report(
         if current == crate::pipeline::BLOCKED && stopped.is_some() {
             task.front.blocked_from = stopped;
         }
+        task.front.cleanup_hold = true;
         if repeated {
             park_repeated_hold(&mut task, &current);
         }
@@ -811,6 +812,11 @@ pub fn route(
             // hands it back to itself; holding it here would let `resume` read
             // the pause as a caught pass and send a command that never exited
             // 0 down its `on_pass`.
+            // Cleanup held the task at `done`, after every step had passed,
+            // so a pass goes back there to run cleanup again: not onto
+            // `origin`'s gate, and not onto `origin` itself when it is a
+            // command.
+            None if task.front.cleanup_hold => crate::pipeline::DONE.to_string(),
             None if pipeline.step(&origin).is_some_and(|step| {
                 step.gates_pass() && step.kind() == crate::pipeline::StepKind::Agent
             }) =>
@@ -2451,6 +2457,9 @@ pub enum ResumeRoad {
     Unpark(String),
     /// A hook that failed on `done`: straight back to `done`.
     HookDone,
+    /// A cleanup hold at `done`: straight back to `done`, where only cleanup
+    /// is left to run.
+    HeldDone,
     /// A task that never started: back onto `queued`.
     Queued,
     /// The ordinary road: back onto the step [`resume_target`] names.
@@ -2464,7 +2473,7 @@ impl ResumeRoad {
         match self {
             ResumeRoad::Gate { destination, .. } => destination,
             ResumeRoad::Unpark(step) | ResumeRoad::Step(step) => step,
-            ResumeRoad::HookDone => crate::pipeline::DONE,
+            ResumeRoad::HookDone | ResumeRoad::HeldDone => crate::pipeline::DONE,
             ResumeRoad::Queued => crate::pipeline::QUEUED,
         }
     }
@@ -2482,7 +2491,10 @@ impl ResumeRoad {
                 crate::dispatch::land_past_hidden(pipeline, task, destination, dependents)
                     .destination
             }
-            ResumeRoad::Unpark(_) | ResumeRoad::HookDone | ResumeRoad::Queued => destination,
+            ResumeRoad::Unpark(_)
+            | ResumeRoad::HookDone
+            | ResumeRoad::HeldDone
+            | ResumeRoad::Queued => destination,
         }
     }
 }
@@ -2515,6 +2527,12 @@ impl ResumeRoad {
 /// running one restarts; until then the edit waits, since a step it added is
 /// one that dispatcher could never start.
 pub fn resume_road(task: &Task, pipelines: &Pipelines) -> Result<ResumeRoad> {
+    // Cleanup held the task at `done`, so cleanup is all that is left. Ahead
+    // of the gate: a hold met twice parks with `paused_at` naming the step
+    // it stopped at, and resuming that park would run the step again.
+    if task.front.cleanup_hold {
+        return Ok(ResumeRoad::HeldDone);
+    }
     if let Some(gated) = task.front.paused_at.clone() {
         let pipeline = pipelines.for_task(task)?;
         let Some(step) = pipeline.step(&gated) else {
@@ -3405,6 +3423,22 @@ fn back_onto_its_step(
         );
         task.save()?;
         free_stale_lanes(repo, pipelines, &task);
+        println!("{}: -> {}", args.task, crate::pipeline::DONE);
+        return Ok(());
+    }
+    if road == ResumeRoad::HeldDone {
+        // Back to `done` to run cleanup again. The step the hold names in
+        // `blocked_from` already passed, so nothing sends the task to it.
+        task.front.blocked_from = None;
+        task.front.paused_at = None;
+        task.front.paused_by = None;
+        task.front.unblock_laps.clear();
+        let message = args
+            .message
+            .clone()
+            .unwrap_or_else(|| "unblocked by hand".to_string());
+        task.set_stage(crate::pipeline::DONE, Some(&message));
+        task.save()?;
         println!("{}: -> {}", args.task, crate::pipeline::DONE);
         return Ok(());
     }

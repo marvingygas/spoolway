@@ -861,6 +861,15 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocked_from: Option<String>,
 
+    /// Cleanup held this task on `blocked`, or parked it on `paused`, at
+    /// `done`: its worktree was off its branch, or held work git would not
+    /// record. Only cleanup is left, so a plain resume sends the task back to
+    /// `done` rather than to the step in `blocked_from`, which still names
+    /// where the task stopped for the unblocker's brief. Cleared on any move
+    /// to a stage other than `blocked` or `paused`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_hold: bool,
+
     /// The step this task last moved here from, written by [`Task::set_stage`]
     /// and read by the dispatcher to key the two counters above.
     ///
@@ -893,6 +902,13 @@ fn is_zero_i64(n: &i64) -> bool {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// Whether `stage` is one a cleanup hold rests on, so a move there keeps
+/// [`Frontmatter::cleanup_hold`]: the hold itself, its park, and a `pause`
+/// taken on the held task.
+fn is_hold_stage(stage: &str) -> bool {
+    stage == crate::pipeline::BLOCKED || stage == crate::pipeline::PAUSED
 }
 
 /// The `rounds` key for one route through the graph.
@@ -1286,6 +1302,9 @@ impl Task {
         if from == crate::pipeline::BLOCKED {
             self.front.escalated = false;
         }
+        if !is_hold_stage(stage) {
+            self.front.cleanup_hold = false;
+        }
         // A skipped hook's mark is read on the move from `queued` onto a
         // step that follows the skip, and is stale on any other: a later
         // stop of the same task would otherwise read on the board as a skip.
@@ -1333,6 +1352,9 @@ impl Task {
         // `queued` — is a move away from the one a skip marked; a skip writes
         // its own mark after this.
         self.front.hook_skipped = None;
+        if !is_hold_stage(stage) {
+            self.front.cleanup_hold = false;
+        }
         self.front.attempts = 0;
         self.front.launched_at = None;
         self.front.launch_failures.remove(stage);

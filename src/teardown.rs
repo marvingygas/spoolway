@@ -1024,6 +1024,7 @@ impl<'a> Dispatcher<'a> {
         {
             task.front.blocked_from = stopped;
         }
+        task.front.cleanup_hold = true;
         let parked = crate::commands::cleanup_hold_repeated(
             task,
             self.pipelines.for_task(task).ok(),

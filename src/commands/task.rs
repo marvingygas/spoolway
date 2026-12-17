@@ -93,6 +93,7 @@ const IGNORED_KEYS: &[&str] = &[
     "unblock_laps",
     "held_pass_to",
     "unblocked_from",
+    "cleanup_hold",
     "arrived_from",
     "usage_limit_hold",
     "quota_retries",

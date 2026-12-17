@@ -12581,6 +12581,7 @@ mod tests {
             unblock_laps: Default::default(),
             held_pass_to: None,
             unblocked_from: None,
+            cleanup_hold: false,
             arrived_from: None,
             extra: Default::default(),
         };
