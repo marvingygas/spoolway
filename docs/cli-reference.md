@@ -701,6 +701,7 @@ worktree cut going. Every task after it in its group goes with it, directly or t
 task. Each keeps its `group:` and `depends_on:`, with every reserved key, `hook_paused:`,
 `hook_error:`, `missing_start_branch:` and `parent_work_tip:` stripped. The tasks' running hooks are stopped and their
 files under `tracking/` are removed. A task paused by its own `gate_at:` keeps that `gate_at:`.
+A cut task gets back the `starts_from:` you gave it, and none when you gave none.
 `spoolway queue add --from` takes the result again unchanged.
 
 ```
