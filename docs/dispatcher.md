@@ -512,10 +512,10 @@ stateDiagram-v2
 | `running` | A lane is working the current step. The row reads `● running`. For a command step that runs with no pane, TIME shows how long it has run. |
 | `prompt` | A live lane's pane is holding a permission prompt. Read fresh off the lane list every redraw, and gone the instant the prompt is answered. Not resumable: the task has not stopped. NEXT reads ``press a key in pane `<task> · <step>` ``. A Claude lane that started in a folder Claude does not trust is on Claude's trust dialog. Its NEXT names that folder from `~` instead: ``trust ~/.spoolway/shop/worktrees/login: press Yes in pane `login · implement` ``. The dispatcher reads Claude's config file once, before the lane starts, and writes nothing to it. A Yes in the pane saves trust for the lane's repo, so later lanes there start without asking. The folders a lane is granted with `--add-dir` are never named, because Claude does not ask about them. Any other prompt, the pre-approved-settings dialog included, keeps the plain line. |
 | `silent` | A live lane has not answered the last reminder the dispatcher sent it. Drawn `● silent`. The task stays on its step and the lane is reminded again. A usage limit clears by itself, and the row reads `running` once the lane writes a turn. A lane that will never answer, such as a dead pane, stays silent: restart the step with `restart` in the board's options menu. See [A lane that settles without reporting](#a-lane-that-settles-without-reporting). |
-| `paused` | The task's own stage is `paused`: a gate, or a `pause` from the options menu or the dispatch tab's stop. |
+| `paused` | The task's own stage is `paused`: a gate, a `pause` from the options menu or the dispatch tab's stop, or a cleanup hold that an unattended run met a second time. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). |
 | `hook_failed` | The task's own stage is `hook_failed`: an issue-tracking hook failed on `queued`, `started` or `done`. Drawn `● hook failed`. NEXT reads `[r] rerun hook  [k] skip hook`. |
 | `waiting` | The task cannot start its step yet. NEXT names why, for example `serial: after <task>`. See [Background and headless](pipelines.md#background-and-headless). |
-| `blocked` | A step reported a block, a launch failed, a loop budget ran out, or, in an unattended run, the dispatcher stopped a lane that ended without reporting or crossed a ceiling. Read the latest `## Status Log` entry that contains `→ blocked`, and the entries just above it, for the reason. A failed launch or a spent `loop:` logs its reason on the entry above. `## Blocker` holds a stop the dispatcher made. Entries above a `Cleared` line belong to a stop that is over. Cleanup also parks a task here when its worktree is off its branch. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). A task cut without the commits of a dependency that opened no pull request stops here before its next step. See [A task cut without its parent's commits](#a-task-cut-without-its-parents-commits). |
+| `blocked` | A step reported a block, a launch failed, a loop budget ran out, or, in an unattended run, the dispatcher stopped a lane that ended without reporting or crossed a ceiling. Read the latest `## Status Log` entry that contains `→ blocked`, and the entries just above it, for the reason. A failed launch or a spent `loop:` logs its reason on the entry above. `## Blocker` holds a stop the dispatcher made. Entries above a `Cleared` line belong to a stop that is over. Cleanup also holds a task here when its worktree is off its branch or its work cannot be committed. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). A task cut without the commits of a dependency that opened no pull request stops here before its next step. See [A task cut without its parent's commits](#a-task-cut-without-its-parents-commits). |
 | `unknown` | The task file's `stage:` names a step the task's pipeline does not have. `spoolway resume <task> --stage <step>` puts it on a step the pipeline has, and the refusal says so. Or correct `stage:` in the task file. A task whose `pipeline:` is missing also reads `unknown`. NEXT says so, and the other rows are drawn as usual. The dispatcher does not start such a task. A task that names a pipeline that does not exist reads `held` instead. See `held` below. |
 | `held` | The dispatcher starts nothing for the task, and other tasks run as usual. Drawn `○ held`. Two causes. The task's pipeline name belongs to both a tracked and a private pipeline, and NEXT reads ``private `<name>` clashes with the tracked one: spoolway pipeline rename <name> <new-name>``. Or the task's `pipeline:` names a pipeline that does not exist, and NEXT reads ``<name> is gone: set `pipeline:` in the task file (board: open task) to one that exists, then resume it. Branch and commits kept``. A task that is not paused or blocked ends ``it then carries on by itself`` instead, because `resume` refuses a task that is not stopped. See [`pipeline rename`](cli-reference.md#spoolway-pipeline-rename-old-new). |
 | `done` | Finished and archived. The row stays, dimmed, until the whole group is done. A group with a live copy of a routine draws no `done` rows. |
@@ -2277,7 +2277,9 @@ The cut keeps its run files in the `cuts/` folder of the project's home. See [Ru
 The commit that saves leftover work when a task reaches `done` runs the `pre-commit`,
 `prepare-commit-msg`, `commit-msg` and `post-commit` hooks under the same 10-minute limit. When
 one is stopped, the task is held on `blocked` and the dispatcher prints the hook and the limit
-beside `uncommitted work could not be recorded before cleanup`.
+beside `uncommitted work could not be recorded before cleanup`. An unattended run that meets
+this hold a second time parks the task on `paused`. See [A worktree that is off its
+branch](#a-worktree-that-is-off-its-branch).
 
 Each worktree builds into its own `target/` directory. Lanes never share a build directory.
 
@@ -2327,7 +2329,8 @@ When a task reaches `done`:
    and keeps every pane open. See [A worktree that is off its
    branch](#a-worktree-that-is-off-its-branch).
    Otherwise leftover work is committed as `wip(<task>): <step>`. If that fails, the task is
-   held on `blocked` and keeps every pane open.
+   held on `blocked` and keeps every pane open. An unattended run that meets either hold a
+   second time parks the task on `paused`.
 3. Every lane of the task is stopped, its pane closes, and its spend is banked.
 4. The dispatcher writes the file `removing/<task>` in the project home. The file holds the
    task's run. Then the worktree is removed, unless it was borrowed.
@@ -2362,6 +2365,28 @@ the command that resumes the task:
 ! <task>: the worktree is on a detached HEAD, not `task/<task>` — held on `blocked`.
     nothing was committed or removed. put the work back on `task/<task>` in <path>, then: spoolway resume <task>
 ```
+
+### A cleanup hold met a second time
+
+In an unattended run, the first cleanup hold sends the task to an unblocker. Cleanup runs
+again when the unblocker passes. If it meets the same hold, the task parks on `paused` and no
+second unblocker starts. This applies to the off-branch hold, the hold for work that cannot be
+committed, and the same hold when a step reports it.
+
+The park writes one entry to the `## Status Log`, with the advice on a second line:
+
+```
+- 2026-12-17 23:41 <task>: parked at `paused` — worktree on a detached HEAD, not `task/<task>`
+  put the work back on `task/<task>` in <path>, then: spoolway resume <task>
+```
+
+The dispatcher's printed line for the hold ends `held on paused, the unblocker having already
+passed without fixing it`. A person fixes the worktree, then resumes the task.
+
+Each hold writes its reason under `## Blocker`. A hold counts as a second meeting only when
+that reason is already there below the last `Cleared` line. A resume writes a `Cleared` line,
+so the same hold met after a resume sends the unblocker again. A pipeline with no `blocked`
+step, and an attended run, hold on `blocked` every time.
 
 Put the work on `task/<id>`, or finish or abort the operation, then resume the task. Cleanup
 runs again when the task reaches `done`. A borrowed checkout is not checked, because it is yours.
