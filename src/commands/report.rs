@@ -348,7 +348,8 @@ pub fn report(
     // holds work `auto_commit` above could not record: that terminal "cannot
     // delete work that was never recorded" (review finding 4), and a git
     // failure leaves exactly that. Held at `blocked` instead, so a person
-    // sees the worktree before it is gone.
+    // sees the worktree before it is gone, or on `paused` when an unblocker
+    // already passed without recording it ([`cleanup_hold_repeated`]).
     //
     // Only `Unrecorded` — not residue a lane deliberately left, which is named
     // in the status log and backed up nowhere. Cleanup knowingly discards that
@@ -361,13 +362,37 @@ pub fn report(
     let held_dirty =
         routes_to_cleanup && commit_note.as_ref().is_some_and(AutoCommit::is_unrecorded);
     if held_dirty {
-        task.log_status(&format!(
-            "`{current}` reported `{outcome}`, but the worktree holds work that could \
-             not be committed — holding at `{}` rather than letting `{destination}` tear \
-             it down",
-            crate::pipeline::BLOCKED,
-        ));
-        destination = crate::pipeline::BLOCKED.to_string();
+        // The unblocker was sent for this once already and the work is still
+        // unrecordable: parked for a person, not held for another unblocker.
+        let repeated = cleanup_hold_repeated(
+            &mut task,
+            Some(pipeline),
+            repo.unattended(),
+            UNRECORDED_HOLD_REASON,
+        );
+        let held_at = if repeated {
+            crate::pipeline::PAUSED
+        } else {
+            crate::pipeline::BLOCKED
+        };
+        if repeated {
+            // The checkout the failed commit ran in, which is the one holding
+            // the work: `commit_lane_work` takes it from the same variable.
+            let worktree = crate::platform::env_var("SPOOLWAY_WORKTREE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            let advice = unrecorded_hold_advice(&task, &worktree);
+            task.log_status(&format!(
+                "{id}: parked at `{held_at}` — {UNRECORDED_HOLD_REASON}\n  {advice}"
+            ));
+        } else {
+            task.log_status(&format!(
+                "`{current}` reported `{outcome}`, but the worktree holds work that could \
+                 not be committed — holding at `{held_at}` rather than letting \
+                 `{destination}` tear it down",
+            ));
+        }
+        destination = held_at.to_string();
         set_blocked_from(&mut task, &current);
         // An unblocker's own pass leaves `current` as `blocked`, which the
         // line above refuses to record. Any other step's report has a record
@@ -376,6 +401,10 @@ pub fn report(
         let stopped = task.front.unblocked_from.take();
         if current == crate::pipeline::BLOCKED && stopped.is_some() {
             task.front.blocked_from = stopped;
+        }
+        task.front.cleanup_hold = true;
+        if repeated {
+            park_repeated_hold(&mut task, &current);
         }
     }
 
@@ -688,6 +717,7 @@ pub fn route(
         // unblocker names one — bounded by `steps_run`, the steps this task
         // has actually run a lane at, so a `--stage` can send it back onto
         // ground already covered but never somewhere it was never staffed.
+        // The one exception is `origin`, the step the task is blocked at.
         // And never past a gate: `gate_between` follows the route from
         // `origin` (each step's `on_pass`), not the order the file lists
         // steps in. Only a step off that route, such as an `on_fail` branch,
@@ -750,7 +780,12 @@ pub fn route(
                         blocked = crate::pipeline::BLOCKED,
                     );
                 }
-                if !run.iter().any(|s| s == named) {
+                // `origin` is exempt from the `steps_run` bound: a step whose
+                // launch failed every attempt blocks the task without ever
+                // having run, and the unblocker's brief names exactly that
+                // step to rerun. Refusing it sent the unblocker to a plain
+                // `--pass`, which skips the step instead.
+                if named != origin && !run.iter().any(|s| s == named) {
                     bail!(
                         "task `{}` has never been at `{named}` - a pass from `{blocked}` may \
                          name a step this task has already run: {}",
@@ -764,6 +799,11 @@ pub fn route(
                 }
                 named.to_string()
             }
+            // Cleanup held the task at `done`, after every step had passed,
+            // so a pass goes back there to run cleanup again: not onto
+            // `origin`'s gate, and not onto `origin` itself when it is a
+            // command.
+            None if task.front.cleanup_hold => crate::pipeline::DONE.to_string(),
             // No `--stage` named: the unblocker's pass is taken at its word
             // for `origin` itself, so `origin`'s own gate is what answers for
             // it — not the step `cleared_block_target` would carry it to,
@@ -1427,6 +1467,64 @@ pub fn set_blocked_from(task: &mut Task, current: &str) {
     if current != crate::pipeline::BLOCKED {
         task.front.blocked_from = Some(current.to_string());
     }
+}
+
+/// The reason both holds for work cleanup could not record give, so a hold
+/// met at report time and one met by the dispatcher count as the same fault.
+pub const UNRECORDED_HOLD_REASON: &str = "uncommitted work could not be recorded before cleanup";
+
+/// Whether a cleanup hold for `reason` has met this task before, and note it
+/// for the next meeting.
+///
+/// Three places hold a task on `blocked` because cleanup found something it
+/// must not tear down over: the two in `teardown` and the one in `report`.
+/// An unattended run sends the unblocker to the first. If that unblocker
+/// passes without fixing the git state, cleanup meets the same fault, holds
+/// again, and starts another unblocker, every lap, with no limit. The reason
+/// line left under `## Blocker` is how the second meeting is told from the
+/// first, as the dependency hold in `dispatch` does for its own reason. Only
+/// a line below the last cleared mark counts: a person's resume puts the task
+/// back and ends that stop, so the same fault met after it is a first meeting
+/// and gets its unblocker.
+///
+/// `true` only when somebody could have fixed it and did not: an unattended
+/// run whose pipeline staffs `blocked`. Otherwise the task rests on `blocked`
+/// for a person, which is no loop. The caller then parks it with
+/// [`park_repeated_hold`].
+pub fn cleanup_hold_repeated(
+    task: &mut Task,
+    pipeline: Option<&Pipeline>,
+    unattended: bool,
+    reason: &str,
+) -> bool {
+    let entry = format!("- {reason}");
+    let repeated = task.blocker_has_open(&entry);
+    if !repeated {
+        task.append_to_section("## Blocker", &format!("{entry}\n"));
+    }
+    repeated && unattended && pipeline.is_some_and(|p| p.blocked_is_staffed(unattended))
+}
+
+/// What a person does about a park for [`UNRECORDED_HOLD_REASON`]: the
+/// task's own checkout holds work git would not record.
+pub fn unrecorded_hold_advice(task: &Task, worktree: &std::path::Path) -> String {
+    format!(
+        "get the work in {} committed (a git hook may be rejecting it), then: \
+         spoolway resume {}",
+        worktree.display(),
+        task.id(),
+    )
+}
+
+/// Record where a task parked on `paused` by [`cleanup_hold_repeated`] goes
+/// back to: the step `set_blocked_from` just named, or `fallback`.
+pub fn park_repeated_hold(task: &mut Task, fallback: &str) {
+    let origin = task
+        .front
+        .blocked_from
+        .clone()
+        .unwrap_or_else(|| fallback.to_string());
+    task.front.paused_at = Some(origin);
 }
 
 /// Commit whatever the lane left uncommitted in its worktree, and say what had
@@ -2359,6 +2457,9 @@ pub enum ResumeRoad {
     Unpark(String),
     /// A hook that failed on `done`: straight back to `done`.
     HookDone,
+    /// A cleanup hold at `done`: straight back to `done`, where only cleanup
+    /// is left to run.
+    HeldDone,
     /// A task that never started: back onto `queued`.
     Queued,
     /// The ordinary road: back onto the step [`resume_target`] names.
@@ -2372,7 +2473,7 @@ impl ResumeRoad {
         match self {
             ResumeRoad::Gate { destination, .. } => destination,
             ResumeRoad::Unpark(step) | ResumeRoad::Step(step) => step,
-            ResumeRoad::HookDone => crate::pipeline::DONE,
+            ResumeRoad::HookDone | ResumeRoad::HeldDone => crate::pipeline::DONE,
             ResumeRoad::Queued => crate::pipeline::QUEUED,
         }
     }
@@ -2390,7 +2491,10 @@ impl ResumeRoad {
                 crate::dispatch::land_past_hidden(pipeline, task, destination, dependents)
                     .destination
             }
-            ResumeRoad::Unpark(_) | ResumeRoad::HookDone | ResumeRoad::Queued => destination,
+            ResumeRoad::Unpark(_)
+            | ResumeRoad::HookDone
+            | ResumeRoad::HeldDone
+            | ResumeRoad::Queued => destination,
         }
     }
 }
@@ -2404,9 +2508,11 @@ impl ResumeRoad {
 /// the strength of a destination that was never the real one. `--stage` is
 /// not a road here; naming a step by hand is a person overriding all of this.
 ///
-/// The roads are tried in the order [`resume`] has always tried them: a gate,
-/// then a park, then a hook stop on `done`, then [`resume_target`], whose
-/// `queued` answer is a task that never started.
+/// A cleanup hold is answered first, since a hold met twice parks with
+/// `paused_at` set and the gate would run its step again. The rest are tried
+/// in the order [`resume`] has always tried them: a gate, then a park, then a
+/// hook stop on `done`, then [`resume_target`], whose `queued` answer is a
+/// task that never started.
 ///
 /// A task whose recorded step the pipeline no longer has, whether it stands
 /// on it, is parked on it, is held at its gate or blocked on it, is refused
@@ -2423,6 +2529,12 @@ impl ResumeRoad {
 /// running one restarts; until then the edit waits, since a step it added is
 /// one that dispatcher could never start.
 pub fn resume_road(task: &Task, pipelines: &Pipelines) -> Result<ResumeRoad> {
+    // Cleanup held the task at `done`, so cleanup is all that is left. Ahead
+    // of the gate: a hold met twice parks with `paused_at` naming the step
+    // it stopped at, and resuming that park would run the step again.
+    if task.front.cleanup_hold {
+        return Ok(ResumeRoad::HeldDone);
+    }
     if let Some(gated) = task.front.paused_at.clone() {
         let pipeline = pipelines.for_task(task)?;
         let Some(step) = pipeline.step(&gated) else {
@@ -3313,6 +3425,29 @@ fn back_onto_its_step(
         );
         task.save()?;
         free_stale_lanes(repo, pipelines, &task);
+        println!("{}: -> {}", args.task, crate::pipeline::DONE);
+        return Ok(());
+    }
+    if road == ResumeRoad::HeldDone {
+        // Back to `done` to run cleanup again. The step the hold names in
+        // `blocked_from` already passed, so nothing sends the task to it.
+        // The marks of every stop the hold can have met are spent as on the
+        // ordinary road: a `pause` taken on the held task leaves
+        // `parked_from`, and a lane `escalate_clock` gave up on leaves
+        // `escalated`. Left set, a second hold would read as that park, or
+        // show on the board as an escalation.
+        resume_at(&mut task, crate::pipeline::DONE);
+        task.front.paused_at = None;
+        task.front.paused_by = None;
+        task.front.parked_from = None;
+        task.front.escalated = false;
+        task.front.unblock_laps.clear();
+        let message = args
+            .message
+            .clone()
+            .unwrap_or_else(|| "unblocked by hand".to_string());
+        task.set_stage(crate::pipeline::DONE, Some(&message));
+        task.save()?;
         println!("{}: -> {}", args.task, crate::pipeline::DONE);
         return Ok(());
     }
@@ -5230,6 +5365,125 @@ mod tests {
                 .contains("could not be committed"),
             "the record must say why the pass did not land"
         );
+        // The held step already passed, so a plain resume only runs cleanup.
+        assert!(task.front.cleanup_hold);
+        assert_eq!(
+            resume_road(&task, &pipelines).unwrap(),
+            ResumeRoad::HeldDone
+        );
+    }
+
+    /// The hold at report time, met again after an unblocker passed without
+    /// recording the work, parks the task on `paused` in an unattended run
+    /// rather than handing it to another unblocker.
+    #[test]
+    fn a_dirty_hold_met_again_after_an_unblockers_pass_parks_on_paused() {
+        let (mut repo, _root_guard) = fixture("held-dirty-twice");
+        repo.config.dispatch.auto_commit = false;
+        repo.config.unattended.enabled = true;
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(repo.root.join("tracked"), "as committed").unwrap();
+        git(&["add", "tracked"]);
+        git(&["commit", "-q", "-m", "root"]);
+        add(&repo, "twice", &[]);
+        let mut pipelines = work_pipelines();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse(
+                "default",
+                "steps:\n  - id: work\n    agent: pi\n    on_pass: done\n  \
+                 - id: blocked\n    agent: pi\n    session: true\n",
+            )
+            .unwrap(),
+        );
+
+        let mut task = queued(&repo, "twice");
+        task.set_stage("work", None);
+        task.save().unwrap();
+        std::fs::write(repo.root.join("tracked"), "uncommitted").unwrap();
+        let worktree = repo.root.to_str().unwrap().to_string();
+
+        let pass_from = |step: &str| {
+            crate::platform::test_env::with_env("SPOOLWAY_WORKTREE", &worktree, || {
+                report(
+                    &repo,
+                    &pipelines,
+                    &ReportArgs {
+                        task: Some("twice".into()),
+                        stage: None,
+                        pass: true,
+                        fail: false,
+                        block: false,
+                        pause: false,
+                        message: None,
+                        handoff: vec![],
+                    },
+                    Some(step),
+                )
+            })
+            .unwrap();
+        };
+
+        pass_from("work");
+        assert_eq!(
+            queued(&repo, "twice").stage(),
+            crate::pipeline::BLOCKED,
+            "the first time the hold is met the task goes to the unblocker"
+        );
+
+        // The unblocker passes without recording the work.
+        pass_from(crate::pipeline::BLOCKED);
+        let task = queued(&repo, "twice");
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the same hold met again parks the task: {}",
+            task.body
+        );
+    }
+
+    /// A hold met again after a person's resume is a first meeting: the
+    /// reason line above the cleared mark belongs to a stop that is over, so
+    /// the unblocker is sent, and the new stop's line goes below the mark.
+    #[test]
+    fn a_cleanup_hold_met_after_a_resume_is_a_first_meeting() {
+        let (repo, _root_guard) = fixture("hold-after-resume");
+        add(&repo, "again", &[]);
+        // One that staffs `blocked`: a repeat is only counted where an
+        // unblocker could have fixed the fault.
+        let pipeline = crate::pipeline::Pipeline::parse(
+            "default",
+            "steps:\n  - id: work\n    agent: pi\n    on_pass: done\n  \
+             - id: blocked\n    agent: pi\n    session: true\n",
+        )
+        .unwrap();
+        let pipeline = &pipeline;
+        let mut task = queued(&repo, "again");
+        let reason = "worktree on a detached HEAD, not `task/again`";
+
+        assert!(!cleanup_hold_repeated(
+            &mut task,
+            Some(pipeline),
+            true,
+            reason
+        ));
+        assert!(
+            cleanup_hold_repeated(&mut task, Some(pipeline), true, reason),
+            "with no resume between, the second meeting is a repeat"
+        );
+        task.mark_blocker_cleared();
+        assert!(
+            !cleanup_hold_repeated(&mut task, Some(pipeline), true, reason),
+            "after a resume the same fault is met for the first time: {}",
+            task.body
+        );
+        assert!(
+            task.blocker_has_open(&format!("- {reason}")),
+            "and its line sits below the cleared mark: {}",
+            task.body
+        );
     }
 
     /// A leftover `unblocked_from` does not replace the step a dirty hold
@@ -6212,6 +6466,51 @@ mod tests {
         .unwrap();
 
         assert_eq!(queued(&repo, "confirm-dialog").stage(), "implement");
+    }
+
+    /// A step whose launch failed never ran a lane, yet it is where the task
+    /// was blocked. The unblocker's brief names that step, so a staged pass
+    /// naming it lands on it. A later step the task never ran stays refused.
+    #[test]
+    fn a_staged_pass_naming_the_step_blocked_at_lands_there_though_it_never_launched() {
+        let (repo, _root_guard) = unattended_fixture("staged-pass-unlaunched");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "confirm-dialog", &[]);
+        let pipelines = three_step_staffed_pipelines();
+
+        let mut task = queued(&repo, "confirm-dialog");
+        task.bank_launch(crate::pipeline::QUEUED, "implement");
+        task.set_stage(crate::pipeline::BLOCKED, None);
+        task.front.blocked_from = Some("review".into());
+        task.save().unwrap();
+        assert_eq!(task.steps_at("review"), 0, "review never launched");
+
+        let args = |stage: &str| ReportArgs {
+            task: Some("confirm-dialog".into()),
+            stage: Some(stage.into()),
+            pass: true,
+            fail: false,
+            block: false,
+            pause: false,
+            message: Some("the launch failed; run it again".into()),
+            handoff: vec![],
+        };
+
+        let err = report(&repo, &pipelines, &args("look"), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has never been at `look`"),
+            "{err:#}"
+        );
+        assert_eq!(
+            queued(&repo, "confirm-dialog").stage(),
+            crate::pipeline::BLOCKED
+        );
+
+        report(&repo, &pipelines, &args("review"), None).unwrap();
+        assert_eq!(queued(&repo, "confirm-dialog").stage(), "review");
     }
 
     /// An unblocker's own `--pass --stage` into a step that had spent its

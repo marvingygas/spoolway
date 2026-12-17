@@ -468,8 +468,8 @@ When several adds of root tasks into one group run at the same moment, one queue
 the others are refused. The message names the group and both roots. An add that cannot take the
 group's lock within three seconds is refused with `could not lock group`. Run it again.
 
-A task that sets a key spelt like a field of the task contract in another case or with `-` for
-`_`, such as `gate-at:`, `depends-on:` or `ID:`, refuses the whole batch. The message names the
+A task that sets a key that reads as a field of the task contract once case, `-` and `_` are
+ignored, such as `gate-at:`, `gateAt:`, `dependsOn:` or `ID:`, refuses the whole batch. The message names the
 field. For a field spoolway sets itself, it says to remove the key. See [The frontmatter is
 spoolway's](tasks.md#the-frontmatter-is-spoolways).
 
@@ -701,6 +701,7 @@ worktree cut going. Every task after it in its group goes with it, directly or t
 task. Each keeps its `group:` and `depends_on:`, with every reserved key, `hook_paused:`,
 `hook_error:`, `missing_start_branch:` and `parent_work_tip:` stripped. The tasks' running hooks are stopped and their
 files under `tracking/` are removed. A task paused by its own `gate_at:` keeps that `gate_at:`.
+A cut task gets back the `starts_from:` you gave it, and none when you gave none.
 `spoolway queue add --from` takes the result again unchanged.
 
 ```
@@ -1238,7 +1239,7 @@ transcript.
 
 ### `spoolway resume <task>`
 
-Carry a stopped task on. A `blocked` task resumes the step it stopped on. A `paused` task goes
+Carry a stopped task on. A `blocked` task resumes the step it stopped on. A task that cleanup holds at `done`, on `blocked` or `paused`, resumes at `done`, where only cleanup runs again. A `paused` task goes
 on to the gated step's `on_pass`, unless the gate caught a block or a loop-max, in which case
 it goes to `blocked`. A caught `--fail` goes to that step's `on_fail`. A task on `hook_failed`, stopped by an [issue-tracking
 hook](configuration.md#issue_tracking--a-hook-fired-on-task-events), forgets that
@@ -2614,7 +2615,7 @@ spoolway report --fail -m "review found a missing migration" --handoff "add the 
 | Flag | Default | What it does |
 |---|---|---|
 | `--pass` | | The step succeeded. Route along `on_pass`. On `blocked`, when the step this pass stands in for is an agent step with `gate: on_pass` or `gate: always`, it lands on `paused` at that step's own gate instead. A command step is handed back to itself. In an unattended run the fourth such pass in a row parks the task on `paused` instead. See [Loops](pipelines.md#loops) |
-| `--stage <STEP>` | | Only with `--pass` on `blocked`: land on `<STEP>` instead of the default. `<STEP>` must be one this task has already run, and never one past a gate this pass has not answered for |
+| `--stage <STEP>` | | Only with `--pass` on `blocked`: land on `<STEP>` instead of the default. `<STEP>` must be one this task has already run, or the step the task is blocked at, even if that step never launched. It is never one past a gate this pass has not answered for |
 | `--fail` | | The step is not finished, or a requirement is not met, so another round is needed. Route along `on_fail` |
 | `--block` | | The step cannot be finished: something unexpected is in the way, or the planned solution does not work out. Escalate |
 | `--pause` | | Only on `blocked`: park the task on `paused` for a person |

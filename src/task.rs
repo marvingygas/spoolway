@@ -460,6 +460,22 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cut_from")]
     pub starts_from: Option<String>,
 
+    /// The `starts_from:` a person wrote into the task before it started.
+    ///
+    /// Once the worktree is cut, `starts_from` holds the branch spoolway used
+    /// and nothing tells that apart from a person's value. `queue add` copies
+    /// the value here, and the task's start copies it again, whether it cuts
+    /// a worktree or borrows one, so a value a person added or changed on the
+    /// queued task is the one kept. Unqueueing a cut task writes this back as
+    /// `starts_from:` and drops the stamped one. A cut task queued with none,
+    /// or queued before this field existed, comes back from unqueue without a
+    /// `starts_from:`.
+    ///
+    /// One of `queue::RESERVED_KEYS`: `queue add` refuses a task that sets
+    /// it, so a person cannot make a stamped value look like their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_from_given: Option<String>,
+
     /// The commit `starts_from` pointed at when this task's worktree was cut.
     ///
     /// `starts_from` is a branch name, and branches move — by the time anyone
@@ -861,6 +877,15 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocked_from: Option<String>,
 
+    /// Cleanup held this task on `blocked`, or parked it on `paused`, at
+    /// `done`: its worktree was off its branch, or held work git would not
+    /// record. Only cleanup is left, so a plain resume sends the task back to
+    /// `done` rather than to the step in `blocked_from`, which still names
+    /// where the task stopped for the unblocker's brief. Cleared on any move
+    /// to a stage other than `blocked` or `paused`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_hold: bool,
+
     /// The step this task last moved here from, written by [`Task::set_stage`]
     /// and read by the dispatcher to key the two counters above.
     ///
@@ -893,6 +918,13 @@ fn is_zero_i64(n: &i64) -> bool {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+/// Whether `stage` is one a cleanup hold rests on, so a move there keeps
+/// [`Frontmatter::cleanup_hold`]: the hold itself, its park, and a `pause`
+/// taken on the held task.
+fn is_hold_stage(stage: &str) -> bool {
+    stage == crate::pipeline::BLOCKED || stage == crate::pipeline::PAUSED
 }
 
 /// The `rounds` key for one route through the graph.
@@ -1239,7 +1271,8 @@ impl Task {
     /// Move to a new step, bank one round on the route this arrival took, and
     /// append a `## Status Log` line.
     ///
-    /// This is the only supported way to change a stage — prompts reach it
+    /// This and its variants below are the only supported ways to change a
+    /// stage — prompts reach it
     /// through `spoolway report`, the dispatcher calls it directly.
     ///
     /// A lap is a transition, so this is where it is banked — once per
@@ -1248,6 +1281,29 @@ impl Task {
     /// relaunch after a lane died before saying anything calls that again
     /// without calling this again, and costs a prompt rather than a round.
     pub fn set_stage(&mut self, stage: &str, message: Option<&str>) {
+        self.enter_stage(stage);
+        let line = match message {
+            Some(m) if !m.trim().is_empty() => {
+                format!("→ `{}`: {}", stage, m.trim().replace('\n', " "))
+            }
+            _ => format!("→ `{stage}`"),
+        };
+        self.log_status(&line);
+    }
+
+    /// [`Task::set_stage`] with `entry` as the whole `## Status Log` entry
+    /// instead of the arrival line.
+    ///
+    /// For a park that says in its own words, and with advice under it, why
+    /// the task stopped where it did: the arrow line would only repeat it.
+    /// The move banks the same round and clears the same marks.
+    pub fn set_stage_with_entry(&mut self, stage: &str, entry: &str) {
+        self.enter_stage(stage);
+        self.log_status(entry);
+    }
+
+    /// The bookkeeping of a move to `stage`, shared by the two writers above.
+    fn enter_stage(&mut self, stage: &str) {
         let from = std::mem::replace(&mut self.front.stage, stage.to_string());
         *self
             .front
@@ -1261,6 +1317,9 @@ impl Task {
         // the task would read on the board as another escalation.
         if from == crate::pipeline::BLOCKED {
             self.front.escalated = false;
+        }
+        if !is_hold_stage(stage) {
+            self.front.cleanup_hold = false;
         }
         // A skipped hook's mark is read on the move from `queued` onto a
         // step that follows the skip, and is stale on any other: a later
@@ -1283,14 +1342,6 @@ impl Task {
         // A new visit to `stage`: the next `save` clears its old run. See
         // [`Task::save`].
         self.arrived_at.set(stage);
-
-        let line = match message {
-            Some(m) if !m.trim().is_empty() => {
-                format!("→ `{}`: {}", stage, m.trim().replace('\n', " "))
-            }
-            _ => format!("→ `{stage}`"),
-        };
-        self.log_status(&line);
     }
 
     /// Move to `stage` and log why, without banking a lap.
@@ -1317,6 +1368,9 @@ impl Task {
         // `queued` — is a move away from the one a skip marked; a skip writes
         // its own mark after this.
         self.front.hook_skipped = None;
+        if !is_hold_stage(stage) {
+            self.front.cleanup_hold = false;
+        }
         self.front.attempts = 0;
         self.front.launched_at = None;
         self.front.launch_failures.remove(stage);
@@ -1434,6 +1488,22 @@ impl Task {
                  past.\n"
             ),
         );
+    }
+
+    /// Whether `## Blocker` holds `entry` as a line of its own below its last
+    /// cleared mark: an entry of the stop the task is in now, not of one a
+    /// person put it back from. A repeat check counts only these, because
+    /// after a resume the same fault met again is a first meeting.
+    pub fn blocker_has_open(&self, entry: &str) -> bool {
+        let Some((start, end)) = self.find_section("## Blocker") else {
+            return false;
+        };
+        let lines: Vec<&str> = self.body[start..end].lines().collect();
+        let open = lines
+            .iter()
+            .rposition(|line| line.starts_with(BLOCKER_CLEARED))
+            .map_or(0, |at| at + 1);
+        lines[open..].iter().any(|line| line.trim_end() == entry)
     }
 
     /// Append `text` under `heading`, creating the section if it is absent.

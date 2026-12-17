@@ -93,6 +93,7 @@ const IGNORED_KEYS: &[&str] = &[
     "unblock_laps",
     "held_pass_to",
     "unblocked_from",
+    "cleanup_hold",
     "arrived_from",
     "usage_limit_hold",
     "quota_retries",
@@ -103,27 +104,30 @@ const IGNORED_KEYS: &[&str] = &[
 
 /// What a task does with a key none of the four groups above name.
 const PASSTHROUGH: &str = "any key not named here survives untouched, for a project's own \
-     metadata — except one that reads as a named key with its case or its hyphens \
-     changed (`gate-at`, `ID`), which is refused with the key it means";
+     metadata — except one that reads as a named key once case, `-` and `_` are \
+     ignored (`gate-at`, `ID`, `gateAt`), which is refused with the key it means";
 
 /// The named key `key` is a misspelling of, if it is one, and whether that
 /// key is one a task may set.
 ///
-/// A misspelling is the same key in another case, or with `-` where it has
-/// `_`: `gate-at` and `Gate_At` are both `gate_at`. Left alone they land in
-/// the task's passthrough metadata and the intent behind them is lost
-/// without a word. A key spelt exactly right, or one that reads as none of
+/// A misspelling is the same letters in any case, with `-` and `_` anywhere
+/// or nowhere: `gate-at`, `Gate_At` and `gateAt` are all `gate_at`. Left
+/// alone they land in the task's passthrough metadata and the intent behind
+/// them is lost without a word. A key spelt exactly right, or one that reads as none of
 /// the four groups, gives `None`, so a project's own metadata key is never
 /// refused.
 ///
 /// Built from the same four groups the contract prints, so the check cannot
 /// know a key the contract does not name.
 pub(crate) fn misspelt_key(key: &str) -> Option<(&'static str, bool)> {
-    let folded = key.to_ascii_lowercase().replace('-', "_");
+    // Both sides lose `-` and `_`, so `gateAt` (which has neither) meets
+    // `gate_at`. The `!= key` test keeps the exact spelling accepted.
+    let fold = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], "");
+    let folded = fold(key);
     let named = |group: &'static [&'static str], settable: bool| {
         group
             .iter()
-            .find(|known| **known == folded && **known != key)
+            .find(|known| fold(known) == folded && **known != key)
             .map(|known| (*known, settable))
     };
     named(REQUIRED_KEYS, true)
@@ -1237,6 +1241,97 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(format!("{check_err:#}"), format!("{add_err:#}"));
+    }
+
+    /// A task key written in camelCase is the same key spelt another way,
+    /// so it is refused naming the key it means, the way `gate-at:` is —
+    /// not passed along as the project's own metadata. A key spelt exactly
+    /// right, and one that matches no known key, are still accepted.
+    #[test]
+    fn a_camelcase_spelling_of_a_task_key_is_refused_naming_the_key_it_means() {
+        let (repo, _root_guard) = fixture("check-camelcase");
+        for (spelt, means, value) in [
+            ("gateAt", "gate_at", "review"),
+            ("startsFrom", "starts_from", "main"),
+            ("dependsOn", "depends_on", "other"),
+            ("groupDescription", "group_description", "a chain of work"),
+        ] {
+            let text = task_text("bad", &format!("group: demo\n{spelt}: {value}\n"), BODY);
+            let path = write_doc(&repo, "bad.md", &text);
+            let err = task_contract(
+                &repo,
+                &Pipelines::builtin(),
+                &contract_args(&[&path]),
+                &repo.root,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!(
+                    "sets `{spelt}:`, which spoolway does not read — it means `{means}:`. \
+                     rename it to `{means}:`."
+                )),
+                "{spelt}: should be refused naming {means}:, got: {msg}"
+            );
+        }
+
+        let text = task_text(
+            "good",
+            "group: demo\ngate_at: review\nsomeOwnKey: kept\n",
+            BODY,
+        );
+        let path = write_doc(&repo, "good.md", &text);
+        task_contract(
+            &repo,
+            &Pipelines::builtin(),
+            &contract_args(&[&path]),
+            &repo.root,
+        )
+        .expect("a key spelt right and a key of the project's own are accepted");
+    }
+
+    /// Every known key is accepted spelt right, and every one with an
+    /// underscore is refused only in its other spellings: a key that merely
+    /// shares a prefix passes. Checking the plain keys too catches two known
+    /// keys that fold alike, which would refuse one of them on every task.
+    #[test]
+    fn misspelt_key_refuses_only_the_spellings_of_each_underscore_key() {
+        let groups: [&[&str]; 4] = [
+            REQUIRED_KEYS,
+            OPTIONAL_KEYS,
+            super::super::queue::RESERVED_KEYS,
+            IGNORED_KEYS,
+        ];
+        for known in groups.iter().flat_map(|g| g.iter()) {
+            assert_eq!(misspelt_key(known), None, "{known} is spelt right");
+        }
+        let mut seen = 0;
+        for known in groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|k| k.contains('_'))
+        {
+            seen += 1;
+            let camel = known
+                .split('_')
+                .enumerate()
+                .map(|(i, w)| {
+                    if i == 0 {
+                        w.to_string()
+                    } else {
+                        w[..1].to_ascii_uppercase() + &w[1..]
+                    }
+                })
+                .collect::<String>();
+            assert_eq!(misspelt_key(&camel).map(|m| m.0), Some(*known), "{camel}");
+            assert_eq!(
+                misspelt_key(&known.replace('_', "-")).map(|m| m.0),
+                Some(*known)
+            );
+            assert_eq!(misspelt_key(known), None, "{known} is spelt right");
+            assert_eq!(misspelt_key(&format!("{camel}Extra")), None, "{camel}Extra");
+        }
+        assert!(seen > 5, "the groups held {seen} underscore keys");
     }
 
     /// The whole point: a stopped task is rewritten in place, and

@@ -1164,7 +1164,9 @@ pub struct ReportArgs {
     /// refused by name on every other step, the same as `--pause`. Bounded
     /// by the steps this task has actually run — named from `steps:`, the
     /// launch record — so a task can only be sent back onto ground it has
-    /// already covered, never routed somewhere a lane never touched it.
+    /// already covered, never routed somewhere a lane never touched it. The
+    /// one exception is the step the task is blocked at, which may be named
+    /// even if its launch never succeeded.
     #[arg(long, value_name = "STEP")]
     pub stage: Option<String>,
 

@@ -271,6 +271,103 @@ impl Runs {
         Some(started.elapsed().unwrap_or(Duration::ZERO))
     }
 
+    /// A gap between two dispatch passes longer than this is read as the
+    /// machine having been asleep, not as a slow pass. Passes run at most a
+    /// minute apart while the dispatcher is awake (see
+    /// `dispatch::BUSY_POLL_CEILING`), so two minutes leaves a slow pass
+    /// room and still catches any suspend worth the name.
+    const SLEEP_GAP: Duration = Duration::from_secs(120);
+
+    /// Where the time a run spent with the dispatcher not running is kept, in
+    /// whole seconds. [`Runs::forget`] and [`Runs::prepare`] clear it, so a
+    /// later run of the same key starts with none.
+    fn slept_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.slept"))
+    }
+
+    fn slept(&self, key: &str) -> Duration {
+        let text = std::fs::read_to_string(self.slept_path(key)).unwrap_or_default();
+        Duration::from_secs(text.trim().parse().unwrap_or(0))
+    }
+
+    /// Mark the start of a dispatch pass, and set aside any gap since the end
+    /// of the one before it as time no run was watched.
+    ///
+    /// The time of the last pass is the modification time of `record`, which
+    /// must not be inside this directory: `spoolway dispatch` watches it to
+    /// wake its wait the moment a run ends, so a file written here at every
+    /// pass would end each wait at once and the passes would run back to back.
+    /// [`crate::repo::Repo::last_pass_record`] is the one real callers use.
+    ///
+    /// A laptop that sleeps while a command runs wakes to a pid file that
+    /// looks hours old, and [`Runs::elapsed`] would read a healthy run as past
+    /// its `timeout:`. Only a gap *between* passes is set aside, never time
+    /// inside one: [`Runs::end_pass`] refreshes the record without crediting
+    /// anything, so a slow pass is not read as a gap by the next one. Only up
+    /// to the run's own age is credited, so a run that started after the last
+    /// pass gets nothing for the part before it. A hung command still times
+    /// out: passes ten seconds apart never open a gap.
+    ///
+    /// Nothing is credited when the record could not be refreshed. Its time
+    /// would stay old, every later pass would read a growing gap, and no
+    /// command would ever be stopped, which is worse than the sleep this
+    /// exists for.
+    pub fn begin_pass(&self, record: &Path) {
+        let last = std::fs::metadata(record)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if refresh(record).is_err() {
+            return;
+        }
+        let Some(last) = last else { return };
+        let Ok(gap) = last.elapsed() else { return };
+        if gap <= Self::SLEEP_GAP {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "pid") {
+                continue;
+            }
+            let Some(key) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let Some(age) = self.elapsed(&key) else {
+                continue;
+            };
+            let credit = self.slept(&key) + gap.min(age);
+            let _ = std::fs::write(self.slept_path(&key), credit.as_secs().to_string());
+        }
+    }
+
+    /// Mark the end of a dispatch pass: the record's time moves to now and
+    /// nothing is credited. See [`Runs::begin_pass`].
+    pub fn end_pass(&self, record: &Path) {
+        let _ = refresh(record);
+    }
+
+    /// Remove the record of time slept. A file already gone is the answer
+    /// wanted; any other failure is an error, because a leftover would credit
+    /// the next run of this key with time it never slept.
+    fn clear_slept(&self, key: &str) -> Result<()> {
+        match std::fs::remove_file(self.slept_path(key)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(err).with_context(|| format!("removing {}", self.slept_path(key).display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// How long this run has been going while the dispatcher was awake: its
+    /// [`Runs::elapsed`] less the gaps [`Runs::begin_pass`] set aside. This is
+    /// the age a step's `timeout:` is read against.
+    pub fn awake_for(&self, key: &str) -> Option<Duration> {
+        Some(self.elapsed(key)?.saturating_sub(self.slept(key)))
+    }
+
     /// When this run started, as the pid file's timestamp, or the exit file's
     /// when only that is left. `None` if neither is on disk.
     fn started_at(&self, key: &str) -> Option<std::time::SystemTime> {
@@ -329,6 +426,7 @@ impl Runs {
         // be spawned into a dirty one, because the code it would be read by is
         // the one the last arrival left.
         self.files.clear(key)?;
+        self.clear_slept(key)?;
         // Rolled aside rather than deleted — see [`Runs::prev_log_path`]. The
         // rename also leaves no log at `log_path`, which is what the wrapper's
         // `>>` append below needs: a fresh run must not open onto the tail of
@@ -752,6 +850,7 @@ impl Runs {
     pub fn forget(&self, key: &str) -> Result<()> {
         self.keep_the_group(key);
         self.files.clear(key)?;
+        self.clear_slept(key)?;
         self.clear_kept(key);
         self.clear_kills(key)
     }
@@ -1038,6 +1137,18 @@ impl Runs {
             }
         }
     }
+}
+
+/// Set the modification time of `path` to now, creating it empty if it is not
+/// there. The time is set explicitly rather than by rewriting the file: on
+/// Windows, rewriting an already-empty file leaves its modification time alone.
+fn refresh(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?
+        .set_modified(std::time::SystemTime::now())
 }
 
 /// Write `text` to `path`, readable by this user alone. The wrapper carries the
@@ -2225,5 +2336,108 @@ mod tests {
             "{body}"
         );
         assert!(body.ends_with("\ntrue'\n"), "{body}");
+    }
+
+    /// Set `path`'s modification time to `ago` before now.
+    fn age(path: &Path, ago: Duration) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    }
+
+    /// A run with a pid file `ran` old, in a fixture whose last pass was
+    /// `since` ago, and the path of that pass's record.
+    fn a_run_and_a_record(name: &str, ran: Duration, since: Duration) -> (Fixture, PathBuf) {
+        let f = Fixture::new(name);
+        std::fs::create_dir_all(f.root.join("commands")).unwrap();
+        std::fs::write(f.runs.pid_path("demo · build"), "4242").unwrap();
+        age(&f.runs.pid_path("demo · build"), ran);
+        let record = f.root.join("last-pass");
+        std::fs::write(&record, "").unwrap();
+        age(&record, since);
+        (f, record)
+    }
+
+    /// The last-pass record's time moves forward at every pass, including
+    /// when the file is already there and empty: a rewrite of such a file does
+    /// not move its time on every platform, so a record left to age would read
+    /// every later pass as a gap.
+    #[test]
+    fn a_pass_moves_the_last_pass_record_to_now() {
+        let (f, record) = a_run_and_a_record(
+            "record-advances",
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        f.runs.begin_pass(&record);
+        let after = std::fs::metadata(&record).unwrap().modified().unwrap();
+        assert!(after.elapsed().unwrap() < Duration::from_secs(10));
+        age(&record, Duration::from_secs(60));
+        f.runs.end_pass(&record);
+        let after = std::fs::metadata(&record).unwrap().modified().unwrap();
+        assert!(after.elapsed().unwrap() < Duration::from_secs(10));
+    }
+
+    /// A gap before a pass is set aside from every run it ran across, and
+    /// not more than the run's own age.
+    #[test]
+    fn a_gap_before_a_pass_is_set_aside_from_a_running_run() {
+        let (f, record) = a_run_and_a_record(
+            "gap-credited",
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(20 * 60),
+        );
+        f.runs.begin_pass(&record);
+        let awake = f.runs.awake_for("demo · build").unwrap();
+        assert!(
+            awake > Duration::from_secs(9 * 60) && awake < Duration::from_secs(11 * 60),
+            "{awake:?}"
+        );
+    }
+
+    /// Time inside a pass is not a gap. The end of a pass that took ten
+    /// minutes finds the record ten minutes old and credits nothing for it.
+    #[test]
+    fn the_end_of_a_pass_sets_nothing_aside() {
+        let (f, record) = a_run_and_a_record(
+            "end-credits-nothing",
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(10 * 60),
+        );
+        f.runs.end_pass(&record);
+        let awake = f.runs.awake_for("demo · build").unwrap();
+        assert!(awake > Duration::from_secs(29 * 60), "{awake:?}");
+    }
+
+    /// A record that cannot be refreshed keeps its old time, so crediting
+    /// the gap against it would credit a larger one at every pass and no
+    /// command would ever time out.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_set_aside_when_the_record_cannot_be_refreshed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (f, record) = a_run_and_a_record(
+            "record-unwritable",
+            Duration::from_secs(30 * 60),
+            Duration::from_secs(20 * 60),
+        );
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o444)).unwrap();
+        f.runs.begin_pass(&record);
+        let awake = f.runs.awake_for("demo · build").unwrap();
+        assert!(awake > Duration::from_secs(29 * 60), "{awake:?}");
+    }
+
+    /// Forgetting a run reports a record of time slept it cannot remove,
+    /// rather than leaving it to credit the next run of the key.
+    #[test]
+    fn forgetting_a_run_reports_a_slept_record_it_cannot_remove() {
+        let f = Fixture::new("slept-stuck");
+        let stuck = f.runs.slept_path("demo · build");
+        std::fs::create_dir_all(stuck.join("inside")).unwrap();
+        assert!(f.runs.forget("demo · build").is_err());
+        assert!(f.runs.prepare("demo · build").is_err());
     }
 }

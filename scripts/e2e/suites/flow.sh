@@ -655,6 +655,48 @@ else
 fi
 rm -f "$SPOOLWAY_PROJECT_HOME/queue/stuck-pause.md" "$SPOOLWAY_PROJECT_HOME/queue/stuck-block.md"
 
+# ------------------------------------- unqueue keeps the start branch a person chose
+# A person builds on a colleague's branch with `starts_from:`. The cut stamps
+# that field with the branch it used, which looks the same as the person's own
+# value, so unqueue used to drop both and the redo was cut from `base`. The
+# first cut now keeps the person's value apart, and unqueue writes it back. A task
+# queued with no `starts_from:` has none to give back, whatever the cut stamped.
+echo hang > "$CTL/sf-given"
+echo hang > "$CTL/sf-plain"
+must "a colleague's branch to build on" git branch feature-x plan/live
+must "and it is on the remote" git push -q origin feature-x
+task_doc "$LIVE/sf-given.md" sf-given "$BODY" "group: sf-given" \
+  "starts_from: feature-x"
+must "a task that names that branch queues" \
+  "$SPOOLWAY" queue add --from "$LIVE/sf-given.md"
+task_doc "$LIVE/sf-plain.md" sf-plain "$BODY" "group: sf-plain"
+must "a task that names none queues" \
+  "$SPOOLWAY" queue add --from "$LIVE/sf-plain.md"
+if drive sf-given implement 120 && drive sf-plain implement 120; then
+  ok "both reach implement and sit there"
+else
+  bad "both reach implement and sit there (at \`$(stage_of sf-given)\` and \`$(stage_of sf-plain)\`)"
+fi
+must "the task that named a branch is paused" "$SPOOLWAY" queue pause sf-given
+must "and so is the other" "$SPOOLWAY" queue pause sf-plain
+if drive sf-given paused 60 && drive sf-plain paused 60; then
+  ok "both stop with their checkouts kept"
+else
+  bad "both stop with their checkouts kept"
+fi
+must "the cut one is unqueued" "$SPOOLWAY" queue unqueue sf-given
+must "and so is the other" "$SPOOLWAY" queue unqueue sf-plain
+has "the pending copy still builds on the branch the person named" \
+  "starts_from: feature-x" "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
+lacks "a start the cut stamped on a task that named none is not carried back" \
+  "starts_from" "$SPOOLWAY_PROJECT_HOME/pending/sf-plain.md"
+lacks "the key that remembered it is gone from the pending copy" \
+  "starts_from_given" "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
+# A dry run, because the dispatcher is still up and would cut a task actually
+# queued before any unqueue could take it back.
+must "the pending copy would queue again" \
+  "$SPOOLWAY" queue add --dry-run --from "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
+
 # ------------------------------------- a task run under a source folder's setup
 # Adopting a project: the main checkout carries no `.spoolway/`, a `source`
 # line in the project's `project.toml` names a folder that does, and a task is

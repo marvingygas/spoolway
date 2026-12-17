@@ -551,6 +551,8 @@ forget branch-taken
 # and a real failing command step give this task two entries in that record
 # before it ever reaches `blocked`, so both halves of the flag below are
 # proved against a run that actually happened, not a hand-placed fixture.
+# The step the task is blocked at is the one exception, named even if its
+# launch never succeeded; this task ran failstep, so it is not exercised here.
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 add_command_step default failstep "exit 1" review ""
 works "a pipeline with a command step that blocks on failure checks out" \

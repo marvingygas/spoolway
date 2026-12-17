@@ -3900,15 +3900,21 @@ pub(crate) fn carry_to_pending(repo: &Repo, task: &crate::task::Task) -> Result<
         for key in crate::commands::RESERVED_KEYS {
             map.remove(*key);
         }
-        // `starts_from:` is a person's to set, so it is not reserved, but once
-        // a worktree has been cut spoolway has stamped it with the branch it
-        // used and nothing tells that apart from a person's value. Carried
-        // back, the stamp would outrank a `base:` or `depends_on:` the person
-        // edits in the pending copy, and pause the task over a branch they
-        // never chose. An uncut task has neither `run` nor `base_commit`, so a
-        // value a person set before the cut survives.
+        // `starts_from:` is a person's to set, but once a worktree has been
+        // cut spoolway has stamped it with the branch it used, and nothing
+        // tells that apart from a person's value. Carried back, the stamp
+        // would outrank a `base:` or `depends_on:` the person edits in the
+        // pending copy, and pause the task over a branch they never chose.
+        // The start kept the person's own value in `starts_from_given`, so
+        // that is what goes back, and the stamp is dropped. A cut task with
+        // none, queued before the field existed or without a `starts_from:`,
+        // comes back with none. An uncut task has neither `run` nor
+        // `base_commit`, so its value was never stamped and survives as it is.
         if task.front.run.is_some() || task.front.base_commit.is_some() {
             map.remove("starts_from");
+            if let Some(given) = &task.front.starts_from_given {
+                map.insert("starts_from".into(), given.as_str().into());
+            }
         }
         // The dispatcher's records of why it paused this task, and the mark a
         // skipped hook leaves. They describe the run being left behind, and a
@@ -5666,11 +5672,15 @@ fn onward(
     if holds && task.front.gate_at.as_deref() == Some(step_id) {
         format!("→ paused after {step_id}")
     } else if step_id == crate::pipeline::BLOCKED {
-        // `blocked` names no `on_pass` of its own, and its resumability is a
-        // person's question, not a lane's — a staffed lane working it right
-        // now reads the same destination a cleared block would, and nothing
-        // else. Not resumable: a lane is already working this step, so there
-        // is no `[r]` action to offer here.
+        // A cleanup hold's pass goes back to `done`, whatever step it names.
+        // Outside one, `blocked` names no `on_pass` of its own, and its
+        // resumability is a person's question, not a lane's — a staffed lane
+        // working it right now reads the same destination a cleared block
+        // would, and nothing else. Not resumable: a lane is already working
+        // this step, so there is no `[r]` action to offer here.
+        if task.front.cleanup_hold {
+            return "→ done".to_string();
+        }
         let target = crate::commands::cleared_block_target(task, pipeline, true);
         format!("→ {}", landed(pipeline, task, target, dependents))
     } else {
@@ -5761,7 +5771,8 @@ fn teardown_hold(task: &crate::task::Task) -> Option<String> {
 ///
 /// A task teardown held on its way out of `done` names the hold's reason
 /// instead, such as `worktree on a detached HEAD, not `task/t3``. Its
-/// remedy is in the worktree, not in picking a step.
+/// remedy is in the worktree, not in picking a step. Any other cleanup hold
+/// names `done`, where a plain resume sends it.
 fn blocked_next(
     task: &crate::task::Task,
     pipeline: &crate::pipeline::Pipeline,
@@ -5772,6 +5783,15 @@ fn blocked_next(
         return match resumable {
             true => format!("[r] {reason}"),
             false => reason,
+        };
+    }
+    // A cleanup hold resumes at `done`, whatever step `blocked_from` names:
+    // the step already passed and only cleanup is left, so a step the
+    // pipeline lost strands nothing either.
+    if task.front.cleanup_hold {
+        return match resumable {
+            true => "[r] → done".to_string(),
+            false => "→ done".to_string(),
         };
     }
     if let Some(missing) = crate::commands::stranded_step(task, pipeline) {
@@ -5819,6 +5839,11 @@ fn paused_next(
     pipeline: &crate::pipeline::Pipeline,
     dependents: usize,
 ) -> Option<String> {
+    // A cleanup hold's park resumes at `done`, ahead of the gate it names —
+    // see `resume_road`.
+    if task.front.cleanup_hold {
+        return Some(crate::pipeline::DONE.to_string());
+    }
     if let Some(gated) = task.front.paused_at.as_deref() {
         let step = pipeline.step(gated)?;
         let caught = crate::commands::caught_at(task, gated);
@@ -17799,6 +17824,43 @@ mod tests {
         );
     }
 
+    /// The NEXT column of a cleanup hold names `done`, where a plain resume
+    /// goes, for the hold, for its park on `paused` and for the unblocker's
+    /// own pass, whichever step `blocked_from` records and whether or not
+    /// the task arrived from `done`.
+    #[test]
+    fn the_next_column_of_a_cleanup_hold_names_done() {
+        let (repo, _root_guard) = fixture("cleanup-hold-next-column");
+        let pipelines = Pipelines::builtin();
+        let pipeline = pipelines.pipelines.get("default").unwrap();
+        add(&repo, "login", &[], Some("implement"));
+        let mut task = repo.task("login").unwrap();
+        task.front.worktree_path = Some("/tmp/spoolway-fake-worktree".into());
+        task.front.blocked_from = Some("implement".into());
+        task.front.last_report = Some(crate::task::LastReport {
+            step: "implement".into(),
+            outcome: "pass".into(),
+            at: 1,
+            ..crate::task::LastReport::neutral()
+        });
+        assert_eq!(blocked_next(&task, pipeline, true, 0), "[r] → implement");
+
+        task.front.cleanup_hold = true;
+        assert_eq!(blocked_next(&task, pipeline, true, 0), "[r] → done");
+        assert_eq!(blocked_next(&task, pipeline, false, 0), "→ done");
+        assert_eq!(
+            onward(&task, pipeline, crate::pipeline::BLOCKED, 0),
+            "→ done"
+        );
+
+        task.front.paused_at = Some("implement".into());
+        assert_eq!(
+            paused_next(&task, pipeline, 0).as_deref(),
+            Some("done"),
+            "the park of a hold resumes at `done`, not at the gate it names"
+        );
+    }
+
     /// The STEP column of a task teardown held reads `blocked`, as the plan's
     /// morning draws it, while a block reached from a step still names it.
     #[test]
@@ -19319,6 +19381,50 @@ mod tests {
         let read = |id: &str| std::fs::read_to_string(repo.pending_dir().join(format!("{id}.md")));
         assert!(!read("cut").unwrap().contains("starts_from"));
         assert!(read("uncut").unwrap().contains("starts_from: main"));
+    }
+
+    /// A `starts_from:` a person wrote into the task they queued survives
+    /// the cut and the unqueue, so the redo is cut from the branch they chose.
+    /// A task queued with none, whose cut stamped one, comes back with none.
+    #[test]
+    fn unqueue_of_a_cut_task_keeps_the_starts_from_its_person_wrote() {
+        let (repo, _root_guard) = fixture("unqueue-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-x"]).unwrap();
+        let path = repo.root.join(".given-doc.md");
+        std::fs::write(
+            &path,
+            "---\nid: given\ntitle: given, done\ngroup: demo\npipeline: default\n\
+             starts_from: feature-x\n---\n## Goal\n\nDo the thing.\n",
+        )
+        .unwrap();
+        let args = crate::cli::QueueAddArgs {
+            from: vec![path.display().to_string()],
+            base: Some("group/demo".to_string()),
+            dry_run: false,
+            no_tracking: Vec::new(),
+        };
+        crate::commands::queue_add(&repo, &Pipelines::builtin(), &args, &repo.root, false).unwrap();
+        add_to(&repo, "stamped", &[], None, Some("stamped"));
+        // The cut: a run and a base commit, and `starts_from:` recorded as the
+        // branch used. A person's own value is left as it was written.
+        let mut given = repo.task("given").unwrap();
+        given.front.run = Some("run-given".into());
+        given.front.base_commit = Some("abc123".into());
+        given.save().unwrap();
+        let mut stamped = repo.task("stamped").unwrap();
+        stamped.front.run = Some("run-stamped".into());
+        stamped.front.base_commit = Some("abc123".into());
+        stamped.front.starts_from = Some("group/demo".into());
+        stamped.save().unwrap();
+
+        unqueue_task(&repo, "given").unwrap();
+        unqueue_task(&repo, "stamped").unwrap();
+
+        let read = |id: &str| {
+            std::fs::read_to_string(repo.pending_dir().join(format!("{id}.md"))).unwrap()
+        };
+        assert!(read("given").contains("starts_from: feature-x"));
+        assert!(!read("stamped").contains("starts_from"));
     }
 
     /// A task unqueued while it sits at the pause its own `gate_at:` raised

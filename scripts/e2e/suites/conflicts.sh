@@ -92,4 +92,36 @@ fi
 works "and the task finished, archived out of the queue" \
   test -f $SPOOLWAY_PROJECT_HOME/archive/clash.md
 
+# A task whose worktree is left off its own branch is held at `blocked` for the
+# unblocker once. The stand-in unblocker passes without putting it back, so the
+# same hold met again, in an unattended run, parks the task on `paused` and
+# starts no second unblocker: nothing else bounds the laps.
+must "the run is unattended" "$SPOOLWAY" config set unattended.enabled true
+must "and its unblocker is the stand-in" "$SPOOLWAY" config set unattended.blocked_agent pi
+task_doc "$LIVE/strayed.md" strayed "$BODY" "group: live2" \
+  "gate_at: document"
+must "the stray task queues" "$SPOOLWAY" queue add --from "$LIVE/strayed.md"
+if drive_and_hold strayed paused 60; then ok "the stray task is held before the create-pr step"
+else bad "the stray task is held before the create-pr step (at \`$(stage_of strayed)\`)"; fi
+git -C "$(worktree_of strayed)" checkout -q --detach
+must "the stray task resumes into create-pr" "$SPOOLWAY" resume strayed
+drive_and_hold strayed paused 120 >/dev/null 2>&1
+if [ "$(stage_of strayed)" = paused ]; then ok "a hold met again after an unblocker pass parks the task on paused"
+else bad "a hold met again after an unblocker pass parks the task on paused (at \`$(stage_of strayed)\`)"; front strayed | tail -25 | sed 's/^/        /'; fi
+unblocker_laps=$(grep -c "→ \`blocked\`" "$SPOOLWAY_PROJECT_HOME/queue/strayed.md" 2>/dev/null)
+if [ "${unblocker_laps:-0}" -eq 1 ]; then ok "and the unblocker was sent only once"
+else bad "and the unblocker was sent only once ($unblocker_laps arrivals at \`blocked\`)"; fi
+
+# The park is still a cleanup hold, so only cleanup is left. Once the worktree
+# is back on its branch, the plain resume the hold prints sends the task to
+# `done`, and `create-pr` does not run a second time.
+strayed_branch=$(grep '^branch:' "$SPOOLWAY_PROJECT_HOME/queue/strayed.md" | awk '{print $2}')
+git -C "$(worktree_of strayed)" checkout -q "$strayed_branch"
+says "a plain resume of the hold goes back to done" "strayed: -> done" "$SPOOLWAY" resume strayed
+if drive_and_hold strayed gone 120; then ok "and cleanup archives the task"
+else bad "and cleanup archives the task (at \`$(stage_of strayed)\`)"; front strayed | tail -25 | sed 's/^/        /'; fi
+create_pr_runs=$(grep -c "→ \`create-pr\`" "$SPOOLWAY_PROJECT_HOME/archive/strayed.md" 2>/dev/null)
+if [ "${create_pr_runs:-0}" -eq 1 ]; then ok "and create-pr ran only once"
+else bad "and create-pr ran only once ($create_pr_runs arrivals at \`create-pr\`)"; fi
+
 finish

@@ -199,7 +199,7 @@ kinds! {
     GitBranchKept => "git.branch-kept", Event,
         "A task branch was kept because it holds work no remote has, or something still needs it.";
     TeardownHeld => "teardown.held", Event,
-        "Cleanup held a task on `blocked`: it was off its branch, or its uncommitted work could not be recorded.";
+        "Cleanup held a task on `blocked`, or on `paused` when an unattended run met the same hold a second time. The task was off its branch, or its uncommitted work could not be recorded.";
     TeardownRetry => "teardown.retry", Event,
         "A finished task's worktree could not be removed, so cleanup runs again next pass.";
     ArchiveIndexStale => "archive.index-stale", Event,

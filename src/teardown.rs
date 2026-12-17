@@ -53,6 +53,7 @@
 //! moving it along a pipeline — reconciling stage against pipeline is
 //! `dispatch`'s job, and undoing what a checkout holds is this module's.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -294,9 +295,11 @@ impl<'a> Dispatcher<'a> {
         // `dispatch.auto_commit` off — tearing it down destroys that work,
         // against this function's own contract that a cleanup terminal
         // "cannot delete work that was never recorded" (review finding 4).
-        // Held at `blocked` instead. Residue a lane deliberately left is not
-        // this: it is named in the status log and backed up nowhere, and
-        // cleanup knowingly discards it rather than turning it into task work.
+        // Held at `blocked` instead, or parked on `paused` when an unblocker
+        // already passed without fixing it (see `hold_before_cleanup`).
+        // Residue a lane deliberately left is not this: it is named in the
+        // status log and backed up nowhere, and cleanup knowingly discards it
+        // rather than turning it into task work.
         //
         // `""` for `started_at`: there is no lane record to read a launch HEAD
         // from by the time cleanup runs, and an unknown one makes `auto_commit`
@@ -325,26 +328,34 @@ impl<'a> Dispatcher<'a> {
             // report` shares that, and a step may legitimately report mid-way.
             if let Some(off) = off_branch(task, Path::new(&worktree)) {
                 let found = &off.found;
-                self.hold_before_cleanup(
-                    task,
-                    &format!(
-                        "reached `{}` but {found} in {} — held at `{}` rather than \
-                         committing or removing anything",
-                        task.stage(),
-                        worktree.display(),
-                        crate::pipeline::BLOCKED,
-                    ),
-                    &off.reason,
-                )?;
+                let log = format!(
+                    "reached `{}` but {found} in {} — held at `{}` rather than \
+                     committing or removing anything",
+                    task.stage(),
+                    worktree.display(),
+                    crate::pipeline::BLOCKED,
+                );
+                let advice = format!(
+                    "put the work back on `{}` in {}, then: spoolway resume {}",
+                    task_branch(task),
+                    worktree.display(),
+                    task.id(),
+                );
+                let parked = self.hold_before_cleanup(task, &log, &advice, &off.reason)?;
+                let at = task.stage().to_string();
                 report.problems.push(
                     Problem::new(
                         Kind::TeardownHeld,
                         format!(
-                            "{found} — held on `{blocked}`. nothing was committed or \
+                            "{found} — held on `{at}`{again}. nothing was committed or \
                              removed. put the work back on `{branch}` in {worktree}, then: \
                              spoolway resume {id}",
                             id = task.id(),
-                            blocked = crate::pipeline::BLOCKED,
+                            again = if parked {
+                                ", the unblocker having already passed without fixing it"
+                            } else {
+                                ""
+                            },
                             branch = task_branch(task),
                             worktree = worktree.display(),
                         ),
@@ -359,16 +370,20 @@ impl<'a> Dispatcher<'a> {
                 task.log_status(note);
             }
             if outcome.is_unrecorded() {
-                self.hold_before_cleanup(
+                let log = format!(
+                    "reached `{}` with work that could not be committed — held at `{}` \
+                     rather than tearing the worktree down",
+                    task.stage(),
+                    crate::pipeline::BLOCKED,
+                );
+                let advice = crate::commands::unrecorded_hold_advice(task, &worktree);
+                let parked = self.hold_before_cleanup(
                     task,
-                    &format!(
-                        "reached `{}` with work that could not be committed — held at `{}` \
-                         rather than tearing the worktree down",
-                        task.stage(),
-                        crate::pipeline::BLOCKED,
-                    ),
-                    "uncommitted work could not be recorded before cleanup",
+                    &log,
+                    &advice,
+                    crate::commands::UNRECORDED_HOLD_REASON,
                 )?;
+                let at = task.stage().to_string();
                 // The reason travels with the line: a commit stopped by a
                 // hung git hook is otherwise named only in the task's
                 // `## Status Log`, and the dispatcher printed no cause.
@@ -376,8 +391,13 @@ impl<'a> Dispatcher<'a> {
                     Problem::new(
                         Kind::TeardownHeld,
                         format!(
-                            "held at `blocked` — uncommitted work could not be recorded before \
+                            "held at `{at}`{} — uncommitted work could not be recorded before \
                              cleanup{}",
+                            if parked {
+                                ", the unblocker having already passed without fixing it"
+                            } else {
+                                ""
+                            },
                             outcome
                                 .note()
                                 .map(|why| format!(": {why}"))
@@ -394,7 +414,7 @@ impl<'a> Dispatcher<'a> {
 
         // Past the turn-back, the task is going for good: every lane it has run
         // stops, its pane closes, and its spend is banked once, after it stops.
-        // Nothing is banked earlier. A task held at `blocked` above stays live
+        // Nothing is banked earlier. A task held at `blocked`, or parked on `paused`, above stays live
         // with every pane open and every record held, and the `clean_up` that
         // finally archives it banks then; banking on both paths would append a
         // second row repeating the lane's wall time. `record_usage` banks the
@@ -962,13 +982,29 @@ impl<'a> Dispatcher<'a> {
         true
     }
 
-    /// Park the task on `blocked`, resumable at [`crate::commands::resume_target`]'s
-    /// answer, because cleanup found something it must not tear down over.
-    /// That is the step the task last reported from, or the pipeline's entry
-    /// when the steps that carried it to `done` were commands, which report
-    /// nothing. The log line goes in the status log and `reason` is the stage
-    /// change's own.
-    fn hold_before_cleanup(&self, task: &mut Task, log: &str, reason: &str) -> Result<()> {
+    /// Park the task on `blocked`, because cleanup found something it must not
+    /// tear down over. A plain resume sends it back to `done`, where only
+    /// cleanup is left: the hold sets `cleanup_hold` for that.
+    /// `blocked_from` records [`crate::commands::resume_target`]'s answer, the
+    /// step the task last reported from or the pipeline's entry when the steps
+    /// that carried it to `done` were commands, which report nothing. It is
+    /// what the unblocker's brief names and what `--stage` can send back to.
+    /// The log line goes in the status log and `reason` is the stage change's
+    /// own.
+    ///
+    /// An unattended run that already sent an unblocker for this same `reason`
+    /// parks the task on `paused` instead, and the answer is `true`: another
+    /// unblocker would pass without fixing the git state and cleanup would
+    /// hold again, every lap. `log` is the status line for a hold on
+    /// `blocked`. The park writes "<id>: parked at paused — <reason>" with
+    /// `advice`, what a person does about it, indented beneath.
+    fn hold_before_cleanup(
+        &self,
+        task: &mut Task,
+        log: &str,
+        advice: &str,
+        reason: &str,
+    ) -> Result<bool> {
         let back = self
             .pipelines
             .for_task(task)
@@ -992,9 +1028,27 @@ impl<'a> Dispatcher<'a> {
         {
             task.front.blocked_from = stopped;
         }
-        task.log_status(log);
-        task.set_stage(crate::pipeline::BLOCKED, Some(reason));
-        task.save()
+        task.front.cleanup_hold = true;
+        let parked = crate::commands::cleanup_hold_repeated(
+            task,
+            self.pipelines.for_task(task).ok(),
+            self.unattended,
+            reason,
+        );
+        if parked {
+            crate::commands::park_repeated_hold(task, &back);
+            let entry = format!(
+                "{}: parked at `{}` — {reason}\n  {advice}",
+                task.id(),
+                crate::pipeline::PAUSED,
+            );
+            task.set_stage_with_entry(crate::pipeline::PAUSED, &entry);
+        } else {
+            task.log_status(log);
+            task.set_stage(crate::pipeline::BLOCKED, Some(reason));
+        }
+        task.save()?;
+        Ok(parked)
     }
 
     /// Whether an earlier pass of this task's life began removing its checkout.
@@ -1216,8 +1270,16 @@ impl<'a> Dispatcher<'a> {
     /// and both are registered in the repo the lane borrowed them from — so
     /// leaving them behind litters someone's branch list with one `-rebase`
     /// entry per task, forever. Only worktrees inside *this task's* scratch
-    /// directory are removed, and only the branches those worktrees had checked
-    /// out, so nothing a person made is ever a candidate.
+    /// directory are removed.
+    ///
+    /// A branch those worktrees had checked out is deleted only when it was
+    /// made after the scratch directory was first given to the lane. The
+    /// directory carries a record of the branches that existed then (see
+    /// [`record_prior_branches`]), and a branch on that record is a person's,
+    /// whatever a lane did with it since: it stays, with every commit on it.
+    /// A directory with no record, such as one a run made before records
+    /// existed, keeps every branch, because there is no way to tell which of
+    /// them the lane made.
     pub(crate) fn reclaim_scratch(&self, task_id: &str) {
         let scratch = self.repo.scratch_dir().join(task_id);
         if !scratch.exists() {
@@ -1234,6 +1296,7 @@ impl<'a> Dispatcher<'a> {
         // -D` either, and the branch this function exists to clean up is
         // left behind, exactly the litter its own doc comment describes.
         let canonical_scratch = scratch.comparable();
+        let prior = prior_branches(&scratch);
 
         let listing = self
             .repo
@@ -1265,7 +1328,11 @@ impl<'a> Dispatcher<'a> {
                 if let Some(p) = path {
                     let _ = self.repo.git(&["worktree", "remove", "--force", p]);
                 }
-                let _ = self.repo.git(&["branch", "-D", branch]);
+                // Without a record every branch is kept: deleting one a
+                // person made leaves its commits reachable from nothing.
+                if prior.as_ref().is_some_and(|set| !set.contains(branch)) {
+                    let _ = self.repo.git(&["branch", "-D", branch]);
+                }
             }
         }
 
@@ -1918,4 +1985,48 @@ pub fn discard_trial(
         }
     }
     Ok(())
+}
+
+/// Where a scratch directory keeps the branches that existed when it was
+/// first made. It lives inside the directory so that taking the directory
+/// back takes the record with it.
+const PRIOR_BRANCHES: &str = ".spoolway-prior-branches";
+
+/// Write down the local branches that exist now. A branch on this list was
+/// there before the lane was, so it is never the lane's to delete.
+///
+/// Called on every launch, but it writes only while `scratch` has no record
+/// and nothing in it. A directory with something in it already belongs to an
+/// earlier launch, and a record taken then would count that launch's own
+/// branches as a person's. A launch that was cut short before the record
+/// landed leaves the directory empty, so the next one writes it. The temp
+/// file of a write that failed or was killed part way is not something in it:
+/// it stays behind in the directory, and counting it would stop that retry.
+///
+/// The record lands whole or not at all: a short one would read as a complete
+/// list, and teardown would delete the branches missing from it. A failure
+/// leaves no record, which keeps every branch.
+pub(crate) fn record_prior_branches(repo: &crate::repo::Repo, scratch: &Path) {
+    let temp_prefix = format!(".{PRIOR_BRANCHES}.");
+    let untouched = std::fs::read_dir(scratch).is_ok_and(|entries| {
+        entries.flatten().all(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&temp_prefix) && name.ends_with(".tmp")
+        })
+    });
+    if !untouched {
+        return;
+    }
+    let Ok(listing) = repo.git(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
+    else {
+        return;
+    };
+    let _ = crate::task::write_atomic_light(&scratch.join(PRIOR_BRANCHES), listing);
+}
+
+/// The branches [`record_prior_branches`] wrote down, or `None` when the
+/// directory has no record.
+fn prior_branches(scratch: &Path) -> Option<HashSet<String>> {
+    let text = std::fs::read_to_string(scratch.join(PRIOR_BRANCHES)).ok()?;
+    Some(text.lines().map(str::to_string).collect())
 }

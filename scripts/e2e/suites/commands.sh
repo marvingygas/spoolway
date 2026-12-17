@@ -648,6 +648,29 @@ else
   diff <(echo "$BEFORE_CHECK") <(echo "$AFTER_CHECK") | sed 's/^/        /'
 fi
 
+# `gateAt:` is `gate_at:` spelt another way. Left alone it would pass as the
+# project's own metadata, the gate would never fire, and the task would run on
+# to a pull request, so it is refused naming the key it means.
+CAMEL="$LIVE/camel.md"
+{
+  echo "---"
+  echo "id: camel-key"
+  echo "title: camel-key, done"
+  echo "group: live"
+  echo "gateAt: review"
+  echo "---"
+  cat "$BODY"
+} > "$CAMEL"
+
+CAMEL_ERR=$("$SPOOLWAY" task contract --from "$CAMEL" 2>&1 >/dev/null)
+CAMEL_STATUS=$?
+if [ "$CAMEL_STATUS" -ne 0 ] && echo "$CAMEL_ERR" | grep -qF 'it means `gate_at:`'; then
+  ok "task contract --from a task setting gateAt: is refused naming gate_at:"
+else
+  bad "task contract --from a task setting gateAt: is refused naming gate_at:"
+  echo "$CAMEL_ERR" | sed 's/^/        /'
+fi
+
 # ------------------------------------------------------------- gh-359: long ids
 # `release-spoolway-2` on the release pipeline's `merge-released-repair` step
 # used to be refused before it ever queued: the lane it would build there ran

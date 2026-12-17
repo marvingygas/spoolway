@@ -1663,6 +1663,7 @@ mod tests {
             base: None,
             run: None,
             starts_from: None,
+            starts_from_given: None,
             base_commit: None,
             patch: None,
             skip: Vec::new(),
@@ -1691,6 +1692,7 @@ mod tests {
             unblock_laps: Default::default(),
             held_pass_to: None,
             unblocked_from: None,
+            cleanup_hold: false,
             arrived_from: None,
             extra: Default::default(),
         };

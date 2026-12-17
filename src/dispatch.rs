@@ -930,7 +930,7 @@ pub struct Dispatcher<'a> {
     /// built and carried here rather than re-read per decision, so that one
     /// pass cannot make half its choices in each mode. A reload rewrites the
     /// lock between passes, never during one.
-    unattended: bool,
+    pub(crate) unattended: bool,
     /// What each session in the usage ledger has already banked, by session
     /// id — folded once per pass out of [`Dispatcher::ledger`], rather than
     /// once per lane in [`Dispatcher::record_usage`], which used to re-read
@@ -1819,14 +1819,18 @@ impl<'a> Dispatcher<'a> {
     /// between units of work — every test here included — passes `&mut ||
     /// {}`.
     pub fn pass(&mut self, tick: &mut dyn FnMut()) -> Result<Report> {
+        let runs = crate::command_step::Runs::new(&self.repo.commands_dir());
+        let record = self.repo.last_pass_record();
+        runs.begin_pass(&record);
         let outcome = self.run_pass(tick);
+        runs.end_pass(&record);
         // The records are saved whatever came of the pass — error paths
         // included; the write itself is skipped when the file already holds
-        // them, so a pass that changed nothing writes nothing. A `?` partway
-        // through `run_pass` used to return before its final save,
-        // discarding every lane record built earlier in the same pass: the
-        // next pass re-adopted those lanes with a stale or blank session, and
-        // their spend was never banked. See review finding 8.
+        // them, so a pass that changed nothing does not rewrite the lanes
+        // file. A `?` partway through `run_pass` used to return before its
+        // final save, discarding every lane record built earlier in the same
+        // pass: the next pass re-adopted those lanes with a stale or blank
+        // session, and their spend was never banked. See review finding 8.
         self.save_lanes("after this pass");
         outcome
     }
@@ -6473,8 +6477,7 @@ impl<'a> Dispatcher<'a> {
                 // them apart is the number the step wrote down — and without it
                 // the task would sit here for as long as the dispatcher runs.
                 let limit = step.command_timeout();
-                let elapsed = runs.elapsed(&key).unwrap_or_default();
-                if elapsed < limit {
+                if runs.awake_for(&key).unwrap_or_default() < limit {
                     return Ok(None);
                 }
                 // Named before `stop` clears the pid file the id and the
@@ -6483,7 +6486,7 @@ impl<'a> Dispatcher<'a> {
                     &runs,
                     &key,
                     crate::usage::CommandEnd::Timeout,
-                    elapsed.as_secs_f64().round() as i64,
+                    runs.elapsed(&key).unwrap_or_default().as_secs_f64().round() as i64,
                 ));
                 runs.stop(&key);
                 let reason = format!(
@@ -7418,7 +7421,7 @@ impl<'a> Dispatcher<'a> {
             match runs.state(key) {
                 crate::command_step::RunState::Running => {
                     let limit = step.command_timeout();
-                    if runs.elapsed(key).unwrap_or_default() < limit {
+                    if runs.awake_for(key).unwrap_or_default() < limit {
                         continue;
                     }
                     let elapsed = runs.elapsed(key).unwrap_or_default();
@@ -8340,6 +8343,13 @@ fn ensure_checkout(
     let cut_before = task.front.worktree_path.is_some()
         || task.front.run.is_some()
         || task.front.base_commit.is_some();
+    // Whether a checkout was on record when this call began. The cut stamps
+    // `starts_from` in the same write that records the checkout. A task with
+    // none is not always unstamped, though: the block below that finds a
+    // worktree folder gone clears the record before the re-cut, and a re-cut
+    // that then fails leaves a stamped task with no checkout. The cut arm
+    // reads the task's own branch for that.
+    let had_checkout = task.front.worktree_path.is_some();
 
     // A dependent cut while its dependency's pull request still seemed to be
     // coming records that dependency's branch as `starts_from`. When the
@@ -8683,6 +8693,9 @@ fn ensure_checkout(
                 // no honest commit to pin.
                 if !own_cut && !visited_before {
                     task.front.run = Some(crate::usage::new_run_id());
+                    // A borrowed checkout is never stamped, so `starts_from`
+                    // is still the person's own, as it is before a cut.
+                    remember_given_start(task);
                 }
                 persist_task(repo, task, file_seen)?;
             }
@@ -8819,6 +8832,24 @@ fn ensure_checkout(
                 // the pass that started it; writing them again would mint a
                 // second run id for the one task.
                 if !cut_finished {
+                    // Until a cut has made the task's branch nothing has
+                    // stamped `starts_from`, so it can only hold what a
+                    // person wrote, including a value they added or changed
+                    // after `queue add` to get past a missing start branch.
+                    // Recorded here so unqueue can tell it from the stamp the
+                    // cut writes below. A retry of a first cut that failed
+                    // before git made the branch has `run` on record but no
+                    // checkout and no branch, and records again, so a value
+                    // the person changed in between is the one kept. One
+                    // stopped after git made the branch keeps what the first
+                    // try recorded. A re-cut of a worktree that was
+                    // deleted reuses the branch its first cut made, and its
+                    // `starts_from` is the stamp, so it is left alone: on
+                    // entry, or, once a failed re-cut has cleared the
+                    // checkout, by the branch alone.
+                    if !had_checkout && !branch_exists {
+                        remember_given_start(task);
+                    }
                     task.front.run = Some(crate::usage::new_run_id());
                     task.front.base_commit = base_commit;
                     persist_task(repo, task, file_seen)?;
@@ -8898,6 +8929,18 @@ fn ensure_checkout(
     }
 
     Ok((recorded_worktree(task)?, fresh_pane))
+}
+
+/// Records the `starts_from` a task holds as the person's own, in
+/// `starts_from_given`, for unqueue to write back. Only for a task whose
+/// `starts_from` the cut has not stamped: after that, nothing tells the
+/// stamp from a person's value.
+fn remember_given_start(task: &mut Task) {
+    task.front.starts_from_given = task
+        .front
+        .starts_from
+        .clone()
+        .filter(|own| !own.trim().is_empty());
 }
 
 /// The checkout recorded for `task`, or the error that fails its start.
@@ -9966,10 +10009,15 @@ fn prepare_boot(
 
     // A scratch directory outside the worktree, for the short-lived worktrees
     // a rebase needs. Every lane gets one: it is named after this task,
-    // reclaimed when the task is archived, and reachable by nothing else — so
-    // there was never a decision here to gate, only a directory to make.
+    // reclaimed when the task is archived or unqueued, and reachable by nothing
+    // else — so there was never a decision here to gate, only a directory to
+    // make.
     let scratch = repo.scratch_dir().join(&task.front.id);
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    // Asked on every launch; it records only for a directory nothing has
+    // used yet, so a relaunch never counts an earlier lane's branch as a
+    // person's.
+    crate::teardown::record_prior_branches(repo, &scratch);
     env.insert(
         "SPOOLWAY_SCRATCH".to_string(),
         scratch.display().to_string(),
@@ -12553,6 +12601,7 @@ mod tests {
             base: Some("work".into()),
             run: None,
             starts_from: None,
+            starts_from_given: None,
             base_commit: None,
             patch: None,
             skip: Vec::new(),
@@ -12581,6 +12630,7 @@ mod tests {
             unblock_laps: Default::default(),
             held_pass_to: None,
             unblocked_from: None,
+            cleanup_hold: false,
             arrived_from: None,
             extra: Default::default(),
         };
@@ -27440,6 +27490,107 @@ mod tests {
         assert_eq!(task.front.base_commit.as_deref(), Some(expected.as_str()));
     }
 
+    /// A person who sets `starts_from:` on a queued task, as the missing start
+    /// branch advice says to, still gets that value back from unqueue: the
+    /// first cut records it as the task's own before it stamps the field.
+    /// A cut with none on the task records none, whatever `queue add` saw.
+    #[test]
+    fn the_first_cut_records_the_starts_from_a_person_has_on_the_task() {
+        let (repo, _root_guard) = fixture("first-cut-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-y", "work"]).unwrap();
+        let mut changed = reload(&add_task_with(&repo, "changed", "implement", |f| {
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mut dropped = reload(&add_task_with(&repo, "dropped", "implement", |f| {
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut changed, &mut Default::default()).unwrap();
+        ensure_workspace(&repo, &mux, &mut dropped, &mut Default::default()).unwrap();
+
+        assert_eq!(
+            changed.front.starts_from_given.as_deref(),
+            Some("feature-y")
+        );
+        assert_eq!(dropped.front.starts_from_given, None);
+        assert_eq!(dropped.front.starts_from.as_deref(), Some("work"));
+    }
+
+    /// A first cut that failed leaves `run` and `base_commit` on record with
+    /// no checkout. A person who then changes `starts_from:`, as the missing
+    /// start branch pause says to, gets the new value back from unqueue.
+    #[test]
+    fn a_retried_first_cut_records_the_starts_from_a_person_changed() {
+        let (repo, _root_guard) = fixture("retry-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-y", "work"]).unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.run = Some("run-failed".into());
+            f.base_commit = Some("abc123".into());
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert_eq!(task.front.starts_from_given.as_deref(), Some("feature-y"));
+    }
+
+    /// A re-cut of a deleted worktree clears the checkout on record before it
+    /// cuts. One that then fails leaves a task whose `starts_from` is the
+    /// stamp, with no checkout on record but its own branch still there. The
+    /// next pass must not take that stamp for a person's value, or unqueue
+    /// writes it back.
+    #[test]
+    fn a_failed_recut_does_not_record_the_stamp_as_a_persons_starts_from() {
+        let (repo, _root_guard) = fixture("failed-recut-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "task/demo", "work"]).unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.run = Some("run-stamped".into());
+            f.base_commit = Some("abc123".into());
+            f.starts_from = Some("work".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert!(task.front.worktree_path.is_some(), "the re-cut finished");
+        assert_eq!(task.front.starts_from_given, None);
+    }
+
+    /// A checkout somebody else has the task's branch out in is never
+    /// stamped, so a `starts_from:` a person changed on the queued task is
+    /// still theirs when the borrow mints the run.
+    #[test]
+    fn a_borrowed_checkout_records_the_starts_from_a_person_changed() {
+        let (repo, _root_guard) = fixture("borrow-starts-from-given");
+        let worktree = crate::scratch::root("dispatch-borrow-starts-from-given-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "task/demo",
+            worktree.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert!(task.front.borrowed);
+        assert_eq!(task.front.starts_from_given.as_deref(), Some("feature-y"));
+        assert_eq!(task.front.starts_from.as_deref(), Some("feature-y"));
+
+        std::fs::remove_dir_all(&worktree).ok();
+    }
+
     /// A base only `origin` has never resolves through a bare `git
     /// rev-parse <starts_from>` — there is no local `starts_from` ref for it to
     /// find — so `base_commit` must be resolved the same local-else-origin
@@ -30046,6 +30197,312 @@ mod tests {
             crate::repo::run(wt, "git", &["checkout", "-q", "-b", "elsewhere"]).unwrap();
         });
         assert_held_for(&task, "the worktree is on `elsewhere`, not `task/demo`");
+    }
+
+    /// Cleanup of a task in an unattended run whose worktree `spoil` leaves
+    /// unfit to tear down. The first meeting holds it on `blocked` for the
+    /// unblocker. After the unblocker passes without fixing the worktree,
+    /// the second meeting parks it on `paused` and starts no lane.
+    fn cleanup_hold_met_twice(name: &str, spoil: impl Fn(&std::path::Path)) {
+        let (repo, _root_guard) = unattended_fixture(name);
+        let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        spoil(&worktree);
+        std::fs::write(worktree.join("left.txt"), "work nobody recorded").unwrap();
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::BLOCKED,
+            "the first time the hold is met the task goes to the unblocker"
+        );
+
+        // The unblocker passes without fixing the worktree.
+        crate::commands::report(
+            &repo,
+            &pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reload(&path).stage(), crate::pipeline::DONE);
+
+        let starts_before = mux.did("start ").len();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let task = reload(&path);
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the same hold met again after an unblocker pass parks the task: {}",
+            task.body
+        );
+        assert_eq!(
+            mux.did("start ").len(),
+            starts_before,
+            "no further unblocker starts"
+        );
+        assert!(worktree.join("left.txt").exists());
+        // The park says what stopped the task and what to do, in the log.
+        assert!(
+            task.body.contains("demo: parked at `paused` — ")
+                && task.body.contains("\n  ")
+                && task.body.contains("then: spoolway resume demo"),
+            "the park is logged with its advice: {}",
+            task.body
+        );
+
+        // The park is still a cleanup hold: only cleanup is left.
+        crate::commands::resume_held_row(&repo, &pipelines, &plain_resume("demo")).unwrap();
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::DONE,
+            "a plain resume of the park goes back to `done`"
+        );
+    }
+
+    fn plain_resume(task: &str) -> crate::cli::ResumeArgs {
+        crate::cli::ResumeArgs {
+            task: task.into(),
+            stage: None,
+            message: None,
+            skip_hook: false,
+        }
+    }
+
+    #[test]
+    fn an_off_branch_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
+        cleanup_hold_met_twice("cleanup-twice-detached", |wt| {
+            crate::repo::run(wt, "git", &["checkout", "-q", "--detach"]).unwrap();
+        });
+    }
+
+    #[test]
+    fn an_unrecordable_work_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
+        use std::os::unix::fs::PermissionsExt;
+        cleanup_hold_met_twice("cleanup-twice-hook", |wt| {
+            let hooks = wt.join(".git/hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(
+                hooks.join("pre-commit"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        });
+    }
+
+    /// A task finished by `last_step` and held by cleanup on `blocked`, its
+    /// worktree detached from `task/demo`. Re-attach it with `git checkout
+    /// task/demo` in `worktree` to let the next cleanup go through.
+    struct HeldAtDone {
+        repo: Repo,
+        _root_guard: FixtureRoot,
+        worktree: crate::scratch::ScratchRoot,
+        path: PathBuf,
+        pipelines: Pipelines,
+        mux: FakeMux,
+    }
+
+    fn held_at_done(name: &str, steps: &str, last_step: &str) -> HeldAtDone {
+        let (repo, _root_guard) = fixture(name);
+        let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+
+        let yaml = format!("steps:\n{steps}  - id: blocked\n    agent: pi\n    session: true\n");
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", &yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: last_step.into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
+        HeldAtDone {
+            repo,
+            _root_guard,
+            worktree,
+            path,
+            pipelines,
+            mux,
+        }
+    }
+
+    const PUBLISH_STEPS: &str = "  - id: implement\n    agent: pi\n    on_pass: publish\n  \
+                                  - id: publish\n    agent: pi\n    on_pass: done\n";
+
+    /// A cleanup hold stops a task at `done`, so a plain `spoolway resume`
+    /// of it goes back to `done` and runs only cleanup. It does not send the
+    /// task to the step it last reported from, which would start a new lane
+    /// for work that already passed.
+    #[test]
+    fn a_plain_resume_of_a_cleanup_hold_goes_back_to_done() {
+        let held = held_at_done("cleanup-hold-resume", PUBLISH_STEPS, "publish");
+        let HeldAtDone {
+            repo,
+            worktree,
+            path,
+            pipelines,
+            mux,
+            ..
+        } = &held;
+
+        crate::commands::resume_held_row(repo, pipelines, &plain_resume("demo")).unwrap();
+
+        assert_eq!(
+            reload(path).stage(),
+            crate::pipeline::DONE,
+            "a plain resume of a cleanup hold goes to `done`, not the last step: {}",
+            reload(path).body
+        );
+        assert!(!reload(path).front.cleanup_hold);
+
+        // With the worktree back on its branch, the next pass only cleans up.
+        crate::repo::run(worktree, "git", &["checkout", "-q", "task/demo"]).unwrap();
+        run_pass_with(repo, mux, pipelines);
+        assert!(mux.did("start ").is_empty(), "no lane starts");
+        assert!(repo.archive_dir().join("demo.md").exists());
+    }
+
+    /// `--stage` still overrides the hold's road: a person who names a step
+    /// sends the task there, and the mark ends with the move.
+    #[test]
+    fn a_resume_with_a_stage_from_a_cleanup_hold_goes_to_the_step_named() {
+        let held = held_at_done("cleanup-hold-resume-stage", PUBLISH_STEPS, "publish");
+        assert!(reload(&held.path).front.cleanup_hold);
+
+        let resume = crate::cli::ResumeArgs {
+            stage: Some("implement".into()),
+            ..plain_resume("demo")
+        };
+        crate::commands::resume_held_row(&held.repo, &held.pipelines, &resume).unwrap();
+
+        let task = reload(&held.path);
+        assert_eq!(task.stage(), "implement");
+        assert!(!task.front.cleanup_hold);
+    }
+
+    /// A `pause` taken on a held task, and a lane `escalate_clock` gave up
+    /// on, leave `parked_from` and `escalated` behind. A plain resume goes
+    /// to `done` and spends both: left set, a second hold would read as a
+    /// continued park, and the board would show it as an escalation.
+    #[test]
+    fn a_plain_resume_of_a_paused_cleanup_hold_spends_the_park_marks() {
+        let held = held_at_done("cleanup-hold-resume-paused", PUBLISH_STEPS, "publish");
+        let mut task = reload(&held.path);
+        // The park as `pause` and `escalate_clock` write it: `escalated`
+        // survives it, where a plain `set_stage` off `blocked` would drop it.
+        crate::status::park(&mut task, "paused by hand", true);
+        task.save().unwrap();
+        assert_eq!(
+            reload(&held.path).front.parked_from.as_deref(),
+            Some(crate::pipeline::BLOCKED)
+        );
+        assert!(reload(&held.path).front.escalated);
+        assert!(
+            reload(&held.path).front.cleanup_hold,
+            "a pause keeps the hold"
+        );
+
+        crate::commands::resume_held_row(&held.repo, &held.pipelines, &plain_resume("demo"))
+            .unwrap();
+
+        let task = reload(&held.path);
+        assert_eq!(task.stage(), crate::pipeline::DONE);
+        assert_eq!(task.front.parked_from, None);
+        assert!(!task.front.escalated);
+        assert_eq!(task.front.blocked_from, None);
+    }
+
+    /// An unblocker's plain pass from a cleanup hold goes back to `done`, even
+    /// when the step that reached `done` is a command, which a pass from
+    /// `blocked` otherwise hands back to itself.
+    #[test]
+    fn an_unblockers_pass_from_a_cleanup_hold_goes_back_to_done() {
+        let held = held_at_done(
+            "cleanup-hold-unblocker-pass",
+            "  - id: implement\n    agent: pi\n    on_pass: check\n  \
+               - id: check\n    run: true\n    on_pass: done\n",
+            "check",
+        );
+
+        crate::commands::report(
+            &held.repo,
+            &held.pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reload(&held.path).stage(),
+            crate::pipeline::DONE,
+            "the pass does not run `check` again: {}",
+            reload(&held.path).body
+        );
     }
 
     /// An unblocker's pass from `blocked` that goes to `done`, where cleanup
@@ -33792,6 +34249,124 @@ mod tests {
         );
     }
 
+    /// Move every file under the project's spoolway home back in time, as if
+    /// the machine had been asleep for `by` between two dispatch passes. The
+    /// run's pid file ages with the rest, so the run looks `by` older, and so
+    /// does whatever the dispatcher kept to remember when its last pass was.
+    fn sleep_through(repo: &Repo, by: Duration) {
+        fn walk(dir: &Path, back: std::time::SystemTime) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, back);
+                } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(back);
+                }
+            }
+        }
+        let back = std::time::SystemTime::now() - by;
+        walk(repo.home(), back);
+    }
+
+    /// A laptop that sleeps while a command step runs does not cost the step
+    /// its run. Only the time the dispatcher was awake counts toward `timeout:`,
+    /// so a healthy command that is still going when the machine wakes is left
+    /// to finish, foreground or background.
+    #[test]
+    fn a_gap_between_passes_does_not_count_toward_a_command_steps_timeout() {
+        for background in [false, true] {
+            let (repo, _root_guard) = fixture(if background {
+                "command-sleep-background"
+            } else {
+                "command-sleep"
+            });
+            let path = add_task_with_worktree(&repo, "demo", "implement");
+            let mux = FakeMux::new(vec![]);
+            let pipelines =
+                pipelines_running_for("sleep 300", background, Duration::from_secs(600));
+
+            // One pass while awake starts the run.
+            Dispatcher::new(&repo, &pipelines, &mux)
+                .pass(&mut || {})
+                .unwrap();
+            let key = crate::command_step::Runs::key("implement", "demo");
+            let runs = crate::command_step::Runs::new(&repo.commands_dir());
+            let pid = runs.read_pid(&key).expect("the command is running");
+
+            // The machine sleeps for eleven minutes, longer than the ten the
+            // step is allowed, and wakes to the next pass.
+            sleep_through(&repo, Duration::from_secs(11 * 60));
+            let report = Dispatcher::new(&repo, &pipelines, &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let alive = crate::headless::alive(pid);
+            crate::headless::kill_group(pid);
+            assert!(
+                !report
+                    .actions
+                    .iter()
+                    .any(|a| a.contains("past its timeout")),
+                "background={background}: the time asleep was charged to the command: {:?}",
+                report.actions
+            );
+            assert!(
+                alive,
+                "background={background}: the healthy command was stopped over a sleep"
+            );
+            if !background {
+                assert_eq!(
+                    reload(&path).stage(),
+                    "implement",
+                    "background={background}: the task left the step over a sleep"
+                );
+            }
+        }
+    }
+
+    /// A hung command is still stopped at its `timeout:` when the dispatcher
+    /// was awake all along. Passes ten seconds apart open no gap, so none of
+    /// the run's age is set aside, however many of them there are.
+    #[test]
+    fn passes_ten_seconds_apart_leave_a_hung_commands_timeout_alone() {
+        let (repo, _root_guard) = fixture("command-hung-awake");
+        add_task_with_worktree(&repo, "demo", "implement");
+        let mux = FakeMux::new(vec![]);
+        let pipelines = pipelines_running_for("sleep 300", false, Duration::from_secs(600));
+
+        Dispatcher::new(&repo, &pipelines, &mux)
+            .pass(&mut || {})
+            .unwrap();
+        let key = crate::command_step::Runs::key("implement", "demo");
+        let runs = crate::command_step::Runs::new(&repo.commands_dir());
+        let pid = runs.read_pid(&key).expect("the command is running");
+
+        // The run is eleven minutes old, but every pass since it started
+        // came ten seconds after the one before, so the last-pass record is
+        // fresh and only the pid file has aged.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.commands_dir().join(format!("{key}.pid")))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+        drop(file);
+        let report = Dispatcher::new(&repo, &pipelines, &mux)
+            .pass(&mut || {})
+            .unwrap();
+        let alive = crate::headless::alive(pid);
+        crate::headless::kill_group(pid);
+        assert!(!alive, "the hung command outlived its timeout");
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.contains("past its timeout")),
+            "{:?}",
+            report.actions
+        );
+    }
+
     // ------------------------------------------------------- serial command steps
 
     /// [`pipelines_running`], with the command step marked `serial: true`.
@@ -34474,6 +35049,73 @@ mod tests {
             line.ends_with(" /opt/dispatcher-bin"),
             "the lane's PATH is not prefixed with the dispatcher's folder: {line}"
         );
+    }
+
+    /// The record that tells a lane's branch from a person's is written by
+    /// the launch itself, once. A branch made after the first launch is not
+    /// added by the next one, so teardown still deletes it.
+    #[test]
+    fn a_launch_records_the_branches_once_and_teardown_deletes_a_later_one() {
+        let (repo, _root_guard) = fixture("launch-records-branches");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]);
+        let record = repo.scratch_dir().join("demo/.spoolway-prior-branches");
+
+        run_pass(&repo, &mux);
+        let first = std::fs::read_to_string(&record).expect("the first launch wrote no record");
+        assert!(first.lines().any(|b| b == "proto-login"), "{first:?}");
+
+        repo.git(&["branch", "demo-rebase"]).unwrap();
+        // What a relaunch asks of the directory, which now holds the record.
+        crate::teardown::record_prior_branches(&repo, record.parent().unwrap());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), first);
+
+        let worktree = repo.scratch_dir().join("demo/wt").display().to_string();
+        repo.git(&["worktree", "add", &worktree, "demo-rebase"])
+            .unwrap();
+        Dispatcher::new(&repo, &Pipelines::builtin(), &mux).reclaim_scratch("demo");
+        let left = repo.git(&["branch", "--list", "demo-rebase"]).unwrap();
+        assert!(left.trim().is_empty(), "{left:?}");
+        let kept = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(!kept.trim().is_empty(), "a branch on the record must stay");
+    }
+
+    /// A launch cut short after the directory was made, or whose branch
+    /// listing failed, leaves it empty with no record. The next launch
+    /// writes one, so the task's lane branches are not kept forever.
+    #[test]
+    fn a_launch_that_left_no_record_writes_one_the_next_time() {
+        let (repo, _root_guard) = fixture("launch-retries-record");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]);
+
+        run_pass(&repo, &mux);
+
+        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches"))
+            .expect("the launch wrote no record into the empty directory");
+        assert!(record.lines().any(|b| b == "proto-login"), "{record:?}");
+    }
+
+    /// A record write that failed or was killed part way leaves its temp file
+    /// in the directory. That file is not a lane's work, so the next launch
+    /// still writes the record instead of keeping every branch for good.
+    #[test]
+    fn a_leftover_record_temp_file_does_not_stop_the_record() {
+        let (repo, _root_guard) = fixture("record-temp-file");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("..spoolway-prior-branches.1-0.tmp"), "pro").unwrap();
+
+        crate::teardown::record_prior_branches(&repo, &scratch);
+
+        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches"))
+            .expect("a leftover temp file stopped the record");
+        assert!(record.lines().any(|b| b == "proto-login"), "{record:?}");
     }
 
     /// The prompt contract's environment table is what somebody writing a
@@ -37070,6 +37712,7 @@ exit 0"#,
         let scratch = repo.scratch_dir().join("demo");
         std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, &scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
 
         let worktree = real.join("wt");
         repo.git(&[
@@ -37105,6 +37748,7 @@ exit 0"#,
 
         let scratch = repo.scratch_dir().join("demo");
         std::fs::create_dir_all(&scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
         let worktree = scratch.join("wt");
         repo.git(&[
             "worktree",
@@ -37130,6 +37774,91 @@ exit 0"#,
         assert!(
             branches.trim().is_empty(),
             "a worktree whose checkout is already gone must still get its branch cleaned up: {branches:?}"
+        );
+    }
+
+    /// A branch a person made before the lane started is theirs, even when
+    /// the lane checked it out in its scratch space. Taking the scratch
+    /// worktree back removes the worktree and leaves that branch, and the
+    /// commit on it, where it was. The scratch directory here has no record
+    /// of which branches existed when it was first made, so no branch at all
+    /// is a candidate for deletion.
+    #[test]
+    fn reclaim_scratch_keeps_a_branch_a_person_made_before_the_lane_started() {
+        let (repo, _root_guard) = fixture("reclaim-scratch-keeps-persons-branch");
+
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let worktree = scratch.join("wt");
+        repo.git(&[
+            "worktree",
+            "add",
+            &worktree.display().to_string(),
+            "proto-login",
+        ])
+        .unwrap();
+        crate::repo::run(
+            &worktree,
+            "git",
+            &["commit", "-q", "--allow-empty", "-m", "unpushed login"],
+        )
+        .unwrap();
+        let tip = repo.git(&["rev-parse", "proto-login"]).unwrap();
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        dispatcher.reclaim_scratch("demo");
+
+        assert!(
+            !scratch.exists(),
+            "the scratch directory is still taken back"
+        );
+        let branches = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(
+            !branches.trim().is_empty(),
+            "a branch that existed before the lane started must survive teardown: {branches:?}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "proto-login"]).unwrap(),
+            tip,
+            "the person's unpushed commit must still be on their branch"
+        );
+    }
+
+    /// The record is what separates a lane's branch from a person's: with
+    /// both checked out in scratch worktrees, teardown deletes the one made
+    /// after the directory was first made and keeps the one made before it.
+    #[test]
+    fn reclaim_scratch_deletes_only_the_branch_the_lane_made() {
+        let (repo, _root_guard) = fixture("reclaim-scratch-lane-branch");
+
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
+        for (dir, args) in [
+            ("kept", vec!["proto-login"]),
+            ("made", vec!["-b", "demo-rebase"]),
+        ] {
+            let worktree = scratch.join(dir).display().to_string();
+            let mut git = vec!["worktree", "add", worktree.as_str()];
+            git.extend(args);
+            repo.git(&git).unwrap();
+        }
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        dispatcher.reclaim_scratch("demo");
+
+        let kept = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(!kept.trim().is_empty(), "a recorded branch must stay");
+        let made = repo.git(&["branch", "--list", "demo-rebase"]).unwrap();
+        assert!(
+            made.trim().is_empty(),
+            "a branch made after the record must be deleted: {made:?}"
         );
     }
 

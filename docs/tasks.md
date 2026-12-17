@@ -75,6 +75,7 @@ as JSON.
 | `blocked_from`, `parked_from`, `escalated`, `paused_at`, `paused_by`, `resume` | the dispatcher | Where a stopped task continues from, and for a pause which road caught it — `gate` for a step's own `gate:`, `schedule` for the task's own `gate_at:`, absent for a `--pause` raised from `blocked`. `spoolway resume` reads them. |
 | `held_pass_to` | the dispatcher | The step an unblocker's `--pass` was sending the task to when a `gate_at: blocked` held it on `paused`: the step named by `--stage`, else the step the pass leads to. `spoolway resume` sends the task there and clears the key. `spoolway queue add` clears it. |
 | `unblocked_from` | the dispatcher | The step an unblocker's pass stood in for, kept when that pass sent the task to `done`. If the task is then held on `blocked` for work spoolway could not commit, the key becomes `blocked_from`, so the next unblocker is told the step the task stopped at. `spoolway queue add` clears it. |
+| `cleanup_hold` | the dispatcher | `true` while cleanup holds the task on `blocked`, or parks it on `paused`, at `done`. A plain `spoolway resume` then sends the task back to `done`. `blocked_from` keeps the step the task stopped at. Cleared when the task moves to any other stage. `spoolway queue add` clears it. |
 | `restart` | `spoolway restart` | The step to start over on, for one launch. The lane opens a new conversation even where the step has `session: true`, and its briefing says an earlier attempt's changes are still in the worktree. The launch clears the key. |
 | `missing_start_branch` | the dispatcher | The start branch that did not exist when the dispatcher paused the task. `spoolway resume` clears it. |
 | `parent_work_tip` | the dispatcher | The tip of the first dependency's branch, recorded the first time the dispatcher finds it inside the task's work. A matching record ends the check in [A task cut without its parent's commits](dispatcher.md#a-task-cut-without-its-parents-commits). Never set it by hand. `spoolway queue add` clears it. |
@@ -86,8 +87,8 @@ as JSON.
 | `borrowed` | the dispatcher | The checkout already existed and is not removed at cleanup. |
 
 Keys not in this table are kept as they are, so a project can add its own metadata. A key that
-is a field of this table spelt in another case or with `-` for `_`, such as `gate-at`,
-`depends-on` or `ID`, is refused. The message names the field it means.
+reads as a field of this table once case, `-` and `_` are ignored, such as `gate-at`, `gateAt`,
+`dependsOn` or `ID`, is refused. The message names the field it means.
 
 ### What a task may set
 
@@ -579,8 +580,9 @@ spoolway resume cart-totals
 It prints `cart-totals: -> queued`. A pass that still finds no start branch pauses it again.
 
 Once a task is cut, its `starts_from:` holds the branch it was cut from. `spoolway queue unqueue`
-removes that value from a task it tears down, so a task sent again is cut again from its start
-branch. A `starts_from:` you set before the cut stays.
+drops that value and writes back the `starts_from:` you gave the task. That includes one you added
+to the queued task to get past a missing start branch. A cut task you gave no `starts_from:` comes
+back without one, so a task sent again is cut from its dependency or `base:`.
 
 A task that a `gate_at:` has paused, at the step `gate_at:` named, goes back with that `gate_at:`
 written again. Queued again, it pauses after the same step. A task paused any other way goes back

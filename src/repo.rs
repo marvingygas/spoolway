@@ -980,6 +980,13 @@ impl Repo {
         self.home_subdir(crate::headless::LANE_DIR)
     }
 
+    /// The file whose modification time is when the last dispatch pass ran —
+    /// see [`crate::command_step::Runs::begin_pass`]. Kept in the project home
+    /// itself, not in [`Repo::commands_dir`], which the dispatcher watches.
+    pub fn last_pass_record(&self) -> PathBuf {
+        self.home().join("last-pass")
+    }
+
     /// What a `commands:` pipeline step leaves behind: each run's log, pid and
     /// exit code.
     pub fn commands_dir(&self) -> PathBuf {

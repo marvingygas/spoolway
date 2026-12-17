@@ -225,7 +225,7 @@ line when it starts and a `cleared` line when it ends.
 | `git.fetch-failed` | condition | Fetching a base failed, so worktrees are cut from a stale base. Carries `base=`. |
 | `worktree.recut` | event | A worktree was missing or half cut, and was cut again. |
 | `workspace.reopened` | event | herdr no longer had a task's workspace, so it was opened again. |
-| `teardown.held` | event | Cleanup held a task on `blocked`: it was off its branch, or its uncommitted work could not be recorded. |
+| `teardown.held` | event | Cleanup held a task on `blocked`, or on `paused` when an unattended run met the same hold a second time. The task was off its branch, or its uncommitted work could not be recorded. |
 | `teardown.retry` | event | A finished task's worktree could not be removed, so cleanup runs again next pass. |
 | `archive.index-stale` | event | The archive index was not updated, so its next read rebuilds it. |
 | `lane-aliases.kept` | event | A task's herdr lane names could not be removed from `lane_aliases.json`. |
