@@ -6214,6 +6214,51 @@ mod tests {
         assert_eq!(queued(&repo, "confirm-dialog").stage(), "implement");
     }
 
+    /// A step whose launch failed never ran a lane, yet it is where the task
+    /// was blocked. The unblocker's brief names that step, so a staged pass
+    /// naming it lands on it. A later step the task never ran stays refused.
+    #[test]
+    fn a_staged_pass_naming_the_step_blocked_at_lands_there_though_it_never_launched() {
+        let (repo, _root_guard) = unattended_fixture("staged-pass-unlaunched");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        add(&repo, "confirm-dialog", &[]);
+        let pipelines = three_step_staffed_pipelines();
+
+        let mut task = queued(&repo, "confirm-dialog");
+        task.bank_launch(crate::pipeline::QUEUED, "implement");
+        task.set_stage(crate::pipeline::BLOCKED, None);
+        task.front.blocked_from = Some("review".into());
+        task.save().unwrap();
+        assert_eq!(task.steps_at("review"), 0, "review never launched");
+
+        let args = |stage: &str| ReportArgs {
+            task: Some("confirm-dialog".into()),
+            stage: Some(stage.into()),
+            pass: true,
+            fail: false,
+            block: false,
+            pause: false,
+            message: Some("the launch failed; run it again".into()),
+            handoff: vec![],
+        };
+
+        let err = report(&repo, &pipelines, &args("look"), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has never been at `look`"),
+            "{err:#}"
+        );
+        assert_eq!(
+            queued(&repo, "confirm-dialog").stage(),
+            crate::pipeline::BLOCKED
+        );
+
+        report(&repo, &pipelines, &args("review"), None).unwrap();
+        assert_eq!(queued(&repo, "confirm-dialog").stage(), "review");
+    }
+
     /// An unblocker's own `--pass --stage` into a step that had spent its
     /// `loop:` lands there: leaving `blocked` starts every count again, so the
     /// step is not refused for the arrivals that got the task stopped.
