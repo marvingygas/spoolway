@@ -169,7 +169,7 @@ It prints seven sections:
 | `SPOOLWAY_REPO` | The project root |
 | `SPOOLWAY_STEP` | The step's id. A prompt should not branch on it. |
 | `SPOOLWAY_WORKTREE` | The lane's worktree, already the working directory |
-| `SPOOLWAY_SCRATCH` | Writable space outside the worktree, one per task, removed when the task is archived |
+| `SPOOLWAY_SCRATCH` | Writable space outside the worktree, one per task, removed when the task is archived or unqueued. Branches that existed when the space was first made are never deleted. Branches a lane made in it are deleted. |
 
 ## The sample workflow's cast
 
