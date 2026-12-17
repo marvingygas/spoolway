@@ -109,7 +109,7 @@ drive_and_hold strayed paused 120 >/dev/null 2>&1
 if [ "$(stage_of strayed)" = paused ]; then ok "a hold met again after an unblocker pass parks the task on paused"
 else bad "a hold met again after an unblocker pass parks the task on paused (at \`$(stage_of strayed)\`)"; front strayed | tail -25 | sed 's/^/        /'; fi
 unblocker_laps=$(grep -c "→ \`blocked\`" "$SPOOLWAY_PROJECT_HOME/queue/strayed.md" 2>/dev/null)
-if [ "${unblocker_laps:-0}" -le 1 ]; then ok "and the unblocker was sent only once"
+if [ "${unblocker_laps:-0}" -eq 1 ]; then ok "and the unblocker was sent only once"
 else bad "and the unblocker was sent only once ($unblocker_laps arrivals at \`blocked\`)"; fi
 
 finish

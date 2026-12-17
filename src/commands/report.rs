@@ -376,7 +376,11 @@ pub fn report(
             crate::pipeline::BLOCKED
         };
         if repeated {
-            let worktree = task.front.worktree_path.clone().unwrap_or_default();
+            // The checkout the failed commit ran in, which is the one holding
+            // the work: `commit_lane_work` takes it from the same variable.
+            let worktree = crate::platform::env_var("SPOOLWAY_WORKTREE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
             let advice = unrecorded_hold_advice(&task, &worktree);
             task.log_status(&format!(
                 "{id}: parked at `{held_at}` — {UNRECORDED_HOLD_REASON}\n  {advice}"
@@ -1472,7 +1476,10 @@ pub const UNRECORDED_HOLD_REASON: &str = "uncommitted work could not be recorded
 /// passes without fixing the git state, cleanup meets the same fault, holds
 /// again, and starts another unblocker, every lap, with no limit. The reason
 /// line left under `## Blocker` is how the second meeting is told from the
-/// first, as the dependency hold in `dispatch` does for its own reason.
+/// first, as the dependency hold in `dispatch` does for its own reason. Only
+/// a line below the last cleared mark counts: a person's resume puts the task
+/// back and ends that stop, so the same fault met after it is a first meeting
+/// and gets its unblocker.
 ///
 /// `true` only when somebody could have fixed it and did not: an unattended
 /// run whose pipeline staffs `blocked`. Otherwise the task rests on `blocked`
@@ -1484,10 +1491,10 @@ pub fn cleanup_hold_repeated(
     unattended: bool,
     reason: &str,
 ) -> bool {
-    let line = format!("- {reason}\n");
-    let repeated = task.body.contains(&line);
+    let entry = format!("- {reason}");
+    let repeated = task.blocker_has_open(&entry);
     if !repeated {
-        task.append_to_section("## Blocker", &line);
+        task.append_to_section("## Blocker", &format!("{entry}\n"));
     }
     repeated && unattended && pipeline.is_some_and(|p| p.blocked_is_staffed(unattended))
 }
@@ -5384,6 +5391,48 @@ mod tests {
             task.stage(),
             crate::pipeline::PAUSED,
             "the same hold met again parks the task: {}",
+            task.body
+        );
+    }
+
+    /// A hold met again after a person's resume is a first meeting: the
+    /// reason line above the cleared mark belongs to a stop that is over, so
+    /// the unblocker is sent, and the new stop's line goes below the mark.
+    #[test]
+    fn a_cleanup_hold_met_after_a_resume_is_a_first_meeting() {
+        let (repo, _root_guard) = fixture("hold-after-resume");
+        add(&repo, "again", &[]);
+        // One that staffs `blocked`: a repeat is only counted where an
+        // unblocker could have fixed the fault.
+        let pipeline = crate::pipeline::Pipeline::parse(
+            "default",
+            "steps:\n  - id: work\n    agent: pi\n    on_pass: done\n  \
+             - id: blocked\n    agent: pi\n    session: true\n",
+        )
+        .unwrap();
+        let pipeline = &pipeline;
+        let mut task = queued(&repo, "again");
+        let reason = "worktree on a detached HEAD, not `task/again`";
+
+        assert!(!cleanup_hold_repeated(
+            &mut task,
+            Some(pipeline),
+            true,
+            reason
+        ));
+        assert!(
+            cleanup_hold_repeated(&mut task, Some(pipeline), true, reason),
+            "with no resume between, the second meeting is a repeat"
+        );
+        task.mark_blocker_cleared();
+        assert!(
+            !cleanup_hold_repeated(&mut task, Some(pipeline), true, reason),
+            "after a resume the same fault is met for the first time: {}",
+            task.body
+        );
+        assert!(
+            task.blocker_has_open(&format!("- {reason}")),
+            "and its line sits below the cleared mark: {}",
             task.body
         );
     }

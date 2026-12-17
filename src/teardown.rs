@@ -294,9 +294,11 @@ impl<'a> Dispatcher<'a> {
         // `dispatch.auto_commit` off — tearing it down destroys that work,
         // against this function's own contract that a cleanup terminal
         // "cannot delete work that was never recorded" (review finding 4).
-        // Held at `blocked` instead. Residue a lane deliberately left is not
-        // this: it is named in the status log and backed up nowhere, and
-        // cleanup knowingly discards it rather than turning it into task work.
+        // Held at `blocked` instead, or parked on `paused` when an unblocker
+        // already passed without fixing it (see `hold_before_cleanup`).
+        // Residue a lane deliberately left is not this: it is named in the
+        // status log and backed up nowhere, and cleanup knowingly discards it
+        // rather than turning it into task work.
         //
         // `""` for `started_at`: there is no lane record to read a launch HEAD
         // from by the time cleanup runs, and an unknown one makes `auto_commit`
@@ -411,7 +413,7 @@ impl<'a> Dispatcher<'a> {
 
         // Past the turn-back, the task is going for good: every lane it has run
         // stops, its pane closes, and its spend is banked once, after it stops.
-        // Nothing is banked earlier. A task held at `blocked` above stays live
+        // Nothing is banked earlier. A task held at `blocked`, or parked on `paused`, above stays live
         // with every pane open and every record held, and the `clean_up` that
         // finally archives it banks then; banking on both paths would append a
         // second row repeating the lane's wall time. `record_usage` banks the
@@ -990,7 +992,7 @@ impl<'a> Dispatcher<'a> {
     /// parks the task on `paused` instead, and the answer is `true`: another
     /// unblocker would pass without fixing the git state and cleanup would
     /// hold again, every lap. `log` is the status line for a hold on
-    /// `blocked`. The park writes `<id>: parked at `paused` — <reason>` with
+    /// `blocked`. The park writes "<id>: parked at paused — <reason>" with
     /// `advice`, what a person does about it, indented beneath.
     fn hold_before_cleanup(
         &self,
@@ -1025,7 +1027,7 @@ impl<'a> Dispatcher<'a> {
         let parked = crate::commands::cleanup_hold_repeated(
             task,
             self.pipelines.for_task(task).ok(),
-            self.repo.unattended(),
+            self.unattended,
             reason,
         );
         if parked {

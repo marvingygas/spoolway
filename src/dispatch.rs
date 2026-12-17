@@ -930,7 +930,7 @@ pub struct Dispatcher<'a> {
     /// built and carried here rather than re-read per decision, so that one
     /// pass cannot make half its choices in each mode. A reload rewrites the
     /// lock between passes, never during one.
-    unattended: bool,
+    pub(crate) unattended: bool,
     /// What each session in the usage ledger has already banked, by session
     /// id — folded once per pass out of [`Dispatcher::ledger`], rather than
     /// once per lane in [`Dispatcher::record_usage`], which used to re-read

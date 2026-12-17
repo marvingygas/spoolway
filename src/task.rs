@@ -1239,7 +1239,8 @@ impl Task {
     /// Move to a new step, bank one round on the route this arrival took, and
     /// append a `## Status Log` line.
     ///
-    /// This is the only supported way to change a stage — prompts reach it
+    /// This and its variants below are the only supported ways to change a
+    /// stage — prompts reach it
     /// through `spoolway report`, the dispatcher calls it directly.
     ///
     /// A lap is a transition, so this is where it is banked — once per
@@ -1449,6 +1450,22 @@ impl Task {
                  past.\n"
             ),
         );
+    }
+
+    /// Whether `## Blocker` holds `entry` as a line of its own below its last
+    /// cleared mark: an entry of the stop the task is in now, not of one a
+    /// person put it back from. A repeat check counts only these, because
+    /// after a resume the same fault met again is a first meeting.
+    pub fn blocker_has_open(&self, entry: &str) -> bool {
+        let Some((start, end)) = self.find_section("## Blocker") else {
+            return false;
+        };
+        let lines: Vec<&str> = self.body[start..end].lines().collect();
+        let open = lines
+            .iter()
+            .rposition(|line| line.starts_with(BLOCKER_CLEARED))
+            .map_or(0, |at| at + 1);
+        lines[open..].iter().any(|line| line.trim_end() == entry)
     }
 
     /// Append `text` under `heading`, creating the section if it is absent.
