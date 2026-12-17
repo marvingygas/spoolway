@@ -688,6 +688,7 @@ pub fn route(
         // unblocker names one — bounded by `steps_run`, the steps this task
         // has actually run a lane at, so a `--stage` can send it back onto
         // ground already covered but never somewhere it was never staffed.
+        // The one exception is `origin`, the step the task is blocked at.
         // And never past a gate: `gate_between` follows the route from
         // `origin` (each step's `on_pass`), not the order the file lists
         // steps in. Only a step off that route, such as an `on_fail` branch,
@@ -750,7 +751,12 @@ pub fn route(
                         blocked = crate::pipeline::BLOCKED,
                     );
                 }
-                if !run.iter().any(|s| s == named) {
+                // `origin` is exempt from the `steps_run` bound: a step whose
+                // launch failed every attempt blocks the task without ever
+                // having run, and the unblocker's brief names exactly that
+                // step to rerun. Refusing it sent the unblocker to a plain
+                // `--pass`, which skips the step instead.
+                if named != origin && !run.iter().any(|s| s == named) {
                     bail!(
                         "task `{}` has never been at `{named}` - a pass from `{blocked}` may \
                          name a step this task has already run: {}",
