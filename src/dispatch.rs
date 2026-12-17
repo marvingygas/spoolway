@@ -10006,17 +10006,14 @@ fn prepare_boot(
 
     // A scratch directory outside the worktree, for the short-lived worktrees
     // a rebase needs. Every lane gets one: it is named after this task,
-    // reclaimed when the task is archived, and reachable by nothing else — so
+    // reclaimed when the task is archived or unqueued, and reachable by nothing else — so
     // there was never a decision here to gate, only a directory to make.
     let scratch = repo.scratch_dir().join(&task.front.id);
-    // Made again on every launch of the task, but the branches it was first
-    // made beside are recorded once: later launches would count a branch an
-    // earlier lane made there as a person's.
-    let first_made = !scratch.exists();
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-    if first_made {
-        crate::teardown::record_prior_branches(repo, &scratch);
-    }
+    // Asked on every launch; it records only for a directory nothing has
+    // used yet, so a relaunch never counts an earlier lane's branch as a
+    // person's.
+    crate::teardown::record_prior_branches(repo, &scratch);
     env.insert(
         "SPOOLWAY_SCRATCH".to_string(),
         scratch.display().to_string(),
@@ -34930,6 +34927,52 @@ mod tests {
             line.ends_with(" /opt/dispatcher-bin"),
             "the lane's PATH is not prefixed with the dispatcher's folder: {line}"
         );
+    }
+
+    /// The record that tells a lane's branch from a person's is written by
+    /// the launch itself, once. A branch made after the first launch is not
+    /// added by the next one, so teardown still deletes it.
+    #[test]
+    fn a_launch_records_the_branches_once_and_teardown_deletes_a_later_one() {
+        let (repo, _root_guard) = fixture("launch-records-branches");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]);
+        let record = repo.scratch_dir().join("demo/.spoolway-prior-branches");
+
+        run_pass(&repo, &mux);
+        let first = std::fs::read_to_string(&record).expect("the first launch wrote no record");
+        assert!(first.lines().any(|b| b == "proto-login"), "{first:?}");
+
+        repo.git(&["branch", "demo-rebase"]).unwrap();
+        // What a relaunch asks of the directory, which now holds the record.
+        crate::teardown::record_prior_branches(&repo, record.parent().unwrap());
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), first);
+
+        let worktree = repo.scratch_dir().join("demo/wt").display().to_string();
+        repo.git(&["worktree", "add", &worktree, "demo-rebase"])
+            .unwrap();
+        Dispatcher::new(&repo, &Pipelines::builtin(), &mux).reclaim_scratch("demo");
+        let left = repo.git(&["branch", "--list", "demo-rebase"]).unwrap();
+        assert!(left.trim().is_empty(), "{left:?}");
+        let kept = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(!kept.trim().is_empty());
+    }
+
+    /// A launch cut short after the directory was made, or whose branch
+    /// listing failed, leaves it empty with no record. The next launch
+    /// writes one, so the task's lane branches are not kept forever.
+    #[test]
+    fn a_launch_that_left_no_record_writes_one_the_next_time() {
+        let (repo, _root_guard) = fixture("launch-retries-record");
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        crate::teardown::record_prior_branches(&repo, &scratch);
+
+        let record = std::fs::read_to_string(scratch.join(".spoolway-prior-branches")).unwrap();
+        assert!(record.lines().any(|b| b == "proto-login"), "{record:?}");
     }
 
     /// The prompt contract's environment table is what somebody writing a

@@ -1992,16 +1992,28 @@ pub fn discard_trial(
 /// back takes the record with it.
 const PRIOR_BRANCHES: &str = ".spoolway-prior-branches";
 
-/// Write down the local branches that exist now, as the ones `scratch` was not
-/// given for. Called when the directory is first made, so a branch a lane
-/// makes there afterwards is the only kind [`Dispatcher::reclaim_scratch`]
-/// will delete. A failure leaves no record, which keeps every branch.
+/// Write down the local branches that exist now. A branch on this list was
+/// there before the lane was, so it is never the lane's to delete.
+///
+/// Called on every launch, but it writes only while `scratch` has no record
+/// and nothing in it. A directory with something in it already belongs to an
+/// earlier launch, and a record taken then would count that launch's own
+/// branches as a person's. A launch that was cut short before the record
+/// landed leaves the directory empty, so the next one writes it.
+///
+/// The record lands whole or not at all: a short one would read as a complete
+/// list, and teardown would delete the branches missing from it. A failure
+/// leaves no record, which keeps every branch.
 pub(crate) fn record_prior_branches(repo: &crate::repo::Repo, scratch: &Path) {
+    let untouched = std::fs::read_dir(scratch).is_ok_and(|mut entries| entries.next().is_none());
+    if !untouched {
+        return;
+    }
     let Ok(listing) = repo.git(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
     else {
         return;
     };
-    let _ = std::fs::write(scratch.join(PRIOR_BRANCHES), listing);
+    let _ = crate::task::write_atomic_light(&scratch.join(PRIOR_BRANCHES), listing);
 }
 
 /// The branches [`record_prior_branches`] wrote down, or `None` when the
