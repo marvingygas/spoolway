@@ -95,7 +95,7 @@ steps:
 | `on_pass` | none | Where a pass goes. `done` finishes the task. Required on every step except `blocked`: `spoolway pipeline check` refuses an agent or command step without it, because a task reaching it would never leave. |
 | `on_fail` | `blocked` | Where a failure goes. Writing `blocked` outright is redundant; `spoolway pipeline check` warns and leaving the key absent does the same thing. |
 | `loop` | unbounded | The most times a task may arrive at this step by a lane's report, a command step's exit, a walk-past or a failed launch. The next such arrival parks on `blocked`. A resume that walks past no other step is not checked against it. A written value is 1 or more. |
-| `timeout` | `30m` | Command steps only. How long the command may run before it is killed. |
+| `timeout` | `30m` | Command steps only. How long the command may run before it is killed. Time while the dispatcher was not running does not count. |
 | `background` | `false` | Command steps only. `true` lets the task move on while the command runs. |
 | `hide` | `dispatch.hide_commands` | Command steps only. `true` runs the command detached with no pane. `false` gives it a pane of its own even while `dispatch.hide_commands` hides commands. Absent follows `dispatch.hide_commands`. The older `headless:` key no longer loads; `spoolway sync` renames `headless: true` to `hide: true` and deletes `headless: false`. See [Background and headless](#background-and-headless). |
 | `last` | `false` | `true` runs the step only on the last task of a chain. See [`last:`](#last--a-step-the-chain-runs-once). |
@@ -370,6 +370,9 @@ A build, a test suite, a formatter or a deploy script is a command step.
   the dispatcher.
 - Exit code zero takes `on_pass`. Anything else takes `on_fail`. Running out of `timeout` is a
   failure, and the whole process group is killed. `timeout: 0s` is refused.
+- The `timeout` clock counts the time the dispatcher was awake. A gap of more than two minutes
+  between two dispatch passes, such as a laptop asleep, is left out of every running command's age.
+  A command that runs past its `timeout` with passes at the usual interval is still stopped.
 - A `run:` means one thing by each exit code. A command that answers the same code for two
   different outcomes cannot be routed on, and fixing that is the command's job, not spoolway's.
 - `prompt`, `model`, `effort` and `session` are refused. The step takes no slot.

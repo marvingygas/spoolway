@@ -240,7 +240,7 @@ first. Run `spoolway init` there before working from a linked worktree of such a
 | `scratch/`, `headless/` (lane records, and lane logs in `headless/logs/`), `system-prompts/` | What finished runs left behind. An entry of a task still in the queue is kept, except in `system-prompts/`. | `retention_days` |
 | `commands/`, `tracking/`, `cuts/` | Run files of a task still in the queue | Deleted when the task is archived; `retention_days` sweeps only strays, and keeps an entry whose task is still in the queue |
 | `logs/<project>/` (beside the home, with the problem log) | A copy of the log of each command step that failed and sent its task anywhere but `done`, named `<task> · <step> · <YYYY-MM-DDTHH-MM>.log` | `retention_days`. A copy of a task still in the queue goes too. |
-| `project.toml`, `lanes.json`, `first-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `problems-open.json`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
+| `project.toml`, `lanes.json`, `first-pass`, `last-pass`, `plans-since`, `usage.jsonl`, `dispatch.pid`, `problems-open.json`, `spoolway.pid`, `archive-index.lock`, `edit.lock`, `jobs.toml`, `jobs.state.json` | Project records | Never |
 
 A lock file that a crashed process left behind gets an empty `<lock>.reap` file beside it the next
 time another process clears it. See [A lock left by a crashed process](dispatcher.md#a-lock-left-by-a-crashed-process).
