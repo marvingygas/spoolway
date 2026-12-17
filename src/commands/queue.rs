@@ -576,7 +576,7 @@ pub(crate) fn longest_agent_step(pipeline: &crate::pipeline::Pipeline) -> &str {
 ///
 /// `starts_from_given` is here because it is how unqueue tells a person's
 /// `starts_from:` from the branch the cut stamped. Only `queue add` and the
-/// first cut copy it, from the `starts_from:` the person wrote; a task that
+/// task's start copy it, from the `starts_from:` the person wrote; a task that
 /// set it could make a stamped value pass as theirs.
 pub(crate) const RESERVED_KEYS: &[&str] = &[
     "stage",
@@ -1435,8 +1435,8 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     front.restart = None;
     front.branch = Some(format!("task/{}", front.id));
     // The cut overwrites `starts_from` with the branch it used, so the
-    // person's own value is kept apart for unqueue to give back. The first
-    // cut copies it again, in case the person changes it while queued.
+    // person's own value is kept apart for unqueue to give back. The start
+    // copies it again, in case the person changes it while queued.
     front.starts_from_given = front
         .starts_from
         .clone()

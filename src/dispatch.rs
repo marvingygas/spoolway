@@ -8340,6 +8340,11 @@ fn ensure_checkout(
     let cut_before = task.front.worktree_path.is_some()
         || task.front.run.is_some()
         || task.front.base_commit.is_some();
+    // Whether a checkout was on record when this call began. The cut stamps
+    // `starts_from` in the same write that records the checkout, so a task
+    // with none has not been stamped yet, even when `run` is on record from
+    // a first cut that failed.
+    let had_checkout = task.front.worktree_path.is_some();
 
     // A dependent cut while its dependency's pull request still seemed to be
     // coming records that dependency's branch as `starts_from`. When the
@@ -8683,6 +8688,9 @@ fn ensure_checkout(
                 // no honest commit to pin.
                 if !own_cut && !visited_before {
                     task.front.run = Some(crate::usage::new_run_id());
+                    // A borrowed checkout is never stamped, so `starts_from`
+                    // is still the person's own, as it is before a cut.
+                    remember_given_start(task);
                 }
                 persist_task(repo, task, file_seen)?;
             }
@@ -8819,19 +8827,18 @@ fn ensure_checkout(
                 // the pass that started it; writing them again would mint a
                 // second run id for the one task.
                 if !cut_finished {
-                    // Before a task's first cut nothing has stamped
+                    // Until this cut finishes nothing has stamped
                     // `starts_from`, so it can only hold what a person wrote,
                     // including a value they added or changed after `queue
                     // add` to get past a missing start branch. Recorded here
                     // so unqueue can tell it from the stamp the cut writes
                     // below. A retry of a failed first cut has `run` on
-                    // record and skips this, keeping what the first try saw.
-                    if !cut_before {
-                        task.front.starts_from_given = task
-                            .front
-                            .starts_from
-                            .clone()
-                            .filter(|own| !own.trim().is_empty());
+                    // record but no checkout, and records again, so a value
+                    // the person changed in between is the one kept. A re-cut
+                    // of a worktree that was deleted had a checkout on entry,
+                    // and its `starts_from` is the stamp, so it is left alone.
+                    if !had_checkout {
+                        remember_given_start(task);
                     }
                     task.front.run = Some(crate::usage::new_run_id());
                     task.front.base_commit = base_commit;
@@ -8912,6 +8919,18 @@ fn ensure_checkout(
     }
 
     Ok((recorded_worktree(task)?, fresh_pane))
+}
+
+/// Records the `starts_from` a task holds as the person's own, in
+/// `starts_from_given`, for unqueue to write back. Only for a task whose
+/// `starts_from` the cut has not stamped: after that, nothing tells the
+/// stamp from a person's value.
+fn remember_given_start(task: &mut Task) {
+    task.front.starts_from_given = task
+        .front
+        .starts_from
+        .clone()
+        .filter(|own| !own.trim().is_empty());
 }
 
 /// The checkout recorded for `task`, or the error that fails its start.
@@ -27482,6 +27501,57 @@ mod tests {
         );
         assert_eq!(dropped.front.starts_from_given, None);
         assert_eq!(dropped.front.starts_from.as_deref(), Some("work"));
+    }
+
+    /// A first cut that failed leaves `run` and `base_commit` on record with
+    /// no checkout. A person who then changes `starts_from:`, as the missing
+    /// start branch pause says to, gets the new value back from unqueue.
+    #[test]
+    fn a_retried_first_cut_records_the_starts_from_a_person_changed() {
+        let (repo, _root_guard) = fixture("retry-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-y", "work"]).unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.run = Some("run-failed".into());
+            f.base_commit = Some("abc123".into());
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert_eq!(task.front.starts_from_given.as_deref(), Some("feature-y"));
+    }
+
+    /// A checkout somebody else has the task's branch out in is never
+    /// stamped, so a `starts_from:` a person changed on the queued task is
+    /// still theirs when the borrow mints the run.
+    #[test]
+    fn a_borrowed_checkout_records_the_starts_from_a_person_changed() {
+        let (repo, _root_guard) = fixture("borrow-starts-from-given");
+        let worktree = crate::scratch::root("dispatch-borrow-starts-from-given-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        repo.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "task/demo",
+            worktree.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert!(task.front.borrowed);
+        assert_eq!(task.front.starts_from_given.as_deref(), Some("feature-y"));
+        assert_eq!(task.front.starts_from.as_deref(), Some("feature-y"));
+
+        std::fs::remove_dir_all(&worktree).ok();
     }
 
     /// A base only `origin` has never resolves through a bare `git

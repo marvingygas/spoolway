@@ -3905,7 +3905,7 @@ pub(crate) fn carry_to_pending(repo: &Repo, task: &crate::task::Task) -> Result<
         // tells that apart from a person's value. Carried back, the stamp
         // would outrank a `base:` or `depends_on:` the person edits in the
         // pending copy, and pause the task over a branch they never chose.
-        // The first cut kept the person's own value in `starts_from_given`, so
+        // The start kept the person's own value in `starts_from_given`, so
         // that is what goes back, and the stamp is dropped. A cut task with
         // none, queued before the field existed or without a `starts_from:`,
         // comes back with none. An uncut task has neither `run` nor
