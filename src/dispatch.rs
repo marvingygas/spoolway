@@ -8341,9 +8341,11 @@ fn ensure_checkout(
         || task.front.run.is_some()
         || task.front.base_commit.is_some();
     // Whether a checkout was on record when this call began. The cut stamps
-    // `starts_from` in the same write that records the checkout, so a task
-    // with none has not been stamped yet, even when `run` is on record from
-    // a first cut that failed.
+    // `starts_from` in the same write that records the checkout. A task with
+    // none is not always unstamped, though: the block below that finds a
+    // worktree folder gone clears the record before the re-cut, and a re-cut
+    // that then fails leaves a stamped task with no checkout. The cut arm
+    // reads the task's own branch for that.
     let had_checkout = task.front.worktree_path.is_some();
 
     // A dependent cut while its dependency's pull request still seemed to be
@@ -8827,17 +8829,20 @@ fn ensure_checkout(
                 // the pass that started it; writing them again would mint a
                 // second run id for the one task.
                 if !cut_finished {
-                    // Until this cut finishes nothing has stamped
-                    // `starts_from`, so it can only hold what a person wrote,
-                    // including a value they added or changed after `queue
-                    // add` to get past a missing start branch. Recorded here
-                    // so unqueue can tell it from the stamp the cut writes
-                    // below. A retry of a failed first cut has `run` on
-                    // record but no checkout, and records again, so a value
-                    // the person changed in between is the one kept. A re-cut
-                    // of a worktree that was deleted had a checkout on entry,
-                    // and its `starts_from` is the stamp, so it is left alone.
-                    if !had_checkout {
+                    // Until a cut has made the task's branch nothing has
+                    // stamped `starts_from`, so it can only hold what a
+                    // person wrote, including a value they added or changed
+                    // after `queue add` to get past a missing start branch.
+                    // Recorded here so unqueue can tell it from the stamp the
+                    // cut writes below. A retry of a failed first cut has
+                    // `run` on record but no checkout and no branch, and
+                    // records again, so a value the person changed in between
+                    // is the one kept. A re-cut of a worktree that was
+                    // deleted reuses the branch its first cut made, and its
+                    // `starts_from` is the stamp, so it is left alone: on
+                    // entry, or, once a failed re-cut has cleared the
+                    // checkout, by the branch alone.
+                    if !had_checkout && !branch_exists {
                         remember_given_start(task);
                     }
                     task.front.run = Some(crate::usage::new_run_id());
@@ -27521,6 +27526,28 @@ mod tests {
         ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
 
         assert_eq!(task.front.starts_from_given.as_deref(), Some("feature-y"));
+    }
+
+    /// A re-cut of a deleted worktree clears the checkout on record before it
+    /// cuts. One that then fails leaves a task whose `starts_from` is the
+    /// stamp, with no checkout on record but its own branch still there. The
+    /// next pass must not take that stamp for a person's value, or unqueue
+    /// writes it back.
+    #[test]
+    fn a_failed_recut_does_not_record_the_stamp_as_a_persons_starts_from() {
+        let (repo, _root_guard) = fixture("failed-recut-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "task/demo", "work"]).unwrap();
+        let mut task = reload(&add_task_with(&repo, "demo", "implement", |f| {
+            f.run = Some("run-stamped".into());
+            f.base_commit = Some("abc123".into());
+            f.starts_from = Some("work".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut task, &mut Default::default()).unwrap();
+
+        assert!(task.front.worktree_path.is_some(), "the re-cut finished");
+        assert_eq!(task.front.starts_from_given, None);
     }
 
     /// A checkout somebody else has the task's branch out in is never
