@@ -34246,6 +34246,84 @@ mod tests {
         );
     }
 
+    /// Move every file under the project's spoolway home back in time, as if
+    /// the machine had been asleep for `by` between two dispatch passes. The
+    /// run's pid file ages with the rest, so the run looks `by` older, and so
+    /// does whatever the dispatcher kept to remember when its last pass was.
+    fn sleep_through(repo: &Repo, by: Duration) {
+        fn walk(dir: &Path, back: std::time::SystemTime) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, back);
+                } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(back);
+                }
+            }
+        }
+        let back = std::time::SystemTime::now() - by;
+        walk(&repo.home(), back);
+    }
+
+    /// A laptop that sleeps while a command step runs does not cost the step
+    /// its run. Only the time the dispatcher was awake counts toward `timeout:`,
+    /// so a healthy command that is still going when the machine wakes is left
+    /// to finish, foreground or background.
+    #[test]
+    fn a_gap_between_passes_does_not_count_toward_a_command_steps_timeout() {
+        for background in [false, true] {
+            let (repo, _root_guard) = fixture(if background {
+                "command-sleep-background"
+            } else {
+                "command-sleep"
+            });
+            let path = add_task_with_worktree(&repo, "demo", "implement");
+            let mux = FakeMux::new(vec![]);
+            let pipelines =
+                pipelines_running_for("sleep 300", background, Duration::from_secs(600));
+
+            // Two passes while awake: the first starts the run, the second is
+            // an ordinary look at it.
+            for _ in 0..2 {
+                Dispatcher::new(&repo, &pipelines, &mux)
+                    .pass(&mut || {})
+                    .unwrap();
+            }
+            let key = crate::command_step::Runs::key("implement", "demo");
+            let runs = crate::command_step::Runs::new(&repo.commands_dir());
+            let pid = runs.read_pid(&key).expect("the command is running");
+
+            // The machine sleeps for eleven minutes, longer than the ten the
+            // step is allowed, and wakes to the next pass.
+            sleep_through(&repo, Duration::from_secs(11 * 60));
+            let report = Dispatcher::new(&repo, &pipelines, &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let alive = crate::headless::alive(pid);
+            crate::headless::kill_group(pid);
+            assert!(
+                !report
+                    .actions
+                    .iter()
+                    .any(|a| a.contains("past its timeout")),
+                "background={background}: the time asleep was charged to the command: {:?}",
+                report.actions
+            );
+            assert!(
+                alive,
+                "background={background}: the healthy command was stopped over a sleep"
+            );
+            if !background {
+                assert_eq!(
+                    reload(&path).stage(),
+                    "implement",
+                    "background={background}: the task left the step over a sleep"
+                );
+            }
+        }
+    }
+
     // ------------------------------------------------------- serial command steps
 
     /// [`pipelines_running`], with the command step marked `serial: true`.
