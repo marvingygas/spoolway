@@ -460,13 +460,14 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cut_from")]
     pub starts_from: Option<String>,
 
-    /// The `starts_from:` a person wrote into the task as they queued it.
+    /// The `starts_from:` a person wrote into the task before its first cut.
     ///
-    /// `queue add` copies it here, because once the worktree is cut,
-    /// `starts_from` holds the branch spoolway used and nothing tells that
-    /// apart from a person's value. Unqueueing a cut task writes this back as
-    /// `starts_from:` and drops the stamped one. A task queued with none has
-    /// none here, and so does one queued before this field existed: both come
+    /// Once the worktree is cut, `starts_from` holds the branch spoolway used
+    /// and nothing tells that apart from a person's value. `queue add` copies
+    /// the value here, and the first cut copies it again, so a value a person
+    /// added or changed on the queued task is the one kept. Unqueueing a cut
+    /// task writes this back as `starts_from:` and drops the stamped one. A
+    /// cut task queued with none, or queued before this field existed, comes
     /// back from unqueue without a `starts_from:`.
     ///
     /// One of `queue::RESERVED_KEYS`: `queue add` refuses a task that sets

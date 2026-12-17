@@ -8819,6 +8819,20 @@ fn ensure_checkout(
                 // the pass that started it; writing them again would mint a
                 // second run id for the one task.
                 if !cut_finished {
+                    // Before a task's first cut nothing has stamped
+                    // `starts_from`, so it can only hold what a person wrote,
+                    // including a value they added or changed after `queue
+                    // add` to get past a missing start branch. Recorded here
+                    // so unqueue can tell it from the stamp the cut writes
+                    // below. A retry of a failed first cut has `run` on
+                    // record and skips this, keeping what the first try saw.
+                    if !cut_before {
+                        task.front.starts_from_given = task
+                            .front
+                            .starts_from
+                            .clone()
+                            .filter(|own| !own.trim().is_empty());
+                    }
                     task.front.run = Some(crate::usage::new_run_id());
                     task.front.base_commit = base_commit;
                     persist_task(repo, task, file_seen)?;
@@ -27440,6 +27454,34 @@ mod tests {
         );
         let expected = repo.git(&["rev-parse", "work"]).unwrap().trim().to_string();
         assert_eq!(task.front.base_commit.as_deref(), Some(expected.as_str()));
+    }
+
+    /// A person who sets `starts_from:` on a queued task, as the missing start
+    /// branch advice says to, still gets that value back from unqueue: the
+    /// first cut records it as the task's own before it stamps the field.
+    /// A cut with none on the task records none, whatever `queue add` saw.
+    #[test]
+    fn the_first_cut_records_the_starts_from_a_person_has_on_the_task() {
+        let (repo, _root_guard) = fixture("first-cut-starts-from-given");
+        crate::repo::run(&repo.root, "git", &["branch", "feature-y", "work"]).unwrap();
+        let mut changed = reload(&add_task_with(&repo, "changed", "implement", |f| {
+            f.starts_from = Some("feature-y".into());
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mut dropped = reload(&add_task_with(&repo, "dropped", "implement", |f| {
+            f.starts_from_given = Some("feature-x".into());
+        }));
+        let mux = FakeMux::new(vec![]);
+
+        ensure_workspace(&repo, &mux, &mut changed, &mut Default::default()).unwrap();
+        ensure_workspace(&repo, &mux, &mut dropped, &mut Default::default()).unwrap();
+
+        assert_eq!(
+            changed.front.starts_from_given.as_deref(),
+            Some("feature-y")
+        );
+        assert_eq!(dropped.front.starts_from_given, None);
+        assert_eq!(dropped.front.starts_from.as_deref(), Some("work"));
     }
 
     /// A base only `origin` has never resolves through a bare `git

@@ -658,8 +658,8 @@ rm -f "$SPOOLWAY_PROJECT_HOME/queue/stuck-pause.md" "$SPOOLWAY_PROJECT_HOME/queu
 # ------------------------------------- unqueue keeps the start branch a person chose
 # A person builds on a colleague's branch with `starts_from:`. The cut stamps
 # that field with the branch it used, which looks the same as the person's own
-# value, so unqueue used to drop both and the redo was cut from `base`. `queue
-# add` now keeps the person's value apart, and unqueue writes it back. A task
+# value, so unqueue used to drop both and the redo was cut from `base`. The
+# first cut now keeps the person's value apart, and unqueue writes it back. A task
 # queued with no `starts_from:` has none to give back, whatever the cut stamped.
 echo hang > "$CTL/sf-given"
 echo hang > "$CTL/sf-plain"
@@ -692,11 +692,10 @@ lacks "a start the cut stamped on a task that named none is not carried back" \
   "starts_from" "$SPOOLWAY_PROJECT_HOME/pending/sf-plain.md"
 lacks "the key that remembered it is gone from the pending copy" \
   "starts_from_given" "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
-must "the pending copy queues again" \
-  "$SPOOLWAY" queue add --from "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
-# Not left queued: the running dispatcher would start it again on a fresh lane.
-must "and is unqueued once more, so no lane starts" \
-  "$SPOOLWAY" queue unqueue sf-given
+# A dry run, because the dispatcher is still up and would cut a task actually
+# queued before any unqueue could take it back.
+must "the pending copy would queue again" \
+  "$SPOOLWAY" queue add --dry-run --from "$SPOOLWAY_PROJECT_HOME/pending/sf-given.md"
 
 # ------------------------------------- a task run under a source folder's setup
 # Adopting a project: the main checkout carries no `.spoolway/`, a `source`
