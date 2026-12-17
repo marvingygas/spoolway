@@ -468,8 +468,8 @@ When several adds of root tasks into one group run at the same moment, one queue
 the others are refused. The message names the group and both roots. An add that cannot take the
 group's lock within three seconds is refused with `could not lock group`. Run it again.
 
-A task that sets a key spelt like a field of the task contract in another case or with `-` for
-`_`, such as `gate-at:`, `depends-on:` or `ID:`, refuses the whole batch. The message names the
+A task that sets a key that reads as a field of the task contract once case, `-` and `_` are
+ignored, such as `gate-at:`, `gateAt:`, `dependsOn:` or `ID:`, refuses the whole batch. The message names the
 field. For a field spoolway sets itself, it says to remove the key. See [The frontmatter is
 spoolway's](tasks.md#the-frontmatter-is-spoolways).
 

@@ -86,8 +86,8 @@ as JSON.
 | `borrowed` | the dispatcher | The checkout already existed and is not removed at cleanup. |
 
 Keys not in this table are kept as they are, so a project can add its own metadata. A key that
-is a field of this table spelt in another case or with `-` for `_`, such as `gate-at`,
-`depends-on` or `ID`, is refused. The message names the field it means.
+reads as a field of this table once case, `-` and `_` are ignored, such as `gate-at`, `gateAt`,
+`dependsOn` or `ID`, is refused. The message names the field it means.
 
 ### What a task may set
 
