@@ -104,13 +104,14 @@ const IGNORED_KEYS: &[&str] = &[
 /// What a task does with a key none of the four groups above name.
 const PASSTHROUGH: &str = "any key not named here survives untouched, for a project's own \
      metadata — except one that reads as a named key with its case or its hyphens \
-     changed (`gate-at`, `ID`), which is refused with the key it means";
+     changed (`gate-at`, `ID`, `gateAt`), which is refused with the key it means";
 
 /// The named key `key` is a misspelling of, if it is one, and whether that
 /// key is one a task may set.
 ///
-/// A misspelling is the same key in another case, or with `-` where it has
-/// `_`: `gate-at` and `Gate_At` are both `gate_at`. Left alone they land in
+/// A misspelling is the same key in another case, with `-` where it has
+/// `_`, or with the `_` left out as camelCase does: `gate-at`, `Gate_At` and
+/// `gateAt` are all `gate_at`. Left alone they land in
 /// the task's passthrough metadata and the intent behind them is lost
 /// without a word. A key spelt exactly right, or one that reads as none of
 /// the four groups, gives `None`, so a project's own metadata key is never
@@ -119,11 +120,14 @@ const PASSTHROUGH: &str = "any key not named here survives untouched, for a proj
 /// Built from the same four groups the contract prints, so the check cannot
 /// know a key the contract does not name.
 pub(crate) fn misspelt_key(key: &str) -> Option<(&'static str, bool)> {
-    let folded = key.to_ascii_lowercase().replace('-', "_");
+    // Both sides lose `-` and `_`, so `gateAt` (which has neither) meets
+    // `gate_at`. The `!= key` test keeps the exact spelling accepted.
+    let fold = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], "");
+    let folded = fold(key);
     let named = |group: &'static [&'static str], settable: bool| {
         group
             .iter()
-            .find(|known| **known == folded && **known != key)
+            .find(|known| fold(known) == folded && **known != key)
             .map(|known| (*known, settable))
     };
     named(REQUIRED_KEYS, true)
@@ -1284,6 +1288,45 @@ mod tests {
             &repo.root,
         )
         .expect("a key spelt right and a key of the project's own are accepted");
+    }
+
+    /// Every known key with an underscore is refused only in its own
+    /// spellings: the exact key and a key that merely shares a prefix pass.
+    #[test]
+    fn misspelt_key_refuses_only_the_spellings_of_each_underscore_key() {
+        let groups: [&[&str]; 4] = [
+            REQUIRED_KEYS,
+            OPTIONAL_KEYS,
+            super::super::queue::RESERVED_KEYS,
+            IGNORED_KEYS,
+        ];
+        let mut seen = 0;
+        for known in groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|k| k.contains('_'))
+        {
+            seen += 1;
+            let camel = known
+                .split('_')
+                .enumerate()
+                .map(|(i, w)| {
+                    if i == 0 {
+                        w.to_string()
+                    } else {
+                        w[..1].to_ascii_uppercase() + &w[1..]
+                    }
+                })
+                .collect::<String>();
+            assert_eq!(misspelt_key(&camel).map(|m| m.0), Some(*known), "{camel}");
+            assert_eq!(
+                misspelt_key(&known.replace('_', "-")).map(|m| m.0),
+                Some(*known)
+            );
+            assert_eq!(misspelt_key(known), None, "{known} is spelt right");
+            assert_eq!(misspelt_key(&format!("{camel}Extra")), None, "{camel}Extra");
+        }
+        assert!(seen > 5, "the groups held {seen} underscore keys");
     }
 
     /// The whole point: a stopped task is rewritten in place, and
