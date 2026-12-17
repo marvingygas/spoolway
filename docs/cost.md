@@ -294,8 +294,11 @@ threshold as `above_tokens`.
 
 The built-in table is litellm's `model_prices_and_context_window.json` (MIT), cut down to the
 fields above. litellm's `*_above_<N>k_tokens` fields become the tier, including the one-hour
-cache write. A model with more than one threshold keeps its lowest. Batch, priority, fast-mode
-and US-only rates are not read, so a lane that uses them is priced at the standard rates.
+cache write. A model litellm prices only through a `tiered_pricing` list takes its base rates
+from the range that starts at zero, and its tier from the next range, when that range starts at
+a whole number of thousands of tokens. A model with more than one threshold keeps its lowest.
+Batch, priority, fast-mode and US-only rates are not read, so a lane that uses them is priced at
+the standard rates.
 
 `spoolway models refresh` fetches the upstream file with curl and writes the table only after
 every check below passes. The built-in URL must use HTTPS and may be at most 32 MB. A URL set

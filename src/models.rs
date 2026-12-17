@@ -80,6 +80,11 @@ const MAX_FILESIZE: &str = "32M";
 /// litellm includes embeddings, image models, and descriptive sample rows in
 /// the same map. A chat row without both prices is no price at all, so it is
 /// dropped rather than becoming a misleading zero-cost model.
+///
+/// A row prices itself one of two ways: flat fields beside its name, or a
+/// `tiered_pricing` list whose first range starts at zero. The flat fields
+/// win where both are present, and the list's next range is the tier only
+/// when the row has no `*_above_<N>k_tokens` field to give one.
 pub(crate) fn distill(raw: &BTreeMap<String, serde_json::Value>) -> BTreeMap<String, ModelPrice> {
     raw.iter()
         .filter_map(|(name, value)| {
@@ -87,8 +92,11 @@ pub(crate) fn distill(raw: &BTreeMap<String, serde_json::Value>) -> BTreeMap<Str
             if row.get("mode")?.as_str()? != "chat" {
                 return None;
             }
-            let input = finite_number(row.get("input_cost_per_token")?)?;
-            let output = finite_number(row.get("output_cost_per_token")?)?;
+            let listed = listed_tiers(row);
+            let base = match rates_of(row) {
+                Some(rates) => rates,
+                None => listed.as_ref()?.0,
+            };
 
             Some((
                 name.clone(),
@@ -96,19 +104,65 @@ pub(crate) fn distill(raw: &BTreeMap<String, serde_json::Value>) -> BTreeMap<Str
                     context_window: window(row.get("max_input_tokens"))
                         .or_else(|| window(row.get("max_tokens")))
                         .unwrap_or(0),
-                    input: per_million(input),
-                    output: per_million(output),
-                    cache_read: optional_rate(row.get("cache_read_input_token_cost")),
-                    cache_write_5m: optional_rate(row.get("cache_creation_input_token_cost")),
-                    cache_write_1h: optional_rate(
-                        row.get("cache_creation_input_token_cost_above_1hr"),
-                    ),
-                    tier: lowest_tier(row),
+                    input: base.input,
+                    output: base.output,
+                    cache_read: base.cache_read,
+                    cache_write_5m: base.cache_write_5m,
+                    cache_write_1h: base.cache_write_1h,
+                    tier: lowest_tier(row).or_else(|| listed.and_then(|(_, tier)| tier)),
                     ..Default::default()
                 },
             ))
         })
         .collect()
+}
+
+/// The five rates one litellm object names in its unsuffixed fields, in USD
+/// per million, or `None` without both an input and an output price.
+fn rates_of(fields: &serde_json::Map<String, serde_json::Value>) -> Option<Rates> {
+    Some(Rates {
+        input: per_million(finite_number(fields.get("input_cost_per_token")?)?),
+        output: per_million(finite_number(fields.get("output_cost_per_token")?)?),
+        cache_read: optional_rate(fields.get("cache_read_input_token_cost")),
+        cache_write_5m: optional_rate(fields.get("cache_creation_input_token_cost")),
+        cache_write_1h: optional_rate(fields.get("cache_creation_input_token_cost_above_1hr")),
+    })
+}
+
+/// A row's `tiered_pricing` list, read as base rates and one higher tier.
+///
+/// The base is the range that starts at zero, and the tier is the range with
+/// the lowest start above it, the one a growing prompt reaches first. A start
+/// that is not a whole number of thousands cannot be written as
+/// `above_<N>k_tokens`, so that row keeps its base and no tier. `None` when
+/// the row has no list, or no range from zero with both prices.
+fn listed_tiers(
+    row: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(Rates, Option<PriceTier>)> {
+    let mut ranges: Vec<(f64, Rates)> = row
+        .get("tiered_pricing")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let entry = entry.as_object()?;
+            let start = finite_number(entry.get("range")?.as_array()?.first()?)?;
+            Some((start, rates_of(entry)?))
+        })
+        .collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut ranges = ranges.into_iter();
+    let (start, base) = ranges.next()?;
+    if start != 0.0 {
+        return None;
+    }
+    let tier = ranges.next().and_then(|(start, rates)| {
+        let tokens = start as u64;
+        (tokens as f64 == start && tokens > 0 && tokens.is_multiple_of(1000)).then_some(PriceTier {
+            above_k: tokens / 1000,
+            rates,
+        })
+    });
+    Some((base, tier))
 }
 
 /// Split distilled rows into the ones spoolway may trust and the names of the
@@ -2366,6 +2420,95 @@ mod tests {
             })
         );
         assert_eq!(table["untiered"].tier, None);
+    }
+
+    /// litellm prices some rows only through a `tiered_pricing` list. Those
+    /// rows were dropped as unpriced, which took `qwen-plus` out of the
+    /// vendored table, so this fails before the list is read.
+    #[test]
+    fn a_tiered_pricing_list_prices_the_row_and_gives_its_tier() {
+        let raw: BTreeMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "listed": {
+                "mode": "chat",
+                "max_input_tokens": 997952,
+                "tiered_pricing": [
+                    {
+                        "range": [256000.0, 1000000.0],
+                        "input_cost_per_token": 0.0000024,
+                        "output_cost_per_token": 0.0000048
+                    },
+                    {
+                        "range": [0, 32000.0],
+                        "input_cost_per_token": 0.0000004,
+                        "output_cost_per_token": 0.0000012,
+                        "cache_read_input_token_cost": 0.00000008,
+                        "cache_creation_input_token_cost": 0.0000005,
+                        "output_cost_per_reasoning_token": 0.000004
+                    },
+                    {
+                        "range": [32000.0, 256000.0],
+                        "input_cost_per_token": 0.0000012,
+                        "output_cost_per_token": 0.0000036,
+                        "cache_read_input_token_cost": 0.00000024
+                    }
+                ]
+            },
+            "flat-and-listed": {
+                "mode": "chat",
+                "input_cost_per_token": 0.0000001,
+                "output_cost_per_token": 0.0000005,
+                "tiered_pricing": [
+                    {"range": [0, 100000], "input_cost_per_token": 0.0000009, "output_cost_per_token": 0.0000009},
+                    {"range": [100000, 1000000], "input_cost_per_token": 0.0000005, "output_cost_per_token": 0.0000025}
+                ]
+            },
+            "odd-start": {
+                "mode": "chat",
+                "tiered_pricing": [
+                    {"range": [0, 32768], "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002},
+                    {"range": [32768, 131072], "input_cost_per_token": 0.000003, "output_cost_per_token": 0.000004}
+                ]
+            },
+            "no-zero-range": {
+                "mode": "chat",
+                "tiered_pricing": [
+                    {"range": [32000, 128000], "input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let table = distill(&raw);
+        assert_eq!(
+            table["listed"],
+            ModelPrice {
+                context_window: 997952,
+                input: 0.4,
+                output: 1.2,
+                cache_read: 0.08,
+                cache_write_5m: 0.5,
+                tier: Some(PriceTier {
+                    above_k: 32,
+                    rates: Rates {
+                        input: 1.2,
+                        output: 3.6,
+                        cache_read: 0.24,
+                        ..Rates::default()
+                    },
+                }),
+                ..Default::default()
+            }
+        );
+        assert_eq!(table["flat-and-listed"].input, 0.1);
+        assert_eq!(
+            table["flat-and-listed"]
+                .tier
+                .map(|tier| (tier.above_k, tier.rates.output)),
+            Some((100, 2.5))
+        );
+        assert_eq!(table["odd-start"].input, 1.0);
+        assert_eq!(table["odd-start"].tier, None);
+        assert!(!table.contains_key("no-zero-range"));
     }
 
     /// The vendored table carries Haiku 5.5's tier, so a build prices it
