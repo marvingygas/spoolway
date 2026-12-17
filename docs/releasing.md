@@ -139,6 +139,9 @@ pipeline file's generated key block, and commit it.
 A failed step blocks the task with the script's own message. Fix the cause and resume the task on
 the step that failed.
 
+- A job GitHub never gave a runner, such as a macOS job cancelled after 15 minutes with no step
+  run: `ship` reruns that run's failed jobs itself, up to five times, for the rehearsal and the
+  tag run alike. A job a person cancelled is not rerun.
 - Red checks or a red rehearsal before the merge: fix it on the `release/v<version>` branch, then
   resume on `ship`. Nothing is on `main` yet. A fix rehearsed on a branch of its own needs the
   tag in that branch's name, such as `release-fix/v<version>-macos`. The sweep at the end of `ship`

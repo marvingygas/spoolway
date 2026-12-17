@@ -54,6 +54,38 @@ watch_run() { # <run-id> — blocks until the run has completed
   done
 }
 
+starved_jobs() { # <run-id> — prints the jobs GitHub cancelled because no runner ever took them
+  local id="$1" job name
+  while IFS=$'\t' read -r job name; do
+    [ -n "$job" ] || continue
+    if gh api "repos/{owner}/{repo}/check-runs/$job/annotations" --jq '.[].message' \
+      | grep -q 'was not acquired by Runner'; then
+      printf '%s\n' "$name"
+    fi
+  done < <(gh run view "$id" --repo "$repo" --json jobs --jq '.jobs[]
+    | select(.conclusion == "cancelled" and (.steps | length) == 0)
+    | "\(.databaseId)\t\(.name)"')
+}
+
+settle_run() { # <run-id> — watch_run, rerunning any job that never got a runner
+  # GitHub cancels a job its hosted runners never pick up after about 15
+  # minutes. No step ran, so nothing was tested and nothing is wrong with the
+  # commit: the macOS arm64 pool ran dry for whole afternoons at a time. A
+  # rerun of the failed jobs keeps the run, its head and its inputs, so
+  # require_green still judges the same run. A job a person cancelled has no
+  # such annotation and is left as it is.
+  local id="$1" attempt starved
+  for attempt in 1 2 3 4 5; do
+    watch_run "$id"
+    starved="$(starved_jobs "$id")"
+    [ -n "$starved" ] || return 0
+    say "run $id: no runner ever took $(paste -sd, - <<<"$starved"), so its failed jobs run again (try $attempt of 5)"
+    gh run rerun "$id" --repo "$repo" --failed
+    sleep 15
+  done
+  watch_run "$id"
+}
+
 require_green() { # <run-id> [job that must be skipped]...
   local id="$1" bad="" jobs name concl
   local skip=" ${*:2} "
@@ -102,7 +134,7 @@ rehearse() { # <head-sha> — the release workflow with publication off
   gh workflow run "$workflow" --repo "$repo" --ref "$branch" -f publish=false
   id="$(wait_for_run workflow_dispatch "$branch" "$head" "$since")" \
     || die "could not find the dispatched rehearsal run on $head"
-  watch_run "$id"
+  settle_run "$id"
   # Both only run on a tag: `assets` uploads the release files and
   # `homebrew` pushes the formula that points at them.
   require_green "$id" assets homebrew
@@ -173,7 +205,7 @@ fi
 
 tag_run="$(wait_for_run push "$tag" "$release_sha")" \
   || die "could not find the tag's own workflow run on $release_sha"
-watch_run "$tag_run"
+settle_run "$tag_run"
 require_green "$tag_run"
 say "tag run $tag_run on $tag is green"
 
