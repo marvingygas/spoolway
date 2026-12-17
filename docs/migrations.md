@@ -12,6 +12,7 @@ install the current release and run `spoolway init`; none of the earlier-version
 
 | Upgrade | What changes | What you need to do |
 |---|---|---|
+| 0.20.0 to 0.21.0 | `sync` adds the `[shared]` table; every problem log line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, and a lasting problem writes one line when it starts and one `cleared` line when it ends; the log is trimmed at every command start; a home-mode clone's log moves to `<workspace>/logs/`; camelCase task keys are refused; a plain resume of a cleanup hold goes to `done`; an unattended cleanup hold met twice parks on `paused`; every tab keeps its view until quit and the eval tab rereads only on `[r]` or a filter; the loading spool waits 300 ms. | Run `spoolway sync` and commit what it writes, update scripts that read the problem log, delete a home-mode clone's `dispatchers/logs/`, respell camelCase task keys, resume a cleanup hold with `--stage <step>` to run a step again, and update pty scripts that expect a fresh tab on each visit or the spool on short work. |
 | 0.19.0 to 0.20.0 | `sync` adds `dispatch.add_dirs` and the `add_dirs` rows of the pipeline key block; with `archive_retention_days` above 0 the archive sweep deletes plan pages and mockup folders no task names any more; `init` in a linked worktree writes that worktree while the main checkout has no setup; bare `spoolway` opens a source picker where it refused; `focus` moves from the options menu to `f`; the config reload, the issue hook and the eval tab's ledger read turn the loading spool in place of their own boxes; the restart panel's closing sentence changes; issue hook failures are worded in plain English under the label `issue tracker`. | Run `spoolway sync` and commit what it writes, copy out any plan you want to keep, run `init` in the main checkout to set that up, and update pty scripts that pick `focus` from the options menu, wait for `updating config…`, the issue hook's `progress:` bar or the eval tab's `loading…` box, expect bare `spoolway`'s refusal or match the restart panel, and scripts that match the old hook failure label, lines or reasons. |
 | 0.18.1 to 0.19.0 | `sync` adds `dispatch.tips` and `issue_tracking.ask_to_deactivate`; `pipeline check` fails a prompt that tells its lane to run a command spoolway refuses in a lane; a home-mode lane is refused the setup commands a repo-mode lane is; `queue add`, the queue screen and routines refuse a task whose `task/<id>` branch `origin` still has; the clean `queued` popup closes on its own and passes keys to the screen beneath; popups are coloured and dim the screen behind them; the dispatch tab ends on a tip row; the strip narrows its gap and wraps between labels; keys typed under the loading spool are thrown away; a task on a missing pipeline reads `held`. | Run `spoolway sync` and commit what it writes, rewrite prompts that name a refused command, run setup commands from your own checkout, drop or rename a leftover `task/<id>` branch on `origin`, and update pty scripts that close the clean `queued` popup with `enter`, match raw popup or board text, read the dispatch tab's last rows, match the strip on a narrow pty, type ahead of slow work, or match `unknown` for a task on a missing pipeline. |
 | 0.17.0 to 0.18.0 | `spoolway queue unqueue <task>` unqueues any stopped task and every task after it, prints what it deleted and moved, and refuses only a running task; `--force` and `--all` are removed; bare `spoolway` opens a tab with its digit, and `←`/`→` no longer switch tabs; the strip numbers every tab and dims all but the open one; `←`/`→` move between sections and panes and `tab` does nothing; `space` on a routine's details ticks the routine, and no key queues one routine task alone; the shipped `create-pr` prompt leads a pull request title with the task's issue; `init` on a tracked checkout at a terminal offers `workspace only` first; the focused pane's title is bracketed; key lines name a key only while it acts; the step picker keeps the section names and hides `not set` steps behind `h`. | Run `spoolway sync` and commit what it writes, run `spoolway sync --replace .spoolway/prompts/create-pr/PROMPT.md`, run `spoolway init --setup repo` to restore missing files, replace `unqueue <task> --force` with `queue pause <task>` then `queue unqueue <task>`, replace `unqueue --all` with one `queue unqueue <task>` for each task, update scripts that read its output, and update pty scripts that press `←` or `→` to switch tabs, press `tab` to change section or pane, match the strip or a `[tab]` pair, press `space` on a routine's task to queue it alone, match plain pane titles or whole key lines, or select `not set` steps in the step picker. |
@@ -61,33 +62,69 @@ package. On Windows, install the Linux package under WSL:
 wsl npm install -g spoolway
 ```
 
-## After 0.20.0
+## 0.20.0 to 0.21.0
 
-Nothing needs running. A host that shares its ledger today copies its finished task files too,
-with no setting changed.
+Run `spoolway sync` in each project and commit what it writes. It adds a `[shared]` table to
+`config.toml`, with `dir = ""`, `publish_every = "1h"`, `person = ""`, `enabled = true` and
+`retention_days = 180`, and their five lines in the settings reference. `spoolway doctor` reports
+the file as behind until it runs. A blank `dir` publishes nothing, so a project runs as it did.
+Then read the problem log and cleanup items below, update the scripts that read the problem log or
+drive bare `spoolway` on a pty, and restart the dispatcher.
 
-- Wherever `[shared]` is on, `spoolway publish`, the dispatcher's timer and the eval tab's `[p]`
-  copy every `archive/<id>.md` of the project, as written, into
-  `<dir>/<person>/<hostname>-<id>/<repo>/tasks/` beside the CSV. The first publish after the
-  upgrade copies the whole archive. Task files hold the lane text of the Status Log, the Handoff
-  and the Blocker, and absolute paths, so they are readable by everyone who reads the shared
-  folder. Set `enabled = false` under `[shared]`, or blank `dir`, to publish nothing.
-- The shared copy only grows. A task the local archive sweep deletes stays in the share.
-- `spoolway publish` prints a second `wrote` line for the task folder, with how many task files it
-  holds and how many this publish added. A script that expects one `wrote` line before `pushed`
-  reads two.
-- The same publish copies the project's problem log as written to `<repo>/problems.log` beside the
-  task folder. A line the local trim drops stays in the share until it is older than
-  `[shared] retention_days`, 180 days by default.
-  `spoolway publish` prints a third `wrote` line for it, with how many lines it holds and how many
-  this publish added, when the project has a problem log. The line ends with how many older lines
-  the publish dropped, when it dropped any.
-- In a git clone, the publish commits this host's CSV and `<repo>/` folder by path, and nothing
-  else.
-- A home-mode clone writes its problem log and its copies of failed command logs into
-  `<workspace>/logs/` rather than `<workspace>/dispatchers/logs/`. Nothing reads the old folder
-  any more. Its lines are not carried over, so delete `dispatchers/logs/` once you no longer need
-  them.
+- Every problem log line has a new shape. Two spaces separate the time, the kind, the version with
+  the fields, and the sentence:
+
+  ```
+  <time>  <kind>  v=<version> <fields>  <sentence>
+  ```
+
+  Task ids, step names and pids moved out of the sentence into `task=`, `step=` and `pid=` fields,
+  and the rest of each sentence kept its words. A lasting problem, such as a queue file that does
+  not parse, writes one line when it starts and one line with the sentence `cleared` when it ends,
+  where 0.20.0 wrote a copy on every pass. A script that read the log matches the kind and the
+  fields, and skips `cleared` lines when it counts problems. See
+  [The problem log](problem-log.md).
+- The problem log is trimmed at the start of every command and once a day in a running
+  dispatcher. 0.20.0 trimmed it only when a dispatcher started. The trim drops a timed line
+  together with the untimed lines under it, such as a `hint:` line, which 0.20.0 kept forever.
+  `housekeeping.retention_days = 0` keeps every line as before, and now draws a note in
+  `spoolway doctor` and in the warnings gate before a start.
+- A home-mode clone writes its problem log and its kept copies of failed command logs into
+  `<workspace>/logs/`, where 0.20.0 wrote `<workspace>/dispatchers/logs/`. Nothing reads the old
+  folder any more. Its lines are not carried over, so delete `dispatchers/logs/` once you no
+  longer need them.
+- `queue add` and `task contract` refuse a task key spelt in camelCase, such as `gateAt:`,
+  `startsFrom:` or `dependsOn:`, and name the key it means. 0.20.0 passed it through as the
+  project's own metadata, so the field it meant had no effect. Spell the key with underscores,
+  such as `gate_at:`. See [Tasks](tasks.md).
+- A plain `spoolway resume` of a task held at cleanup sends it to `done`, so only cleanup runs.
+  0.20.0 ran its last step again. An unblocker's plain pass from a cleanup hold goes to `done` too,
+  and the board's NEXT names `done` for the task. To run a step again, resume with
+  `--stage <step>`.
+- In an unattended run, a task held at cleanup a second time for the same reason parks on
+  `paused`, with a Status Log line that says what to do. 0.20.0 sent it back to `blocked`, which
+  started a new unblocker on every lap. Put the work back on the branch, or get it committed, then
+  resume the task. See
+  [A cleanup hold met a second time](dispatcher.md#a-cleanup-hold-met-a-second-time).
+- Every tab keeps its search, filters, sort, cursor and view until spoolway quits. The eval tab
+  rereads the ledger only on its first visit, on `[r]` and on a filter, and a later visit draws
+  its last rows at once. 0.20.0 opened every visit fresh, and the eval tab on totals. A kept
+  search keeps its `search:` row drawn. A pty script that expected a fresh tab on a return visit
+  clears the search or filter it set, or presses the key that puts the view back.
+- The loading spool waits 300 ms before it shows, up from 200 ms, and goes as soon as the work
+  ends, where it stayed up for at least 250 ms. A pty script that waited for the spool on work
+  that ends sooner waits for the next screen instead.
+
+Sharing is new in 0.21.0 and stays off while `[shared] dir` is blank. Before you set it, know
+what a publish writes there. `spoolway publish`, the dispatcher's timer and the eval tab's `[p]`
+write this host's whole ledger as one CSV at `<dir>/<person>/<hostname>-<id>/<repo>.csv`, and copy
+every `archive/<id>.md` of the project and its problem log, as written, into `<repo>/tasks/` and
+`<repo>/problems.log` beside it. Task files hold the lane text of the Status Log, the Handoff and
+the Blocker, and absolute paths, so they are readable by everyone who reads the shared folder. The
+first publish copies the whole archive, and the shared copy only grows: a task the local archive
+sweep deletes stays in the share. In a git clone, the publish commits this host's CSV and
+`<repo>/` folder by path, and nothing else. Set `enabled = false` under `[shared]`, or blank
+`dir`, to publish nothing. See [`[shared]`](configuration.md#shared--publish-the-ledger-for-a-team).
 
 ## 0.19.0 to 0.20.0
 
