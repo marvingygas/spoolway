@@ -1820,9 +1820,10 @@ impl<'a> Dispatcher<'a> {
     /// {}`.
     pub fn pass(&mut self, tick: &mut dyn FnMut()) -> Result<Report> {
         let runs = crate::command_step::Runs::new(&self.repo.commands_dir());
-        runs.note_pass();
+        let record = self.repo.last_pass_record();
+        runs.note_pass(&record);
         let outcome = self.run_pass(tick);
-        runs.note_pass();
+        runs.note_pass(&record);
         // The records are saved whatever came of the pass — error paths
         // included; the write itself is skipped when the file already holds
         // them, so a pass that changed nothing writes nothing. A `?` partway

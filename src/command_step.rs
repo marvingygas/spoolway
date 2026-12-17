@@ -278,13 +278,6 @@ impl Runs {
     /// room and still catches any suspend worth the name.
     const SLEEP_GAP: Duration = Duration::from_secs(120);
 
-    /// Where the time of the last dispatch pass is kept: the modification
-    /// time of this file. It has no extension, so no listing of runs takes it
-    /// for one.
-    fn last_pass_path(&self) -> PathBuf {
-        self.dir.join(".last-pass")
-    }
-
     /// Where the time a run spent with the dispatcher not running is kept, in
     /// whole seconds. [`Runs::forget`] and [`Runs::prepare`] clear it, so a
     /// later run of the same key starts with none.
@@ -300,6 +293,12 @@ impl Runs {
     /// Record that a dispatch pass is running now, and set aside any gap
     /// since the one before it as time no run was watched.
     ///
+    /// The time of the last pass is the modification time of `record`, which
+    /// must not be inside this directory: `spoolway dispatch` watches it to
+    /// wake its wait the moment a run ends, so a file written here at every
+    /// pass would end each wait at once and the passes would run back to back.
+    /// [`crate::repo::Repo::last_pass_record`] is the one real callers use.
+    ///
     /// A laptop that sleeps while a command runs wakes to a pid file that
     /// looks hours old, and [`Runs::elapsed`] would read a healthy run as past
     /// its `timeout:`. Only a gap *between* passes is set aside, never time
@@ -310,13 +309,11 @@ impl Runs {
     /// Called at the start and at the end of a pass, so a long pass does not
     /// read as a gap to the next one. A record that cannot be written costs
     /// nothing worse than the old behaviour.
-    pub fn note_pass(&self) {
-        let last = std::fs::metadata(self.last_pass_path())
+    pub fn note_pass(&self, record: &Path) {
+        let last = std::fs::metadata(record)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        if std::fs::create_dir_all(&self.dir).is_ok() {
-            let _ = std::fs::write(self.last_pass_path(), b"");
-        }
+        let _ = std::fs::write(record, b"");
         let Some(last) = last else { return };
         let Ok(gap) = last.elapsed() else { return };
         if gap <= Self::SLEEP_GAP {
