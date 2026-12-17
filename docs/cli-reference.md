@@ -1238,7 +1238,7 @@ transcript.
 
 ### `spoolway resume <task>`
 
-Carry a stopped task on. A `blocked` task resumes the step it stopped on. A `paused` task goes
+Carry a stopped task on. A `blocked` task resumes the step it stopped on. A task that cleanup holds at `done`, on `blocked` or `paused`, resumes at `done`, where only cleanup runs again. A `paused` task goes
 on to the gated step's `on_pass`, unless the gate caught a block or a loop-max, in which case
 it goes to `blocked`. A caught `--fail` goes to that step's `on_fail`. A task on `hook_failed`, stopped by an [issue-tracking
 hook](configuration.md#issue_tracking--a-hook-fired-on-task-events), forgets that
