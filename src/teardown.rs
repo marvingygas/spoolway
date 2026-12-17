@@ -325,26 +325,34 @@ impl<'a> Dispatcher<'a> {
             // report` shares that, and a step may legitimately report mid-way.
             if let Some(off) = off_branch(task, Path::new(&worktree)) {
                 let found = &off.found;
-                self.hold_before_cleanup(
-                    task,
-                    &format!(
-                        "reached `{}` but {found} in {} — held at `{}` rather than \
+                let held = |at: &str| {
+                    format!(
+                        "reached `{}` but {found} in {} — held at `{at}` rather than \
                          committing or removing anything",
                         task.stage(),
                         worktree.display(),
-                        crate::pipeline::BLOCKED,
-                    ),
+                    )
+                };
+                let parked = self.hold_before_cleanup(
+                    task,
+                    &held(crate::pipeline::BLOCKED),
+                    &held(crate::pipeline::PAUSED),
                     &off.reason,
                 )?;
+                let at = task.stage().to_string();
                 report.problems.push(
                     Problem::new(
                         Kind::TeardownHeld,
                         format!(
-                            "{found} — held on `{blocked}`. nothing was committed or \
+                            "{found} — held on `{at}`{again}. nothing was committed or \
                              removed. put the work back on `{branch}` in {worktree}, then: \
                              spoolway resume {id}",
                             id = task.id(),
-                            blocked = crate::pipeline::BLOCKED,
+                            again = if parked {
+                                ", the unblocker having already passed without fixing it"
+                            } else {
+                                ""
+                            },
                             branch = task_branch(task),
                             worktree = worktree.display(),
                         ),
@@ -359,16 +367,20 @@ impl<'a> Dispatcher<'a> {
                 task.log_status(note);
             }
             if outcome.is_unrecorded() {
-                self.hold_before_cleanup(
-                    task,
-                    &format!(
-                        "reached `{}` with work that could not be committed — held at `{}` \
+                let held = |at: &str| {
+                    format!(
+                        "reached `{}` with work that could not be committed — held at `{at}` \
                          rather than tearing the worktree down",
                         task.stage(),
-                        crate::pipeline::BLOCKED,
-                    ),
-                    "uncommitted work could not be recorded before cleanup",
+                    )
+                };
+                let parked = self.hold_before_cleanup(
+                    task,
+                    &held(crate::pipeline::BLOCKED),
+                    &held(crate::pipeline::PAUSED),
+                    crate::commands::UNRECORDED_HOLD_REASON,
                 )?;
+                let at = task.stage().to_string();
                 // The reason travels with the line: a commit stopped by a
                 // hung git hook is otherwise named only in the task's
                 // `## Status Log`, and the dispatcher printed no cause.
@@ -376,8 +388,13 @@ impl<'a> Dispatcher<'a> {
                     Problem::new(
                         Kind::TeardownHeld,
                         format!(
-                            "held at `blocked` — uncommitted work could not be recorded before \
+                            "held at `{at}`{} — uncommitted work could not be recorded before \
                              cleanup{}",
+                            if parked {
+                                ", the unblocker having already passed without fixing it"
+                            } else {
+                                ""
+                            },
                             outcome
                                 .note()
                                 .map(|why| format!(": {why}"))
@@ -968,7 +985,19 @@ impl<'a> Dispatcher<'a> {
     /// when the steps that carried it to `done` were commands, which report
     /// nothing. The log line goes in the status log and `reason` is the stage
     /// change's own.
-    fn hold_before_cleanup(&self, task: &mut Task, log: &str, reason: &str) -> Result<()> {
+    ///
+    /// An unattended run that already sent an unblocker for this same `reason`
+    /// parks the task on `paused` instead, and the answer is `true`: another
+    /// unblocker would pass without fixing the git state and cleanup would
+    /// hold again, every lap. `log` is the status line for a hold on
+    /// `blocked` and `parked_log` the one for the park.
+    fn hold_before_cleanup(
+        &self,
+        task: &mut Task,
+        log: &str,
+        parked_log: &str,
+        reason: &str,
+    ) -> Result<bool> {
         let back = self
             .pipelines
             .for_task(task)
@@ -992,9 +1021,22 @@ impl<'a> Dispatcher<'a> {
         {
             task.front.blocked_from = stopped;
         }
-        task.log_status(log);
-        task.set_stage(crate::pipeline::BLOCKED, Some(reason));
-        task.save()
+        let parked = crate::commands::cleanup_hold_repeated(
+            task,
+            self.pipelines.for_task(task).ok(),
+            self.repo.unattended(),
+            reason,
+        );
+        if parked {
+            crate::commands::park_repeated_hold(task, &back);
+            task.log_status(parked_log);
+            task.set_stage(crate::pipeline::PAUSED, Some(reason));
+        } else {
+            task.log_status(log);
+            task.set_stage(crate::pipeline::BLOCKED, Some(reason));
+        }
+        task.save()?;
+        Ok(parked)
     }
 
     /// Whether an earlier pass of this task's life began removing its checkout.

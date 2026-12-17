@@ -348,7 +348,8 @@ pub fn report(
     // holds work `auto_commit` above could not record: that terminal "cannot
     // delete work that was never recorded" (review finding 4), and a git
     // failure leaves exactly that. Held at `blocked` instead, so a person
-    // sees the worktree before it is gone.
+    // sees the worktree before it is gone, or on `paused` when an unblocker
+    // already passed without recording it ([`cleanup_hold_repeated`]).
     //
     // Only `Unrecorded` — not residue a lane deliberately left, which is named
     // in the status log and backed up nowhere. Cleanup knowingly discards that
@@ -361,13 +362,25 @@ pub fn report(
     let held_dirty =
         routes_to_cleanup && commit_note.as_ref().is_some_and(AutoCommit::is_unrecorded);
     if held_dirty {
+        // The unblocker was sent for this once already and the work is still
+        // unrecordable: parked for a person, not held for another unblocker.
+        let repeated = cleanup_hold_repeated(
+            &mut task,
+            Some(pipeline),
+            repo.unattended(),
+            UNRECORDED_HOLD_REASON,
+        );
+        let held_at = if repeated {
+            crate::pipeline::PAUSED
+        } else {
+            crate::pipeline::BLOCKED
+        };
         task.log_status(&format!(
             "`{current}` reported `{outcome}`, but the worktree holds work that could \
-             not be committed — holding at `{}` rather than letting `{destination}` tear \
-             it down",
-            crate::pipeline::BLOCKED,
+             not be committed — holding at `{held_at}` rather than letting `{destination}` \
+             tear it down",
         ));
-        destination = crate::pipeline::BLOCKED.to_string();
+        destination = held_at.to_string();
         set_blocked_from(&mut task, &current);
         // An unblocker's own pass leaves `current` as `blocked`, which the
         // line above refuses to record. Any other step's report has a record
@@ -376,6 +389,9 @@ pub fn report(
         let stopped = task.front.unblocked_from.take();
         if current == crate::pipeline::BLOCKED && stopped.is_some() {
             task.front.blocked_from = stopped;
+        }
+        if repeated {
+            park_repeated_hold(&mut task, &current);
         }
     }
 
@@ -1433,6 +1449,50 @@ pub fn set_blocked_from(task: &mut Task, current: &str) {
     if current != crate::pipeline::BLOCKED {
         task.front.blocked_from = Some(current.to_string());
     }
+}
+
+/// The reason both holds for work cleanup could not record give, so a hold
+/// met at report time and one met by the dispatcher count as the same fault.
+pub const UNRECORDED_HOLD_REASON: &str = "uncommitted work could not be recorded before cleanup";
+
+/// Whether a cleanup hold for `reason` has met this task before, and note it
+/// for the next meeting.
+///
+/// Three places hold a task on `blocked` because cleanup found something it
+/// must not tear down over: the two in `teardown` and the one in `report`.
+/// An unattended run sends the unblocker to the first. If that unblocker
+/// passes without fixing the git state, cleanup meets the same fault, holds
+/// again, and starts another unblocker, every lap, with no limit. The reason
+/// line left under `## Blocker` is how the second meeting is told from the
+/// first, as the dependency hold in `dispatch` does for its own reason.
+///
+/// `true` only when somebody could have fixed it and did not: an unattended
+/// run whose pipeline staffs `blocked`. Otherwise the task rests on `blocked`
+/// for a person, which is no loop. The caller then parks it with
+/// [`park_repeated_hold`].
+pub fn cleanup_hold_repeated(
+    task: &mut Task,
+    pipeline: Option<&Pipeline>,
+    unattended: bool,
+    reason: &str,
+) -> bool {
+    let line = format!("- {reason}\n");
+    let repeated = task.body.contains(&line);
+    if !repeated {
+        task.append_to_section("## Blocker", &line);
+    }
+    repeated && unattended && pipeline.is_some_and(|p| p.blocked_is_staffed(unattended))
+}
+
+/// Record where a task parked on `paused` by [`cleanup_hold_repeated`] goes
+/// back to: the step `set_blocked_from` just named, or `fallback`.
+pub fn park_repeated_hold(task: &mut Task, fallback: &str) {
+    let origin = task
+        .front
+        .blocked_from
+        .clone()
+        .unwrap_or_else(|| fallback.to_string());
+    task.front.paused_at = Some(origin);
 }
 
 /// Commit whatever the lane left uncommitted in its worktree, and say what had
