@@ -37582,6 +37582,56 @@ exit 0"#,
         );
     }
 
+    /// A branch a person made before the lane started is theirs, even when
+    /// the lane checked it out in its scratch space. Taking the scratch
+    /// worktree back removes the worktree and leaves that branch, and the
+    /// commit on it, where it was. The scratch directory here has no record
+    /// of which branches existed when it was first made, so no branch at all
+    /// is a candidate for deletion.
+    #[test]
+    fn reclaim_scratch_keeps_a_branch_a_person_made_before_the_lane_started() {
+        let (repo, _root_guard) = fixture("reclaim-scratch-keeps-persons-branch");
+
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let worktree = scratch.join("wt");
+        repo.git(&[
+            "worktree",
+            "add",
+            &worktree.display().to_string(),
+            "proto-login",
+        ])
+        .unwrap();
+        crate::repo::run(
+            &worktree,
+            "git",
+            &["commit", "-q", "--allow-empty", "-m", "unpushed login"],
+        )
+        .unwrap();
+        let tip = repo.git(&["rev-parse", "proto-login"]).unwrap();
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        dispatcher.reclaim_scratch("demo");
+
+        assert!(
+            !scratch.exists(),
+            "the scratch directory is still taken back"
+        );
+        let branches = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(
+            !branches.trim().is_empty(),
+            "a branch that existed before the lane started must survive teardown: {branches:?}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", "proto-login"]).unwrap(),
+            tip,
+            "the person's unpushed commit must still be on their branch"
+        );
+    }
+
     /// A lane's ledger line carries the verdict that lane reported, even when
     /// the backend frees the lane only after the task's next step has reported
     /// too. A headless lane's process can outlive its own report, and a task
