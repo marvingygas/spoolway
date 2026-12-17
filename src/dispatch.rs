@@ -1821,12 +1821,12 @@ impl<'a> Dispatcher<'a> {
     pub fn pass(&mut self, tick: &mut dyn FnMut()) -> Result<Report> {
         let runs = crate::command_step::Runs::new(&self.repo.commands_dir());
         let record = self.repo.last_pass_record();
-        runs.note_pass(&record);
+        runs.begin_pass(&record);
         let outcome = self.run_pass(tick);
-        runs.note_pass(&record);
+        runs.end_pass(&record);
         // The records are saved whatever came of the pass — error paths
         // included; the write itself is skipped when the file already holds
-        // them, so a pass that changed nothing writes nothing. A `?` partway
+        // them, so a pass that changed nothing does not rewrite the lanes file. A `?` partway
         // through `run_pass` used to return before its final save,
         // discarding every lane record built earlier in the same pass: the
         // next pass re-adopted those lanes with a stale or blank session, and
@@ -6477,8 +6477,7 @@ impl<'a> Dispatcher<'a> {
                 // them apart is the number the step wrote down — and without it
                 // the task would sit here for as long as the dispatcher runs.
                 let limit = step.command_timeout();
-                let elapsed = runs.awake_for(&key).unwrap_or_default();
-                if elapsed < limit {
+                if runs.awake_for(&key).unwrap_or_default() < limit {
                     return Ok(None);
                 }
                 // Named before `stop` clears the pid file the id and the
@@ -6487,7 +6486,7 @@ impl<'a> Dispatcher<'a> {
                     &runs,
                     &key,
                     crate::usage::CommandEnd::Timeout,
-                    elapsed.as_secs_f64().round() as i64,
+                    runs.elapsed(&key).unwrap_or_default().as_secs_f64().round() as i64,
                 ));
                 runs.stop(&key);
                 let reason = format!(
@@ -7422,10 +7421,10 @@ impl<'a> Dispatcher<'a> {
             match runs.state(key) {
                 crate::command_step::RunState::Running => {
                     let limit = step.command_timeout();
-                    let elapsed = runs.awake_for(key).unwrap_or_default();
-                    if elapsed < limit {
+                    if runs.awake_for(key).unwrap_or_default() < limit {
                         continue;
                     }
+                    let elapsed = runs.elapsed(key).unwrap_or_default();
                     // The run is stopped only once its end is saved. A stopped
                     // run no longer reads as `Running`, so a line dropped by a
                     // write that lost to another would never be retried with
@@ -34352,13 +34351,20 @@ mod tests {
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
             .unwrap();
         drop(file);
-        Dispatcher::new(&repo, &pipelines, &mux)
+        let report = Dispatcher::new(&repo, &pipelines, &mux)
             .pass(&mut || {})
             .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
         let alive = crate::headless::alive(pid);
         crate::headless::kill_group(pid);
         assert!(!alive, "the hung command outlived its timeout");
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.contains("past its timeout")),
+            "{:?}",
+            report.actions
+        );
     }
 
     // ------------------------------------------------------- serial command steps
