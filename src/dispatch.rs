@@ -10009,7 +10009,14 @@ fn prepare_boot(
     // reclaimed when the task is archived, and reachable by nothing else — so
     // there was never a decision here to gate, only a directory to make.
     let scratch = repo.scratch_dir().join(&task.front.id);
+    // Made again on every launch of the task, but the branches it was first
+    // made beside are recorded once: later launches would count a branch an
+    // earlier lane made there as a person's.
+    let first_made = !scratch.exists();
     std::fs::create_dir_all(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    if first_made {
+        crate::teardown::record_prior_branches(repo, &scratch);
+    }
     env.insert(
         "SPOOLWAY_SCRATCH".to_string(),
         scratch.display().to_string(),
@@ -37519,6 +37526,7 @@ exit 0"#,
         let scratch = repo.scratch_dir().join("demo");
         std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, &scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
 
         let worktree = real.join("wt");
         repo.git(&[
@@ -37554,6 +37562,7 @@ exit 0"#,
 
         let scratch = repo.scratch_dir().join("demo");
         std::fs::create_dir_all(&scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
         let worktree = scratch.join("wt");
         repo.git(&[
             "worktree",
@@ -37629,6 +37638,41 @@ exit 0"#,
             repo.git(&["rev-parse", "proto-login"]).unwrap(),
             tip,
             "the person's unpushed commit must still be on their branch"
+        );
+    }
+
+    /// The record is what separates a lane's branch from a person's: with
+    /// both checked out in scratch worktrees, teardown deletes the one made
+    /// after the directory was first made and keeps the one made before it.
+    #[test]
+    fn reclaim_scratch_deletes_only_the_branch_the_lane_made() {
+        let (repo, _root_guard) = fixture("reclaim-scratch-lane-branch");
+
+        repo.git(&["branch", "proto-login"]).unwrap();
+        let scratch = repo.scratch_dir().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        crate::teardown::record_prior_branches(&repo, &scratch);
+        for (dir, args) in [
+            ("kept", vec!["proto-login"]),
+            ("made", vec!["-b", "demo-rebase"]),
+        ] {
+            let worktree = scratch.join(dir).display().to_string();
+            let mut git = vec!["worktree", "add", worktree.as_str()];
+            git.extend(args);
+            repo.git(&git).unwrap();
+        }
+
+        let mux = FakeMux::new(vec![]);
+        let pipelines = Pipelines::builtin();
+        let dispatcher = Dispatcher::new(&repo, &pipelines, &mux);
+        dispatcher.reclaim_scratch("demo");
+
+        let kept = repo.git(&["branch", "--list", "proto-login"]).unwrap();
+        assert!(!kept.trim().is_empty(), "a recorded branch must stay");
+        let made = repo.git(&["branch", "--list", "demo-rebase"]).unwrap();
+        assert!(
+            made.trim().is_empty(),
+            "a branch made after the record must be deleted: {made:?}"
         );
     }
 

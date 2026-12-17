@@ -53,6 +53,7 @@
 //! moving it along a pipeline — reconciling stage against pipeline is
 //! `dispatch`'s job, and undoing what a checkout holds is this module's.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -1269,8 +1270,16 @@ impl<'a> Dispatcher<'a> {
     /// and both are registered in the repo the lane borrowed them from — so
     /// leaving them behind litters someone's branch list with one `-rebase`
     /// entry per task, forever. Only worktrees inside *this task's* scratch
-    /// directory are removed, and only the branches those worktrees had checked
-    /// out, so nothing a person made is ever a candidate.
+    /// directory are removed.
+    ///
+    /// A branch those worktrees had checked out is deleted only when it was
+    /// made after the scratch directory was first given to the lane. The
+    /// directory carries a record of the branches that existed then (see
+    /// [`record_prior_branches`]), and a branch on that record is a person's,
+    /// whatever a lane did with it since: it stays, with every commit on it.
+    /// A directory with no record, such as one a run made before records
+    /// existed, keeps every branch, because there is no way to tell which of
+    /// them the lane made.
     pub(crate) fn reclaim_scratch(&self, task_id: &str) {
         let scratch = self.repo.scratch_dir().join(task_id);
         if !scratch.exists() {
@@ -1287,6 +1296,7 @@ impl<'a> Dispatcher<'a> {
         // -D` either, and the branch this function exists to clean up is
         // left behind, exactly the litter its own doc comment describes.
         let canonical_scratch = scratch.comparable();
+        let prior = prior_branches(&scratch);
 
         let listing = self
             .repo
@@ -1318,7 +1328,11 @@ impl<'a> Dispatcher<'a> {
                 if let Some(p) = path {
                     let _ = self.repo.git(&["worktree", "remove", "--force", p]);
                 }
-                let _ = self.repo.git(&["branch", "-D", branch]);
+                // Without a record every branch is kept: deleting one a
+                // person made leaves its commits reachable from nothing.
+                if prior.as_ref().is_some_and(|set| !set.contains(branch)) {
+                    let _ = self.repo.git(&["branch", "-D", branch]);
+                }
             }
         }
 
@@ -1971,4 +1985,28 @@ pub fn discard_trial(
         }
     }
     Ok(())
+}
+
+/// Where a scratch directory keeps the branches that existed when it was
+/// first made. It lives inside the directory so that taking the directory
+/// back takes the record with it.
+const PRIOR_BRANCHES: &str = ".spoolway-prior-branches";
+
+/// Write down the local branches that exist now, as the ones `scratch` was not
+/// given for. Called when the directory is first made, so a branch a lane
+/// makes there afterwards is the only kind [`Dispatcher::reclaim_scratch`]
+/// will delete. A failure leaves no record, which keeps every branch.
+pub(crate) fn record_prior_branches(repo: &crate::repo::Repo, scratch: &Path) {
+    let Ok(listing) = repo.git(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
+    else {
+        return;
+    };
+    let _ = std::fs::write(scratch.join(PRIOR_BRANCHES), listing);
+}
+
+/// The branches [`record_prior_branches`] wrote down, or `None` when the
+/// directory has no record.
+fn prior_branches(scratch: &Path) -> Option<HashSet<String>> {
+    let text = std::fs::read_to_string(scratch.join(PRIOR_BRANCHES)).ok()?;
+    Some(text.lines().map(str::to_string).collect())
 }
