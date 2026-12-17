@@ -21,6 +21,55 @@ the following contract so the binary can parse and replay them:
 The highlights, migrations, and release URL are public copy. Keep internal task
 bookkeeping out of them and describe user-visible outcomes.
 
+## 0.21.0
+
+### Highlights
+- A team can pool its spend in one folder. Set `[shared] dir` and every host writes its whole ledger as one CSV at `<dir>/<person>/<hostname>-<id>/<repo>.csv`, with the project's finished task files and problem log beside it. `spoolway publish` does it at once, a running dispatcher does it every `publish_every`, and the eval tab's `[p]` does it from the screen. When the folder is a git clone, the publish commits this host's files, pulls and pushes. (#1628, #1631, #1640, #1642, #1673, #1674, #1675, #1692)
+- The problem log is one tagged line per problem. Each line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, with its kind from a fixed list that `docs/problem-log.md` describes, so a team can count kinds across many logs. A lasting problem writes one line when it starts and one `cleared` line when it ends, where it wrote a copy every pass. (#1693, #1694)
+- Far more problems reach the log: usage limits, lanes that never reported, stuck and crashed lanes, launch retries, stalled prompts, trust dialogs, spent loops, failed fetches, refused lane commands, broken config, failed publishes and updates, board errors, and a `dispatcher.started` line naming the herdr and agent versions. (#1697, #1698, #1699, #1701, #1702)
+- A Claude lane that opens on Claude Code's trust dialog waits for you. The dispatcher keeps its pane, holds the opening prompt until the dialog is answered, and the board's NEXT reads ``trust <folder>: press Yes in pane `<task> · <step>` ``, where the launch failed, closed the pane and spent a launch strike. (#1648, #1649, #1650)
+- The screen answers sooner. It draws its first frame before the retention sweep, opens the dispatch and eval tabs on their last reading, keeps each tab's search, filters, sort, cursor and view until you quit, rereads only the files that changed, and gives up on a slow `herdr agent list` after two seconds. (#1626, #1627, #1629, #1630, #1632, #1635, #1636, #1637, #1639, #1641, #1651)
+
+### Breaking changes and migration
+- `spoolway sync` adds a `[shared]` table to `config.toml`, with `dir = ""`, `publish_every = "1h"`, `person = ""`, `enabled = true` and `retention_days = 180`, and their five lines in the settings reference. `spoolway doctor` reports the file as behind until it runs. A blank `dir` publishes nothing, so a project runs as it did. Run `spoolway sync` in each project and commit what it writes. (#1628, #1640, #1692, #1695)
+- Every problem log line has a new shape, `<time>  <kind>  v=<version> <fields>  <sentence>`. Task ids, step names and pids moved out of the sentence into `task=`, `step=` and `pid=` fields, and a lasting problem writes one line and a `cleared` line, not one per pass. A script that reads the log matches the kind and the fields, which the 0.20.0 to 0.21.0 section of `docs/migrations.md` describes. (#1693, #1694)
+- The problem log is trimmed at the start of every command and once a day in a running dispatcher, and the trim drops a timed line with the untimed lines under it. 0.20.0 trimmed it only when a dispatcher started. `housekeeping.retention_days = 0` now draws a note in `spoolway doctor` and in the warnings gate before a start. (#1695)
+- A home-mode clone writes its problem log and its kept command logs to `<workspace>/logs/`, where it wrote `<workspace>/dispatchers/logs/`. Nothing reads the old folder. Delete it once you no longer need its lines. (#1702)
+- `queue add` and `task contract` refuse a task key spelt in camelCase, such as `gateAt:` or `startsFrom:`, and name the key it means. 0.20.0 passed it as the project's own metadata, so the field had no effect. Spell the key as `gate_at:`. (#1712)
+- A plain `spoolway resume` of a task held at cleanup, and an unblocker's plain pass from one, send it to `done`, where they ran its last step again. The board's NEXT names `done` for it. To run a step again, resume with `--stage <step>`. (#1715)
+- In an unattended run, a task held at cleanup a second time for the same reason parks on `paused`, where it went back to `blocked` and started a new unblocker every lap. Put the work back on the branch, or get it committed, and resume the task. (#1714)
+- Every tab keeps its search, filters, sort, cursor and view until spoolway quits, and the eval tab rereads the ledger only on its first visit, on `[r]` or on a filter. 0.20.0 opened each visit fresh and the eval tab on totals. The loading spool waits 300 ms before it shows, up from 200 ms, and goes as soon as the work ends. A pty script that expected a fresh tab, or waited for the spool on short work, waits for the tab's rows instead. (#1638, #1641, #1651)
+
+### Features
+- `spoolway publish` flattens nested ledger fields into columns such as `tokens_input`, and leads each row with `person`, `host` and `project`. It writes through a temporary file and a rename under a per-host lock, so a reader never sees half a file. A project with no `origin` is refused with the reason. (#1628)
+- A publish into a git clone commits only this host's CSV and `<repo>/` folder, skips the commit when nothing changed, retries a refused push once, aborts a pull that conflicts, never waits for a password, and strips a `user:password@` from anything it prints. (#1631, #1673)
+- The publish copies each finished task file into `<repo>/tasks/` only when it is new or changed, and keeps both records when a later task reuses an id, renaming the older one `<id>.<date>.md`. It appends only new problem log lines to `<repo>/problems.log`, and drops shared lines older than `[shared] retention_days`. (#1673, #1674, #1675, #1695)
+- A second checkout of one repository on one host is refused before it writes, so two checkouts cannot replace each other's rows. `~/.spoolway/shared-claims.json` records which checkout owns each CSV. (#1696)
+- `spoolway doctor` and the eval tab say when the last publish failed, with its cause and fix, from `shared-publish.json` in the project home. The eval tab's two failure lines end `then press [p].` and clear on the next good publish. (#1640, #1642)
+
+### Fixes
+- A command step's `timeout:` leaves out time the dispatcher was not running, such as a laptop asleep, where a build that ran across a suspend was killed on wake. (#1718)
+- A lane's teardown deletes only branches the lane made in its scratch space. A person's own branch that was there before, such as a local `main`, is kept. (#1717)
+- `queue unqueue` gives back the `starts_from:` a person queued the task with, so the redo is cut from the same branch. (#1716)
+- `spoolway report --pass --stage` from `blocked` may name the step the task is blocked at, even when it never launched, so an unblocker no longer skips a step whose launch failed three times. (#1713)
+- Two waiters that judge the same crashed holder's lock stale no longer both take it. (#1679)
+- Text boxes read a multi-byte character such as `ä`, `€` or `🙂` as one key, and Delete, Home and End no longer read as `esc` and a typed character. (#1677, #1678)
+- `spoolway models refresh` keeps a model litellm prices only through a `tiered_pricing` list, such as `dashscope/qwen-plus`, with its base rates and its higher tier, where it dropped the model as unpriced. (#1721)
+- The dispatch tab says `dispatcher is not running` on a queued row of a stopped board, where it told you to wait for a slot that would never free. (#1625)
+
+### Platform and packaging
+- The bundled model price table was refreshed from litellm.
+- spoolway builds against `serde_json` 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and against `jiff` 1.1.1, `clap` 4.6.10, `toml` 1.2.3, `toml_edit` 0.25.21, `sysinfo` 0.40.5, `dialoguer` 0.12.1, `serde` 1.0.230 and `anyhow` 1.0.105. (#1633, #1670, #1672, #1700)
+- The upgrade suite runs a project the released 0.20.0 binary wrote through the new binary. (#1603)
+
+### Upgrading
+- Install or update with `npm install -g spoolway@0.21.0`, run it without installing via `npx spoolway@0.21.0`, install it with `brew install marvingygas/tap/spoolway`, or download it with `curl -fsSL https://github.com/marvingygas/spoolway/releases/download/v0.21.0/install.sh | sh`.
+- The `spoolway` wrapper package selects one of six platform packages at install time: linux-x64-gnu, linux-arm64-gnu, linux-x64-musl, linux-arm64-musl, darwin-arm64 and darwin-x64; the GitHub release carries four bare executables, `install.sh` and `SHA256SUMS`.
+- Run `spoolway sync` in each project and commit what it writes, update scripts that read the problem log, delete a home-mode clone's `dispatchers/logs/` once you no longer need it, respell camelCase task keys, resume a cleanup hold with `--stage <step>` to run a step again, update pty scripts that expect a fresh tab on each visit or the spool on short work, and restart the dispatcher. The 0.20.0 to 0.21.0 section of `docs/migrations.md` gives the same steps.
+- Run `spoolway whats-new` to read this record back from the installed binary.
+
+Release: https://github.com/marvingygas/spoolway/releases/tag/v0.21.0
+
 ## 0.20.0
 
 ### Highlights
