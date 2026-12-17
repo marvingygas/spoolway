@@ -5666,12 +5666,12 @@ fn onward(
     if holds && task.front.gate_at.as_deref() == Some(step_id) {
         format!("→ paused after {step_id}")
     } else if step_id == crate::pipeline::BLOCKED {
-        // `blocked` names no `on_pass` of its own, and its resumability is a
-        // person's question, not a lane's — a staffed lane working it right
-        // now reads the same destination a cleared block would, and nothing
-        // else. Not resumable: a lane is already working this step, so there
-        // is no `[r]` action to offer here.
         // A cleanup hold's pass goes back to `done`, whatever step it names.
+        // Outside one, `blocked` names no `on_pass` of its own, and its
+        // resumability is a person's question, not a lane's — a staffed lane
+        // working it right now reads the same destination a cleared block
+        // would, and nothing else. Not resumable: a lane is already working
+        // this step, so there is no `[r]` action to offer here.
         if task.front.cleanup_hold {
             return "→ done".to_string();
         }
@@ -5765,7 +5765,8 @@ fn teardown_hold(task: &crate::task::Task) -> Option<String> {
 ///
 /// A task teardown held on its way out of `done` names the hold's reason
 /// instead, such as `worktree on a detached HEAD, not `task/t3``. Its
-/// remedy is in the worktree, not in picking a step.
+/// remedy is in the worktree, not in picking a step. Any other cleanup hold
+/// names `done`, where a plain resume sends it.
 fn blocked_next(
     task: &crate::task::Task,
     pipeline: &crate::pipeline::Pipeline,

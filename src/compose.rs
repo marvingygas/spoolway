@@ -476,6 +476,10 @@ pub(crate) fn policy(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step)
 /// An agent step also gets the ready `--stage <step>` command that runs it
 /// again, for an unblocker that cleared only the cause; a command step gets
 /// none, since a plain pass already hands it back to itself.
+///
+/// A cleanup hold gets one sentence instead: its plain pass goes back to
+/// `done`. No step is named, since the step `resume_target` answers is only
+/// the last to report, and a command step reports nothing.
 fn stands_in_for_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     if step.id != crate::pipeline::BLOCKED {
         return String::new();
@@ -491,11 +495,10 @@ fn stands_in_for_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> Str
     // would spend a lane on work that is done.
     if task.front.cleanup_hold {
         return format!(
-            "`{task}` finished its steps, the last of them `{origin}`, and cleanup then held it \
-             at `done`. A plain pass sends it back to `done`, where only cleanup runs again: \
-             no step runs a second time.",
+            "`{task}` passed every step, and cleanup then held it at `done`. A plain pass \
+             sends it back to `done`, where only cleanup runs again: no step runs a second \
+             time.",
             task = task.id(),
-            origin = origin.id,
         );
     }
 

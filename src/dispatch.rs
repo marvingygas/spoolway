@@ -30295,10 +30295,15 @@ mod tests {
     fn a_plain_resume_of_a_paused_cleanup_hold_spends_the_park_marks() {
         let held = held_at_done("cleanup-hold-resume-paused", PUBLISH_STEPS, "publish");
         let mut task = reload(&held.path);
-        task.front.parked_from = Some(crate::pipeline::BLOCKED.into());
-        task.front.escalated = true;
-        task.set_stage(crate::pipeline::PAUSED, Some("paused by hand"));
+        // The park as `pause` and `escalate_clock` write it: `escalated`
+        // survives it, where a plain `set_stage` off `blocked` would drop it.
+        crate::status::park(&mut task, "paused by hand", true);
         task.save().unwrap();
+        assert_eq!(
+            reload(&held.path).front.parked_from.as_deref(),
+            Some(crate::pipeline::BLOCKED)
+        );
+        assert!(reload(&held.path).front.escalated);
         assert!(
             reload(&held.path).front.cleanup_hold,
             "a pause keeps the hold"
