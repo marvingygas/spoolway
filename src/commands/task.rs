@@ -1239,6 +1239,53 @@ mod tests {
         assert_eq!(format!("{check_err:#}"), format!("{add_err:#}"));
     }
 
+    /// A task key written in camelCase is the same key spelt another way,
+    /// so it is refused naming the key it means, the way `gate-at:` is —
+    /// not passed along as the project's own metadata. A key spelt exactly
+    /// right, and one that matches no known key, are still accepted.
+    #[test]
+    fn a_camelcase_spelling_of_a_task_key_is_refused_naming_the_key_it_means() {
+        let (repo, _root_guard) = fixture("check-camelcase");
+        for (spelt, means, value) in [
+            ("gateAt", "gate_at", "review"),
+            ("startsFrom", "starts_from", "main"),
+            ("dependsOn", "depends_on", "other"),
+            ("groupDescription", "group_description", "a chain of work"),
+        ] {
+            let text = task_text("bad", &format!("group: demo\n{spelt}: {value}\n"), BODY);
+            let path = write_doc(&repo, "bad.md", &text);
+            let err = task_contract(
+                &repo,
+                &Pipelines::builtin(),
+                &contract_args(&[&path]),
+                &repo.root,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!(
+                    "sets `{spelt}:`, which spoolway does not read — it means `{means}:`. \
+                     rename it to `{means}:`."
+                )),
+                "{spelt}: should be refused naming {means}:, got: {msg}"
+            );
+        }
+
+        let text = task_text(
+            "good",
+            "group: demo\ngate_at: review\nsomeOwnKey: kept\n",
+            BODY,
+        );
+        let path = write_doc(&repo, "good.md", &text);
+        task_contract(
+            &repo,
+            &Pipelines::builtin(),
+            &contract_args(&[&path]),
+            &repo.root,
+        )
+        .expect("a key spelt right and a key of the project's own are accepted");
+    }
+
     /// The whole point: a stopped task is rewritten in place, and
     /// the rest of the file — frontmatter, every other section — survives
     /// untouched.
