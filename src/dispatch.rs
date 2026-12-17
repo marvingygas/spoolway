@@ -30137,6 +30137,23 @@ mod tests {
             "the park is logged with its advice: {}",
             task.body
         );
+
+        // The park is still a cleanup hold: only cleanup is left.
+        crate::commands::resume_held_row(&repo, &pipelines, &plain_resume("demo")).unwrap();
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::DONE,
+            "a plain resume of the park goes back to `done`"
+        );
+    }
+
+    fn plain_resume(task: &str) -> crate::cli::ResumeArgs {
+        crate::cli::ResumeArgs {
+            task: task.into(),
+            stage: None,
+            message: None,
+            skip_hook: false,
+        }
     }
 
     #[test]
@@ -30203,18 +30220,135 @@ mod tests {
         run_pass_with(&repo, &mux, &pipelines);
         assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
 
-        let resume = crate::cli::ResumeArgs {
-            task: "demo".into(),
-            stage: None,
-            message: None,
-            skip_hook: false,
-        };
-        crate::commands::resume_held_row(&repo, &pipelines, &resume).unwrap();
+        crate::commands::resume_held_row(&repo, &pipelines, &plain_resume("demo")).unwrap();
 
         assert_eq!(
             reload(&path).stage(),
             crate::pipeline::DONE,
             "a plain resume of a cleanup hold goes to `done`, not the last step: {}",
+            reload(&path).body
+        );
+        assert!(!reload(&path).front.cleanup_hold);
+
+        // With the worktree back on its branch, the next pass only cleans up.
+        git(&["checkout", "-q", "task/demo"]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(mux.did("start ").is_empty(), "no lane starts");
+        assert!(repo.archive_dir().join("demo.md").exists());
+    }
+
+    /// `--stage` still overrides the hold's road: a person who names a step
+    /// sends the task there, and the mark ends with the move.
+    #[test]
+    fn a_resume_with_a_stage_from_a_cleanup_hold_goes_to_the_step_named() {
+        let (repo, _root_guard) = fixture("cleanup-hold-resume-stage");
+        let worktree = crate::scratch::root("dispatch-cleanup-hold-resume-stage-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: publish\n  \
+                     - id: publish\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "publish".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert!(reload(&path).front.cleanup_hold);
+
+        let resume = crate::cli::ResumeArgs {
+            stage: Some("implement".into()),
+            ..plain_resume("demo")
+        };
+        crate::commands::resume_held_row(&repo, &pipelines, &resume).unwrap();
+
+        let task = reload(&path);
+        assert_eq!(task.stage(), "implement");
+        assert!(!task.front.cleanup_hold);
+    }
+
+    /// An unblocker's plain pass from a cleanup hold goes back to `done`, even
+    /// when the step that reached `done` is a command, which a pass from
+    /// `blocked` otherwise hands back to itself.
+    #[test]
+    fn an_unblockers_pass_from_a_cleanup_hold_goes_back_to_done() {
+        let (repo, _root_guard) = fixture("cleanup-hold-unblocker-pass");
+        let worktree = crate::scratch::root("dispatch-cleanup-hold-unblocker-pass-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: check\n  \
+                     - id: check\n    run: true\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "check".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
+
+        crate::commands::report(
+            &repo,
+            &pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reload(&path).stage(),
+            crate::pipeline::DONE,
+            "the pass does not run `check` again: {}",
             reload(&path).body
         );
     }
