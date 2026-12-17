@@ -1826,11 +1826,11 @@ impl<'a> Dispatcher<'a> {
         runs.end_pass(&record);
         // The records are saved whatever came of the pass — error paths
         // included; the write itself is skipped when the file already holds
-        // them, so a pass that changed nothing does not rewrite the lanes file. A `?` partway
-        // through `run_pass` used to return before its final save,
-        // discarding every lane record built earlier in the same pass: the
-        // next pass re-adopted those lanes with a stale or blank session, and
-        // their spend was never banked. See review finding 8.
+        // them, so a pass that changed nothing does not rewrite the lanes
+        // file. A `?` partway through `run_pass` used to return before its
+        // final save, discarding every lane record built earlier in the same
+        // pass: the next pass re-adopted those lanes with a stale or blank
+        // session, and their spend was never banked. See review finding 8.
         self.save_lanes("after this pass");
         outcome
     }
