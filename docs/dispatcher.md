@@ -529,18 +529,36 @@ cursor, so `↑` and `↓` change the task it names.
 
 ```
  ╭─ details current selected task · cart-totals
- │  pipeline    —
- │  model       —
- │  skills      —
- │  stops       —
- │  complexity  —
+ │  pipeline    impl_ui 1.2
+ │  model       opus · effort high
+ │  skills      rust, testing
+ │  stops       blocked 1× · paused 0×
+ │  complexity  42 / 100
  ╰─
 ```
 
 The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
 a short corner closes it. The bracket and the label are dim. The right side is left open, so the
-panel does not look like one of the board's popups, which are full boxes. Each field line reads a
-dash.
+panel does not look like one of the board's popups, which are full boxes.
+
+Each field line reads as follows. A value the board cannot show reads a dim dash.
+
+| Line | Reads |
+|---|---|
+| `pipeline` | The task's pipeline and its `version`, such as `impl_ui 1.2`. A pipeline that sets no `version` reads `1.0`. |
+| `model` | The running step's model, then `· effort <effort>`, such as `opus · effort high`. A step that sets no effort reads the model alone. |
+| `run` | Takes the place of `model` for a command step. It reads the step's command on one line, with the lines of a multi-line command joined by `; `. |
+| `skills` | The running step's skills, separated by commas. |
+| `stops` | `blocked <n>× · paused <n>×`: how many times the task's `## Status Log` moved it to `blocked` and to `paused`. |
+| `complexity` | The task's `complexity:` as `<n> / 100`. |
+
+The `model`, `run` and `skills` lines read from the step a lane is running for the task. The
+board reads that step from the pipelines the dispatcher loaded, so a private override shows. A task
+with no step running, such as a queued, paused or done task, reads a dash on those lines. Its
+`pipeline`, `stops` and `complexity` lines still read.
+
+A done task's `stops` and `complexity` come from its archived task file. When that file cannot be
+read, those two lines read a dash. A value too long for the pane ends in `…`.
 
 The panel names a copy of a routine by its routine, as the TASK column does, such as
 `release-spoolway` for the task `release-spoolway-8`. A board with no task under the cursor draws
