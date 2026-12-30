@@ -423,8 +423,16 @@ The group's total line and any `after <group>` are not drawn while it is collaps
 in the column an open group's line uses. `▹` stands in front of it, or `▸` while the cursor is on
 the row. A collapsed group stays collapsed, however its tasks move, until `→` or `c` expands it.
 
-The row has no task of its own. `o`, `r`, `f` and `k` do nothing on it. Their pairs are left off
-the key line, and the task panel is not drawn. `spoolway queue list` always prints every row.
+The row has no task of its own, and the keys act as follows. `spoolway queue list` always prints
+every row.
+
+| Key | On a collapsed row |
+|---|---|
+| `o` | Opens the group's own [options menu](#options-menu), when any of its tasks sets `plan:`. Does nothing otherwise, and `[o] options` is left off the key line. |
+| `r` and `k` | Act on the lead task, wherever its NEXT names `[r]` or `[k]`. `[r] resume` shows only where `r` would act. |
+| `f` | Does nothing, and `[f] focus` is left off the key line. |
+
+[The task panel](#the-task-panel) describes the lead task and names it in its title.
 
 ### A full board
 
@@ -548,7 +556,8 @@ stateDiagram-v2
 ### The task panel
 
 Under the table, the board describes the task the `▸` cursor is on. The panel moves with the
-cursor, so `↑` and `↓` change the task it names.
+cursor, so `↑` and `↓` change the task it names. On a collapsed group's row it describes the
+group's lead task.
 
 ```
  ╭─ details current selected task · cart-totals
@@ -647,7 +656,8 @@ The key line under the board reads `[enter] start dispatching   [o] options   [q
 reads `stop dispatching` while the dispatcher is running, and `q` shows only inside the dispatch
 tab. `[r] resume` joins it, between the `enter` pair and `[o] options`, only while the `▸`
 cursor sits on a row it can resume. `[f] focus` follows it, between `[r] resume` and `[o] options`,
-only while the cursor's row has a pane `f` can bring forward. `[c] collapse all` follows
+only while the cursor's row has a pane `f` can bring forward. `[o] options` is left off while the
+cursor is on a collapsed group none of whose tasks sets `plan:`. `[c] collapse all` follows
 `[o] options` while the board has a named group, and reads `[c] expand all` while every named
 group is collapsed. `[u] update config` joins it, after those and before `[q] quit`, only while a
 dispatcher holds the lock and the `config changed` line is up. On an empty board it sits between
@@ -665,7 +675,7 @@ been asked to stop, `enter` does nothing until it has gone, so the pair is off t
 | `↑` `↓` | Move the cursor. It starts on the first row of the first group and walks every row the board draws, done ones included. If its row leaves the board, such as its group finishing, the cursor falls back to the first row with no key pressed. |
 | `←` `→` | Collapse the cursor's group into one row, or expand the collapsed group under the cursor again. `↑` and `↓` stop once on a collapsed row. See [Reading the state](#reading-the-state). |
 | `c` | Collapse every named group into one row, or expand them all when every one is already collapsed. A cursor on a task row of a named group moves onto that group's collapsed row. A cursor in the `no group` block stays where it is. See [Reading the state](#reading-the-state). |
-| `o` | Open the options menu of the row under the cursor. See [Options menu](#options-menu). |
+| `o` | Open the options menu of the row under the cursor, or of the collapsed group under it. See [Options menu](#options-menu). |
 | `f` | Bring the pane of the row under the cursor in front of you. Does nothing while `[f] focus` is not on the key line. See [Focus](#focus). |
 | `r` | Open the resume picker for a paused or blocked row whose dependencies have finished. The picker lists every step the task runs, preselects the natural next step, and `enter` resumes the task there. A row parked before it ever started resumes at once with no picker. A `hook_failed` row also resumes at once and runs its hook again. See [Resume picker](#resume-picker). |
 | `k` | Open the skip panel for a `hook_failed` row. Does nothing on any other row. See [Skip panel](#skip-panel). |
@@ -775,7 +785,20 @@ and `unqueue`, and a done row lists `open task` alone. A row whose task sets `pl
 `open plan`, directly under `open task`. A row whose task file is gone opens the menu with
 `nothing to do here` over `[esc] close`.
 
-`open plan` reads `plan:` alone, never `source:`. The menu lists it without checking that the
+On a collapsed group's row, `o` opens a menu titled with the group's name. It lists `open plan`
+alone, and only while at least one of the group's tasks sets `plan:` to a value that is not empty.
+Picking it opens every distinct page the group's tasks name, in task order. Pages that cannot open
+are listed together in one `open plan` popup, and the others still open.
+
+```
+╭─ checkout ──────────────────────╮
+│  > open plan                    │
+│                                 │
+│  [enter] confirm   [esc] close  │
+╰─────────────────────────────────╯
+```
+
+`open plan` on a task reads `plan:` alone, never `source:`. The menu lists it without checking that the
 page exists. Picking it starts the browser in the background, so the board keeps drawing and
 nothing waits on the browser. macOS uses `open`, WSL uses `wslview` or else `explorer.exe`, and
 any other Linux uses `xdg-open`. When the page is gone, or the platform's program is not on
