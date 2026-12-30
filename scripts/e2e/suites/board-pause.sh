@@ -1432,6 +1432,12 @@ else
   bad "\`k\` then \`enter\` skips the hook and archives the task (at \`$(stage_of skip-held)\`)"
   _frame_now | sed 's/^/        /'
 fi
+if [ -f "$SPOOLWAY_PROJECT_HOME/archive/skip-held.md" ] \
+  && ! grep -q '^hook_skipped:' "$SPOOLWAY_PROJECT_HOME/archive/skip-held.md"; then
+  ok "the skip leaves no hook_skipped: mark in the archived task file"
+else
+  bad "the skip leaves no hook_skipped: mark in the archived task file"
+fi
 if [ "$(grep -cx skip-held.md "$DONE_RUNS" 2>/dev/null)" = 1 ]; then
   ok "the skipped hook ran once, for the failure, and never again"
 else
