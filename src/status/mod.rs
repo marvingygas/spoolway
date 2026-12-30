@@ -18968,8 +18968,9 @@ mod tests {
         }
     }
 
-    /// The four frames the plan draws for a 38-row pane, a view that starts
-    /// on a group's total line, a 30-row pane and a 22-row one: the table
+    /// Six frames of the full board, on 38-row panes with the cursor at the
+    /// top, the middle and the end and on a view that starts on a group's
+    /// total line, and on a 30-row pane and a 22-row one: the table
     /// takes every row between the column header and the task panel, the
     /// marker is its last, and the footer and the key line stay on screen.
     /// The panel keeps its rows while the table can still show the cursor's
