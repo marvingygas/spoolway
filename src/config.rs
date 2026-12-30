@@ -472,8 +472,8 @@ pub struct SharedConfig {
     pub dir: String,
 
     /// How often a running dispatcher publishes, spelled the way
-    /// `housekeeping.calibrate_window` is, through [`human_duration`]. Read
-    /// through [`SharedConfig::interval`], which never goes under a minute.
+    /// `--since` is on `spoolway eval` (`30d`, `36h`, `90m`), through
+    /// [`human_duration`]. Read through [`SharedConfig::interval`], which never goes under a minute.
     #[serde(with = "human_duration")]
     pub publish_every: Duration,
 
@@ -536,16 +536,6 @@ pub struct HousekeepingConfig {
     /// [`crate::release::ENV_SKIP`], which needs no file to be committed.
     pub update_check: bool,
 
-    /// How far back a calibration session reads: archived tasks
-    /// finished inside the window, and the ledger entries beside them.
-    ///
-    /// Same spelling `--since` already takes, and the same parser —
-    /// [`human_duration`] — so `30d` here and `--since 30d` on `spoolway
-    /// eval` mean the same thing. Read by the `spoolway-calibrate` skill,
-    /// not by this binary.
-    #[serde(with = "human_duration")]
-    pub calibrate_window: Duration,
-
     /// How many days an entry sits in a byproduct directory before
     /// [`crate::retain`] deletes it, read off the entry's own modification
     /// time. `0` keeps everything forever — what every install does before
@@ -569,6 +559,14 @@ pub struct HousekeepingConfig {
     /// file. Dropped unconditionally on the next save.
     #[serde(skip_serializing)]
     pub(crate) price_max_age_days: Option<toml::Value>,
+
+    /// Retired: how far back `spoolway-calibrate` read. The skill now reads
+    /// every run since its last report, so nothing reads the key. Kept,
+    /// whatever value it holds, only so an existing config still parses,
+    /// since `deny_unknown_fields` would refuse the file. Dropped
+    /// unconditionally on the next save, and by `spoolway sync`.
+    #[serde(skip_serializing)]
+    pub(crate) calibrate_window: Option<toml::Value>,
 }
 
 impl Default for HousekeepingConfig {
@@ -577,10 +575,6 @@ impl Default for HousekeepingConfig {
             // On: a check nobody switched on is a check nobody has, and this
             // one costs a file read on the command path and nothing else.
             update_check: true,
-            // Two to three weeks of dispatching is enough archive to see a
-            // pattern repeat without also asking a person to read a
-            // half-year of history the first time they run this.
-            calibrate_window: Duration::from_secs(14 * 86_400),
             // Thirty days is enough to look back at last week's run without
             // ever having to, while still bounding the logs, composed
             // prompts, scratch space and headless records that otherwise
@@ -589,6 +583,7 @@ impl Default for HousekeepingConfig {
             // Off: see the field's own doc.
             archive_retention_days: 0,
             price_max_age_days: None,
+            calibrate_window: None,
         }
     }
 }
@@ -1737,6 +1732,7 @@ const RETIRED_KEYS: &[(&str, &str)] = &[
     ("dispatch", "tear_lanes_on_stop"),
     ("dispatch", "cleanup_on_stop"),
     ("housekeeping", "price_max_age_days"),
+    ("housekeeping", "calibrate_window"),
     ("unattended", "skip_blocked_lane"),
     ("issue_tracking", "on_fail"),
     ("agents.*", "args"),
@@ -3256,6 +3252,22 @@ mod tests {
         let plain = toml::to_string(&config).unwrap();
         assert!(!plain.contains("price_max_age_days"), "{plain}");
         assert!(Config::default().housekeeping.price_max_age_days.is_none());
+    }
+
+    /// A config whose `[housekeeping]` table still holds the retired
+    /// `calibrate_window` parses, and neither a plain serialisation nor
+    /// `render` writes the key back out.
+    #[test]
+    fn the_retired_calibrate_window_key_parses_and_drops() {
+        let config: Config = toml::from_str("[housekeeping]\ncalibrate_window = \"14d\"\n")
+            .expect("a retired calibrate_window must still parse");
+        assert!(config.housekeeping.calibrate_window.is_some());
+        assert!(is_retired_key("housekeeping.calibrate_window"));
+        let rendered = config.render().unwrap();
+        assert!(!rendered.contains("calibrate_window"), "{rendered}");
+        let plain = toml::to_string(&config).unwrap();
+        assert!(!plain.contains("calibrate_window"), "{plain}");
+        assert!(Config::default().housekeeping.calibrate_window.is_none());
     }
 
     #[test]
