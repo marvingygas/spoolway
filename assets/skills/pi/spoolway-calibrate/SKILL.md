@@ -24,6 +24,8 @@ with the same commands and no `--since`.
 
 - `spoolway eval --by task --json --since <start>` lists the runs. Use `--by step` and
   `--by version` for steps and versions. `docs/eval.md` explains each column.
+  The `--by task` output is large. Write each command's output to a file. Then read only the
+  columns you need with `jq` or a short script. Never print it whole.
 - Archived task files are in the project home's `archive/`. The home is the folder above the
   `output.dir` that `spoolway task contract` prints. Read `## Status Log`, `## Handoff` and
   `## Blocker` in each. They say why work went back, blocked or looped.
