@@ -428,17 +428,19 @@ pub struct Board {
     mode: BoardMode,
     /// The id of every row the last reading composed, in the order it
     /// composed them — the live queue and the archived rows beside it,
-    /// exactly as [`paint`] laid them out — with each collapsed group's
-    /// tasks standing as one stop, its first task — see [`cursor_stops`]. A full board draws only a window
-    /// of these rows, but the list holds them all, so `↑`/`↓` walk rows
-    /// scrolled out of view too and the window follows the cursor. A cursor
-    /// move is a step through a list already in memory rather than a fresh
-    /// read of every task file: the board reads keys while a pass is rewriting
-    /// and archiving those very files, and a read caught mid-write used to
-    /// lose the keypress outright. The cost is that the marker can sit for a
-    /// reading or two on a row the queue has already moved — the next one
-    /// to land puts it right, the same way [`Board::apply`] already re-seeds
-    /// a cursor whose row has left the board.
+    /// exactly as [`paint`] laid them out, with each collapsed group's tasks
+    /// standing as one stop, its first task — see [`cursor_stops`]. A full
+    /// board draws only a window of these rows, but the list holds them all,
+    /// so `↑`/`↓` walk rows scrolled out of view too and the window follows
+    /// the cursor. A cursor move is a step through a list already in memory
+    /// rather than a fresh read of every task file: the board reads keys
+    /// while a pass is rewriting and archiving those very files, and a read
+    /// caught mid-write used to lose the keypress outright. An `unqueue`
+    /// works the list out again itself, over the rows that stay — see
+    /// [`Board::on_key_unqueue_confirm`]. The cost is that the marker can
+    /// sit for a reading or two on a row the queue has already moved — the
+    /// next one to land puts it right, the same way [`Board::apply`] already
+    /// re-seeds a cursor whose row has left the board.
     ///
     /// Empty until the first reading.
     drawn: Vec<String>,
@@ -13536,6 +13538,64 @@ mod tests {
         );
         assert!(!keys(Some(&other)).contains("[f] focus"));
         assert!(!keys(None).contains("[f] focus"));
+    }
+
+    /// A cursor on a collapsed group's row selects no task: the key line
+    /// draws no `[r] resume`, `[f] focus` or `[o] options` there, even with
+    /// the group's first task resumable and focusable, and no task panel is
+    /// drawn under the table. With the group open, the same cursor on that
+    /// task brings all of them back.
+    #[test]
+    fn a_collapsed_row_under_the_cursor_draws_no_task_keys_and_no_panel() {
+        let (repo, _root_guard) = fixture("collapsed-row-keys");
+        crate::mux::force_headless_for_test();
+        let pipelines = Pipelines::builtin();
+        let _terminal = crate::screen::test_terminal((100, 30));
+        let mut snapshot = full_board();
+        snapshot.rows[0].resumable = true;
+        let id = snapshot.rows[0].id.clone();
+        snapshot.focusable.insert(id.clone());
+        let group = snapshot.rows[0].group().to_string();
+        let frame = |collapsed: &BTreeSet<String>| {
+            strip(&paint_at(
+                &repo,
+                &pipelines,
+                true,
+                true,
+                &snapshot,
+                Some(&id),
+                collapsed,
+                None,
+                None,
+                None,
+            ))
+        };
+
+        let folded = frame(&BTreeSet::from([group.clone()]));
+        assert!(
+            folded
+                .lines()
+                .any(|line| line.starts_with(&format!("▸▌{group}"))),
+            "{folded}"
+        );
+        let keys = folded.lines().last().unwrap();
+        for pair in ["[r] resume", "[f] focus", "[o] options"] {
+            assert!(!keys.contains(pair), "{pair} on a collapsed row: {keys}");
+        }
+        assert!(
+            !folded.contains("details current selected task"),
+            "{folded}"
+        );
+
+        let open = frame(&BTreeSet::new());
+        let keys = open.lines().last().unwrap();
+        for pair in ["[r] resume", "[f] focus", "[o] options"] {
+            assert!(keys.contains(pair), "{pair} on a task row: {keys}");
+        }
+        assert!(
+            open.contains(&format!("details current selected task · {id}")),
+            "{open}"
+        );
     }
 
     /// The menu is a popup titled with the task's id, its items named by

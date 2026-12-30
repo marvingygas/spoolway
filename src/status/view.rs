@@ -1988,9 +1988,10 @@ pub(super) fn table_laid_out(
 /// that finishes between frames never leaves a stale scroll position behind.
 ///
 /// The last of the `rows` is the marker, in the queue screen's words — see
-/// [`crate::screen::pane::marker_row`] — counting task rows only: a band, a
-/// total line or a blank row out of view is never counted. When no task is
-/// out of view the marker row is not drawn and the table takes that row back.
+/// [`crate::screen::pane::marker_row`] — counting tasks only, a collapsed
+/// group's each one: a band, a total line or a blank row out of view is
+/// never counted. When no task is out of view the marker row is not drawn
+/// and the table takes that row back.
 ///
 /// When the view starts on a task or a total line below its own group's
 /// band, the band is drawn on the view's first row in that line's place, so
@@ -5535,7 +5536,9 @@ mod tests {
     }
 
     /// The lead task is a task waiting on a person, then a running one, then
-    /// the first queued one, ties going by the group's own order.
+    /// the first queued one, ties going by the group's own order. A silent
+    /// or starting lane ranks as running, and any other live task still
+    /// leads before an archived one.
     #[test]
     fn the_lead_task_waits_on_a_person_then_runs_then_queues() {
         let task = |id: &str, state: State| Row { state, ..row(id) };
@@ -5556,6 +5559,16 @@ mod tests {
             task("running", State::Running),
         ];
         assert_eq!(lead(&rows).as_deref(), Some("running"));
+        // A silent or starting lane is up too, so it ranks with a running one.
+        for up in [State::Silent, State::Starting] {
+            let rows = [task("queued", State::Queued), task("up", up)];
+            assert_eq!(lead(&rows).as_deref(), Some("up"), "{}", up.word());
+        }
+        // Any live task leads before an archived one, whatever the order.
+        for live in [State::Waiting, State::Held, State::Finished, State::Unknown] {
+            let rows = [task("done", State::Done), task("live", live)];
+            assert_eq!(lead(&rows).as_deref(), Some("live"), "{}", live.word());
+        }
         let rows = [
             task("done", State::Done),
             task("first", State::Queued),
