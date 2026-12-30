@@ -30,7 +30,7 @@ defines.
 | `kind` | `pi` | Which agent binary this profile runs. See [Agent kinds](#agent-kinds). |
 | `concurrency` | absent (`0`, unlimited) | Most lanes of this profile running at once. For a local model, set `models."<glob>".slots` instead. |
 | `session_reuse_ctx` | `20` | Percent of the model's context window. If the earlier session's last turn is larger, a `session: true` step opens a fresh session. `1..=100`. |
-| `session_blocked_ctx` | `40` | Percent of the model's context window. If a running lane's last turn is larger, the dispatcher stops the lane and escalates the task. An unattended run sends it to `blocked`. Any other run parks it on `paused`. Must be above `session_reuse_ctx` when both are set. |
+| `session_blocked_ctx` | `40` | Percent of the model's context window. If a running lane's last turn is larger, the dispatcher stops the lane and escalates the task. It goes to `blocked`. Must be above `session_reuse_ctx` when both are set. |
 | `permission_mode` | the kind's first mode; absent on `pi` | Whether the kind's lanes stop and ask about a tool call. `claude` ships `"auto"`, `codex` ships `"never"`. |
 
 A profile carries no `model`, `context_window` or `args`. The model is a step key. The
@@ -293,8 +293,8 @@ even when the dispatcher's shell exports it. See
 
 `spoolway doctor` prints one `FAIL` row for each pipeline step that cannot take the threshold.
 The dispatcher refuses to start the same step with the same words and runs no lane for it.
-The `blocked` step is judged only while `unattended.enabled` is on, or for a run started with
-`spoolway dispatch --unattended`. An attended run never staffs it.
+The dispatcher judges the `blocked` step in every run. `spoolway doctor` judges it only while
+`unattended.enabled` is on.
 
 | Step | Why it is refused | What to change |
 |---|---|---|

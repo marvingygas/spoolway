@@ -818,10 +818,9 @@ Run the pipeline. It prints one line per pass and keeps running until the queue 
 `ctrl-c` stops the run. Bare `spoolway`'s dispatch tab draws the board instead of printing —
 see [`spoolway`](#spoolway).
 
-| Flag | Default | What it does |
-|---|---|---|
-| `--unattended` | `unattended.enabled` | Start a lane on `blocked` for every blocked task. Nothing waits for a person. Holds until the first `spoolway dispatch reload`. See [Unattended runs](pipelines.md#unattended-runs) |
-| `--attended` | | Park blocked tasks for a person, whatever the config says. Holds until the first `spoolway dispatch reload`. |
+Every run is unattended: a lane starts on `blocked` for every blocked task, and nothing waits for
+a person. `spoolway dispatch` takes no flags. It refuses to start while `unattended.blocked_model`
+is blank. See [Unattended runs](pipelines.md#unattended-runs).
 
 `spoolway dispatch` asks herdr which pane it is running in and refuses to start outside one.
 See [The dispatcher](dispatcher.md#running-it).
@@ -996,9 +995,7 @@ Ask the running dispatcher to load every pipeline file and `config.toml` again, 
 any lane. It writes a request, waits for the answer to that request and prints it. It does not
 start a run, and it takes no flags. `--json` is refused.
 
-A good reload also sets the run to attended or unattended, as `unattended.enabled` says, even when
-the run started with `--unattended` or `--attended`. A reload refuses a config that turns
-`unattended.enabled` on with a blank `unattended.blocked_model`.
+A reload refuses a config whose `unattended.blocked_model` is blank.
 
 ```
 $ spoolway dispatch reload

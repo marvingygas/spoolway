@@ -460,7 +460,7 @@ that holds it. See [Promoting from the tab](dispatcher.md#promoting-from-the-tab
 
 The same rule holds for the tracked `.spoolway/config.toml`. `spoolway config get` shows a new
 value at once. The running dispatcher keeps the old value of
-`unattended.enabled` and the `unattended.blocked_*` keys until you run `spoolway dispatch reload`
+the `unattended.blocked_*` keys until you run `spoolway dispatch reload`
 or restart it. See [Editing a pipeline while it runs](dispatcher.md#editing-a-pipeline-while-it-runs).
 
 Write and inspect the layer with `spoolway pipeline override`, `prompt override`,
@@ -542,11 +542,11 @@ These keys apply only when nobody is watching. See [Unattended runs](pipelines.m
 
 | Key | Default | What it controls |
 |---|---|---|
-| `enabled` | `false` | `true` staffs `blocked` with the unblocker lane instead of parking the task for a person. `gate:` still pauses the task for a person. `spoolway dispatch --unattended` or `--attended` overrides this until the first `spoolway dispatch reload`, which sets the run to this value. |
+| `enabled` | `false` | Does not change how a run behaves. Every run staffs `blocked` with the unblocker lane, and `gate:` still pauses the task for a person. `spoolway doctor` and `spoolway prompt contract` read it. |
 | `max_output_tokens` | `0` | Output tokens one unattended run may spend before the dispatcher stops starting lanes. `0` is no limit. Live lanes finish. |
 | `max_cost_usd` | `0.0` | Dollars one unattended run may spend before the dispatcher stops starting lanes. `0.0` is no limit. Whichever limit is hit first stops the run. See [Cost accounting](cost.md). |
 | `blocked_agent` | `claude` | The `[agents.*]` profile that runs the `blocked` step. A pipeline may override these five keys in its own `blocked` step. `spoolway init`, run again with no `--provider`, reads this key as the project's own provider; pointing it at a profile `init` did not create falls back to the menu's default, `claude`. |
-| `blocked_model` | `claude-opus-5` | The model for the `blocked` step. Blank refuses an unattended run. `spoolway init` writes it blank, so set it before the first unattended run. |
+| `blocked_model` | `claude-opus-5` | The model for the `blocked` step. Blank refuses `spoolway dispatch` and `spoolway dispatch reload`. `spoolway init` writes it blank, so set it before the first run. |
 | `blocked_effort` | blank | The effort for the `blocked` step. |
 | `blocked_session` | `true` | Whether the `blocked` lane carries its earlier session forward. |
 | `blocked_prompt` | `unblocker` | The prompt the `blocked` lane runs. |
@@ -1072,7 +1072,7 @@ A profile says which agent binary runs and under what limits. Three ship: `pi`, 
 | `kind` | one per profile | Which agent binary runs: `pi`, `codex` or `claude`. The command line per kind is fixed in the binary. A kind spoolway has no row for, such as the typo `Claude`, keeps its profile as written. `sync` and `config set` leave it alone. `spoolway doctor` and `spoolway pipeline check` fail it until the kind is corrected. `spoolway config set agents.<profile>.kind` switches a profile between `pi`, `codex` and `claude` in one call. It sets `permission_mode` to the new kind's default when the old mode does not fit. |
 | `concurrency` | unset | Most lanes of this profile at once. Absent means no cap. `config set` writes it; setting it to `0` removes it. |
 | `session_reuse_ctx` | `20` | Percentage of the model's `context_window` (`1..=100`) above which a `session: true` step starts fresh instead of reusing its session. `0` never refuses on size. See [sessions](dispatcher.md#a-step-that-carries-its-own-session). |
-| `session_blocked_ctx` | `40` | Percentage of the model's `context_window` (`1..=100`) above which a running lane is stopped and its task escalated: to `blocked` in an unattended run, otherwise to `paused`. Checked at turn ends. `0` is off. Must be above `session_reuse_ctx` when both are set. |
+| `session_blocked_ctx` | `40` | Percentage of the model's `context_window` (`1..=100`) above which a running lane is stopped and its task escalated to `blocked`. Checked at turn ends. `0` is off. Must be above `session_reuse_ctx` when both are set. |
 | `permission_mode` | the kind's first mode | The permission mode the lane starts with. `claude` ships `auto`, `codex` ships `never`. `pi` has no mode and no key. Blank is refused. |
 
 `spoolway doctor` warns when `session_blocked_ctx` is set but the profile's steps run a model
