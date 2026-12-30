@@ -2462,8 +2462,55 @@ fn clip(text: &str, room: usize) -> String {
 const PANEL_LABEL: &str = "details current selected task";
 
 /// The names of the panel's field lines, top to bottom. Padded to one
-/// column — the longest name and two spaces — so their values line up.
+/// column — the longest name and two spaces — so their values line up. A
+/// command step's second line reads `run` in place of `model`, which the
+/// same column holds.
 const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "complexity"];
+
+/// What the task panel says about one task, read once a reading by
+/// `task_details` in [`super`], so a frame draws it without opening a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TaskDetails {
+    /// The pipeline the task runs on, by name — what the PIPELINE column
+    /// draws.
+    pub pipeline: String,
+    /// That pipeline's `version:`, `1.0` where it sets none. `None` where the
+    /// name resolves to no pipeline loaded, so the line names it alone.
+    pub version: Option<String>,
+    /// The step a lane is running for the task. `None` whenever nothing
+    /// runs it — queued, paused, blocked with nobody on it, done — so the
+    /// model and skills lines read a dash rather than naming a step the
+    /// task has not reached.
+    pub step: Option<RunningStep>,
+    /// How many times the task's own Status Log moved it to `blocked`.
+    pub blocked: usize,
+    /// How many times the task's own Status Log moved it to `paused`.
+    pub paused: usize,
+    /// The task's `complexity:`, out of 100.
+    pub complexity: Option<u32>,
+}
+
+/// The step a lane is running for a task, as the dispatcher loaded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RunningStep {
+    pub runs: Runs,
+    /// The step's `skills:`, in declaration order.
+    pub skills: Vec<String>,
+}
+
+/// What a running step runs: an agent on a model, or a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// An agent step's `model:` and `effort:`. A blank effort is the
+    /// explicit form of none — see [`crate::pipeline::Step::effort`] — so it
+    /// is `None` here, never `Some("")`.
+    Agent {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// A command step's `run:`.
+    Command(String),
+}
 
 /// The panel under the task table that describes the task the `▸` cursor is
 /// on, named by `name` — [`Row::name`], so it reads as the TASK column does.
@@ -2474,24 +2521,83 @@ const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "comple
 /// as one of them. The bracket and the label are dim and only the name is
 /// bold, so the eye lands on which task it is.
 ///
-/// Every field reads a dash. Opens on a blank row, like the footer's rule,
-/// so the bracket does not sit flush on the table's last line. Drawn
-/// whole or not at all: the frame leaves it off when the rows the table
-/// leaves cannot hold every line of it — see `paint_at` in [`super`].
-pub(super) fn task_panel(name: &str, pane: usize) -> String {
+/// The field lines read `details`. With none, every field reads a dash:
+/// only a snapshot a test builds by hand has a row with nothing read for it.
+/// Opens on a blank row, like the footer's rule, so the bracket does not
+/// sit flush on the table's last line. Drawn whole or not at all: the frame
+/// leaves it off when the rows the table leaves cannot hold every line of
+/// it — see `paint_at` in [`super`].
+pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize) -> String {
     let opening = format!("╭─ {PANEL_LABEL} · ");
     // Cut to the pane, less the one leading column and the opening before
     // it, so a long name ends in `…` rather than wrapping onto the rail.
     let name = clip(name, pane.saturating_sub(1 + opening.chars().count()));
     let width = PANEL_FIELDS.iter().map(|f| f.len()).max().unwrap_or(0) + 2;
     let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{name}{RESET}\n");
-    for field in PANEL_FIELDS {
-        block.push_str(&format!(
-            " {DIM}│{RESET}  {field:<width$}{DIM}{NOTHING}{RESET}\n"
-        ));
+    // The same cut for a value, less the rail, its two spaces and the
+    // names' column: a long command line ends in `…` rather than wrapping.
+    let room = pane.saturating_sub(1 + 1 + 2 + width);
+    for (field, value) in panel_fields(details) {
+        let value = match value {
+            Some(value) => clip(&value, room),
+            None => format!("{DIM}{NOTHING}{RESET}"),
+        };
+        block.push_str(&format!(" {DIM}│{RESET}  {field:<width$}{value}\n"));
     }
     block.push_str(&format!(" {DIM}╰─{RESET}\n"));
     block
+}
+
+/// The panel's field lines as name and value, in [`PANEL_FIELDS`]' order.
+/// `None` is a value the panel draws as a dim dash.
+fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>); 5] {
+    let [pipeline, model, skills, stops, complexity] = PANEL_FIELDS;
+    let Some(details) = details else {
+        return [
+            (pipeline, None),
+            (model, None),
+            (skills, None),
+            (stops, None),
+            (complexity, None),
+        ];
+    };
+    let named = match &details.version {
+        Some(version) => format!("{} {version}", details.pipeline),
+        None => details.pipeline.clone(),
+    };
+    let (model, runs) = match details.step.as_ref().map(|step| &step.runs) {
+        Some(Runs::Command(command)) => ("run", Some(command.clone())),
+        Some(Runs::Agent {
+            model: Some(m),
+            effort: Some(e),
+        }) => (model, Some(format!("{m} · effort {e}"))),
+        Some(Runs::Agent {
+            model: Some(m),
+            effort: None,
+        }) => (model, Some(m.clone())),
+        // An agent step with no `model:` is refused at load, so this is a
+        // pipeline nothing could launch: the line says nothing rather than
+        // inventing a model.
+        Some(Runs::Agent { model: None, .. }) | None => (model, None),
+    };
+    let skilled = details
+        .step
+        .as_ref()
+        .filter(|step| !step.skills.is_empty())
+        .map(|step| step.skills.join(", "));
+    [
+        (pipeline, Some(named)),
+        (model, runs),
+        (skills, skilled),
+        (
+            stops,
+            Some(format!(
+                "blocked {}× · paused {}×",
+                details.blocked, details.paused
+            )),
+        ),
+        (complexity, details.complexity.map(|n| format!("{n} / 100"))),
+    ]
 }
 
 /// `frame` cut to the rows a pane of `height` can hold without scrolling.
@@ -5670,7 +5776,7 @@ mod tests {
     /// on a dim corner with the right side left open.
     #[test]
     fn the_task_panel_is_a_dim_open_bracket_around_a_bold_name() {
-        let drawn = task_panel("cart-totals", 140);
+        let drawn = task_panel("cart-totals", None, 140);
         let lines: Vec<&str> = drawn.lines().collect();
         assert_eq!(lines.len(), 8, "{drawn}");
         assert_eq!(lines[0], "");
@@ -5694,11 +5800,150 @@ mod tests {
         );
     }
 
+    /// The details a mockup's running review step reads: the pipeline and its
+    /// version, the model and its effort, no skills, both stops and the
+    /// complexity out of 100.
+    fn reviewing() -> TaskDetails {
+        TaskDetails {
+            pipeline: "impl_ui".into(),
+            version: Some("1.3".into()),
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("claude-opus-5-5".into()),
+                    effort: Some("high".into()),
+                },
+                skills: Vec::new(),
+            }),
+            blocked: 1,
+            paused: 1,
+            complexity: Some(38),
+        }
+    }
+
+    /// The panel's field lines alone, colour taken out.
+    fn fields(details: &TaskDetails, pane: usize) -> Vec<String> {
+        strip(&task_panel("eval-keep-rows", Some(details), pane))
+            .lines()
+            .skip(2)
+            .take(5)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A running agent step names its pipeline and version, its model and
+    /// effort, its skills or a dash, the task's stops and its complexity.
+    #[test]
+    fn a_running_step_fills_every_field_line() {
+        assert_eq!(
+            fields(&reviewing(), 140),
+            [
+                " │  pipeline    impl_ui 1.3",
+                " │  model       claude-opus-5-5 · effort high",
+                " │  skills      —",
+                " │  stops       blocked 1× · paused 1×",
+                " │  complexity  38 / 100",
+            ]
+        );
+        let skilled = TaskDetails {
+            step: Some(RunningStep {
+                skills: vec!["code-review".into(), "spoolway-doctor".into()],
+                ..reviewing().step.unwrap()
+            }),
+            ..reviewing()
+        };
+        assert_eq!(
+            fields(&skilled, 140)[2],
+            " │  skills      code-review, spoolway-doctor"
+        );
+    }
+
+    /// A step that sets no effort reads its model alone, with no dangling
+    /// `· effort`.
+    #[test]
+    fn a_step_with_no_effort_reads_its_model_alone() {
+        let details = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("claude-haiku-5-5".into()),
+                    effort: None,
+                },
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        assert_eq!(fields(&details, 140)[1], " │  model       claude-haiku-5-5");
+    }
+
+    /// A command step's second line is `run` and its command, in place of
+    /// `model`, and a command too long for the pane ends in `…`.
+    #[test]
+    fn a_command_step_reads_run_and_its_command() {
+        let gate = |command: &str| TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command(command.into()),
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        assert_eq!(
+            fields(&gate("scripts/gate.sh"), 140)[1],
+            " │  run         scripts/gate.sh"
+        );
+        let long = fields(
+            &gate("cargo test --locked --all-targets -- --nocapture"),
+            40,
+        );
+        assert!(long[1].ends_with('…'), "{long:?}");
+        assert_eq!(long[1].chars().count(), 40, "{long:?}");
+    }
+
+    /// With no lane running, model and skills read a dash and the task's own
+    /// pipeline, stops and complexity still show; a task with no complexity
+    /// reads a dash for it.
+    #[test]
+    fn a_task_with_no_lane_reads_a_dash_for_model_and_skills() {
+        let details = TaskDetails {
+            step: None,
+            blocked: 0,
+            paused: 1,
+            complexity: None,
+            ..reviewing()
+        };
+        let drawn = task_panel("checkout-charge", Some(&details), 140);
+        assert!(
+            drawn.contains(&format!("model       {DIM}{NOTHING}{RESET}")),
+            "{drawn:?}"
+        );
+        assert_eq!(
+            fields(&details, 140),
+            [
+                " │  pipeline    impl_ui 1.3",
+                " │  model       —",
+                " │  skills      —",
+                " │  stops       blocked 0× · paused 1×",
+                " │  complexity  —",
+            ]
+        );
+    }
+
+    /// A pipeline the board could not resolve is named alone, with no
+    /// version it could not read.
+    #[test]
+    fn an_unresolved_pipeline_is_named_without_a_version() {
+        let details = TaskDetails {
+            pipeline: "gone".into(),
+            version: None,
+            step: None,
+            ..reviewing()
+        };
+        assert_eq!(fields(&details, 140)[0], " │  pipeline    gone");
+    }
+
     /// A name too long for the pane is cut to it, ending in `…`, so the
     /// label line never wraps onto the rail under it.
     #[test]
     fn a_task_name_too_long_for_the_pane_ends_in_an_ellipsis() {
-        let drawn = strip(&task_panel("a-very-long-task-name-indeed", 50));
+        let drawn = strip(&task_panel("a-very-long-task-name-indeed", None, 50));
         let label = drawn.lines().nth(1).expect("the label line is drawn");
         assert!(label.ends_with('…'), "{label}");
         assert_eq!(label.chars().count(), 50, "{label}");

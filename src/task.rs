@@ -1439,11 +1439,12 @@ impl Task {
     /// the minute — the one door every status-log writer goes through, so no
     /// caller can leave a line unstamped by forgetting to.
     ///
-    /// Nothing in spoolway reads a status-log line back (`Task::section` is
-    /// `#[cfg(test)]`), so the stamp is a display choice: local time reads
-    /// the way a person on the board would say it, the way
-    /// `problem_log.rs` and `eval.rs` already do, rather than the UTC used
-    /// for machine-read ledger entries in `usage.rs`.
+    /// The board reads lines back only for what follows the stamp, skipping
+    /// the stamp as its two words — see `moved_to` in `crate::status`. So
+    /// the stamp is a display choice: local time reads the way a person on
+    /// the board would say it, the way `problem_log.rs` and `eval.rs`
+    /// already do, rather than the UTC used for machine-read ledger entries
+    /// in `usage.rs`.
     pub fn log_status(&mut self, text: &str) {
         let stamp = jiff::ZonedDateTime::now()
             .strftime("%Y-%m-%d %H:%M")
@@ -1654,9 +1655,11 @@ impl Task {
     /// Read a section's content, if present.
     ///
     /// spoolway writes a task's body and reads almost none of it back. The
-    /// exception is `queue route`, which shows a stopped task's `## Hook
-    /// error` output; tests also use it to assert that a writer put the right
-    /// words under the right heading.
+    /// exceptions are `queue route`, which shows a stopped task's `## Hook
+    /// error` output, and the board, which reads `## Status Log` for why
+    /// teardown held a task and for how often a task was blocked or paused;
+    /// tests also use it to assert that a writer put the right words under
+    /// the right heading.
     pub fn section(&self, heading: &str) -> Option<&str> {
         self.find_section(heading)
             .map(|(start, end)| self.body[start..end].trim())

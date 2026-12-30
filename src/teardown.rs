@@ -1037,6 +1037,9 @@ impl<'a> Dispatcher<'a> {
         );
         if parked {
             crate::commands::park_repeated_hold(task, &back);
+            // The board's task panel counts this line as a pause by its
+            // shape — see `moved_to` in `crate::status` — so a change to it
+            // changes that count.
             let entry = format!(
                 "{}: parked at `{}` — {reason}\n  {advice}",
                 task.id(),

@@ -4231,6 +4231,10 @@ struct Snapshot {
     /// because the check can list the multiplexer's lanes, and a herdr call
     /// on every redraw would slow the board.
     focusable: BTreeSet<String>,
+    /// What the task panel says about each row, by task id — see
+    /// [`task_details`]. Read here, off the key thread, because a done row's
+    /// Status Log is in its archived file.
+    details: BTreeMap<String, view::TaskDetails>,
 }
 
 impl Snapshot {
@@ -4251,6 +4255,7 @@ impl Snapshot {
             active_jobs: Vec::new(),
             waiting: Waiting::default(),
             focusable: BTreeSet::new(),
+            details: BTreeMap::new(),
         }
     }
 }
@@ -4301,6 +4306,10 @@ struct Memory {
     /// The lane list the multiplexer last gave, kept for a reading whose
     /// listing times out — see [`board_lanes`].
     lanes: Vec<crate::mux::Lane>,
+    /// The Status Log counts and complexity of each archived task a done
+    /// row shows, keyed by id and the time it was archived — see
+    /// [`task_details`].
+    archived: BTreeMap<(String, i64), ArchivedDetails>,
 }
 
 impl Memory {
@@ -4311,6 +4320,7 @@ impl Memory {
             frozen: BTreeMap::new(),
             jobs_next: None,
             lanes: Vec::new(),
+            archived: BTreeMap::new(),
         }
     }
 }
@@ -4486,6 +4496,14 @@ fn build(
         &*mux,
         &lanes,
     );
+    let details = task_details(
+        repo,
+        pipelines,
+        &routing.pipelines,
+        &tasks,
+        &rows,
+        &mut memory.archived,
+    );
 
     Ok(Snapshot {
         holder,
@@ -4500,6 +4518,7 @@ fn build(
         active_jobs,
         waiting,
         focusable,
+        details,
     })
 }
 
@@ -5087,7 +5106,7 @@ fn paint_at(
     // no task to describe, and an empty bracket would say nothing.
     let panel = cursor
         .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
-        .map(|row| task_panel(row.name(), pane))
+        .map(|row| task_panel(row.name(), snapshot.details.get(&row.id), pane))
         .filter(|panel| match rows {
             // Nothing to overflow: draw it whole. See [`pane_height`].
             None => true,
@@ -7087,6 +7106,175 @@ fn archived_pipeline_name(pipelines: &Pipelines, declared: Option<&str>) -> Stri
             .unwrap_or_else(|_| name.to_string()),
         None => "(none)".to_string(),
     }
+}
+
+/// A done row's half of [`view::TaskDetails`]: what only its archived file
+/// says. Kept in [`Memory`] because an archived file is finished with, so a
+/// board opens each one once rather than once a reading.
+#[derive(Clone, Copy)]
+struct ArchivedDetails {
+    blocked: usize,
+    paused: usize,
+    complexity: Option<u32>,
+}
+
+/// What the task panel says about each of `rows`, by task id.
+///
+/// The pipeline and the running step come from `routed`, the pipelines as
+/// the running dispatcher loaded them with private overrides merged, so the
+/// panel names the model a lane really runs rather than the one a tracked
+/// file says. A pipeline the dispatcher did not decode — one only a done row
+/// names — is looked up in the board's own `pipelines`, for its version
+/// alone, since nothing runs a done row.
+///
+/// A live row's counts come off the task already parsed. A done row's come
+/// off its archived file, which the index does not copy: read once per
+/// archiving and kept in `archived`, which drops every entry no row shows any
+/// more. A row whose file cannot be read has no entry, and its panel reads a
+/// dash on every line.
+fn task_details(
+    repo: &Repo,
+    pipelines: &Pipelines,
+    routed: &Pipelines,
+    tasks: &[crate::task::Task],
+    rows: &[Row],
+    archived: &mut BTreeMap<(String, i64), ArchivedDetails>,
+) -> BTreeMap<String, view::TaskDetails> {
+    let live: BTreeMap<&str, &crate::task::Task> =
+        tasks.iter().map(|task| (task.id(), task)).collect();
+    let index = cached_archive(&repo.archive_dir()).unwrap_or_default();
+    let archived_at: BTreeMap<&str, i64> = index
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.archived_at))
+        .collect();
+    let mut kept = BTreeMap::new();
+    let mut details = BTreeMap::new();
+    for row in rows {
+        let pipeline = routed
+            .get(&row.pipeline)
+            .or_else(|_| pipelines.get(&row.pipeline))
+            .ok();
+        let (stops, complexity, step) = match live.get(row.id.as_str()) {
+            Some(task) => (stops(task), task.complexity(), running_step(row, pipeline)),
+            None => {
+                let key = (
+                    row.id.clone(),
+                    archived_at
+                        .get(row.id.as_str())
+                        .copied()
+                        .unwrap_or_default(),
+                );
+                let Some(read) = archived
+                    .remove(&key)
+                    .or_else(|| read_archived(repo, &row.id))
+                else {
+                    continue;
+                };
+                kept.insert(key, read);
+                ((read.blocked, read.paused), read.complexity, None)
+            }
+        };
+        details.insert(
+            row.id.clone(),
+            view::TaskDetails {
+                pipeline: row.pipeline.clone(),
+                version: pipeline.map(|pipeline| pipeline.version.clone()),
+                step,
+                blocked: stops.0,
+                paused: stops.1,
+                complexity,
+            },
+        );
+    }
+    *archived = kept;
+    details
+}
+
+/// The counts and complexity of archived task `id`, off its own file, or
+/// `None` when that file cannot be read.
+fn read_archived(repo: &Repo, id: &str) -> Option<ArchivedDetails> {
+    let task = crate::task::Task::load(&repo.archive_dir().join(format!("{id}.md"))).ok()?;
+    let (blocked, paused) = stops(&task);
+    Some(ArchivedDetails {
+        blocked,
+        paused,
+        complexity: task.complexity(),
+    })
+}
+
+/// The step a lane is running for `row`, off its `pipeline`, or `None` when
+/// nothing runs the task.
+///
+/// Running covers every state with a lane up or coming up for the step the
+/// row names: working, silent, holding a prompt, or starting. A queued,
+/// paused, waiting, finished or parked row runs nothing, so it has no step
+/// to describe; a staffed block is `Running` at the `blocked` step, and
+/// names the unblocker's model.
+fn running_step(
+    row: &Row,
+    pipeline: Option<&crate::pipeline::Pipeline>,
+) -> Option<view::RunningStep> {
+    if !matches!(
+        row.state,
+        State::Running | State::Silent | State::Prompt | State::Starting
+    ) {
+        return None;
+    }
+    let step = pipeline?.step(&row.stage)?;
+    // Blank is how a step writes "none" for either key — see
+    // `crate::pipeline::Step::effort` — so it reads as absent here.
+    let set = |value: &Option<String>| value.clone().filter(|value| !value.trim().is_empty());
+    let runs = match &step.run {
+        Some(command) => view::Runs::Command(command.clone()),
+        None => view::Runs::Agent {
+            model: set(&step.model),
+            effort: set(&step.effort),
+        },
+    };
+    Some(view::RunningStep {
+        runs,
+        skills: step.skills.clone(),
+    })
+}
+
+/// How many times `task`'s own `## Status Log` moved it to `blocked`, then
+/// to `paused`. Every block and every pause writes such a line, whatever
+/// caused it, so the log counts them with no key of its own on the task.
+fn stops(task: &crate::task::Task) -> (usize, usize) {
+    let Some(log) = task.section("## Status Log") else {
+        return (0, 0);
+    };
+    log.lines()
+        .filter_map(|line| moved_to(line, task.id()))
+        .fold((0, 0), |(blocked, paused), stage| match stage {
+            crate::pipeline::BLOCKED => (blocked + 1, paused),
+            crate::pipeline::PAUSED => (blocked, paused + 1),
+            _ => (blocked, paused),
+        })
+}
+
+/// The stage a `## Status Log` line moved task `id` to, or `None` for a line
+/// that moved it nowhere.
+///
+/// Read by shape, never by a word anywhere in the line: a reason that says
+/// "blocked" is not a block. The stamp — a date and a time, see
+/// [`crate::task::Task::log_status`] — comes first, then one of the two
+/// lines a move writes: `→ `<stage>`` alone or before `: <reason>`, from
+/// [`crate::task::Task::set_stage`], or teardown's `<id>: parked at
+/// `<stage>` — <reason>`. A note, a lane's `<step>: ...` line and the advice
+/// indented under a park match neither.
+fn moved_to<'l>(line: &'l str, id: &str) -> Option<&'l str> {
+    let mut parts = line.strip_prefix("- ")?.splitn(3, ' ');
+    let (_date, _time, text) = (parts.next()?, parts.next()?, parts.next()?);
+    if let Some(rest) = text.strip_prefix("→ `") {
+        let (stage, after) = rest.split_once('`')?;
+        return (after.is_empty() || after.starts_with(':')).then_some(stage);
+    }
+    let (stage, after) = text
+        .strip_prefix(id)?
+        .strip_prefix(": parked at `")?
+        .split_once('`')?;
+    after.starts_with(" —").then_some(stage)
 }
 
 /// `wall_s` banked for `task` at `stage`, every round of it summed — the same
@@ -19125,6 +19313,120 @@ mod tests {
         assert!(!short.contains('╭') && !short.contains("╰─"), "{short}");
         assert!(short.contains("alpha") && short.contains("beta"), "{short}");
         assert!(!short.contains('↓'), "the table still fits whole: {short}");
+    }
+
+    /// The stops line counts only the lines that moved the task to `blocked`
+    /// or `paused` — the arrow line and teardown's park — and not a reason
+    /// that names either word, a note, or a park's advice under it.
+    #[test]
+    fn stops_count_only_the_moves_to_blocked_and_paused() {
+        let task = crate::task::Task::parse(
+            PathBuf::from("eval-keep-rows.md"),
+            "---\nid: eval-keep-rows\nstage: review-code\n---\n\
+             ## Status Log\n\
+             - 2026-11-30 15:30 → `implement`\n\
+             - 2026-11-30 15:39 → `review-spec`: was blocked by nothing, never paused\n\
+             - 2026-11-30 15:40 `review-spec`: the lane says `blocked` twice: blocked\n\
+             - 2026-11-30 15:51 → `blocked`: keeping the rows holds memory\n\
+             - 2026-11-30 15:52 → `paused`\n\
+             - 2026-11-30 15:53 a note on → `paused` mid-line\n\
+             - 2026-11-30 16:10 eval-keep-rows: parked at `paused` — teardown held it\n\
+             \x20 → `blocked`: advice that only quotes a move\n\
+             - 2026-11-30 19:21 → `review-code`: unblocked by hand\n\
+             \n## Handoff\n- → `blocked`\n",
+        )
+        .unwrap();
+        assert_eq!(stops(&task), (1, 2));
+    }
+
+    /// The panel reads the running step from the pipelines the running
+    /// dispatcher loaded, so a model a private override changed is the one it
+    /// names — not the one the board's own copy of the files says — and the
+    /// pipeline's version comes from the same copy.
+    #[test]
+    fn the_panel_names_the_model_the_running_dispatcher_loaded() {
+        let (repo, _root_guard) = fixture("board-panel-overridden-model");
+        let pipelines = Pipelines::builtin();
+        let mut loaded = pipelines.clone();
+        let default = loaded.pipelines.get_mut("default").unwrap();
+        default.version = "1.3".into();
+        let implement = default
+            .steps
+            .iter_mut()
+            .find(|step| step.id == "implement")
+            .unwrap();
+        implement.model = Some("overridden-model".into());
+        implement.effort = Some("low".into());
+        add(&repo, "alpha", &[], Some("implement"));
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
+        // A stage the reading has not seen before reads as a handoff that
+        // just landed, which draws `Running` with no lane to fake.
+        let mut memory = Memory::new();
+        memory
+            .stages
+            .insert("alpha".into(), crate::pipeline::QUEUED.into());
+
+        let snapshot = build(&repo, &pipelines, Some(std::process::id()), &mut memory).unwrap();
+
+        let row = snapshot.rows.iter().find(|row| row.id == "alpha").unwrap();
+        assert!(matches!(row.state, State::Running), "{}", row.state.word());
+        let details = &snapshot.details["alpha"];
+        assert_eq!(details.version.as_deref(), Some("1.3"));
+        assert_eq!(
+            details.step.as_ref().map(|step| &step.runs),
+            Some(&view::Runs::Agent {
+                model: Some("overridden-model".into()),
+                effort: Some("low".into()),
+            })
+        );
+    }
+
+    /// A queued task and a finished one have no lane, so neither names a
+    /// step. Each still names its pipeline — `1.0` for one that sets no
+    /// version — and the finished one reads its stops and complexity off
+    /// its archived file.
+    #[test]
+    fn a_task_with_no_lane_keeps_its_pipeline_stops_and_complexity() {
+        let (repo, _root_guard) = fixture("board-panel-no-lane");
+        std::fs::create_dir_all(repo.queue_dir()).unwrap();
+        std::fs::create_dir_all(repo.archive_dir()).unwrap();
+        std::fs::write(
+            repo.queue_dir().join("waiting.md"),
+            "---\nid: waiting\nstage: queued\ngroup: g\npipeline: default\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.archive_dir().join("finished.md"),
+            "---\nid: finished\nstage: done\ngroup: g\npipeline: default\ncomplexity: 38\n---\n\
+             ## Status Log\n\
+             - 2026-11-30 15:51 → `blocked`: held\n\
+             - 2026-11-30 15:52 → `paused`\n\
+             - 2026-11-30 19:21 → `blocked`\n",
+        )
+        .unwrap();
+        let mut memory = Memory::new();
+
+        let snapshot = build(&repo, &Pipelines::builtin(), None, &mut memory).unwrap();
+
+        let waiting = &snapshot.details["waiting"];
+        assert_eq!(
+            (waiting.pipeline.as_str(), waiting.version.as_deref()),
+            ("default", Some("1.0"))
+        );
+        assert_eq!(waiting.step, None);
+        assert_eq!(
+            (waiting.blocked, waiting.paused, waiting.complexity),
+            (0, 0, None)
+        );
+        let finished = &snapshot.details["finished"];
+        assert_eq!(finished.version.as_deref(), Some("1.0"));
+        assert_eq!(finished.step, None);
+        assert_eq!(
+            (finished.blocked, finished.paused, finished.complexity),
+            (2, 1, Some(38))
+        );
+        assert_eq!(memory.archived.len(), 1, "the archived file is kept");
     }
 
     /// The dispatch tab scrolls the same table inside its box: the marker
