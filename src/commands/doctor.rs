@@ -1011,8 +1011,9 @@ pub(crate) fn failures_after_set(repo: &Repo, config: &Config, key: &str) -> Vec
     // Block lives on the profile and compaction on the model, so only a
     // pipeline step pairs them and `confkv::set` cannot order them.
     // `unattended.blocked_agent` and `blocked_model` choose the pair the
-    // `blocked` step is built from. Pipelines that do not load are `doctor`'s to
-    // report, not a reason to say more here.
+    // `blocked` step is built from. `unattended.enabled` stays in the list so
+    // that setting it warns as it did while the key was on. Pipelines that
+    // do not load are `doctor`'s to report, not a reason to say more here.
     let sets_compaction = key.ends_with(".session_blocked_ctx")
         || (key.starts_with("models.") && key.ends_with(".compact_ctx"))
         || matches!(
@@ -1025,7 +1026,8 @@ pub(crate) fn failures_after_set(repo: &Repo, config: &Config, key: &str) -> Vec
     if sets_compaction && let Ok(pipelines) = Pipelines::load(&repo.checkout, config) {
         findings.extend(step_compaction_checks(&pipelines, config));
         // Renaming the unblocker prompt is when a missing file starts to
-        // matter.
+        // matter, and `unattended.enabled` stays so that setting it warns as
+        // it did while the key was on.
         if matches!(key, "unattended.enabled" | "unattended.blocked_prompt") {
             findings.extend(prompt_checks(repo, &pipelines));
         }
@@ -4951,8 +4953,9 @@ mod tests {
                     pairing[0].contains("agents.claude.session_blocked_ctx = 40"),
                     "enabled = {enabled}, {key}: {warned:?}"
                 );
-                // The project has no unblocker prompt, and only the keys
-                // that switch or name it re-run that check.
+                // The project has no unblocker prompt, and only
+                // `unattended.enabled` and `unattended.blocked_prompt` re-run
+                // that check.
                 assert_eq!(
                     warned.iter().any(|w| w.contains("prompt `unblocker`")),
                     matches!(key, "unattended.enabled" | "unattended.blocked_prompt"),
