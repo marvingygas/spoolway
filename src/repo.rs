@@ -9690,6 +9690,22 @@ mod tests {
         assert_eq!(with.unwrap().config.agents["claude"].concurrency, 7);
     }
 
+    /// Every run is unattended: with no dispatcher running, and with
+    /// `unattended.enabled` off in config.toml, `Repo::unattended` still says
+    /// so. Fails before the change: it answered the config's `false`.
+    #[test]
+    fn unattended_is_true_with_no_dispatcher_whatever_the_config_says() {
+        let (_origin, work, _base_guard) = fixture("unattended-always");
+        let (home, _home_guard) = scratch_home("unattended-always");
+        crate::platform::test_home::with_home(&home, || {
+            let mut repo = Repo::discover(&work).unwrap();
+            repo.config.unattended.enabled = false;
+            assert!(repo.unattended());
+            repo.config.unattended.enabled = true;
+            assert!(repo.unattended());
+        });
+    }
+
     /// A `config.toml` that has gone missing is read as a broken one: the
     /// recorded config answers while a dispatcher runs, and the defaults
     /// stand only where no dispatcher has run. An unreadable record is an
