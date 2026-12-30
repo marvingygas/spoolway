@@ -5095,12 +5095,13 @@ fn paint_at(
             .saturating_sub(2)
             .saturating_sub(usize::from(last.is_some()))
     });
-    // Only the task panel gives up rows to the table, and only the table
-    // scrolls: the lockup, the slots and the jobs keep theirs. Only a pane
-    // too short for them alone loses any, to `clamp_rows` below. The panel
-    // is drawn only when the whole table fits and leaves rows for all of
-    // it, never cut short. Otherwise the table takes every row, its last one
-    // the marker saying how many tasks are out of view.
+    // Only the table scrolls: the lockup, the slots and the jobs keep their
+    // rows, and only a pane too short for them alone loses any, to
+    // `clamp_rows` below. The task panel keeps its rows too, and the table
+    // gives up its own and scrolls under the cursor instead. The panel goes
+    // only once the rows it leaves are too few for the cursor's row and the
+    // marker under it, and then it goes whole, never cut short, and the
+    // table takes every row back.
     //
     // No cursor row, no panel: a board whose cursor names no row on it has
     // no task to describe, and an empty bracket would say nothing.
@@ -5110,8 +5111,12 @@ fn paint_at(
         .filter(|panel| match rows {
             // Nothing to overflow: draw it whole. See [`pane_height`].
             None => true,
-            Some(rows) => body_rows + panel.lines().count() <= rows,
+            Some(rows) => {
+                let left = rows.saturating_sub(panel.lines().count());
+                body_rows <= left || left >= CURSOR_AND_MARKER
+            }
         });
+    let rows = rows.map(|rows| rows - panel.as_deref().map_or(0, |panel| panel.lines().count()));
     match rows {
         Some(rows) if body_rows > rows => {
             let at = cursor.and_then(|id| snapshot.rows.iter().position(|row| row.id == id));
@@ -5158,6 +5163,12 @@ fn paint_at(
 
     clamp_rows(&frame, height)
 }
+
+/// The fewest rows a scrolled table can be left beside the task panel: the
+/// cursor's row and the marker saying what is out of view. With fewer, the
+/// table could not show the row the panel describes, so the panel is left
+/// off and the table takes its rows back.
+const CURSOR_AND_MARKER: usize = 2;
 
 /// The board's key line `keys`, and the pane `height` the rest of the frame
 /// gets beside it. Inside bare `spoolway`'s dispatch tab the line is broken
@@ -18920,17 +18931,19 @@ mod tests {
     }
 
     /// The rows the table was given: every row from the column header down
-    /// to the blank row over the rule, neither included.
+    /// to the blank row over the task panel, or over the rule on a frame
+    /// with no panel, neither included.
     fn table_rows(frame: &[String]) -> Vec<String> {
         let header = frame
             .iter()
             .position(|line| line.trim_start().starts_with("TASK"))
             .expect("a column header");
-        let rule = frame
+        let end = frame
             .iter()
-            .position(|line| line.contains("────"))
+            .position(|line| line.contains("╭─ details current selected task"))
+            .or_else(|| frame.iter().position(|line| line.contains("────")))
             .expect("a rule");
-        frame[header + 1..rule - 1].to_vec()
+        frame[header + 1..end - 1].to_vec()
     }
 
     /// What a table row reads as: its band, its task id with the cursor's
@@ -18955,18 +18968,22 @@ mod tests {
         }
     }
 
-    /// The four frames the plan draws for a 30-row pane and a 22-row one,
-    /// and a view that starts on a group's total line:
-    /// the table takes every row between the column header and the rule,
-    /// the marker is its last, and the footer and the key line stay on
-    /// screen while the task panel gives way.
+    /// The four frames the plan draws for a 38-row pane, a view that starts
+    /// on a group's total line, a 30-row pane and a 22-row one: the table
+    /// takes every row between the column header and the task panel, the
+    /// marker is its last, and the footer and the key line stay on screen.
+    /// The panel keeps its rows while the table can still show the cursor's
+    /// row and the marker beside it, and goes whole on the 22-row pane,
+    /// where the table takes its rows back. Fails before the change: the
+    /// panel gave way to every table that did not fit whole, so the 38-row
+    /// and 30-row panes drew none.
     #[test]
     fn a_full_board_scrolls_its_table_under_the_cursor() {
         let (repo, _root_guard) = fixture("board-full-scrolls");
-        let cases: [(&str, usize, &[&str]); 5] = [
+        let cases: [(&str, usize, &[&str], bool); 6] = [
             (
                 "cart-empty-state",
-                30,
+                38,
                 &[
                     "",
                     "▌cart",
@@ -18980,10 +18997,11 @@ mod tests {
                     "  checkout-receipt",
                     "↓ 26 tasks below",
                 ],
+                true,
             ),
             (
                 "search-ranking",
-                30,
+                38,
                 &[
                     "▌billing",
                     "  invoice-email",
@@ -18997,10 +19015,11 @@ mod tests {
                     "▸ search-ranking",
                     "↑ 7 tasks above · ↓ 18 tasks below",
                 ],
+                true,
             ),
             (
                 "infra-backup",
-                30,
+                38,
                 &[
                     "▌reports",
                     "  report-csv",
@@ -19014,17 +19033,29 @@ mod tests {
                     "total",
                     "↑ 26 tasks above",
                 ],
+                true,
             ),
+            // Three rows left beside the panel: the band, the cursor's row
+            // and the marker.
+            (
+                "cart-empty-state",
+                30,
+                &["▌cart", "▸ cart-empty-state", "↓ 30 tasks below"],
+                true,
+            ),
+            // Three rows in all, too few for the panel's eight beside them,
+            // so the panel goes and the table keeps all three.
             (
                 "cart-empty-state",
                 22,
                 &["▌cart", "▸ cart-empty-state", "↓ 30 tasks below"],
+                false,
             ),
             // The view starts on cart's total line, below cart's band, so
             // the band is pinned in the total line's place.
             (
                 "invoice-pdf",
-                30,
+                38,
                 &[
                     "▌cart",
                     "",
@@ -19038,9 +19069,10 @@ mod tests {
                     "▸ invoice-pdf",
                     "↑ 3 tasks above · ↓ 24 tasks below",
                 ],
+                true,
             ),
         ];
-        for (cursor, height, expected) in cases {
+        for (cursor, height, expected, panel) in cases {
             let frame = full_frame(&repo, cursor, height);
             let drawn: Vec<String> = table_rows(&frame).iter().map(|l| read_row(l)).collect();
             assert_eq!(
@@ -19057,11 +19089,17 @@ mod tests {
                     && frame.iter().any(|l| l.contains("nightly-audit")),
                 "the slots and the jobs stay: {frame:#?}"
             );
-            assert!(
-                !frame
+            assert_eq!(
+                frame
                     .iter()
-                    .any(|l| l.contains("details current selected task")),
-                "the task panel gives way to a table that does not fit: {frame:#?}"
+                    .any(|l| l.contains(&format!("details current selected task · {cursor}"))),
+                panel,
+                "cursor {cursor}, {height} rows: {frame:#?}"
+            );
+            assert_eq!(
+                frame.iter().any(|l| l.trim() == "╰─"),
+                panel,
+                "the panel is drawn whole or not at all: {frame:#?}"
             );
         }
     }
@@ -19078,7 +19116,7 @@ mod tests {
             .iter()
             .flat_map(|(group, ids)| ids.iter().map(move |id| (*group, *id)))
             .collect();
-        for height in [21, 22, 25, 30, 40] {
+        for height in [21, 22, 25, 28, 29, 30, 40] {
             for (k, (_, cursor)) in ids.iter().enumerate() {
                 let rows = table_rows(&full_frame(&repo, cursor, height));
                 let drawn: Vec<String> = rows.iter().map(|l| read_row(l)).collect();
@@ -19133,6 +19171,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// At the exact pane height where the task panel stops fitting beside
+    /// the cursor's row and the marker, the panel goes whole and the table
+    /// takes its eight rows back, and one row taller it is drawn whole over
+    /// a table of those two rows. Neither frame is taller than the pane, so
+    /// the terminal never scrolls. Fails before the change: neither pane
+    /// drew a panel, and the 29-row one gave the table ten rows.
+    #[test]
+    fn the_task_panel_goes_whole_where_the_cursor_and_marker_no_longer_fit() {
+        let (repo, _root_guard) = fixture("board-full-panel-edge");
+        // Eighteen fixed rows, the one `clamp_rows` holds back, and the
+        // panel's eight leave two rows for the table at 29.
+        let kept = full_frame(&repo, "search-ranking", 29);
+        assert_eq!(kept.len(), 28, "{kept:#?}");
+        assert_eq!(
+            table_rows(&kept)
+                .iter()
+                .map(|l| read_row(l))
+                .collect::<Vec<_>>(),
+            ["▸ search-ranking", "↑ 12 tasks above · ↓ 18 tasks below"],
+            "{kept:#?}"
+        );
+        let opening = kept
+            .iter()
+            .position(|l| l == " ╭─ details current selected task · search-ranking")
+            .unwrap_or_else(|| panic!("{kept:#?}"));
+        assert_eq!(kept[opening + 6], " ╰─", "{kept:#?}");
+
+        let dropped = full_frame(&repo, "search-ranking", 28);
+        assert_eq!(dropped.len(), 27, "{dropped:#?}");
+        assert!(
+            !dropped
+                .iter()
+                .any(|l| l.contains("details current selected task") || l.trim() == "╰─"),
+            "{dropped:#?}"
+        );
+        let rows: Vec<String> = table_rows(&dropped).iter().map(|l| read_row(l)).collect();
+        assert_eq!(rows.len(), 9, "{dropped:#?}");
+        assert!(rows.contains(&"▸ search-ranking".to_string()), "{rows:#?}");
+        assert!(rows.last().unwrap().starts_with('↑'), "{rows:#?}");
+        assert!(
+            dropped.last().unwrap().contains("[o] options"),
+            "{dropped:#?}"
+        );
     }
 
     /// A pane no taller than the lockup, the footer and the key line leaves
@@ -19498,8 +19581,8 @@ mod tests {
     }
 
     /// The dispatch tab scrolls the same table inside its box: the marker
-    /// and the cursor's row are drawn above the bottom border, and the key
-    /// line under it.
+    /// and the cursor's row are drawn above the task panel, the panel above
+    /// the bottom border, and the key line under it.
     #[test]
     fn the_dispatch_tab_scrolls_a_full_board_inside_its_box() {
         let (repo, _root_guard) = fixture("board-full-hosted");
@@ -19516,11 +19599,14 @@ mod tests {
         );
         let inside = |text: &str| frame.iter().any(|l| l.starts_with('│') && l.contains(text));
         assert!(inside("▸ search-ranking"), "{frame:#?}");
-        assert!(inside("▌billing"), "{frame:#?}");
+        assert!(inside("▌search"), "{frame:#?}");
         // One row more than the 30-row pane `spoolway dispatch` draws in:
         // the box has no top margin over the lockup.
-        assert!(inside("↑ 6 tasks above · ↓ 18 tasks below"), "{frame:#?}");
+        assert!(inside("↑ 11 tasks above · ↓ 18 tasks below"), "{frame:#?}");
         assert!(inside("nightly-audit"), "{frame:#?}");
-        assert!(!inside("details current selected task"), "{frame:#?}");
+        assert!(
+            inside("╭─ details current selected task · search-ranking") && inside("╰─ "),
+            "{frame:#?}"
+        );
     }
 }

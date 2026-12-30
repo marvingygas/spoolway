@@ -407,13 +407,14 @@ first task stacks onto another group's own last task reads `▌<group>  after <g
 
 ### A full board
 
-When the queue has more rows than the pane can show, [the task panel](#the-task-panel) gives way
-first. It shows only when the whole task table fits and leaves rows for all of the panel, which is
-never cut short. The wordmark, the column header, the slots, the jobs and the key line keep their
-rows.
+When the queue has more rows than the pane can show, the task table scrolls under the cursor, in
+`spoolway dispatch` and in the dispatch tab alike. [The task panel](#the-task-panel) keeps its
+rows under the table, and so do the wordmark, the column header, the slots, the jobs and the key
+line. The table takes every row left between the column header and the panel.
 
-A table that still does not fit scrolls under the cursor, in `spoolway dispatch` and in the
-dispatch tab alike. It takes every row between the column header and the rule. The view keeps
+The panel is never cut short. On a pane too short for the table to show the cursor's row and its
+marker beside the panel, the panel is left off whole, with no bracket line drawn. The table then
+takes every row between the column header and the rule. The view keeps
 the cursor's row on screen, and the total line under it when the cursor is on a group's last
 task. `↑` and `↓` walk every task, so every task can be reached and seen.
 
