@@ -8939,13 +8939,16 @@ fn open_highlighted(repo: &Repo, groups: &[Group], state: &ScreenState) -> Mode 
 /// group none of whose tasks names a plan any more gets nothing done. Each
 /// distinct page opens once, in the order the group lists its tasks, since
 /// tasks of one group almost always share a page and a tab per task would
-/// open the same page several times over.
+/// open the same page several times over — see
+/// [`super::pending::plans_of`], the rule the board's collapsed group opens
+/// its plans by too.
 ///
 /// A page that does not open does not stop the others. A page that is gone,
 /// or a machine with no opener, comes back as one [`Mode::Outcome`] popup
 /// titled `open plan`, for the reason [`open_highlighted`] gives: each
 /// failed page's own text, in task order, a blank line between them, so a
-/// single failure reads exactly as [`crate::browser::open_plan`] words it.
+/// single failure reads exactly as [`crate::browser::open_plan`] words it —
+/// see [`super::pending::open_plans`].
 ///
 /// A plan row whose page is gone gets nothing done either: the row leaves
 /// on the next read, and the popup for a gone page tells a person to fix
@@ -8969,26 +8972,13 @@ fn open_highlighted_plan(groups: &[Group], state: &ScreenState) -> Mode {
     let Some(tasks) = highlighted_tasks(groups, state) else {
         return Mode::Browsing;
     };
-    let mut plans: Vec<String> = Vec::new();
-    for plan in tasks
-        .iter()
-        .filter_map(|task| super::pending::plan_of(&task.path))
-    {
-        if !plans.contains(&plan) {
-            plans.push(plan);
-        }
-    }
-    let refusals: Vec<String> = plans
-        .iter()
-        .filter_map(|plan| crate::browser::open_plan(plan))
-        .map(|notice| notice.text)
-        .collect();
-    if refusals.is_empty() {
-        return Mode::Browsing;
-    }
-    Mode::Outcome {
-        notice: crate::screen::Notice::new("open plan", refusals.join("\n\n")),
-        routines: None,
+    let plans = super::pending::plans_of(tasks.iter().map(|task| task.path.as_path()));
+    match super::pending::open_plans(&plans) {
+        None => Mode::Browsing,
+        Some(notice) => Mode::Outcome {
+            notice,
+            routines: None,
+        },
     }
 }
 
