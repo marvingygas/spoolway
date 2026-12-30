@@ -442,9 +442,8 @@ task. `↑` and `↓` walk every task, so every task can be reached and seen.
 The table's last row is a marker counting the tasks out of view, such as `↑ 7 tasks above · ↓ 18
 tasks below`. It counts task rows only, never group lines, total lines or blank rows. A collapsed
 group above or below the view adds all its tasks, as if it were expanded. One on screen adds
-nothing. It names
-one side alone when tasks are hidden on that side only, and it is left off when no task is
-hidden. On a narrow pane it shortens to `↑ 7 above · ↓ 18 below`, then to `↑ 7 · ↓ 18`.
+nothing. It names one side alone when tasks are hidden on that side only, and it is left off when
+no task is hidden. On a narrow pane it shortens to `↑ 7 above · ↓ 18 below`, then to `↑ 7 · ↓ 18`.
 
 When the view starts partway through a group, that group's `▌<group>` line is drawn on the
 view's first row, in place of a task or the group's total line. A task it covers counts as
@@ -650,9 +649,9 @@ tab. `[r] resume` joins it, between the `enter` pair and `[o] options`, only whi
 cursor sits on a row it can resume. `[f] focus` follows it, between `[r] resume` and `[o] options`,
 only while the cursor's row has a pane `f` can bring forward. `[c] collapse all` follows
 `[o] options` while the board has a named group, and reads `[c] expand all` while every named
-group is collapsed. `[u] update config` joins it, after those and before
-`[q] quit`, only while a dispatcher holds the lock and the `config changed` line is up. On an empty board it sits between `enter` and `q`. It is drawn in normal
-text, and every other pair on the line is dim.
+group is collapsed. `[u] update config` joins it, after those and before `[q] quit`, only while a
+dispatcher holds the lock and the `config changed` line is up. On an empty board it sits between
+`enter` and `q`. It is drawn in normal text, and every other pair on the line is dim.
 
 The `enter` pair shows only while `enter` would start or stop dispatching. While a menu, a panel
 or a popup that reads keys is open, such as the stop popup, `enter` answers that instead, so the
@@ -665,7 +664,7 @@ been asked to stop, `enter` does nothing until it has gone, so the pair is off t
 |---|---|
 | `↑` `↓` | Move the cursor. It starts on the first row of the first group and walks every row the board draws, done ones included. If its row leaves the board, such as its group finishing, the cursor falls back to the first row with no key pressed. |
 | `←` `→` | Collapse the cursor's group into one row, or expand the collapsed group under the cursor again. `↑` and `↓` stop once on a collapsed row. See [Reading the state](#reading-the-state). |
-| `c` | Collapse every named group into one row, or expand them all when every one is already collapsed. A cursor on a task row moves onto its group's collapsed row. See [Reading the state](#reading-the-state). |
+| `c` | Collapse every named group into one row, or expand them all when every one is already collapsed. A cursor on a task row of a named group moves onto that group's collapsed row. A cursor in the `no group` block stays where it is. See [Reading the state](#reading-the-state). |
 | `o` | Open the options menu of the row under the cursor. See [Options menu](#options-menu). |
 | `f` | Bring the pane of the row under the cursor in front of you. Does nothing while `[f] focus` is not on the key line. See [Focus](#focus). |
 | `r` | Open the resume picker for a paused or blocked row whose dependencies have finished. The picker lists every step the task runs, preselects the natural next step, and `enter` resumes the task there. A row parked before it ever started resumes at once with no picker. A `hook_failed` row also resumes at once and runs its hook again. See [Resume picker](#resume-picker). |
