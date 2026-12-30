@@ -414,11 +414,11 @@ pub struct Board {
     /// pressed. `None` again only once the board has nothing left to show at
     /// all.
     cursor: Option<String>,
-    /// The groups `←` has collapsed into one row each, by name — see
+    /// The groups `←` or `c` has collapsed into one row each, by name — see
     /// [`view::table_laid_out`]. Held in the board's memory only, so a group
     /// stays collapsed through every reading, however its tasks move, until
-    /// `→` expands it: one that expanded by itself as a task paused would
-    /// move rows a person was not looking at. A cursor on one of these
+    /// `→` or `c` expands it: one that expanded by itself as a task paused
+    /// would move rows a person was not looking at. A cursor on one of these
     /// groups always names the group's first task — see
     /// [`Board::settle_cursor`].
     collapsed: BTreeSet<String>,
@@ -860,6 +860,30 @@ impl Board {
         }
     }
 
+    /// `c`: collapse every named group on the board into one row each, or
+    /// expand every group when [`groups_folded`] finds them all collapsed
+    /// already. One action rather than a mode: a group that reaches the board
+    /// afterwards arrives expanded. Expanding forgets every collapsed group,
+    /// on the board or not, so none folds again by itself later. A cursor on
+    /// a task row moves onto its own group's collapsed row, which
+    /// [`Board::settle_cursor`] sees to: left on a row the table no longer
+    /// draws, it would mark nothing. A no-op on a board with no named group.
+    fn toggle_all_groups(&mut self) {
+        let Some(snapshot) = self.current.as_ref() else {
+            return;
+        };
+        match groups_folded(&snapshot.rows, &self.collapsed) {
+            None => return,
+            Some(true) => self.collapsed.clear(),
+            Some(false) => {
+                let named = snapshot.rows.iter().map(Row::group);
+                let named = named.filter(|group| *group != NO_GROUP);
+                self.collapsed.extend(named.map(str::to_string));
+            }
+        }
+        self.settle_cursor();
+    }
+
     /// The group of the cursor's task in the last reading, `None` with no
     /// cursor or with the task gone from it.
     fn cursor_group(&self) -> Option<String> {
@@ -1099,6 +1123,7 @@ impl Board {
             Key::Down => self.cursor = shift_cursor(&self.drawn, self.cursor.as_deref(), 1),
             Key::Left => self.collapse_cursor_group(),
             Key::Right => self.expand_cursor_group(),
+            Key::Char('c') => self.toggle_all_groups(),
             Key::Char('o') => self.open_options(repo, pipelines)?,
             Key::Char('r') => self.resume_cursor(repo, pipelines)?,
             Key::Char('f') => self.focus_cursor(repo, pipelines)?,
@@ -4255,6 +4280,20 @@ fn on_collapsed_row(rows: &[Row], collapsed: &BTreeSet<String>, id: &str) -> boo
         .is_some_and(|row| row.group() != NO_GROUP && collapsed.contains(row.group()))
 }
 
+/// Whether every named group among `rows` is collapsed: what `c` does next
+/// and what the key line calls it — see [`Board::toggle_all_groups`]. `None`
+/// with no named group on the board, where `c` has nothing to fold; the
+/// `no group` block never counts, having no row to fold into.
+fn groups_folded(rows: &[Row], collapsed: &BTreeSet<String>) -> Option<bool> {
+    let mut named = rows
+        .iter()
+        .map(Row::group)
+        .filter(|group| *group != NO_GROUP)
+        .peekable();
+    named.peek()?;
+    Some(named.all(|group| collapsed.contains(group)))
+}
+
 /// The stop `id` stands on among `rows`: its own row, or, for a task a
 /// collapsed group hides, that group's first task — see [`cursor_stops`].
 /// `id` itself for a task not in `rows`, which `shift_cursor` already treats
@@ -5245,9 +5284,12 @@ fn paint_at(
     // it quits — see `crate::screen::shell::quit_hint` — and so does `enter`,
     // the one place it starts or stops dispatching, and only while pressing
     // it would: not under a menu or popup that reads keys, nor once a stop
-    // has been asked — see [`enter_hint`]. `[u] update config` sits between
-    // `[o] options` and `q` while a dispatcher holds the lock and a reload
-    // has something to load, drawn out of the dim — see [`update_hint`].
+    // has been asked — see [`enter_hint`]. `[c] collapse all`, or `[c]
+    // expand all` once every named group is collapsed, follows `[o] options`
+    // while the board has a named group to fold — see [`groups_folded`].
+    // `[u] update config` sits between that and `q` while a dispatcher
+    // holds the lock and a reload has something to load, drawn out of the
+    // dim — see [`update_hint`].
     let on_collapsed = cursor.is_some_and(|id| on_collapsed_row(&snapshot.rows, collapsed, id));
     let selected = cursor.filter(|_| !on_collapsed);
     let resumable = selected
@@ -5266,12 +5308,18 @@ fn paint_at(
         true => &[],
         false => &[("o", "options")],
     };
+    let fold: &[(&str, &str)] = match groups_folded(&snapshot.rows, collapsed) {
+        None => &[],
+        Some(false) => &[("c", "collapse all")],
+        Some(true) => &[("c", "expand all")],
+    };
     let enter = enter_hint(phase, takes_enter);
     let keys = [
         enter.as_slice(),
         resume,
         focus,
         options,
+        fold,
         update_hint(phase, &snapshot.waiting),
         crate::screen::shell::quit_hint(),
     ]
@@ -9450,7 +9498,10 @@ mod tests {
         board.cursor = Some("login".to_string());
         let running = frame(&mut board);
         let keys = running.lines().last().unwrap().trim();
-        assert_eq!(keys, "[enter] start dispatching   [o] options", "{running}");
+        assert_eq!(
+            keys, "[enter] start dispatching   [o] options   [c] collapse all",
+            "{running}"
+        );
 
         board.cursor = Some("logout".to_string());
         let held = frame(&mut board);
@@ -9463,7 +9514,7 @@ mod tests {
         );
         let keys = held.lines().last().unwrap().trim();
         assert_eq!(
-            keys, "[enter] start dispatching   [r] resume   [o] options",
+            keys, "[enter] start dispatching   [r] resume   [o] options   [c] collapse all",
             "{held}"
         );
         assert!(
@@ -9473,8 +9524,8 @@ mod tests {
     }
 
     /// `[u] update config` is offered while a dispatcher holds the lock and
-    /// a reload has something to load, after `[o] options` and before
-    /// `[q] quit`, on a board with rows and on an empty one alike. It goes
+    /// a reload has something to load, after `[o] options` and `[c] collapse
+    /// all` and before `[q] quit`, on a board with rows and on an empty one alike. It goes
     /// once nothing holds the lock, and is never drawn while nothing waits.
     /// Fails before the change: a held lock alone drew the pair.
     #[test]
@@ -9518,18 +9569,19 @@ mod tests {
         board.cursor = Some("login".to_string());
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [q] quit"
+            "[enter] start dispatching   [o] options   [c] collapse all   [q] quit"
         );
 
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [u] update config   [q] quit"
+            "[enter] start dispatching   [o] options   [c] collapse all   \
+             [u] update config   [q] quit"
         );
         assert!(board.offers_update());
         assert_eq!(
             keys(&mut board, None),
-            "[enter] start dispatching   [o] options   [q] quit"
+            "[enter] start dispatching   [o] options   [c] collapse all   [q] quit"
         );
         assert!(!board.offers_update());
         let task = repo.task("login").unwrap();
@@ -9942,7 +9994,8 @@ mod tests {
         let busy = board.frame(&repo, &pipelines, watching).unwrap();
         assert!(
             busy.contains(&format!(
-                "{DIM} [enter] start dispatching{GUTTER}[o] options{GUTTER}{lit}{RESET}"
+                "{DIM} [enter] start dispatching{GUTTER}[o] options{GUTTER}\
+                 [c] collapse all{GUTTER}{lit}{RESET}"
             )),
             "{busy:?}"
         );
@@ -12518,6 +12571,138 @@ mod tests {
         board.cursor = Some("loose".to_string());
         board.on_key(&repo, &pipelines, Key::Left).unwrap();
         assert!(board.collapsed.is_empty());
+    }
+
+    /// `c` collapses every named group at once, a group `←` folded already
+    /// among them, and moves a cursor on a task row onto its own group's
+    /// collapsed row, since the task's own row is no longer drawn. With every
+    /// group collapsed, `c` expands them all and the cursor stays on that
+    /// group's first task. The unnamed block is never collapsed, and a cursor
+    /// in it stays where it is. `c` is no mode: a group queued after it
+    /// arrives expanded, and the next `c` collapses it with the rest. Fails
+    /// before the change: `c` did nothing.
+    #[test]
+    fn c_collapses_every_group_then_expands_them_all() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("collapse-all-groups");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        add_to(&repo, "logout", &["login"], Some("implement"), Some("auth"));
+        add_to(&repo, "charge", &[], Some("implement"), Some("billing"));
+        add_to(
+            &repo,
+            "refund",
+            &["charge"],
+            Some("implement"),
+            Some("billing"),
+        );
+        add_to(&repo, "loose", &[], None, None);
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        let auth_and_billing = BTreeSet::from(["auth".to_string(), "billing".to_string()]);
+
+        let mut board = Board::for_test();
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.cursor = Some("charge".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        board.cursor = Some("logout".to_string());
+
+        board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
+        assert_eq!(board.collapsed, auth_and_billing);
+        assert_eq!(
+            board.cursor.as_deref(),
+            Some("login"),
+            "the cursor moves onto its own group's collapsed row"
+        );
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(
+            frame.lines().any(|line| line.starts_with("▸▌auth")),
+            "{frame}"
+        );
+        assert!(
+            frame.lines().any(|line| line.starts_with("▹▌billing")),
+            "{frame}"
+        );
+        assert!(frame.contains("loose"), "{frame}");
+        for hidden in ["logout", "refund"] {
+            assert!(!frame.contains(hidden), "{hidden}: {frame}");
+        }
+
+        board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
+        assert!(board.collapsed.is_empty());
+        assert_eq!(board.cursor.as_deref(), Some("login"));
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        for shown in ["logout", "refund"] {
+            assert!(frame.contains(shown), "{shown}: {frame}");
+        }
+
+        board.cursor = Some("loose".to_string());
+        board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
+        assert_eq!(board.collapsed, auth_and_billing);
+        assert_eq!(board.cursor.as_deref(), Some("loose"));
+
+        add_to(&repo, "export", &[], Some("implement"), Some("reports"));
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(frame.contains("export"), "arrives expanded: {frame}");
+        board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
+        assert!(board.collapsed.contains("reports"));
+        assert!(!board.collapsed.contains(NO_GROUP));
+    }
+
+    /// The key line offers `[c] collapse all` right after `[o] options`
+    /// while any named group is open, and `[c] expand all` once every one is
+    /// collapsed, a cursor on a collapsed row drawing it with no `[o]`
+    /// before it. A board whose every task is in the unnamed block has
+    /// nothing to fold and draws no `[c]` at all. Fails before the change:
+    /// the key line never named `c`.
+    #[test]
+    fn the_key_hint_names_c_by_what_it_would_do() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("key-hint-collapse-all");
+        let pipelines = Pipelines::builtin();
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        let mut board = Board::for_test();
+        let keys = |board: &mut Board| {
+            let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+            frame.lines().last().unwrap().trim().to_string()
+        };
+
+        add_to(&repo, "loose", &[], None, None);
+        board.cursor = Some("loose".to_string());
+        assert_eq!(
+            keys(&mut board),
+            "[enter] start dispatching   [o] options",
+            "no named group, nothing to fold"
+        );
+
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        add_to(&repo, "charge", &[], Some("implement"), Some("billing"));
+        assert_eq!(
+            keys(&mut board),
+            "[enter] start dispatching   [o] options   [c] collapse all"
+        );
+        board.cursor = Some("login".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert_eq!(
+            keys(&mut board),
+            "[enter] start dispatching   [c] collapse all",
+            "one group of two still open"
+        );
+        board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
+        assert_eq!(
+            keys(&mut board),
+            "[enter] start dispatching   [c] expand all"
+        );
+        board.cursor = Some("loose".to_string());
+        assert_eq!(
+            keys(&mut board),
+            "[enter] start dispatching   [o] options   [c] expand all"
+        );
     }
 
     /// A group finishing takes its last row off the board entirely — see
@@ -19390,6 +19575,78 @@ mod tests {
                 .trim_end()
                 .to_string(),
         }
+    }
+
+    /// A collapsed group out of view adds every one of its tasks to the
+    /// marker, the same count it would add expanded, and one on screen adds
+    /// none: the marker counts tasks, never the rows drawn for them.
+    #[test]
+    fn a_collapsed_group_out_of_view_counts_all_its_tasks() {
+        let (repo, _root_guard) = fixture("board-full-collapsed-counts");
+        let frame = |cursor: &str, collapsed: &[&str]| {
+            let collapsed = collapsed.iter().map(|group| group.to_string()).collect();
+            let frame = paint_at(
+                &repo,
+                &Pipelines::builtin(),
+                false,
+                true,
+                &full_board(),
+                Some(cursor),
+                &collapsed,
+                None,
+                None,
+                Some(38),
+            );
+            let lines: Vec<String> = strip(&frame).lines().map(str::to_string).collect();
+            // A collapsed row reads as its mark and group, which
+            // `read_row` has no case for.
+            let row = |line: &String| match line.starts_with(['▸', '▹']) {
+                true => line.split("  ").next().unwrap().to_string(),
+                false => read_row(line),
+            };
+            table_rows(&lines).iter().map(row).collect::<Vec<_>>()
+        };
+        // Below the view, `reports` and `infra` still count all six of
+        // their tasks: 31 on the board, 5 drawn, as with neither collapsed.
+        assert_eq!(
+            frame("cart-empty-state", &["reports", "infra"]),
+            [
+                "",
+                "▌cart",
+                "▸ cart-empty-state",
+                "  cart-totals",
+                "  cart-discounts",
+                "total",
+                "",
+                "▌checkout",
+                "  checkout-charge",
+                "  checkout-receipt",
+                "↓ 26 tasks below",
+            ]
+        );
+        // On screen, `checkout`'s one row stands for its three tasks, so
+        // none of them is counted below: 31 less cart's and checkout's 6.
+        assert_eq!(
+            frame("cart-empty-state", &["checkout"]),
+            [
+                "",
+                "▌cart",
+                "▸ cart-empty-state",
+                "  cart-totals",
+                "  cart-discounts",
+                "total",
+                "",
+                "▹▌checkout",
+                "",
+                "▌billing",
+                "↓ 25 tasks below",
+            ]
+        );
+        // Above the view, `cart` and `checkout` still count all six.
+        assert_eq!(
+            frame("infra-backup", &["cart", "checkout"]).last().unwrap(),
+            "↑ 26 tasks above"
+        );
     }
 
     /// Six frames of the full board, on 38-row panes with the cursor at the
