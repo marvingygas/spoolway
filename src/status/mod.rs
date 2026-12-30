@@ -7967,6 +7967,17 @@ mod tests {
     }
     use crate::status::view::{GUTTER, Move, OSC8, RecentEvent, ST, ticker};
 
+    /// The shipped pipelines minus their `blocked` step. Every run is
+    /// unattended, so a block is parked for a person only where no `blocked`
+    /// step stages a lane for it, which a pipeline built by hand can lack.
+    fn unstaffed_builtin() -> Pipelines {
+        let mut pipelines = Pipelines::builtin();
+        for pipeline in pipelines.pipelines.values_mut() {
+            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
+        }
+        pipelines
+    }
+
     // ---- Unqueuing a started task ----
 
     /// Only a task parked on `paused`, `blocked` or `hook_failed` counts as
@@ -8570,7 +8581,7 @@ mod tests {
     #[test]
     fn the_next_column_names_a_step_for_a_moving_task_and_a_reason_for_a_stuck_one() {
         let (repo, _root_guard) = fixture("next-column");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "login", &[], Some("implement"));
         add(&repo, "sessions", &["login"], None);
 
@@ -11663,7 +11674,7 @@ mod tests {
     fn a_stopped_rows_step_names_the_step_the_stop_came_from() {
         use crate::pipeline::{BLOCKED, PAUSED};
         let (repo, _root_guard) = fixture("stopped-row-origin");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         let stop = |id: &str, then: &dyn Fn(&mut crate::task::Task)| {
             add_to(&repo, id, &[], Some("implement"), Some(id));
             let mut task = repo.task(id).unwrap();
@@ -11672,7 +11683,7 @@ mod tests {
             task.save().unwrap();
         };
 
-        // Attended, review blocked: nobody staffs `blocked` here.
+        // Review blocked: nobody staffs `blocked` here.
         stop("add-api", &|task| {
             task.front.blocked_from = Some("review".into());
             task.set_stage(BLOCKED, None);
@@ -11819,12 +11830,12 @@ mod tests {
         assert_eq!(row.stage, crate::pipeline::BLOCKED);
     }
 
-    /// An attended block reads OUT, COST and TIME at the step it blocked
+    /// A block no lane staffs reads OUT, COST and TIME at the step it blocked
     /// from, the same step STEP names: no lane banks under `blocked` there.
     #[test]
-    fn an_attended_blocked_rows_figures_read_the_step_it_blocked_from() {
+    fn an_unstaffed_blocked_rows_figures_read_the_step_it_blocked_from() {
         let (repo, _root_guard) = fixture("blocked-row-reads-its-own-step");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add_to(&repo, "add-api", &[], Some("review"), Some("add-api"));
         let mut task = repo.task("add-api").unwrap();
         task.front.blocked_from = Some("review".into());
@@ -15065,7 +15076,7 @@ mod tests {
     #[test]
     fn a_parked_blocked_row_is_resumable_by_the_same_rule_as_a_paused_one() {
         let (repo, _root_guard) = fixture("resume-blocked");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -15176,7 +15187,7 @@ mod tests {
     #[test]
     fn a_blocked_rows_resume_hint_names_the_step_resume_goes_to() {
         let (repo, _root_guard) = fixture("blocked-hint-matches-resume");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -15211,7 +15222,7 @@ mod tests {
     #[test]
     fn a_parked_block_not_yet_resumable_names_the_same_step_as_when_ready() {
         let (repo, _root_guard) = fixture("blocked-not-ready");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "base", &[], None);
         add(&repo, "wall", &["base"], None);
         let mut task = repo.task("wall").unwrap();
@@ -15260,7 +15271,7 @@ mod tests {
     #[test]
     fn r_on_a_resumable_blocked_row_unblocks_it() {
         let (repo, _root_guard) = fixture("resume-key-unblock");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -16482,12 +16493,13 @@ mod tests {
         std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
         assert_eq!(waiting().0, Vec::<String>::new());
 
-        // `config.toml` is read again once it changes: the lock records the
-        // mode it started in, and the file now says the other one.
+        // `config.toml` is read again once it changes: the snapshot records
+        // the model the unblocker started with, and the file now names
+        // another.
         let mut config = repo.config.clone();
-        config.unattended.enabled = !config.unattended.enabled;
+        config.unattended.blocked_model = "another-model".into();
         config.save(&repo.root).unwrap();
-        assert_eq!(waiting().1, vec!["unattended.enabled".to_string()]);
+        assert_eq!(waiting().1, vec!["unattended.blocked_model".to_string()]);
     }
 
     /// A `config.toml` that could not be read when a reading cached it is read
@@ -16499,7 +16511,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (repo, _root_guard) = fixture("reading-sees-chmod");
         let mut config = repo.config.clone();
-        config.unattended.enabled = !config.unattended.enabled;
+        config.unattended.blocked_model = "another-model".into();
         config.save(&repo.root).unwrap();
         let file = crate::config::Config::path_in(&repo.root);
         let pipelines = Pipelines::builtin();
@@ -16517,7 +16529,7 @@ mod tests {
         }
         assert_eq!(keys(), Vec::<String>::new());
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(keys(), vec!["unattended.enabled".to_string()]);
+        assert_eq!(keys(), vec!["unattended.blocked_model".to_string()]);
     }
 
     /// A row's NEXT — the board's column and `queue list`'s — names the step
@@ -17866,7 +17878,7 @@ mod tests {
     #[test]
     fn the_step_column_reads_blocked_for_a_teardown_hold() {
         let (repo, _root_guard) = fixture("teardown-held-step-column");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         for (id, from) in [("t3", "done"), ("t5", "handover")] {
             add_to(&repo, id, &[], Some(from), Some(id));
             let mut task = repo.task(id).unwrap();
@@ -19602,7 +19614,7 @@ mod tests {
     #[test]
     fn r_enter_lands_each_kind_of_hold_on_its_next_step() {
         let (repo, _root_guard) = fixture("picker-next-roads");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
 
         add_to(&repo, "gate", &[], None, Some("gate"));
         caught_at_step(&repo, "gate", "review", "pass");
@@ -19712,7 +19724,7 @@ mod tests {
     fn a_blocked_tasks_picker_ends_with_a_done_row_that_closes_it() {
         let (repo, _root_guard) = fixture("picker-close");
         crate::mux::force_headless_for_test();
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "b-noop", &[], None);
         let mut task = repo.task("b-noop").unwrap();
         task.set_stage("handover", None);
@@ -19958,7 +19970,7 @@ mod tests {
     #[test]
     fn enter_on_a_picker_whose_task_moved_on_refuses() {
         let (repo, _root_guard) = fixture("picker-stale");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("review".into());

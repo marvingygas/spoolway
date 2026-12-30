@@ -5013,6 +5013,16 @@ mod tests {
         pipelines
     }
 
+    /// `pipelines` with the `blocked` step `Pipelines::assemble` gives every
+    /// pipeline a real run loads, which a pipeline parsed by hand lacks. Every
+    /// run is unattended, so a block on one without it has no lane to go to.
+    fn staffed(mut pipelines: Pipelines) -> Pipelines {
+        for pipeline in pipelines.pipelines.values_mut() {
+            crate::pipeline::materialise_blocked(pipeline, &Config::default().unattended);
+        }
+        pipelines
+    }
+
     /// `implement`, `review` and `document` in a row ending on `done`, with
     /// `blocked` staffed, for the roads that hold an unblocker's pass.
     fn held_pass_pipelines() -> Pipelines {
@@ -5082,7 +5092,7 @@ mod tests {
     fn a_pass_from_a_lane_whose_worktree_is_gone_blocks_the_task() {
         let (repo, _root_guard) = fixture("report-vanished-worktree");
         add(&repo, "gone", &[]);
-        let pipelines = work_pipelines();
+        let pipelines = staffed(work_pipelines());
         let mut task = queued(&repo, "gone");
         task.set_stage("work", None);
         task.front.worktree_path = Some(repo.root.join("no-such-worktree"));
@@ -8678,35 +8688,6 @@ mod tests {
         assert_eq!(queued(&repo, "stuck").stage(), "work");
     }
 
-    /// And attended, the same gated step parks in front of the person it is
-    /// written for.
-    #[test]
-    fn a_gated_step_parks_for_the_person_it_is_written_for() {
-        let (repo, _root_guard) = fixture("attended-gate");
-        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
-        git(&["config", "user.email", "t@example.com"]);
-        git(&["config", "user.name", "t"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
-        add(&repo, "stuck", &[]);
-
-        let yaml = "steps:\n  \
-             - id: work\n    agent: pi\n    gate: true\n    on_pass: done\n";
-        let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert(
-            "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
-        );
-
-        let mut task = queued(&repo, "stuck");
-        task.set_stage("work", None);
-        task.save().unwrap();
-
-        report_outcome(&repo, &pipelines, "stuck", Outcome::Block);
-        let task = queued(&repo, "stuck");
-        assert_eq!(task.stage(), "blocked");
-        assert_eq!(task.front.blocked_from.as_deref(), Some("work"));
-    }
-
     /// A pipeline for one bounded loop — `work` fails to `retry`, `retry`
     /// passes back — with `retry`'s own arrival limit spelled out. The budget
     /// sits on `retry` because `retry` is what `work` arrives back at; the
@@ -8736,7 +8717,7 @@ mod tests {
     fn a_spent_budget_parks_the_task_on_blocked() {
         let (repo, _root_guard) = fixture("on-max-routes");
         add(&repo, "stuck", &[]);
-        let pipelines = looping_pipelines(1);
+        let pipelines = staffed(looping_pipelines(1));
 
         let mut task = queued(&repo, "stuck");
         task.set_stage("work", None);
@@ -9984,70 +9965,6 @@ mod tests {
             queued(&repo, "ship").stage(),
             "announce",
             "a clean pass must go on by `on_pass`, not to `blocked` off a stale `blocked_from`"
-        );
-    }
-
-    /// A destination `apply_loop_budget` turns into `blocked` is caught the
-    /// same way as a raw `--block`: the schedule holds the failure that spent
-    /// the budget on `paused` rather than letting it land on `blocked` at
-    /// once, and a plain `resume` sends it on to `blocked` all the same.
-    #[test]
-    fn a_tasks_own_gate_at_catches_a_spent_loop_headed_for_blocked() {
-        let (repo, _root_guard) = fixture("gate-at-loop-max");
-        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
-        git(&["config", "user.email", "t@example.com"]);
-        git(&["config", "user.name", "t"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
-        add(&repo, "stuck", &[]);
-
-        // The shipped `default` pipeline, minus its `blocked` step — the same
-        // shape
-        // `a_budget_bound_for_a_person_does_not_bind_an_unattended_run_with_no_staffed_blocked_step`
-        // builds, for an attended run instead, where the bound binds whether
-        // or not a lane staffs `blocked`.
-        let mut pipelines = Pipelines::builtin();
-        for pipeline in pipelines.pipelines.values_mut() {
-            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
-        }
-
-        let spent = implement_limit(&pipelines);
-        let mut task = queued(&repo, "stuck");
-        task.front.gate_at = Some("review".into());
-        task.set_stage("review", None);
-        task.front.arrivals.insert("implement".into(), spent);
-        task.save().unwrap();
-
-        report_outcome(&repo, &pipelines, "stuck", Outcome::Fail);
-        let task = queued(&repo, "stuck");
-        assert_eq!(
-            task.stage(),
-            crate::pipeline::PAUSED,
-            "the schedule catches the spent loop's own `blocked` exit"
-        );
-        assert_eq!(task.front.paused_at.as_deref(), Some("review"));
-        assert_eq!(
-            task.front.blocked_from.as_deref(),
-            Some("review"),
-            "set_blocked_from ran for the loop's own `blocked` exit before the catch"
-        );
-        assert_eq!(task.front.gate_at, None);
-
-        resume(
-            &repo,
-            &pipelines,
-            &crate::cli::ResumeArgs {
-                task: "stuck".into(),
-                stage: None,
-                message: None,
-                skip_hook: false,
-            },
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            queued(&repo, "stuck").stage(),
-            crate::pipeline::BLOCKED,
-            "a caught loop-max goes to `blocked` too, exactly where it would have landed unheld"
         );
     }
 

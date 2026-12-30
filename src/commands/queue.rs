@@ -14109,7 +14109,11 @@ mod tests {
         use crate::status::testutil::{add_to, fixture};
 
         let (repo, _root_guard) = fixture("stopped-json");
-        let pipelines = Pipelines::builtin();
+        // No `blocked` step, so the block is parked for a person.
+        let mut pipelines = Pipelines::builtin();
+        for pipeline in pipelines.pipelines.values_mut() {
+            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
+        }
         add_to(&repo, "gate-it", &[], Some("review"), Some("gate-it"));
         let mut gated = repo.task("gate-it").unwrap();
         gated.front.paused_at = Some("review".into());
