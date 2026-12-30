@@ -54,7 +54,7 @@ The box under the meta line is fixed text. Leave it as it is.
 ## The data block
 
 The block `<script type="application/json" id="data">` holds all the numbers the charts need.
-Replace each `[[slot]]` in it, and keep the result valid JSON: quotes around strings, no trailing
+Replace each `[[slot]]` in it. Keep the result valid JSON: quotes around strings, no trailing
 commas, no comments. Numbers are plain numbers, never strings. **R** means the field must be
 there. **O** means you may leave it out.
 
@@ -71,8 +71,7 @@ points. Each one has:
 - `delta` (R): the change as text, starting with `▲` or `▼`, such as `▼ 12% since the last
   report`. Write `no earlier report` on a first run.
 - `tone` (R): `good` when the change helps the person, `bad` when it hurts, `muted` when it is
-  too small or too new to call. Note that a rise in USD per point is `bad`, and a rise in pass
-  rate is `good`.
+  too small or too new to call. A rise in USD per point is `bad`. A rise in pass rate is `good`.
 - `series` (O): the figure over time as numbers, oldest first, one per run window. Fewer than
   two numbers draws a short dashed line instead of a chart.
 
@@ -110,8 +109,8 @@ chips. The first chip says how many were checked. Then add one chip for each ver
 has rows: drop, lower, merge and keep. Use the class `drop` for Drop, `change` for Lower and
 Merge, and `keep` for Keep.
 
-Then write one `verdict-row` for each verdict that is not Keep, and one for any Keep that needs
-a word, such as a pipeline that ran too few times to judge. Each row has:
+Then write one `verdict-row` for each verdict that is not Keep. Also write one for a Keep that
+needs explaining, such as a pipeline that ran too few times to judge. Each row has:
 
 - Pipeline: its name.
 - Step: the step's name. For a verdict on a whole pipeline, write `<span class="muted">all
@@ -138,7 +137,7 @@ Write one `change-row` for each finding that was applied. Each row has:
 - The date it was applied, `YYYY-MM-DD`.
 - What happened since. This is a chip and a sentence. The chip says `It worked` with the class
   `keep`, `It did not work` with the class `drop`, or `Too early to tell` with no class. The
-  sentence gives the numbers since the change, divided by complexity, and says what the next
+  sentence gives the numbers since the change, divided by complexity. It also says what the next
   report should check.
 
 On a first run there is no earlier report. Delete the heading sentence and the table, and write
@@ -148,10 +147,10 @@ report was applied."
 
 ## The Findings section
 
-Number the findings from 1. The numbers run on across kinds of fix. Group them under one `<h3>`
-for each kind, in this order: Pipeline, Prompt, Config, Template, Skill, Script, Test, Source,
-Docs. Leave out a kind that has no finding. Inside a kind, the finding that saves the most
-comes first.
+Number the findings from 1. Do not restart the numbers for each kind of fix. Group them under
+one `<h3>` for each kind, in this order: Pipeline, Prompt, Config, Template, Skill, Script,
+Test, Source, Docs. Leave out a kind that has no finding. Inside a kind, the finding that saves
+the most comes first.
 
 The `<h4>` of a finding is the change, as an instruction, such as "Remove the e2e step from
 impl". The five parts below it are all required. A reader who does not remember the last report
@@ -167,8 +166,7 @@ must be able to act on the finding without opening anything else.
 - Tasks: the names of the tasks the finding rests on. Name up to three, then write "and N
   more". For a prompt or template finding, quote the lane's own words after the task name.
 
-The page has no Risk, Reward, Saves, Seen in or Check column. Do not add one. The order and the
-words of the finding carry that.
+The page has no Risk, Reward, Saves, Seen in or Check column. Do not add one. The order of the findings shows which saves most, and each finding's words say the rest.
 
 ## Never
 
