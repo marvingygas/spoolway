@@ -61,6 +61,14 @@ there. **O** means you may leave it out.
 The block has three lists: `tiles`, `expensive` and `pipelines`. A list may be empty. An empty
 list draws nothing.
 
+Add two more fields on a new line right after the opening `{`, with Edit. The page script
+ignores them. The next run reads them.
+
+- `"made"` (R): today's date as `"YYYY-MM-DD"`. The next report starts its findings here.
+- `"applied"` (R): the rows the person applied. It starts as `[]`. Each entry is `{ "row": 4,
+  "change": "<the change in one plain sentence>", "date": "YYYY-MM-DD" }`. Add an entry for each
+  row you apply, with Edit, when you apply it.
+
 ### `tiles`
 
 Four tiles, in this order: USD per point, Tokens per point, Pass rate, Hand fixes per 100
@@ -127,7 +135,7 @@ when every row is already shown.
 ## The Last changes section
 
 This section covers what the person applied after the previous report. In the heading sentence,
-write the previous report's date.
+write the previous report's date. Take the rows from `"applied"` in that report's data block.
 
 Write one `change-row` for each finding that was applied. Each row has:
 

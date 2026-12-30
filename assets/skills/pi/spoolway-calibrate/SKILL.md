@@ -1,129 +1,104 @@
 ---
 name: spoolway-calibrate
-description: Review real spoolway runs to explain review failures, blocked sessions, loops, context pressure and spend. Compare lane-written task records with the prompts, pipelines, settings, skills, scripts and code that produced them. Present every finding in tables, one per kind of fix, and apply the ones the person picks. Use when someone wants to learn from finished work and tune how spoolway runs.
+description: Read every spoolway run since the last report and write a cost report as one HTML page. It gives a verdict for every pipeline, step, model and effort level, and lists numbered findings. Then apply the rows the person picks. Use when someone wants to learn from finished work and tune how spoolway runs.
 disable-model-invocation: true
 ---
 
 # spoolway-calibrate
 
-Use real runs to improve how work moves through spoolway: its prompts, pipelines, templates and
-config, and anything else the runs show is costing them — a script a command step runs, a skill,
-a flaky test, the project's own source. Read both the numbers and what lanes wrote in the task
-files. Counts show scale and cost. The lane-written
-record can show causes that numbers miss. A useful finding may be quantitative, qualitative,
-or both.
+This skill finds where spoolway wastes money or time. It writes the findings as a report page.
+Then it applies the changes the person picks.
 
-## Inspect the runs
+## 1. Find where to start
 
-- Read `housekeeping.calibrate_window` and the archived tasks completed in that window under
-  the project home's `archive/`. The home is `~/.spoolway/<label>-<id>/`, never a folder named
-  after the repo alone: it is the directory above the `output.dir` that `spoolway task
-  contract` prints. Skip a task whose only steps were command steps that ended it at `done`,
-  such as a routine's check that found nothing to do.
-- Read the project's problem log, `~/.spoolway/logs/<label>-<id>.log`, for the window. Read the
-  failed command logs in the folder beside it, `~/.spoolway/logs/<label>-<id>/`. If that folder
-  is missing or empty, go on without it.
-- Read `## Status Log`, `## Handoff` and `## Blocker` — the three fixed sections a lane writes to
-  in every archived task — and follow the sequence of events. Work out why review sent work
-  back, why a session blocked, what an agent misunderstood, and what later cleared it.
-- Read `spoolway eval --by step --per-task --since <window>`. Check pass rates, block counts,
-  context pressure (the `CTX AVG` column), turns, tokens per task, cost and time. Use `--step` to inspect
-  a troubled step and `spoolway eval --by task --since <window>` to connect its figures to task
-  records. Read a single task's peak context as `CTX PEAK` there. Use
-  figures where they help; do not make them a gate for findings. Its "Command steps" table
-  counts gate and suite runs. BLOCKS counts lane blocks only.
-- Read where the tokens went, for the steps that cost the most:
-  - Turns and context: cache reads grow with TURNS/TASK times CTX AVG. Name which of the two moved.
-  - Between versions of the step: `spoolway eval --by version --step <step> --per-task`.
-  - Inside one version: `spoolway eval --by task --sort when:asc --per-task`.
-  - Per complexity point, where tasks carry `complexity`: a task far above its neighbours' cost
-    per point is a finding, even when it passed.
-- Look across tasks. The same cause, missing tool or note in several tasks' records is one
-  finding, with its count.
-- Look for steps that spend tokens and change nothing: no diff, no capture, no edit. Name the
-  step and how often it ran empty.
-- For a lane that went wrong, read `spoolway prompt contract --task <id> --step <step>` to see what it was handed.
-- Read the pipelines, prompts, templates and settings involved in those runs. Compare what the
-  agents did with what the control plane asked them to do.
-- Read every skill named in `skills:` on a step those runs passed through. A skill lives in the
-  project's own skills directory for the step's agent kind (`.claude/skills`, `.agents/skills` or
-  `.pi/skills`), in the user's home, or in a plugin.
-- Read the scripts command steps run, and the code, tests and tooling lanes kept tripping over —
-  a gate that fails for reasons outside the diff, a test several tasks fixed separately, a
-  shared resource that hands one lane another's state.
+1. Run `spoolway config path`. The `plans:` line is the plans folder.
+2. Take the newest `*-calibrate.html` file there. Read `"made"` in its data block. That date is
+   the start. It is not the file's own date, because a half-written report has a date too.
+3. With no report, the start is the first run.
 
-## Form findings
+## 2. Read the runs
 
-Use the step figures to find low pass rates, high block counts and other costly trouble. Use the
-lane-written record to explain why it happened. Look for repeated waste and for clear failures
-in a single run. Check instructions, step ownership, routing, information passed between steps,
-gates, task shape, model fit, context pressure, timeouts and concurrency.
+Read every run since the start. Use real records and not memory.
 
-Never propose:
+- `spoolway eval --by task --json --since <start>` lists every run. Use `--by step` and
+  `--by version` for steps and versions. `docs/eval.md` explains each column.
+- Archived task files are in the project home's `archive/`. The home is the folder above the
+  `output.dir` that `spoolway task contract` prints. Read `## Status Log`, `## Handoff` and
+  `## Blocker` in each. They say why work went back, blocked or looped.
+- The ledger keeps the figures of archived tasks that were deleted. Use it for those.
+- The problem log is `~/.spoolway/logs/<label>-<id>.log`. Failed command logs are in the folder
+  beside it. If they are missing, go on without them.
+- Read the pipelines, prompts, templates, settings and skills those runs used. Read the scripts
+  and tests the lanes tripped over.
+- Read the person's own work as evidence:
+  - Hand fixes on a run.
+  - The tasks they wrote, against what lanes had to find out alone.
+  - Their commits to `.spoolway/`. Compare cost before and after each commit.
+- A fact that lanes found alone in two or more tasks is a template finding. Name the section or
+  line the task template should ask for.
 
-- a change to how an agent's permissions are set: permission mode, allow lists or sandbox
-  settings. Drop a finding whose only fix is one of those.
-- more knowledge in the prompt of the step that does the main work, usually the longest-running
-  one. Move the fix to a cheaper step, a gate or a skill, or leave it out.
+## 3. Divide by complexity
 
-A review sending work back is expected. A low review pass rate is a finding only when another
-file could remove its cause.
+Divide every cost, token, turn, block and hand-fix figure by the run's `complexity`. Weight
+pass rates by it. Counts of tasks stay counts. Count the runs with no complexity. Leave them out
+of every figure. Never write a raw total.
 
-Trace each finding from the task record to whatever caused or failed to prevent it: a prompt, a
-setting, a skill, a script, a test or the source. Separate evidence from inference. Cite the task and the relevant
-lane-written text.
-Use counts and spend when they add meaning, but do not invent precision or drop a sound finding
-only because it has no useful number.
+## 4. Give verdicts
 
-Keep the report short. Present every grounded finding, wherever its fix lands. For each one,
-state the problem, the evidence, the likely cause, and the fix. Say when the evidence is limited
-or another cause is still possible.
+Give one verdict, with one line of evidence, to each of these:
 
-The page `assets/report.html` ships beside this skill but this procedure does not use it yet.
-A later change moves the report onto it, and `assets/report.md` then says how to fill it.
+- Every pipeline: keep, merge or drop.
+- Every step: keep, merge or drop.
+- Every agent step's model and effort: keep, lower or raise.
 
-Write the report from `assets/report.md`, beside this skill: copy its shape and fill it, keeping
-its headings and its columns. The report is tables and nothing else. Print nothing above the
-first table and nothing below the last. This rule covers the findings report only. The report
-after rows are applied is described under "Make improvements".
+Say so when a pipeline ran too few times to judge. Compare a version with an earlier one on
+tasks of the same complexity. A cheaper version may only have run simpler tasks.
 
-- Make one table per kind of fix, under a `###` heading. The kinds, in this order, are pipeline,
-  prompt, config, template, skill, script, test, source and docs. Leave out a kind that has no
-  row.
-- The columns are `# | Finding | Evidence | Proposed fix | Risk | Reward`. Row numbers run on
-  across tables, so the person can name a row by its number alone.
-- Evidence is the task name and the lane's own words, short enough to sit in the cell.
-- Rate Reward as `+`, `++` or `+++`. Use `+` for a small saving, or one task's trouble. Use `++`
-  for a steady saving across several tasks. Use `+++` for a failure or a cost that recurs across
-  the window.
-- Rate Risk as `-`, `--` or `---`. Use `-` when one file and one step are touched and the change
-  is easy to undo. Use `--` when several steps or pipelines read the file. Use `---` when every
-  lane reads it, or it changes what reaches main.
-- Order the rows in each table by reward first, highest on top. Break a tie by lowest risk.
-- Where a finding has two workable fixes, keep both in the Proposed fix cell and name the one to
-  take.
+## 5. Write findings
 
-Make prompt fixes exact and short. Add only what is needed to stop the issue from happening
-again, without repeating rules already present. Also check existing prompts for stale text.
-Recommend removal only when the run record or current control plane gives a clear reason that
-the text is no longer true or useful. Name the text and the reason. For a pipeline fix, name
-the exact step, route or setting to change.
+Each finding has What it is, What we saw, Why it matters, What to change and Tasks. Write it
+so a reader who does not remember the last report can act on it. Every non-Keep verdict also
+becomes a finding.
 
-## Make improvements
+- Trace each finding from the task record to its cause. Say which part is evidence and which
+  part is a guess.
+- Never propose a change to permission mode, allow lists or sandbox settings.
+- Never add knowledge to the prompt of the step that does the main work. Move the fix to a
+  cheaper step, a gate or a skill.
+- A review that sends work back is normal. It is a finding only if another file could remove
+  the cause.
+- Keep prompt fixes exact and short. Name stale text and the reason to remove it.
+- Fixes too large to make here, such as a refactor, say so. The person then picks a direct
+  edit or a queued task.
 
-Change nothing until the person has picked rows from the tables. Then apply exactly those, each
-with the file kind's own care:
+## 6. Write the page
 
-- A prompt, pipeline, template or config: read its matching contract from the spoolway binary
-  first. Use an override for a trial and a tracked edit for a change meant to stay. Run
-  `spoolway pipeline check` after a prompt or pipeline change.
-- A skill, script, test or source file: a direct, tracked edit, written the way the surrounding
-  code is written. Run the project's own checks for what you touched — its tests, its formatter,
-  the gate a command step runs.
+Read `assets/report.md` beside this skill. It says how to copy `assets/report.html` and fill
+each slot.
+It also says how to write Last changes and how to mark the data block. Never write the page
+whole.
 
-Some fixes are too large to make well here, such as a refactor or a feature. Say so in that
-row's Proposed fix cell. The person then chooses between a direct edit now and a task to queue.
-Do not hand a change to another skill unless the
-person asks. Do not edit archived task records.
+Write the page and the chat text in plain English. Use short common words and one idea per
+sentence. Use no semicolons and no jargon. Follow ISO 24495-1.
 
-Report what changed, what evidence led to it, and how to undo an override.
+After the page is written, print these two lines and nothing else:
+
+```
+Report is ready: <absolute path of the page>
+Name the rows to apply, such as 2, 5, 9.
+```
+
+## 7. Apply rows
+
+Change nothing until the person names rows. Then apply exactly those rows.
+
+- For a prompt, pipeline, template or config, read its contract from the spoolway binary first.
+  Use an override for a trial and a tracked edit for a change that should stay. Then run
+  `spoolway pipeline check`.
+- For a skill, script, test or source file, make a tracked edit in the style of the code around
+  it. Run the project's own checks for what you touched.
+- Never edit archived task records.
+
+Mark each applied row in the report's data block, in `"applied"`, as `report.md` says. Then
+print a table of `# | Changed | File`, the result of the checks, the line `Rows <n> are marked
+as applied in <page name>.`, and one `Undo:` line with the `git checkout` command.
