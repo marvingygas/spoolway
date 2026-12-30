@@ -5800,9 +5800,8 @@ mod tests {
         );
     }
 
-    /// The details a mockup's running review step reads: the pipeline and its
-    /// version, the model and its effort, no skills, both stops and the
-    /// complexity out of 100.
+    /// The details of a running review step: the pipeline and its version,
+    /// the model and its effort, no skills, both stops and a complexity.
     fn reviewing() -> TaskDetails {
         TaskDetails {
             pipeline: "impl_ui".into(),

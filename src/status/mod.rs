@@ -7120,18 +7120,18 @@ struct ArchivedDetails {
 
 /// What the task panel says about each of `rows`, by task id.
 ///
-/// The pipeline and the running step come from `routed`, the pipelines as
-/// the running dispatcher loaded them with private overrides merged, so the
-/// panel names the model a lane really runs rather than the one a tracked
-/// file says. A pipeline the dispatcher did not decode — one only a done row
-/// names — is looked up in the board's own `pipelines`, for its version
-/// alone, since nothing runs a done row.
+/// The pipeline and the running step come from `routed`, the pipelines the
+/// rows route on: while a dispatcher runs, its own copy with private
+/// overrides merged, so the panel names the model a lane really runs rather
+/// than the one a tracked file says. A pipeline that copy did not decode —
+/// one only a done row names — is looked up in the board's own `pipelines`,
+/// for its version alone, since nothing runs a done row.
 ///
 /// A live row's counts come off the task already parsed. A done row's come
 /// off its archived file, which the index does not copy: read once per
 /// archiving and kept in `archived`, which drops every entry no row shows any
-/// more. A row whose file cannot be read has no entry, and its panel reads a
-/// dash on every line.
+/// more. A done row whose file cannot be read has no entry, and its panel
+/// reads a dash on every line.
 fn task_details(
     repo: &Repo,
     pipelines: &Pipelines,
@@ -7259,10 +7259,11 @@ fn stops(task: &crate::task::Task) -> (usize, usize) {
 /// Read by shape, never by a word anywhere in the line: a reason that says
 /// "blocked" is not a block. The stamp — a date and a time, see
 /// [`crate::task::Task::log_status`] — comes first, then one of the two
-/// lines a move writes: `→ `<stage>`` alone or before `: <reason>`, from
-/// [`crate::task::Task::set_stage`], or teardown's `<id>: parked at
-/// `<stage>` — <reason>`. A note, a lane's `<step>: ...` line and the advice
-/// indented under a park match neither.
+/// lines a move writes. [`crate::task::Task::set_stage`] writes an arrow and
+/// the stage in backticks, alone or before `: <reason>`. Teardown's park
+/// writes the task's id, `: parked at `, the stage in backticks, then ` — `
+/// and its reason. A note, a lane's own line opening on its step, and the
+/// advice indented under a park match neither.
 fn moved_to<'l>(line: &'l str, id: &str) -> Option<&'l str> {
     let mut parts = line.strip_prefix("- ")?.splitn(3, ' ');
     let (_date, _time, text) = (parts.next()?, parts.next()?, parts.next()?);
