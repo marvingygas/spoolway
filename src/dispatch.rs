@@ -82,8 +82,8 @@ const BUSY_POLL_CEILING: Duration = Duration::from_secs(PROBE_INTERVAL.as_secs()
 /// old `dispatch.max_launches` still parses in an existing config, and is
 /// dropped on the next save.
 ///
-/// An unattended run has no person to ask, so the ceiling becomes a backoff
-/// instead — see [`relaunch_backoff`].
+/// No person is asked, so the ceiling is a backoff instead — see
+/// [`relaunch_backoff`].
 const MAX_LAUNCHES: u32 = 1;
 
 /// How many launches in a row that could not even *start* — never a lane or
@@ -222,14 +222,14 @@ fn held_problem(task: &str) -> Problem {
     .task(task)
 }
 
-/// How long a task waits before its lane is launched again, in an unattended
-/// run, after `attempts` launches that left nothing behind.
+/// How long a task waits before its lane is launched again, after `attempts`
+/// launches that left nothing behind.
 ///
-/// The attended answer to a lane that dies at launch is to stop and ask, on the
-/// grounds that a broken agent binary is not something more launches fix. That
-/// is still true unattended — but there is nobody to ask, and parking the task
-/// is the one thing the mode is defined by not doing. So the task keeps its
-/// place and is simply tried less and less often: a dispatcher that re-spawns a
+/// Stopping to ask would be the natural answer to a lane that dies at launch,
+/// on the grounds that a broken agent binary is not something more launches
+/// fix. But there is nobody to ask, and parking the task is the one thing a run
+/// is defined by not doing. So the task keeps its place and is simply tried
+/// less and less often: a dispatcher that re-spawns a
 /// dying agent every ten seconds all night is the busy loop the ceiling existed
 /// to prevent, and one that tries again in twenty minutes costs nothing and
 /// picks the work straight back up when the install is repaired.
@@ -2444,12 +2444,12 @@ impl<'a> Dispatcher<'a> {
                             ));
                             continue;
                         }
-                        // Straight to `blocked` in every mode, not through
-                        // `escalate`: an unattended run whose pipeline staffs
-                        // no `blocked` step would resume the task onto this
-                        // same step, and the next pass would block it again,
-                        // for ever. The task rests on `blocked` until a
-                        // person, or a staffed unblocker, merges the branch.
+                        // Straight to `blocked`, not through `escalate`: a
+                        // pipeline that staffs no `blocked` step would resume
+                        // the task onto this same step, and the next pass
+                        // would block it again, for ever. The task rests on
+                        // `blocked` until a person, or a staffed unblocker,
+                        // merges the branch.
                         task.append_to_section("## Blocker", &format!("- {reason}\n"));
                         task.set_stage(crate::pipeline::BLOCKED, Some(&reason));
                         self.persist(task)?;
@@ -2712,7 +2712,7 @@ impl<'a> Dispatcher<'a> {
                     // `spoolway report` contract could not survive.
                     // `escalate_clock` is the same road a dead lane takes, so
                     // its usage is banked and its task lands the same way:
-                    // on `blocked` in an unattended run, else on `paused`.
+                    // on `blocked`, else on `paused` where nothing staffs it.
                     if let Some(lane) = lane
                         && let Some(reason) = self.ctx_ceiling_hold(&step, lane)
                     {
@@ -4664,7 +4664,7 @@ impl<'a> Dispatcher<'a> {
     /// Tear a lane down for a fault only a person or the unblocker can clear —
     /// a lane that answered every reminder and still never reported, or one
     /// holding a process past `dispatch.lane_child_ceiling` — and hand its task
-    /// to `blocked` in an unattended run, else to `paused`, with `reason` as
+    /// to `blocked`, else to `paused` where nothing staffs it, with `reason` as
     /// the whole of what a person reads. A lane that merely stops writing is
     /// not one of these: [`Dispatcher::check_unreported`] reminds it again.
     ///
@@ -5125,9 +5125,9 @@ impl<'a> Dispatcher<'a> {
     /// with the last of what its pane said — the same landing the board's own
     /// `pause` gives a person's interrupt, with `parked_from` naming the step
     /// so `spoolway resume` carries it back rather than making a person name
-    /// it by hand. An unattended run whose pipeline staffs `blocked` sends the
-    /// task there instead, through [`Dispatcher::escalate`], for the unblocker
-    /// lane to take.
+    /// it by hand. A pipeline that staffs `blocked` sends the task there
+    /// instead, through [`Dispatcher::escalate`], for the unblocker lane to
+    /// take.
     ///
     /// The tail is the point: an escalation that did not carry it would leave a
     /// person a stage change and no account of what the session was doing when
@@ -5176,8 +5176,8 @@ impl<'a> Dispatcher<'a> {
             .map(|l| format!("      {l}\n"))
             .collect();
         task.append_to_section("## Blocker", &format!("  Last output:\n\n{tail}\n"));
-        // An unattended run whose pipeline staffs `blocked` has nobody to
-        // park the task in front of, so it goes the way every other
+        // A pipeline that staffs `blocked` has nobody to park the task in
+        // front of, so it goes the way every other
         // escalation does there: to `blocked`, where the unblocker lane takes
         // it. Left on `paused`, the run would sit idle on a task nothing was
         // coming to look at.
@@ -5194,10 +5194,9 @@ impl<'a> Dispatcher<'a> {
         // Otherwise straight to `paused`, the same landing
         // [`crate::status::park`] gives a person's own interrupt — not
         // through `Dispatcher::escalate`, which is `blocked`'s own road for a
-        // step's `on_fail` and a hand report. An attended run has a person to
-        // answer "look at this and decide"; an unattended one on a pipeline
-        // with no `blocked` step has no lane to hand it to either, and
-        // `escalate` would only send it round the same step again. `task.stage()` is still
+        // step's `on_fail` and a hand report. A pipeline with no `blocked`
+        // step has no lane to hand it to, and `escalate` would only send it
+        // round the same step again. `task.stage()` is still
         // `step.id` here — nothing has moved it since `check_unreported`
         // found the lane settled — so `park` records that same step under
         // `parked_from`. `escalated: true`, unlike a person's own interrupt —
@@ -6270,15 +6269,15 @@ impl<'a> Dispatcher<'a> {
     /// Whether arriving at `destination` means queueing for a worker slot.
     ///
     /// Only an agent step runs a lane, and `blocked` is the one agent step
-    /// that may not: an attended run parks there for a person.
+    /// that may not: a pipeline that does not staff it parks the task there
+    /// for a person.
     ///
     /// The guard at the top of a pass already leaves a task *sitting* on
     /// `blocked` alone. A task routed there during a pass never reached it —
-    /// it went straight into the slot allocator and its unblocker was started
-    /// in the same pass, so in an attended run the lane reported, the task
-    /// went back to where it blocked from, and the whole flow came round
-    /// again. A gate that never turns green circled forever in exactly the run
-    /// that had a person to stop for, and the task file recorded eight
+    /// it went straight into the slot allocator and a lane was started on it
+    /// in the same pass, which reported, sent the task back to where it
+    /// blocked from, and the whole flow came round again. A gate that never
+    /// turns green circled forever, and the task file recorded eight
     /// milliseconds on `blocked` between the two.
     fn queues_for_a_slot(&self, pipeline: &Pipeline, destination: &str) -> bool {
         if destination == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed() {
@@ -7421,21 +7420,20 @@ impl<'a> Dispatcher<'a> {
         true
     }
 
-    /// Move a task to the blocked step and tell a person about it — or, in an
-    /// unattended run whose pipeline does not staff `blocked`, send it back to
-    /// have another go, because there is nobody to tell.
+    /// Move a task to the blocked step — or, when the pipeline does not staff
+    /// `blocked`, send it back to have another go, because there is nobody to
+    /// hand it to.
     ///
-    /// A pipeline that does staff `blocked` gets neither: the task lands on
-    /// `blocked` exactly as an attended run's would, and the scheduler starts
-    /// an ordinary lane there on the next pass — see
-    /// [`Pipeline::blocked_is_staffed`]. The old resume is what a pipeline with
+    /// A pipeline that does staff `blocked` gets the move: the task lands on
+    /// `blocked`, and the scheduler starts an ordinary lane there on the next
+    /// pass — see [`Pipeline::blocked_is_staffed`]. The old resume is what a pipeline with
     /// no such step still gets, unchanged: through the same `commands::
     /// resume_at` a hand `spoolway resume` calls, which refunds nothing itself
     /// — the lane that stopped is continued rather than replaced, but
     /// the step it is going back to keeps whatever it had already spent. What
     /// this does *not* do is announce anything. A notification is a request
-    /// for attention, and an unattended run has already been told there is
-    /// none to ask for; a night of them is a night of noise nobody read.
+    /// for attention, and a run has already been told there is none to ask
+    /// for; a night of them is a night of noise nobody read.
     fn escalate(
         &mut self,
         task: &mut Task,
@@ -7507,11 +7505,6 @@ impl<'a> Dispatcher<'a> {
 
     /// Whether this run has spent its output-token ceiling, and the sentence
     /// saying so.
-    ///
-    /// Only an unattended run has one. An attended run's brake is the person at
-    /// the keyboard, and a ceiling there would stop a run somebody is sitting in
-    /// front of — who would simply start it again, having learned nothing, since
-    /// their own blocked tasks were already parked in front of them.
     ///
     /// Counted from the pass's one [`Dispatcher::ledger`] snapshot, over the
     /// same window as the board's footer: entries stamped at or after the
@@ -9974,7 +9967,7 @@ fn prepare_boot(
     // `resume_prompt` — the one prompt that must never reach a lane nothing
     // ever blocked. Built here, ahead of `Mux::start_lane` and `Mux::prompt`
     // both — every input it reads (`previous`, `via_session`, `parked`,
-    // `escalated`, `task`, `pipeline`, `step`, `repo.unattended()`) is
+    // `escalated`, `task`, `pipeline`, `step`) is
     // already settled above and none of it changes on the strength of
     // whether the boot that follows succeeds, so there is nothing here a
     // deferred stage move or a deferred `resume`/`parked_from` spend could
@@ -20159,21 +20152,19 @@ mod tests {
     /// A repo whose runs stop for nobody.
     ///
     /// Set on the config rather than through a lock, because a fixture has no
-    /// dispatcher holding one — and `Repo::unattended` falls back to exactly
-    /// this when there is no run to ask about.
+    /// dispatcher holding one.
     fn unattended_fixture(name: &str) -> (Repo, FixtureRoot) {
         let (mut repo, root_guard) = fixture(name);
         repo.config.unattended.enabled = true;
         (repo, root_guard)
     }
 
-    /// An unattended run on a pipeline with no `blocked` step has no lane to
-    /// hand an escalation to, so the task parks on `paused` as an attended
-    /// run's would.
+    /// A pipeline with no `blocked` step has no lane to hand an escalation to,
+    /// so the task parks on `paused`.
     ///
     /// Driven through the reminder loop's ceiling, which catches a lane going
-    /// wrong rather than a person being needed, so unlike `loop` and the
-    /// launch ceiling it keeps its teeth in both modes.
+    /// wrong rather than a person being needed, so unlike `loop` it keeps its
+    /// teeth on a pipeline that does not staff `blocked`.
     #[test]
     fn an_unattended_escalation_without_a_blocked_step_pauses() {
         let (repo, _root_guard) = unattended_fixture("unattended-resume");
@@ -20542,10 +20533,10 @@ mod tests {
         assert!(!lines[0].contains("code="), "{}", lines[0]);
     }
 
-    /// Attended, a lane that dies at launch parks the task, on the grounds that
-    /// more launches do not fix a broken agent. Unattended there is nobody to
-    /// park it in front of — so it is tried again, but not on the very next
-    /// pass, which would be the busy loop the ceiling exists to prevent.
+    /// A lane that dies at launch does not park the task, though more launches
+    /// do not fix a broken agent: there is nobody to park it in front of. It is
+    /// tried again, but not on the very next pass, which would be the busy loop
+    /// the ceiling exists to prevent.
     #[test]
     fn an_unattended_dead_launch_waits_instead_of_parking_or_spinning() {
         let (repo, _root_guard) = unattended_fixture("unattended-backoff");
@@ -24050,7 +24041,7 @@ mod tests {
     /// checks, `carried_session`, `readopted`, `lane_session` — whether or not
     /// the pass had any use for it (review findings 33 and the earlier lazy
     /// `usage_banked` work). An empty queue has nothing to bank, nothing to
-    /// start and no attended ceiling to check, so both the ledger snapshot and
+    /// start and no spend ceiling to check, so both the ledger snapshot and
     /// the banked-totals fold must still be `None` once the pass is done.
     #[test]
     fn a_pass_that_banks_nothing_never_reads_the_ledger() {
@@ -25736,8 +25727,8 @@ mod tests {
         assert!(log.contains("80%"), "{log}");
         assert!(log.contains("uncommitted"), "{log}");
         assert!(log.contains("conversation is gone"), "{log}");
-        // Attended, so the pane is kept for a person to read rather than
-        // closed — `tear_down_and_escalate`'s own `hold` — and, with
+        // The pipeline has no `blocked` step, so the pane is kept for a person
+        // to read rather than closed — `tear_down_and_escalate`'s own `hold` — and, with
         // `dispatch.autofocus_panes` on, brought to the front. But it was
         // busy, and holding the pane must not mean leaving it running past
         // the ceiling: an interrupt ends its turn in place.
@@ -25792,7 +25783,7 @@ mod tests {
     // covers: agents.<profile>.session_blocked_ctx — a reported lane is not preempted
     #[test]
     fn a_lane_that_already_reported_is_not_caught_by_the_ctx_ceiling() {
-        // Unattended, and specifically for this: an attended run's `blocked`
+        // Staffed, and specifically for this: an unstaffed `blocked`
         // is a pane parked in front of a person, which `finish_lanes`
         // holds through its own separate `hold_for_block` road before the
         // per-task loop this test means to reach is ever entered — see

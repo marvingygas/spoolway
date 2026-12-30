@@ -344,9 +344,10 @@ pub(crate) enum Move {
     },
     /// `from`'s lane was stopped by the dispatcher — it ended its turn
     /// without reporting, held a child past `dispatch.lane_child_ceiling`, or
-    /// crossed `session_blocked_ctx` — and an unattended run sent the task to
-    /// `to`, `blocked`, for the unblocker lane. An attended run parks the same
-    /// stop on `paused`, which is [`Move::Stopped`] with [`Cause::Escalated`].
+    /// crossed `session_blocked_ctx` — and the dispatcher sent the task to
+    /// `to`, `blocked`, for the unblocker lane. A pipeline with no `blocked`
+    /// step parks the same stop on `paused`, which is [`Move::Stopped`] with
+    /// [`Cause::Escalated`].
     Escalated { from: String, to: String },
     /// An issue-tracking hook failed and the task moved to `hook_failed`.
     /// `event` is the hook that failed, from `hook_paused:`, and `reason` is

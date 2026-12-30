@@ -1348,10 +1348,9 @@ pub struct AgentProfile {
     /// rather than one already settled.
     ///
     /// A person may turn the agent's own compaction off and let this be the
-    /// brake instead: a lane stopped here lands its task on `paused` in an
-    /// attended run, and on `blocked` in an unattended one, rather than
-    /// compacting away the `spoolway report` contract, or degrading quietly as
-    /// its window fills.
+    /// brake instead: a lane stopped here lands its task on `blocked`, for the
+    /// unblocker lane, rather than compacting away the `spoolway report`
+    /// contract, or degrading quietly as its window fills.
     ///
     /// **The reading exists only at turn boundaries, so the ceiling can be
     /// overshot.** A lane at 79% can end its next turn well past 100% before

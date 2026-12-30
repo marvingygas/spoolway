@@ -4356,9 +4356,9 @@ mod tests {
     #[test]
     fn a_reported_block_records_the_step_it_stopped_on() {
         // Both roads out of a block read this: `spoolway resume` by hand, and
-        // an unattended run's own resume. Read here in an attended run, where
-        // the task really does come to rest on `blocked` and the trail is the
-        // only thing that will ever say where it stopped.
+        // the run's own resume. Read here on a pipeline that stages
+        // `blocked`, where the task really does come to rest there and the
+        // trail is the only thing that will ever say where it stopped.
         let (repo, _root_guard) = fixture("block-records-step");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
@@ -8011,8 +8011,8 @@ mod tests {
             pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
         }
 
-        // Spent right up to `implement`'s own limit: attended, the next
-        // failure is where the task stops.
+        // Spent right up to `implement`'s own limit: with `blocked` stripped
+        // out, the bound is skipped and the next failure goes round again.
         let spent = implement_limit(&pipelines);
         let mut task = queued(&repo, "stuck");
         task.set_stage("review", None);
@@ -8268,7 +8268,7 @@ mod tests {
     /// The same spent budget, on the shipped pipeline as it actually ships —
     /// staffing `blocked` with its own sample prompt. The exit is a real
     /// destination again, staffed by a lane rather than a person, and the
-    /// limit binds exactly as it would in an attended run.
+    /// limit binds.
     #[test]
     fn a_budget_bound_does_bind_an_unattended_run_that_staffs_blocked() {
         let (repo, _root_guard) = unattended_fixture("unattended-rounds-staffed");
@@ -8293,31 +8293,6 @@ mod tests {
             crate::pipeline::BLOCKED,
             "a lane is staffed there now, so the budget really does stop the loop"
         );
-    }
-
-    /// The same pipeline, the same spent budget, attended: the limit is
-    /// exactly what it always was. The mode is the only difference between
-    /// these two.
-    #[test]
-    fn a_budget_bound_for_a_person_still_binds_an_attended_run() {
-        let (repo, _root_guard) = fixture("attended-rounds");
-        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
-        git(&["config", "user.email", "t@example.com"]);
-        git(&["config", "user.name", "t"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
-        add(&repo, "stuck", &[]);
-
-        let pipelines = Pipelines::builtin();
-
-        let mut task = queued(&repo, "stuck");
-        task.set_stage("review", None);
-        task.front
-            .arrivals
-            .insert("implement".into(), implement_limit(&pipelines));
-        task.save().unwrap();
-
-        report_outcome(&repo, &pipelines, "stuck", Outcome::Fail);
-        assert_eq!(queued(&repo, "stuck").stage(), "blocked");
     }
 
     /// The whole of what a budget counts, walked end to end on the pipeline
@@ -9815,8 +9790,8 @@ mod tests {
 
     /// `gate:` is not one of the checks unattended skips. A run with nobody
     /// in it still has no one to approve a gate, so the pass parks on
-    /// `paused` exactly as it would in an attended run, and waits for
-    /// `spoolway resume` regardless of who is watching.
+    /// `paused`, and waits for `spoolway resume` regardless of who is
+    /// watching.
     #[test]
     fn an_unattended_gated_pass_still_parks_on_paused() {
         let (repo, _root_guard) = unattended_fixture("gate-unattended");
