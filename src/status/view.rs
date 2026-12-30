@@ -2482,15 +2482,24 @@ pub(super) struct TaskDetails {
     /// model and skills lines read a dash rather than naming a step the
     /// task has not reached.
     pub step: Option<RunningStep>,
-    /// How many times the task's own Status Log moved it to `blocked`.
-    pub blocked: usize,
-    /// How many times the task's own Status Log moved it to `paused`.
-    pub paused: usize,
+    /// How often the task's own Status Log stopped it. `None` where that log
+    /// could not be read: a done row whose archived file is gone or no
+    /// longer parses.
+    pub stops: Option<Stops>,
     /// The task's `complexity:`, out of 100.
     pub complexity: Option<u32>,
 }
 
-/// The step a lane is running for a task, as the dispatcher loaded it.
+/// How many times a task's own Status Log moved it to `blocked`, and to
+/// `paused`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Stops {
+    pub blocked: usize,
+    pub paused: usize,
+}
+
+/// The step a lane is running for a task, off the pipelines the rows route
+/// on: the running dispatcher's copy while one runs, else the board's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunningStep {
     pub runs: Runs,
@@ -2508,7 +2517,8 @@ pub(super) enum Runs {
         model: Option<String>,
         effort: Option<String>,
     },
-    /// A command step's `run:`.
+    /// A command step's `run:`, verbatim — a block scalar keeps its line
+    /// breaks, which the panel folds onto one line when it draws it.
     Command(String),
 }
 
@@ -2548,6 +2558,21 @@ pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize)
     block
 }
 
+/// `command` on one line, for a field line that has one row to hold it.
+///
+/// A `run: |` block scalar is a script of several lines, and nothing refuses
+/// one. Drawn as it is, its second line would land under the rail with no
+/// `│` and push the bracket's close down a row. Its non-blank lines are
+/// joined with `; `, the shell's own separator for commands on one line.
+fn one_line(command: &str) -> String {
+    command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// The panel's field lines as name and value, in [`PANEL_FIELDS`]' order.
 /// `None` is a value the panel draws as a dim dash.
 fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>); 5] {
@@ -2566,7 +2591,7 @@ fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>
         None => details.pipeline.clone(),
     };
     let (model, runs) = match details.step.as_ref().map(|step| &step.runs) {
-        Some(Runs::Command(command)) => ("run", Some(command.clone())),
+        Some(Runs::Command(command)) => ("run", Some(one_line(command))),
         Some(Runs::Agent {
             model: Some(m),
             effort: Some(e),
@@ -2575,8 +2600,8 @@ fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>
             model: Some(m),
             effort: None,
         }) => (model, Some(m.clone())),
-        // An agent step with no `model:` is refused at load, so this is a
-        // pipeline nothing could launch: the line says nothing rather than
+        // An agent step with no `model:` loads, but its launch is refused,
+        // so nothing can be running it: the line says nothing rather than
         // inventing a model.
         Some(Runs::Agent { model: None, .. }) | None => (model, None),
     };
@@ -2591,10 +2616,9 @@ fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>
         (skills, skilled),
         (
             stops,
-            Some(format!(
-                "blocked {}× · paused {}×",
-                details.blocked, details.paused
-            )),
+            details
+                .stops
+                .map(|stops| format!("blocked {}× · paused {}×", stops.blocked, stops.paused)),
         ),
         (complexity, details.complexity.map(|n| format!("{n} / 100"))),
     ]
@@ -5813,8 +5837,10 @@ mod tests {
                 },
                 skills: Vec::new(),
             }),
-            blocked: 1,
-            paused: 1,
+            stops: Some(Stops {
+                blocked: 1,
+                paused: 1,
+            }),
             complexity: Some(38),
         }
     }
@@ -5896,6 +5922,25 @@ mod tests {
         assert_eq!(long[1].chars().count(), 40, "{long:?}");
     }
 
+    /// A `run: |` script of several lines is drawn on the one field line, its
+    /// lines joined, so the rail and the bracket's close stay where they are.
+    #[test]
+    fn a_multi_line_command_keeps_to_its_field_line() {
+        let details = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command("set -e\n\ncargo build\n  scripts/gate.sh\n".into()),
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        let drawn = strip(&task_panel("cart-totals", Some(&details), 140));
+        assert_eq!(drawn.lines().count(), 8, "{drawn}");
+        assert_eq!(
+            fields(&details, 140)[1],
+            " │  run         set -e; cargo build; scripts/gate.sh"
+        );
+    }
+
     /// With no lane running, model and skills read a dash and the task's own
     /// pipeline, stops and complexity still show; a task with no complexity
     /// reads a dash for it.
@@ -5903,8 +5948,10 @@ mod tests {
     fn a_task_with_no_lane_reads_a_dash_for_model_and_skills() {
         let details = TaskDetails {
             step: None,
-            blocked: 0,
-            paused: 1,
+            stops: Some(Stops {
+                blocked: 0,
+                paused: 1,
+            }),
             complexity: None,
             ..reviewing()
         };

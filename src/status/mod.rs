@@ -4307,9 +4307,9 @@ struct Memory {
     /// listing times out — see [`board_lanes`].
     lanes: Vec<crate::mux::Lane>,
     /// The Status Log counts and complexity of each archived task a done
-    /// row shows, keyed by id and the time it was archived — see
-    /// [`task_details`].
-    archived: BTreeMap<(String, i64), ArchivedDetails>,
+    /// row shows, keyed by id and the time it was archived, or `None` for a
+    /// file that could not be read — see [`task_details`].
+    archived: BTreeMap<(String, i64), Option<ArchivedDetails>>,
 }
 
 impl Memory {
@@ -7113,8 +7113,7 @@ fn archived_pipeline_name(pipelines: &Pipelines, declared: Option<&str>) -> Stri
 /// board opens each one once rather than once a reading.
 #[derive(Clone, Copy)]
 struct ArchivedDetails {
-    blocked: usize,
-    paused: usize,
+    stops: view::Stops,
     complexity: Option<u32>,
 }
 
@@ -7123,22 +7122,29 @@ struct ArchivedDetails {
 /// The pipeline and the running step come from `routed`, the pipelines the
 /// rows route on: while a dispatcher runs, its own copy with private
 /// overrides merged, so the panel names the model a lane really runs rather
-/// than the one a tracked file says. A pipeline that copy did not decode —
-/// one only a done row names — is looked up in the board's own `pipelines`,
-/// for its version alone, since nothing runs a done row.
+/// than the one a tracked file says. A name that copy does not hold is
+/// looked up in the board's own `pipelines` instead: one only a done row
+/// names, which the copy never decoded, or one added since the dispatcher
+/// started, which it refuses. Either way no lane runs on it, so only the
+/// version is read from there — off files the dispatcher may never have
+/// loaded.
 ///
 /// A live row's counts come off the task already parsed. A done row's come
 /// off its archived file, which the index does not copy: read once per
 /// archiving and kept in `archived`, which drops every entry no row shows any
-/// more. A done row whose file cannot be read has no entry, and its panel
-/// reads a dash on every line.
+/// more. A done row whose file cannot be read keeps its pipeline line and
+/// reads a dash for stops and complexity; the failure is kept too, so a
+/// broken file is not parsed again every reading. Any other row the queue
+/// does not hold — an open hook's row for a task not queued yet — has
+/// nothing to read and gets no entry, so its panel reads a dash on every
+/// line.
 fn task_details(
     repo: &Repo,
     pipelines: &Pipelines,
     routed: &Pipelines,
     tasks: &[crate::task::Task],
     rows: &[Row],
-    archived: &mut BTreeMap<(String, i64), ArchivedDetails>,
+    archived: &mut BTreeMap<(String, i64), Option<ArchivedDetails>>,
 ) -> BTreeMap<String, view::TaskDetails> {
     let live: BTreeMap<&str, &crate::task::Task> =
         tasks.iter().map(|task| (task.id(), task)).collect();
@@ -7155,8 +7161,12 @@ fn task_details(
             .or_else(|_| pipelines.get(&row.pipeline))
             .ok();
         let (stops, complexity, step) = match live.get(row.id.as_str()) {
-            Some(task) => (stops(task), task.complexity(), running_step(row, pipeline)),
-            None => {
+            Some(task) => (
+                Some(stops(task)),
+                task.complexity(),
+                running_step(row, pipeline),
+            ),
+            None if matches!(row.state, State::Done) => {
                 let key = (
                     row.id.clone(),
                     archived_at
@@ -7164,15 +7174,17 @@ fn task_details(
                         .copied()
                         .unwrap_or_default(),
                 );
-                let Some(read) = archived
+                let read = archived
                     .remove(&key)
-                    .or_else(|| read_archived(repo, &row.id))
-                else {
-                    continue;
-                };
+                    .unwrap_or_else(|| read_archived(repo, &row.id));
                 kept.insert(key, read);
-                ((read.blocked, read.paused), read.complexity, None)
+                (
+                    read.map(|read| read.stops),
+                    read.and_then(|read| read.complexity),
+                    None,
+                )
             }
+            None => continue,
         };
         details.insert(
             row.id.clone(),
@@ -7180,8 +7192,7 @@ fn task_details(
                 pipeline: row.pipeline.clone(),
                 version: pipeline.map(|pipeline| pipeline.version.clone()),
                 step,
-                blocked: stops.0,
-                paused: stops.1,
+                stops,
                 complexity,
             },
         );
@@ -7194,10 +7205,8 @@ fn task_details(
 /// `None` when that file cannot be read.
 fn read_archived(repo: &Repo, id: &str) -> Option<ArchivedDetails> {
     let task = crate::task::Task::load(&repo.archive_dir().join(format!("{id}.md"))).ok()?;
-    let (blocked, paused) = stops(&task);
     Some(ArchivedDetails {
-        blocked,
-        paused,
+        stops: stops(&task),
         complexity: task.complexity(),
     })
 }
@@ -7237,20 +7246,22 @@ fn running_step(
     })
 }
 
-/// How many times `task`'s own `## Status Log` moved it to `blocked`, then
+/// How many times `task`'s own `## Status Log` moved it to `blocked`, and
 /// to `paused`. Every block and every pause writes such a line, whatever
 /// caused it, so the log counts them with no key of its own on the task.
-fn stops(task: &crate::task::Task) -> (usize, usize) {
+fn stops(task: &crate::task::Task) -> view::Stops {
+    let mut stops = view::Stops::default();
     let Some(log) = task.section("## Status Log") else {
-        return (0, 0);
+        return stops;
     };
-    log.lines()
-        .filter_map(|line| moved_to(line, task.id()))
-        .fold((0, 0), |(blocked, paused), stage| match stage {
-            crate::pipeline::BLOCKED => (blocked + 1, paused),
-            crate::pipeline::PAUSED => (blocked, paused + 1),
-            _ => (blocked, paused),
-        })
+    for stage in log.lines().filter_map(|line| moved_to(line, task.id())) {
+        match stage {
+            crate::pipeline::BLOCKED => stops.blocked += 1,
+            crate::pipeline::PAUSED => stops.paused += 1,
+            _ => {}
+        }
+    }
+    stops
 }
 
 /// The stage a `## Status Log` line moved task `id` to, or `None` for a line
@@ -19337,7 +19348,13 @@ mod tests {
              \n## Handoff\n- → `blocked`\n",
         )
         .unwrap();
-        assert_eq!(stops(&task), (1, 2));
+        assert_eq!(
+            stops(&task),
+            view::Stops {
+                blocked: 1,
+                paused: 2
+            }
+        );
     }
 
     /// The panel reads the running step from the pipelines the running
@@ -19416,18 +19433,68 @@ mod tests {
             ("default", Some("1.0"))
         );
         assert_eq!(waiting.step, None);
-        assert_eq!(
-            (waiting.blocked, waiting.paused, waiting.complexity),
-            (0, 0, None)
-        );
+        assert_eq!(waiting.stops, Some(view::Stops::default()));
+        assert_eq!(waiting.complexity, None);
         let finished = &snapshot.details["finished"];
         assert_eq!(finished.version.as_deref(), Some("1.0"));
         assert_eq!(finished.step, None);
         assert_eq!(
-            (finished.blocked, finished.paused, finished.complexity),
-            (2, 1, Some(38))
+            finished.stops,
+            Some(view::Stops {
+                blocked: 2,
+                paused: 1
+            })
         );
+        assert_eq!(finished.complexity, Some(38));
         assert_eq!(memory.archived.len(), 1, "the archived file is kept");
+    }
+
+    /// A row the queue does not hold reads the archive only when it is a done
+    /// row: an open hook's row gets no details, even where a file of its
+    /// name sits in the archive. A done row whose archived file does not
+    /// parse keeps its pipeline line, reads a dash for stops and complexity,
+    /// and is not read again on the next reading.
+    #[test]
+    fn only_a_done_row_reads_the_archive_and_a_broken_file_is_read_once() {
+        let (repo, _root_guard) = fixture("board-panel-archive-rows");
+        std::fs::create_dir_all(repo.archive_dir()).unwrap();
+        let archived =
+            |id: &str| format!("---\nid: {id}\nstage: done\ngroup: g\ncomplexity: 50\n---\n");
+        std::fs::write(repo.archive_dir().join("opening.md"), archived("opening")).unwrap();
+        std::fs::write(repo.archive_dir().join("broken.md"), "---\nid: [\n---\n").unwrap();
+        let opening = Row {
+            state: State::Queued,
+            ..row("opening")
+        };
+        let broken = Row {
+            state: State::Done,
+            ..row("broken")
+        };
+        let rows = [opening, broken];
+        let pipelines = Pipelines::builtin();
+        let mut memory = Memory::new();
+        let read = |memory: &mut Memory| {
+            task_details(
+                &repo,
+                &pipelines,
+                &pipelines,
+                &[],
+                &rows,
+                &mut memory.archived,
+            )
+        };
+
+        let first = read(&mut memory);
+        assert!(!first.contains_key("opening"), "{first:?}");
+        let details = &first["broken"];
+        assert_eq!(details.pipeline, rows[1].pipeline);
+        assert_eq!((details.stops, details.complexity), (None, None));
+
+        // Mended on disk: a second reading of the same archiving does not
+        // open it again.
+        std::fs::write(repo.archive_dir().join("broken.md"), archived("broken")).unwrap();
+        let second = read(&mut memory);
+        assert_eq!(second["broken"].complexity, None);
     }
 
     /// The dispatch tab scrolls the same table inside its box: the marker

@@ -1439,12 +1439,14 @@ impl Task {
     /// the minute — the one door every status-log writer goes through, so no
     /// caller can leave a line unstamped by forgetting to.
     ///
-    /// The board reads lines back only for what follows the stamp, skipping
-    /// the stamp as its two words — see `moved_to` in `crate::status`. So
-    /// the stamp is a display choice: local time reads the way a person on
-    /// the board would say it, the way `problem_log.rs` and `eval.rs`
-    /// already do, rather than the UTC used for machine-read ledger entries
-    /// in `usage.rs`.
+    /// Local time, because a person reads these lines on the board: the way
+    /// `problem_log.rs` and `eval.rs` already stamp theirs, rather than the
+    /// UTC used for machine-read ledger entries in `usage.rs`. The stamp's
+    /// shape is read back, though, so it stays fixed: publishing finished
+    /// tasks to a shared folder dates an older copy of a task by the date at
+    /// the front of its last line (`last_dated_line` in `crate::publish`),
+    /// and the board's task panel skips the stamp as two words to find the
+    /// move after it (`moved_to` in `crate::status`).
     pub fn log_status(&mut self, text: &str) {
         let stamp = jiff::ZonedDateTime::now()
             .strftime("%Y-%m-%d %H:%M")
@@ -1656,9 +1658,11 @@ impl Task {
     ///
     /// spoolway writes a task's body and reads almost none of it back. The
     /// exceptions are `queue route`, which shows a stopped task's `## Hook
-    /// error` output, and the board, which reads `## Status Log` for why
+    /// error` output; the board, which reads `## Status Log` for why
     /// teardown held a task and for how often a task was blocked or paused;
-    /// tests also use it to assert that a writer put the right words under
+    /// and publishing to a shared folder, which reads the date of that log's
+    /// last line — see `crate::publish`.
+    /// Tests also use it to assert that a writer put the right words under
     /// the right heading.
     pub fn section(&self, heading: &str) -> Option<&str> {
         self.find_section(heading)
