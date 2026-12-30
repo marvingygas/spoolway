@@ -594,13 +594,16 @@ impl<'a> Dispatcher<'a> {
         self.sweep_orphaned_branches(&remaining, report);
 
         // A finished group is not on the board any more, and a name left in
-        // the file would fold the next group to take it. A file that cannot
-        // be written is not worth a problem line: the next dispatcher start
-        // drops every group with no task left.
+        // the file would fold the next group to take it. Read again with the
+        // queue's problems: a sibling task file that fails to parse is absent
+        // from `remaining` yet may still be in this group, and dropping the
+        // group then would lose it over a typo. A file that cannot be written
+        // is not worth a problem line: the next dispatcher start drops every
+        // group with no task left.
         if let Some(group) = &task.front.group
-            && !remaining
-                .iter()
-                .any(|t| t.front.group.as_ref() == Some(group))
+            && let Ok((left, problems)) = self.repo.tasks_and_problems()
+            && problems.is_empty()
+            && !left.iter().any(|t| t.front.group.as_ref() == Some(group))
         {
             let _ = crate::collapsed_groups::forget(self.repo, group);
         }

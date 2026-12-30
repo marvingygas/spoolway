@@ -419,8 +419,9 @@ pub struct Board {
     /// project home, read again with every new reading and written on every
     /// change — see [`crate::collapsed_groups`] — so a group stays collapsed
     /// through every reading and every restart, however its tasks move, until
-    /// `→` or `c` expands it, or the dispatcher drops it once it is finished: one that expanded by itself as a task paused
-    /// would move rows a person was not looking at. A cursor on one of these
+    /// `→` or `c` expands it. The dispatcher also drops a group once its last
+    /// task is archived. A group never expands by itself as a task pauses,
+    /// which would move rows a person was not looking at. A cursor on one of these
     /// groups always names the group's first task — see
     /// [`Board::settle_cursor`].
     collapsed: BTreeSet<String>,
@@ -871,13 +872,12 @@ impl Board {
 
     /// Changes the collapsed groups through [`crate::collapsed_groups::update`],
     /// which reads the file again first, and keeps the result as
-    /// [`Board::collapsed`]. A file that cannot be written leaves the change
-    /// in this board's memory only: the group still folds for as long as the
-    /// board is open, which beats a key that does nothing.
-    fn change_collapsed(&mut self, repo: &Repo, change: impl Fn(&mut BTreeSet<String>)) {
-        match crate::collapsed_groups::update(repo, &change) {
-            Ok(groups) => self.collapsed = groups,
-            Err(_) => change(&mut self.collapsed),
+    /// [`Board::collapsed`]. A file that cannot be written changes nothing:
+    /// every new reading reloads the file, so a change kept in memory alone
+    /// would unfold again at the next one.
+    fn change_collapsed(&mut self, repo: &Repo, change: impl FnOnce(&mut BTreeSet<String>)) {
+        if let Ok(groups) = crate::collapsed_groups::update(repo, change) {
+            self.collapsed = groups;
         }
     }
 

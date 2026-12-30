@@ -30778,6 +30778,21 @@ mod tests {
         assert_eq!(kept, ["billing"], "login finished, billing has a task left");
     }
 
+    /// A sibling task file that fails to parse may still be in the group, so
+    /// archiving the last task that does parse keeps the group collapsed.
+    #[test]
+    fn a_broken_sibling_file_keeps_the_group_in_the_collapsed_file() {
+        let (repo, _root_guard) = fixture("cleanup-collapsed-broken-sibling");
+        add_task_with(&repo, "one", "done", |f| f.group = Some("login".into()));
+        std::fs::write(repo.queue_dir().join("typo.md"), "---\nid: [\n---\n").unwrap();
+        std::fs::write(crate::collapsed_groups::path(&repo), "[\"login\"]").unwrap();
+
+        run_pass(&repo, &FakeMux::new(vec![]));
+
+        assert!(repo.archive_dir().join("one.md").exists());
+        assert_eq!(crate::collapsed_groups::load(&repo).len(), 1);
+    }
+
     /// A blocked task a person closes with `spoolway resume --stage done` is
     /// torn down and archived by the next pass like any task that reaches
     /// `done`, and the task waiting on it is no longer held back.
