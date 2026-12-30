@@ -29,7 +29,8 @@ already happened.
 
 ## What ships
 
-- Six platform binaries, packed into six npm platform packages plus the `spoolway` wrapper.
+- Six platform binaries, packed into six npm platform packages plus the `spoolway` wrapper. The
+  workflow builds each one from a clean target directory and restores no Rust build cache.
 - A GitHub release with four executable files, `SHA256SUMS` and `install.sh`. The files have no
   version in their names and no archive around them. `install.sh` carries the release's version
   and downloads only from that release. `SHA256SUMS` lists all five. `scripts/release-verify.sh`
