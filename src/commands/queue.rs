@@ -1426,8 +1426,8 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     // block and `resume` straight to `done`, past every step it never ran.
     front.hook_paused = None;
     front.hook_error = None;
-    // A board-only mark of a skip in some earlier run; on a fresh task it
-    // would word the first start in RECENT as a skip.
+    // The mark of a skip in some earlier run, which says nothing true about
+    // a fresh task.
     front.hook_skipped = None;
     front.missing_start_branch = None;
     front.parent_work_tip = None;

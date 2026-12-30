@@ -807,7 +807,8 @@ pub struct DispatchConfig {
     /// changing every 30 seconds.
     ///
     /// On by default. Off, the tab draws the frame it had before tips: no
-    /// tip row, and RECENT keeps the row the tip would have taken.
+    /// tip row, and the table and the task panel keep the row the tip would
+    /// have taken.
     pub tips: bool,
 
     /// Extra folders every claude and codex lane of this project is started

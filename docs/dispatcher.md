@@ -407,9 +407,10 @@ first task stacks onto another group's own last task reads `▌<group>  after <g
 
 ### A full board
 
-When the queue has more rows than the pane can show, `RECENT` gives way first. It shows only when
-the whole task table fits, in the rows the table leaves. The wordmark, the column header, the
-slots, the jobs and the key line keep their rows.
+When the queue has more rows than the pane can show, [the task panel](#the-task-panel) gives way
+first. It shows only when the whole task table fits and leaves rows for all of the panel, which is
+never cut short. The wordmark, the column header, the slots, the jobs and the key line keep their
+rows.
 
 A table that still does not fit scrolls under the cursor, in `spoolway dispatch` and in the
 dispatch tab alike. It takes every row between the column header and the rule. The view keeps
@@ -461,7 +462,7 @@ jobs   2 active
 
 An empty board draws none of the following, and each returns once a task is on the board: the rule, the slots lines and the parse warning. The keys that act on a row are left off the key line. The [`config changed` line](#the-config-changed-line) still shows while a reload has something to load, and [the tip row](#the-tip-row) shows otherwise while `dispatch.tips` is on. The wordmark turns while a dispatcher is running, and holds still otherwise.
 
-An empty board draws no `RECENT`, whether a dispatcher is running or not. The board still remembers it, and shows it again once a task is back. The wordmark, the two lines and the job ledger are centred together. A pane too short for all of them drops the whole job ledger first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the job ledger stays gone.
+An empty board draws no task panel, whether a dispatcher is running or not, because no task is under the cursor. The wordmark, the two lines and the job ledger are centred together. A pane too short for all of them drops the whole job ledger first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the job ledger stays gone.
 
 ### Columns
 
@@ -521,52 +522,33 @@ stateDiagram-v2
 | `done` | Finished and archived. The row stays, dimmed, until the whole group is done. A group with a live copy of a routine draws no `done` rows. |
 | `finished` | Only on a stopped dispatch tab: a step whose lane has settled, or whose command run has exited, with nothing up to move it on. TIME stops where the board first saw it settle. NEXT reads `moves on when dispatching starts`. The same step reads `running` while a dispatcher is up, since it moves on within the pass that settles it. An open, idle lane left from an earlier visit to the step does not make a row `finished`. |
 
-### Recent moves
+### The task panel
 
-`RECENT` says what each task last did, one sentence per task, newest on top.
-A cause in brackets follows when the route alone does not explain the move.
+Under the table, the board describes the task the `▸` cursor is on. The panel moves with the
+cursor, so `↑` and `↓` change the task it names.
 
-`RECENT` names a copy of a routine by its routine, such as `release-spoolway` for the task
-`release-spoolway-8`, both while it runs and once it has finished. It keeps one line per routine,
-for the latest move of any of its copies. Any other task keeps one line per task id.
+```
+ ╭─ details current selected task · cart-totals
+ │  pipeline    —
+ │  model       —
+ │  skills      —
+ │  stops       —
+ │  complexity  —
+ ╰─
+```
+
+The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
+a short corner closes it. The bracket and the label are dim. The right side is left open, so the
+panel does not look like one of the board's popups, which are full boxes. Each field line reads a
+dash.
+
+The panel names a copy of a routine by its routine, as the TASK column does, such as
+`release-spoolway` for the task `release-spoolway-8`. A board with no task under the cursor draws
+no panel.
 
 The board's popups name a copy of a routine the same way. The options menu and the `resume`,
 `pause`, `restart` and `unqueue` panels put the routine's name in their title in place of `<task>`.
 A panel's body still names a file by the task's id.
-
-| Line | When |
-|---|---|
-| `started, moved to <step>` | The task left `queued` for its first step. |
-| `passed <step>, moved to <step>` | The step passed, or a command step exited zero. The move may go past steps the task walks past, such as `passed test, moved to document`. |
-| `failed <step>, moved to <step>` | The step failed, or a command step exited non-zero. The move may go past steps the task walks past. |
-| `skipped <step>, moved to <step>` | The task passed over the step without running it, or the step sent no report. |
-| `resumed, moved to <step>` | The task left `paused` or `hook_failed`. |
-| `skipped <event> hook, archived` | A person skipped the failed `done` hook, from the board's `k` or with `spoolway resume --skip-hook`. |
-| `skipped <event> hook, moved to <step>` | A person skipped the failed `queued` or `started` hook. The step is `queued` until the dispatcher starts the task, then the step it starts on. |
-| `unblocked, moved to <step>` | The task left `blocked`. |
-| `unblocked by its lane, moved to <step>` | The `blocked` lane reported a pass. |
-| `left <step>, moved to <step>` | The task file does not say how the task left the step. |
-| `passed <step>, moved to paused (gate)` | The step has `gate: on_pass` or `gate: always`. |
-| `passed <step>, moved to paused (scheduled)` | A scheduled pause took effect at the step. The same cause follows `failed <step>` and `reported a block on <step>`. |
-| `passed <step>, done hook failed: <reason>` | The issue hook for `done` exited non-zero, ran 10 minutes without exiting, or was interrupted three times in a row. |
-| `<event> hook failed: <reason>` | The issue hook for `queued` or `started` exited non-zero, ran 10 minutes without exiting, or was interrupted three times in a row. |
-| `stopped on <step>, moved to paused (manually)` | A person picked `pause` from the board's options menu, or pressed Escape in the lane's pane. |
-| `stopped before starting, moved to paused (manually)` | A person paused the task before it started. |
-| `stopped on <step>, moved to paused (dispatching stopped)` | The dispatch tab's stop popup parked the task. |
-| `stopped on <step>, moved to paused (escalated)` | The dispatcher stopped the lane in an attended run. The task file's `## Status Log` gives the exact reason. |
-| `stopped on <step>, moved to blocked (escalated)` | The dispatcher stopped the lane in an unattended run, and the unblocker takes the task. The `## Blocker` section gives the exact reason. |
-| `stopped before starting, moved to paused (branch <name> missing)` | The branch the task starts from does not exist. |
-| `stopped on <step>, moved to paused` | The task file names no cause for the step the task left. A cause counts only when the file names that step. |
-| `passed blocked, moved to paused` | The `blocked` lane reported a pass and the task still stopped on `paused`. This is the unblocker lap limit, or the dispatcher stopping a later `blocked` lane. The `## Status Log` gives the exact reason. |
-| `reported a pause on blocked, moved to paused` | The `blocked` lane reported a pause. |
-| `reported a block on blocked, moved to paused` | The `blocked` lane reported a block. The same holds for `failed blocked` when it reported a fail. |
-| `stopped on blocked, moved to paused (escalated)` | The dispatcher stopped the `blocked` lane, in any run. The `## Status Log` gives the exact reason. |
-| `reported a block on <step>, moved to blocked` | The lane for the step reported a block. |
-| `failed <step>, moved to blocked (loop limit on <step>)` | The step failed, and the step it routes to has used its `loop:`. The same cause follows `passed <step>` and `skipped <step>`. |
-| `could not launch <step>, moved to <step> (3 attempts)` | The launch was refused three times in a row. |
-| `could not launch <step>, moved to <step> (lane died at launch)` | The lane started and left nothing behind. |
-| `could not launch <step>, moved to <step>` | The launch failed and the task file does not say why. A pane that never got ready reads this way. |
-| `passed <step>, moved to blocked (uncommitted work)` | The last step passed, and the worktree held work that could not be committed. |
 
 ### The problem log
 
@@ -994,7 +976,7 @@ For a failed `queued` or `started` hook the panel names the step the task starts
 
 | Key | What it does |
 |---|---|
-| `enter` | The same as `spoolway resume <task> --skip-hook`. The board prints nothing over itself. RECENT reads `skipped <event> hook, archived` or `skipped <event> hook, moved to <step>`. |
+| `enter` | The same as `spoolway resume <task> --skip-hook`. The board prints nothing over itself. |
 | `esc` | Close the panel and change nothing. The task stays on `hook_failed`. |
 
 When the dispatcher's copy of the pipelines refuses the task, the panel opens with the refusal in it, and the step is read from the board's own copy. When no copy can place the task, `k` shows the refusal in a popup instead. A skip that is refused leaves the panel open and prints the reason above the key row. When the task is no longer held by the hook the panel named, `enter` skips nothing and says so.
@@ -1106,8 +1088,8 @@ jobs     2 active
 tip: queue · "edit pipeline" moves a pending task to another pipeline.
 ```
 
-The tip's row comes out of the rows the table and `RECENT` share, so the board is no taller with
-it. On a narrow pane the tip is cut at the box's border.
+The tip's row comes out of the rows the table and the task panel share, so the board is no taller
+with it. On a narrow pane the tip is cut at the box's border.
 
 A tip stays up for 30 seconds, then the next one takes its place. The board keeps its own clock,
 so the tip changes whether or not a dispatcher is running. The board shuffles the list when it
@@ -1118,8 +1100,9 @@ While a reload has something to load, [the `config changed` line](#the-config-ch
 the row and no tip is drawn. The board is the same height either way. Once `u` loads the change,
 the tip comes back on the next redraw.
 
-Set `dispatch.tips = false` to draw no tip row. The table and `RECENT` then keep that row. An open
-screen reads the setting when it starts, so a change takes effect the next time you open `spoolway`.
+Set `dispatch.tips = false` to draw no tip row. The table and the task panel then keep that row.
+An open screen reads the setting when it starts, so a change takes effect the next time you open
+`spoolway`.
 
 ### The tip list
 

@@ -1384,10 +1384,6 @@ draws_since "with the running build still the version it names" \
 # sorts first, as `0-blocked` and `0-chain` do, so its row is in the window
 # the board draws above everything the sections before this left queued.
 #
-# RECENT is not checked here: those tasks fill the pane, and the board draws
-# no RECENT under a table that does. The line a skip writes there is
-# unit-tested in `src/status/mod.rs`.
-#
 # The config changes under a stopped board, so the dispatcher the next one
 # starts reads it.
 board_stop

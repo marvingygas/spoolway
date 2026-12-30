@@ -275,8 +275,7 @@ pub struct Frontmatter {
     /// with `parked_from`, in the same places and at the same moment.
     ///
     /// Beside [`Self::blocked_from`], with no `parked_from`, it says an
-    /// unattended run stopped the lane and sent the task to `blocked`, so the
-    /// board's RECENT line can tell a stopped lane from one dead at launch.
+    /// unattended run stopped the lane and sent the task to `blocked`.
     /// That meaning is cleared by `Task::set_stage` when the task leaves
     /// `blocked`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -650,22 +649,21 @@ pub struct Frontmatter {
     /// first line of output (see `crate::tracking::failure_reason`), or the
     /// dispatcher's phrase for a run stopped at the time limit or interrupted
     /// too many times in a row. Written and cleared together with that
-    /// field. It is what the board's RECENT line says after
-    /// `<event> hook failed:`, since the board reads the front matter and
-    /// never the body, where the same reason sits in the status log.
+    /// field. It is what `spoolway queue route` says after
+    /// `hook failed at <event>:`, since it reads the front matter and never
+    /// the body, where the same reason sits in the status log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_error: Option<String>,
 
     /// `"queued"`, `"started"` or `"done"` — the hook event `spoolway resume
-    /// --skip-hook` (or the board's `k`) last carried this task past. Read by
-    /// the board alone, so its RECENT line can say `skipped <event> hook`:
-    /// the skip clears [`Frontmatter::hook_paused`], and nothing else left
-    /// in the file tells a skip from any other way off `hook_failed`.
+    /// --skip-hook` (or the board's `k`) last carried this task past. Nothing
+    /// reads it any more. The skip clears [`Frontmatter::hook_paused`], and
+    /// nothing else left in the file tells a skip from any other way off
+    /// `hook_failed`.
     ///
-    /// It has to outlive one more move than the skip itself. A skip at
-    /// `queued` or `started` puts the task back on `queued`, and the board
-    /// may first see it on the step the dispatcher moves it to next, so the
-    /// mark is still there on that move from `queued` onto a step — see
+    /// It outlives one more move than the skip itself. A skip at `queued` or
+    /// `started` puts the task back on `queued`, and the mark is still there
+    /// on the move from `queued` onto a step that follows — see
     /// [`Task::set_stage`], which clears it on every other move.
     /// [`Task::set_stage_unbanked`] clears it too. Nothing routes on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1321,9 +1319,9 @@ impl Task {
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
-        // A skipped hook's mark is read on the move from `queued` onto a
+        // A skipped hook's mark is kept on the move from `queued` onto a
         // step that follows the skip, and is stale on any other: a later
-        // stop of the same task would otherwise read on the board as a skip.
+        // stop of the same task would otherwise still carry it.
         if from != crate::pipeline::QUEUED || crate::pipeline::RESERVED.contains(&stage) {
             self.front.hook_skipped = None;
         }
@@ -2486,10 +2484,9 @@ mod tests {
     }
 
     /// A skipped hook's `hook_skipped:` mark lives through exactly one more
-    /// move: the dispatcher's from `queued` onto a step, which the board reads
-    /// it on. Any other move clears it — the step's own pass, a move from
-    /// `queued` onto a stage that is not a step, a park — so a later stop
-    /// never reads as a skip.
+    /// move: the dispatcher's from `queued` onto a step. Any other move
+    /// clears it — the step's own pass, a move from `queued` onto a stage
+    /// that is not a step, a park — so a later stop never carries it.
     #[test]
     fn a_skip_mark_outlives_only_the_move_off_queued_onto_a_step() {
         use crate::pipeline::{BLOCKED, QUEUED};

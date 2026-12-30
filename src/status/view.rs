@@ -2474,8 +2474,8 @@ const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "comple
 /// as one of them. The bracket and the label are dim and only the name is
 /// bold, so the eye lands on which task it is.
 ///
-/// Every field reads a dash for now. Opens on a blank row, like the footer's
-/// rule, so the bracket does not sit flush on the table's last line. Drawn
+/// Every field reads a dash. Opens on a blank row, like the footer's rule,
+/// so the bracket does not sit flush on the table's last line. Drawn
 /// whole or not at all: the frame leaves it off when the rows the table
 /// leaves cannot hold every line of it — see `paint_at` in [`super`].
 pub(super) fn task_panel(name: &str, pane: usize) -> String {
@@ -2497,10 +2497,9 @@ pub(super) fn task_panel(name: &str, pane: usize) -> String {
 /// `frame` cut to the rows a pane of `height` can hold without scrolling.
 ///
 /// The backstop under [`table_window`], for the frame that does not fit
-/// even with no task panel and a table of no rows: a pane
-/// shorter than the lockup, the footer and the key line together. Something
-/// has to go, and it is the bottom — what the run is doing outranks what it
-/// has spent.
+/// even with no task panel and a table of no rows: a pane shorter than the
+/// lockup, the footer and the key line together. Something has to go, and
+/// it is the bottom — what the run is doing outranks what it has spent.
 ///
 /// One row is held back because every line here ends in a newline, the last
 /// one included: a frame filling the pane exactly would park the cursor one
