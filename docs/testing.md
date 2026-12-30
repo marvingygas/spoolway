@@ -1,6 +1,6 @@
 ---
 domain: testing
-covers: ["scripts/e2e/**", "scripts/e2e-*.sh", "scripts/gate.sh", "scripts/gate-quick.sh", "deny.toml", ".github/workflows/**", "src/scratch.rs", "src/fault.rs"]
+covers: ["scripts/e2e/**", "scripts/e2e-*.sh", "scripts/gate.sh", "scripts/gate-quick.sh", "deny.toml", ".github/workflows/**", ".github/zizmor.yml", "src/scratch.rs", "src/fault.rs"]
 ---
 
 # Testing
@@ -319,3 +319,20 @@ from the pull request itself. Daily CI checks the integrated tree.
 
 `verify.yml`'s `test` job also fails when [`herdr-plugin.toml`](../herdr-plugin.toml)'s
 `version` differs from `Cargo.toml`'s. See [Installation and setup](installation.md).
+
+## Workflow audit
+
+`.github/workflows/zizmor.yml` audits the files under `.github/` with
+[zizmor](https://github.com/zizmorcore/zizmor) version 1.33.1. It runs on a pull request that
+changes a path under `.github/`, and on a manual dispatch:
+
+```sh
+gh workflow run zizmor --ref <branch>
+```
+
+The job writes zizmor's findings as plain text into the run's job summary. It never fails on a
+finding, and it is not a required check. It uploads nothing to code scanning, so no finding
+reaches the `security` pipeline.
+
+`.github/zizmor.yml` sets the pinning rule for the `unpinned-uses` audit. Actions under
+`actions/*` may be pinned by tag. Every other action must be pinned by commit SHA.

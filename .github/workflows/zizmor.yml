@@ -1,0 +1,30 @@
+name: zizmor
+
+# Audits the workflows under .github/ and only reports. Findings go to
+# this run's job summary, never to code scanning: every open alert there
+# is picked up by scripts/code-scanning-pending.sh and handed to an agent.
+
+on:
+  pull_request:
+    paths: [".github/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: audit the workflows
+        run: |
+          {
+            echo '```'
+            pipx run --spec zizmor==1.33.1 zizmor --offline --no-exit-codes --format=plain .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
