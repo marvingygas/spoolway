@@ -405,6 +405,18 @@ When the group has an issue behind it, the group name is a link to that issue. A
 first task stacks onto another group's own last task reads `▌<group>  after <group>`. See
 [Stacking one group on another](tasks.md#stacking-one-group-on-another).
 
+`←` collapses the cursor's group into one row, such as `▹▌checkout  ██░░░░ 1/3`. TASK holds the
+group's name, a six-cell bar and its done tasks out of all of them. Every other cell is the lead
+task's own, figures included, and NEXT starts with the lead task's name. The lead task is the
+first one waiting on a person (paused, blocked, `hook_failed` or `prompt`), else the first
+running one, else the first queued one. The group's total line and any `after <group>` are not
+drawn while it is collapsed. The `▌` stays in the column an open group's line uses, with `▹` in
+front of it, or `▸` while the cursor is on the row. The row has no task of its own, so `o`, `r`,
+`f` and `k` do nothing on it, and their pairs and the task panel are left off. A collapsed group
+stays collapsed, however its tasks move, until `→` on its row expands it with the cursor on its
+first task. The `no group` block cannot be collapsed. Collapsed groups last as long as the board
+runs. `spoolway queue list` always prints every row.
+
 ### A full board
 
 When the queue has more rows than the pane can show, the task table scrolls under the cursor, in
@@ -639,6 +651,7 @@ been asked to stop, `enter` does nothing until it has gone, so the pair is off t
 | Key | What it does |
 |---|---|
 | `↑` `↓` | Move the cursor. It starts on the first row of the first group and walks every row the board draws, done ones included. If its row leaves the board, such as its group finishing, the cursor falls back to the first row with no key pressed. |
+| `←` `→` | Collapse the cursor's group into one row, or expand the collapsed group under the cursor again. `↑` and `↓` stop once on a collapsed row. See [Reading the state](#reading-the-state). |
 | `o` | Open the options menu of the row under the cursor. See [Options menu](#options-menu). |
 | `f` | Bring the pane of the row under the cursor in front of you. Does nothing while `[f] focus` is not on the key line. See [Focus](#focus). |
 | `r` | Open the resume picker for a paused or blocked row whose dependencies have finished. The picker lists every step the task runs, preselects the natural next step, and `enter` resumes the task there. A row parked before it ever started resumes at once with no picker. A `hook_failed` row also resumes at once and runs its hook again. See [Resume picker](#resume-picker). |
