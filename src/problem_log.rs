@@ -1284,7 +1284,7 @@ mod tests {
         // Pid 0 is never a live process, the same stand-in the lock tests use
         // for the file a crashed dispatcher leaves behind.
         std::fs::write(repo.lock_file(), "0\n").unwrap();
-        let _dispatcher = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _dispatcher = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         std::fs::write(repo.task_lock_file("demo"), "0\n").unwrap();
         let _task = crate::lock::TaskLock::acquire(&repo.task_lock_file("demo")).unwrap();
         std::fs::write(repo.ledger_lock_file(), "0\n").unwrap();

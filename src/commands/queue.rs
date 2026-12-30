@@ -13960,7 +13960,7 @@ mod tests {
     #[test]
     fn queue_add_on_a_running_dispatcher_refuses_a_pipeline_it_never_loaded() {
         let (repo, _root) = fixture("queue-add-on-snapshot");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &Pipelines::builtin(), &repo.config.unattended)
             .unwrap();
         let loaded = crate::pipeline_snapshot::LoadedPipelines::live(&repo).unwrap();
@@ -16052,7 +16052,7 @@ mod tests {
         task.set_stage_unbanked(crate::pipeline::BLOCKED, "test setup");
         task.save().unwrap();
         let before = std::fs::read_to_string(&task.path).unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut claims = crate::claim::Claims::new(&repo);
         claims.claim("stuck", crate::pipeline::BLOCKED);
 
@@ -16275,7 +16275,7 @@ mod tests {
         let mut running = queued(&repo, "running");
         running.front.stage = "implement".to_string();
         running.save().unwrap();
-        let _held = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _held = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let err = queue_unqueue(&repo, &pipelines, &unqueue_args("running")).unwrap_err();
         let said = format!("{err:#}");
@@ -24683,7 +24683,7 @@ mod tests {
         );
         let groups = listed(&repo);
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let (exit, drawn) = screen_exit(&repo, groups, "\x1b[C \r");
 
@@ -25623,7 +25623,7 @@ mod tests {
     #[test]
     fn a_held_dispatcher_lock_says_the_dispatcher_is_running() {
         let (repo, _root_guard) = fixture("queued-popup-dispatcher-running");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         assert_eq!(dispatcher_line(&repo), Some("dispatcher is running"));
     }
 
@@ -25633,7 +25633,7 @@ mod tests {
     #[test]
     fn the_screens_own_lock_does_not_count_as_a_dispatcher() {
         let (repo, _root_guard) = fixture("queued-popup-screen-lock");
-        let _screen = crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+        let _screen = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         assert_eq!(
             dispatcher_line(&repo),
             Some("start the dispatcher to begin working")
@@ -33343,7 +33343,7 @@ body\n";
 
         for held in [false, true] {
             let _lock =
-                held.then(|| crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap());
+                held.then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
             let (result, said) = unqueue_said(&repo, &pipelines, "solo");
             let err = format!("{:#}", result.unwrap_err());
             assert_eq!(

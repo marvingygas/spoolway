@@ -142,7 +142,7 @@ mod tests {
         claims.claim("t1", "implement");
         assert!(live(&repo).is_empty(), "no lock, no mark");
 
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         assert_eq!(live(&repo).get("t1").map(String::as_str), Some("implement"));
         claims.release("t1");
         assert!(live(&repo).is_empty());

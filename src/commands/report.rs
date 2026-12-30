@@ -10951,7 +10951,7 @@ mod tests {
         task.set_stage_unbanked(crate::pipeline::BLOCKED, "test setup");
         task.save().unwrap();
         let before = std::fs::read_to_string(&task.path).unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut claims = crate::claim::Claims::new(&repo);
         claims.claim("stuck", crate::pipeline::BLOCKED);
 
@@ -11536,7 +11536,7 @@ mod tests {
         task.set_stage_unbanked(crate::pipeline::BLOCKED, "test setup");
         task.save().unwrap();
         let before = std::fs::read_to_string(&task.path).unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut claims = crate::claim::Claims::new(&repo);
         claims.claim("stuck", crate::pipeline::BLOCKED);
         let args = crate::cli::ResumeArgs {

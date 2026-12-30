@@ -12722,7 +12722,8 @@ mod tests {
     /// A name over git's 255-byte file-name limit makes the worktree cut fail.
     /// On a command step that failure used to come out of the pass as an
     /// error, so no other task was started either. It now spends the task's
-    /// launch attempts and then blocks it with the reason in its file.
+    /// launch attempts and then holds it on its step, waiting out a backoff,
+    /// with the reason in its file.
     #[test]
     fn a_worktree_cut_that_fails_holds_only_its_own_task() {
         let (repo, _root_guard) = fixture("cut-fails-alone");
@@ -12745,7 +12746,7 @@ mod tests {
 
         assert_ne!(reload(&good).stage(), crate::pipeline::QUEUED);
         let bad = reload(&bad);
-        assert_eq!(bad.stage(), crate::pipeline::BLOCKED, "{}", bad.body);
+        assert_eq!(bad.stage(), "setup", "{}", bad.body);
         assert!(bad.body.contains("could not be started"), "{}", bad.body);
     }
 
@@ -14407,7 +14408,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let path = add_task_with(&repo, "demo", "a", |f| {
             f.skip = vec!["a".into(), "b".into()];
@@ -14443,7 +14444,7 @@ mod tests {
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml)
             .expect("a cycle bounded only on a skippable step is a valid pipeline");
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), pipeline);
+        pipelines.pipelines.insert("default".into(), staffed(pipeline));
         let path = add_task_with_worktree(&repo, "demo", "b");
         let mut task = reload(&path);
         task.front.skip = vec!["a".into()];
@@ -14482,7 +14483,7 @@ mod tests {
              on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), pipeline);
+        pipelines.pipelines.insert("default".into(), staffed(pipeline));
         let path = add_task_with_worktree(&repo, "demo", "b");
         let mut task = reload(&path);
         task.front.skip = vec!["a".into()];
@@ -14683,9 +14684,17 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         pipelines
+    }
+
+    /// `pipeline` with the `blocked` step `Pipelines::assemble` gives every
+    /// pipeline a real run loads, which a pipeline parsed by hand lacks. Every
+    /// run is unattended, so a block on one without it has no lane to go to.
+    fn staffed(mut pipeline: crate::pipeline::Pipeline) -> crate::pipeline::Pipeline {
+        crate::pipeline::materialise_blocked(&mut pipeline, &Config::default().unattended);
+        pipeline
     }
 
     /// A lane that cannot be started is not a failed step, so after its third
@@ -14747,7 +14756,7 @@ mod tests {
              - id: closeout\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), pipeline);
+        pipelines.pipelines.insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -14760,7 +14769,7 @@ mod tests {
              - id: closeout\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), pipeline);
+        pipelines.pipelines.insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -15213,7 +15222,7 @@ mod tests {
              - id: work\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), pipeline);
+        pipelines.pipelines.insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -20076,36 +20085,26 @@ mod tests {
         assert!(task.front.launched_at.is_some());
     }
 
-    /// A lane takes the mode of the run that starts it: `prepare_boot` reads
-    /// it, so a lane launched in an unattended run is told its `--block`
-    /// goes to an unblocker, and one launched in an attended run keeps the
-    /// text that asks for a person.
+    /// A lane launched in a run is told its `--block` goes to an unblocker:
+    /// `prepare_boot` composes the text for the run's mode, and every run is
+    /// unattended.
     #[test]
-    fn a_launch_composes_its_block_text_for_the_mode_of_its_run() {
-        let unattended_text = "An unblocker lane picks it up next.";
-        let attended_text = "goes up to a person, or to a stronger agent.";
-        for (unattended, present, absent) in [
-            (true, unattended_text, attended_text),
-            (false, attended_text, unattended_text),
-        ] {
-            let name = format!("launch-block-text-{unattended}");
-            let (repo, _root_guard) = match unattended {
-                true => unattended_fixture(&name),
-                false => fixture(&name),
-            };
-            let path = add_task(&repo, "demo", "queued");
-            let mux = FakeMux::new(vec![]);
-            run_pass(&repo, &mux);
+    fn a_launch_composes_its_block_text_for_an_unattended_run() {
+        let (repo, _root_guard) = fixture("launch-block-text");
+        let path = add_task(&repo, "demo", "queued");
+        let mux = FakeMux::new(vec![]);
+        run_pass(&repo, &mux);
 
-            let task = reload(&path);
-            let lane = lane_name("implement", &task);
-            let written =
-                std::fs::read_to_string(repo.system_prompts_dir().join(format!("{lane}.md")))
-                    .unwrap();
-            let flat = written.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(flat.contains(present), "unattended={unattended}: {written}");
-            assert!(!flat.contains(absent), "unattended={unattended}: {written}");
-        }
+        let task = reload(&path);
+        let lane = lane_name("implement", &task);
+        let written =
+            std::fs::read_to_string(repo.system_prompts_dir().join(format!("{lane}.md"))).unwrap();
+        let flat = written.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("An unblocker lane picks it up next."),
+            "{written}"
+        );
+        assert!(!flat.contains("goes up to a person, or to a stronger agent."), "{written}");
     }
 
     /// `blocked` is told the fix is its own job, in every project, whatever
@@ -20149,28 +20148,6 @@ mod tests {
 
         assert!(mux.did("stop").is_empty());
         assert!(mux.did("start").is_empty());
-    }
-
-    #[test]
-    fn escalating_records_where_the_task_stopped() {
-        let (repo, _root_guard) = fixture("blocked-from");
-        // A task whose lane has been started as often as the budget allows, and
-        // whose session is gone again, goes to a person rather than round again.
-        let path = add_task_with(&repo, "demo", "implement", |f| {
-            f.workspace_id = Some("w1".into());
-            f.pane_id = Some("w1:p1".into());
-            f.attempts = MAX_LAUNCHES;
-        });
-
-        run_pass(&repo, &FakeMux::new(vec![]));
-
-        let task = reload(&path);
-        assert_eq!(task.stage(), "blocked");
-        assert_eq!(
-            task.front.blocked_from.as_deref(),
-            Some("implement"),
-            "unblocking has to know where to resume, or it restarts the task"
-        );
     }
 
     /// `escalate`'s own road to `blocked` — a lane there itself dying, going
@@ -21399,8 +21376,8 @@ mod tests {
         );
 
         let task = reload(&path);
-        assert_eq!(task.stage(), crate::pipeline::PAUSED);
-        assert_eq!(task.front.parked_from.as_deref(), Some("implement"));
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert_eq!(task.front.blocked_from.as_deref(), Some("implement"));
         let log = task.section("## Status Log").unwrap();
         assert!(log.contains("held a process open"), "{log:?}");
         assert!(
@@ -21919,8 +21896,8 @@ mod tests {
         assert!(mux.did("prompt").is_empty(), "no fourth reminder");
 
         let task = reload(&path);
-        assert_eq!(task.stage(), crate::pipeline::PAUSED);
-        assert_eq!(task.front.parked_from.as_deref(), Some("implement"));
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert_eq!(task.front.blocked_from.as_deref(), Some("implement"));
         let log = task.section("## Status Log").unwrap();
         assert!(
             log.contains(&format!("reminded {MAX_REMINDERS} times")),
@@ -21934,43 +21911,35 @@ mod tests {
         );
     }
 
-    /// A lane that never answers is never moved, in an unattended run that
-    /// staffs `blocked` and in one that does not, attended or not. A usage
-    /// limit looks exactly like this silence, and the harness recovers from it
-    /// by itself.
+    /// A lane that never answers is never moved, in a run whose pipeline
+    /// staffs `blocked` and in one that does not. A usage limit looks exactly
+    /// like this silence, and the harness recovers from it by itself.
     #[test]
     fn a_lane_silent_through_any_number_of_reminders_stays_on_its_step() {
-        for (name, unattended) in [("attended", false), ("unattended", true)] {
-            let (repo, _root_guard) = if unattended {
-                unattended_fixture("silence-stays-unattended")
-            } else {
-                fixture("silence-stays-attended")
-            };
-            let path = add_task_with(&repo, "demo", "implement", |f| {
-                f.workspace_id = Some("w1".into());
-                f.pane_id = Some("w1:p1".into());
-            });
-            let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+        let (repo, _root_guard) = fixture("silence-stays");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.workspace_id = Some("w1".into());
+            f.pane_id = Some("w1:p1".into());
+        });
+        let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Done)]);
+        run_pass(&repo, &mux);
+
+        for round in 1..=MAX_REMINDERS * 2 {
+            age_lane(&repo, "demo · implement", Duration::from_secs(700));
+            mux.clear_calls();
             run_pass(&repo, &mux);
-
-            for round in 1..=MAX_REMINDERS * 2 {
-                age_lane(&repo, "demo · implement", Duration::from_secs(700));
-                mux.clear_calls();
-                run_pass(&repo, &mux);
-                assert_eq!(reload(&path).stage(), "implement", "{name} round {round}");
-                assert_eq!(mux.did("prompt").len(), 1, "{name} round {round}");
-            }
-
-            // The nudge carries the `--block` text of the run that sends it.
-            let nudge = mux.read("demo · implement", 9999).unwrap();
-            let flat = nudge.split_whitespace().collect::<Vec<_>>().join(" ");
-            let (present, absent) = match unattended {
-                true => ("An unblocker lane picks it up next.", "goes up to a person"),
-                false => ("goes up to a person", "An unblocker lane picks it up next."),
-            };
-            assert!(flat.contains(present), "{name}: {nudge}");
-            assert!(!flat.contains(absent), "{name}: {nudge}");
+            assert_eq!(reload(&path).stage(), "implement", "round {round}");
+            assert_eq!(mux.did("prompt").len(), 1, "round {round}");
         }
+
+        // The nudge carries the `--block` text of an unattended run.
+        let nudge = mux.read("demo · implement", 9999).unwrap();
+        let flat = nudge.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("An unblocker lane picks it up next."),
+            "{nudge}"
+        );
+        assert!(!flat.contains("goes up to a person"), "{nudge}");
     }
 
     /// A lane's silence keeps counting across reminders sent again. A
@@ -22597,8 +22566,8 @@ mod tests {
 
         run_to_the_reminder_ceiling(&repo, &mux, "demo · implement", || run_pass(&repo, &mux));
         let task = reload(&path);
-        assert_eq!(task.stage(), "paused");
-        assert_eq!(task.front.parked_from.as_deref(), Some("implement"));
+        assert_eq!(task.stage(), "blocked");
+        assert_eq!(task.front.blocked_from.as_deref(), Some("implement"));
         assert_eq!(
             mux.did("stop"),
             ["stop demo · implement"],
@@ -22632,7 +22601,7 @@ mod tests {
                 "w1:p2",
             )]);
             run_to_the_reminder_ceiling(&repo, &mux, "demo · implement", || run_pass(&repo, &mux));
-            assert_eq!(reload(&path).stage(), crate::pipeline::PAUSED);
+            assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
             assert!(mux.did("stop").is_empty(), "the pane was taken away");
             assert_eq!(
                 !mux.did("focus").is_empty(),
@@ -22718,8 +22687,8 @@ mod tests {
         )]);
         run_to_the_reminder_ceiling(&repo, &mux, "demo · implement", || run_pass(&repo, &mux));
         let task = reload(&path);
-        assert_eq!(task.stage(), crate::pipeline::PAUSED);
-        assert_eq!(task.front.parked_from.as_deref(), Some("implement"));
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert_eq!(task.front.blocked_from.as_deref(), Some("implement"));
 
         // Still paused a pass later: held once, not focused again every pass
         // until somebody looks.
@@ -22737,10 +22706,10 @@ mod tests {
         );
 
         // A person clears it — the same road `spoolway resume` takes for a
-        // `parked_from` task: back onto the step it stalled at. The pane
+        // `blocked_from` task: back onto the step it stalled at. The pane
         // goes, and the step starts again.
         let mut task = reload(&path);
-        task.front.parked_from = None;
+        task.front.blocked_from = None;
         task.set_stage_unbanked("implement", "put back from the board");
         task.save().unwrap();
         let mux = FakeMux::new(vec![lane_in(
@@ -23823,140 +23792,6 @@ mod tests {
             task.front.attempts, 1,
             "the start that just happened has to survive its own transition"
         );
-    }
-
-    /// Nothing else bounds this. A lane whose agent dies at launch leaves no
-    /// session behind, so the task looks unstarted again on the next pass and
-    /// would be re-spawned for as long as the dispatcher runs.
-    #[test]
-    fn a_task_whose_lane_keeps_being_restarted_is_handed_to_a_person() {
-        let (repo, _root_guard) = fixture("attempts-budget");
-        let path = add_task(&repo, "demo", "queued");
-
-        // `max_launches = 1` by default: launched once, and never relaunched.
-        // A launch that left no session behind is a reason to fetch a person,
-        // not a reason to spend another lane finding out the same thing.
-        run_pass(&repo, &FakeMux::new(vec![]));
-        assert_eq!(reload(&path).front.attempts, 1);
-
-        let mux = FakeMux::new(vec![]);
-        run_pass(&repo, &mux);
-
-        assert!(mux.did("start").is_empty(), "the budget was spent");
-        let task = reload(&path);
-        assert_eq!(task.stage(), "blocked");
-        assert!(
-            task.section("## Blocker").unwrap().contains("max_launches"),
-            "the blocker has to name the setting that stopped it: {:?}",
-            task.section("## Blocker")
-        );
-    }
-
-    /// `MAX_LAUNCHES` distinguishes a step that failed from one this very
-    /// dispatcher merely never watched happen. `lanes.json` is where that
-    /// watching lives — a dispatcher that dies between launching a lane and
-    /// finishing that pass never writes it — so a restarted dispatcher
-    /// reaching a launch with no record of it at all gets `LAUNCH_GRACE`
-    /// rather than reading the silence as proof of death on the spot.
-    #[test]
-    fn a_launch_this_dispatcher_never_witnessed_gets_a_grace_before_a_person_is_asked() {
-        let (repo, _root_guard) = fixture("unwitnessed-dead-launch");
-        let path = add_task_with(&repo, "demo", "implement", |f| {
-            f.workspace_id = Some("w1".into());
-            f.pane_id = Some("w1:p1".into());
-            f.attempts = MAX_LAUNCHES;
-            // Launched a moment ago — as recent as a restart racing its own
-            // launch's own pass would leave it.
-            f.launched_at = Some(now_secs());
-        });
-        assert!(
-            load_lane_records(&repo).is_empty(),
-            "this dispatcher must start with nothing on file for the lane"
-        );
-
-        let mux = FakeMux::new(vec![]);
-        let report = Dispatcher::new(&repo, &Pipelines::builtin(), &mux)
-            .pass(&mut || {})
-            .unwrap();
-
-        let task = reload(&path);
-        assert_eq!(
-            task.stage(),
-            "implement",
-            "not escalated on the first sighting"
-        );
-        assert_eq!(
-            task.front.attempts, MAX_LAUNCHES,
-            "the count is kept, not spent again"
-        );
-        assert!(
-            report
-                .actions
-                .iter()
-                .any(|a| a.contains("never saw it launch")),
-            "{:?}",
-            report.actions
-        );
-
-        // The mark is durable, not the timing: it marked the lane seen in
-        // `lanes.json`, which the pass above wrote back — so a second pass
-        // landing well inside `LAUNCH_GRACE` still waits, reading the same
-        // mark rather than starting a fresh one.
-        assert!(
-            !load_lane_records(&repo).is_empty(),
-            "the grace pass has to leave a record behind, or every pass would grace it again"
-        );
-        let mux = FakeMux::new(vec![]);
-        run_pass(&repo, &mux);
-        let task = reload(&path);
-        assert_eq!(
-            task.stage(),
-            "implement",
-            "well inside the grace, a second pass still waits"
-        );
-
-        // Past `LAUNCH_GRACE`, whichever dispatcher looks — this one or a
-        // fresh one after a restart, `age_lane` standing in for either —
-        // the same silence finally means what it says.
-        age_lane(
-            &repo,
-            &crate::mux::run_key("implement", "demo"),
-            LAUNCH_GRACE,
-        );
-        let mux = FakeMux::new(vec![]);
-        run_pass(&repo, &mux);
-        let task = reload(&path);
-        assert_eq!(
-            task.stage(),
-            "blocked",
-            "past the grace the same silence means what it says"
-        );
-    }
-
-    /// The other half of the same guard: a launch this same dispatcher did
-    /// watch happen — its own record is right there in `lanes.json` — is not
-    /// given the grace above. Silence over a launch it saw for itself really
-    /// is the dead-agent case `MAX_LAUNCHES` exists to catch.
-    #[test]
-    fn a_launch_this_dispatcher_watched_die_escalates_without_waiting() {
-        let (repo, _root_guard) = fixture("witnessed-dead-launch");
-        let path = add_task_with(&repo, "demo", "implement", |f| {
-            f.workspace_id = Some("w1".into());
-            f.pane_id = Some("w1:p1".into());
-            f.attempts = MAX_LAUNCHES;
-            f.launched_at = Some(now_secs());
-        });
-        let mut records = HashMap::new();
-        records.insert(
-            crate::mux::run_key("implement", "demo"),
-            LaneRecord::adopted(now_secs()),
-        );
-        save_lane_records(&repo, &records).unwrap();
-
-        let mux = FakeMux::new(vec![]);
-        run_pass(&repo, &mux);
-
-        assert_eq!(reload(&path).stage(), "blocked");
     }
 
     /// Unblocking pays for itself: it goes through `set_stage`, which is what
@@ -25947,7 +25782,10 @@ mod tests {
         });
 
         let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Working)]);
-        Dispatcher::new(&repo, &session_pipelines(), &mux)
+        let mut pipelines = session_pipelines();
+        let default = pipelines.pipelines.remove("default").unwrap();
+        pipelines.pipelines.insert("default".into(), staffed(default));
+        Dispatcher::new(&repo, &pipelines, &mux)
             .pass(&mut || {})
             .unwrap();
 
@@ -27263,12 +27101,12 @@ mod tests {
 
     /// The gate only ranks a candidate behind an open group while that open
     /// group has something free to move on — an open group whose only task
-    /// is parked on `blocked` has nothing left to rank ahead of anything, so
+    /// is parked on `paused` has nothing left to rank ahead of anything, so
     /// the untouched group's task sorts first and gets the slot.
     #[test]
-    fn the_gate_has_nothing_to_rank_against_once_the_open_groups_only_task_is_blocked() {
+    fn the_gate_has_nothing_to_rank_against_once_the_open_groups_only_task_is_paused() {
         let (repo, _root_guard) = fixture("gate-release");
-        add_task_with(&repo, "billing", crate::pipeline::BLOCKED, |f| {
+        add_task_with(&repo, "billing", crate::pipeline::PAUSED, |f| {
             f.group = Some("dispatcher-ui".into());
         });
         add_task_with(&repo, "gate-filter", "queued", |f| {
@@ -27368,7 +27206,7 @@ mod tests {
     #[test]
     fn a_dependency_that_can_never_finish_is_left_alone_rather_than_waited_on() {
         let (repo, _root_guard) = fixture("stranded");
-        let root = add_task(&repo, "root", "blocked");
+        let root = add_task(&repo, "root", "paused");
         let leaf = add_task_with(&repo, "leaf", "queued", |f| {
             f.depends_on = vec!["root".into()]
         });
@@ -27388,7 +27226,7 @@ mod tests {
         );
         // Neither file was rewritten: unblocking the root is meant to be all it
         // takes to release everything behind it.
-        assert_eq!(reload(&root).stage(), "blocked");
+        assert_eq!(reload(&root).stage(), "paused");
         assert_eq!(reload(&leaf).stage(), "queued");
     }
 
@@ -28621,7 +28459,7 @@ mod tests {
         // The task is parked, so the pass never reaches its checkout: only
         // the sweep over every task's cut can stop this one.
         let mut parked = reload(&hung_path);
-        parked.set_stage(crate::pipeline::BLOCKED, None);
+        parked.set_stage(crate::pipeline::PAUSED, None);
         parked.save().unwrap();
         // The run's start is the pid file's own timestamp: move it back past
         // the limit instead of waiting the limit out.
@@ -29521,7 +29359,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let mut task = reload(&path);
         task.set_stage("work", None);
@@ -30224,7 +30062,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let path = add_task_with(&repo, "demo", "done", |f| {
             f.workspace_id = Some("w1".into());
@@ -30537,7 +30375,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let path = add_task_with(&repo, "demo", crate::pipeline::BLOCKED, |f| {
             f.workspace_id = Some("w1".into());
@@ -30588,7 +30426,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let path = add_task_with(&repo, "demo", crate::pipeline::BLOCKED, |f| {
             f.workspace_id = Some("w1".into());
@@ -30684,7 +30522,7 @@ mod tests {
         let mut pipelines = Pipelines::builtin();
         pipelines.pipelines.insert(
             "default".into(),
-            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
         );
         let path = add_task_with(&repo, "demo", crate::pipeline::BLOCKED, |f| {
             f.workspace_id = Some("w1".into());
@@ -33066,39 +32904,6 @@ mod tests {
             .unwrap();
         step.on_fail = Some(crate::pipeline::BLOCKED.to_string());
         pipelines
-    }
-
-    /// An attended run parks on `blocked` and stays there. It is the pass's own
-    /// routing that used to break this: the guard at the top of a pass leaves a
-    /// task *sitting* on `blocked` alone, but one routed there mid-pass went
-    /// straight into the slot allocator and had its unblocker started before
-    /// any pass could look. The lane then reported, the task went back where it
-    /// blocked from, and a gate that never turned green circled forever in the
-    /// one kind of run that has a person to stop for.
-    #[test]
-    fn an_attended_run_parks_on_blocked_instead_of_staffing_it() {
-        let (repo, _root_guard) = fixture("blocked-attended");
-        let path = add_task_with_worktree(&repo, "demo", "implement");
-        let mux = FakeMux::new(vec![]);
-        let pipelines = pipelines_failing_to_blocked();
-
-        drive(&repo, &pipelines, &mux, &path, crate::pipeline::BLOCKED);
-
-        // And it is still there a pass later, rather than having been sent back
-        // round by a lane nobody should have started.
-        let report = Dispatcher::new(&repo, &pipelines, &mux)
-            .pass(&mut || {})
-            .unwrap();
-        assert_eq!(
-            reload(&path).stage(),
-            crate::pipeline::BLOCKED,
-            "an attended run waits for `spoolway resume`; last pass: {report:?}"
-        );
-        assert!(
-            !mux.calls().iter().any(|call| call.contains("blocked")),
-            "no unblocker lane belongs in an attended run: {:?}",
-            mux.calls()
-        );
     }
 
     /// A command whose worktree is deleted while it runs ends on `blocked`

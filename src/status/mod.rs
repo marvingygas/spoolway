@@ -9653,7 +9653,7 @@ mod tests {
         let (repo, _root_guard) = fixture("key-hint-update");
         let pipelines = Pipelines::builtin();
         let _hosting = crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch);
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
         let mut board = Board::for_test();
         // Hosted, the key line sits under the box, the frame's last row.
@@ -10094,7 +10094,7 @@ mod tests {
     fn the_update_pair_alone_is_drawn_out_of_the_dim() {
         let (repo, _root_guard) = fixture("key-hint-update-lit");
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         let watching = Phase::Watching {
             holder: Some(4242),
@@ -11036,7 +11036,7 @@ mod tests {
             Some(crate::pipeline::QUEUED),
             Some("profile"),
         );
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut claims = crate::claim::Claims::new(&repo);
         claims.claim("login", "implement");
 
@@ -16215,7 +16215,7 @@ mod tests {
         loaded.pipelines.insert("renamed".into(), default);
         hook_failed_task(&repo, "retry-flag", crate::pipeline::QUEUED, None);
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k')]);
@@ -16254,7 +16254,7 @@ mod tests {
         hook_failed_task(&repo, "retry-flag", crate::pipeline::QUEUED, None);
         let before = std::fs::read_to_string(&repo.task("retry-flag").unwrap().path).unwrap();
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &renamed, &repo.config.unattended).unwrap();
 
         let board = board_after(&repo, &renamed, &[Key::Down, Key::Char('k')]);
@@ -16325,7 +16325,7 @@ mod tests {
                 .contains(&"edited")
         );
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &Pipelines::builtin(), &repo.config.unattended)
             .unwrap();
         assert_eq!(
@@ -16374,7 +16374,7 @@ mod tests {
         resume_task(&repo, &edited, "unwatched").unwrap();
         assert_eq!(repo.task("unwatched").unwrap().stage(), "document");
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
         gate("running");
         resume_task(&repo, &edited, "running").unwrap();
@@ -16415,7 +16415,7 @@ mod tests {
         task.set_stage(crate::pipeline::PAUSED, None);
         task.save().unwrap();
 
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(repo, &loaded, &repo.config.unattended).unwrap();
         (edited, loaded_next, lock)
     }
@@ -16457,7 +16457,7 @@ mod tests {
         std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
         repo.config.save(&repo.root).unwrap();
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         let waiting = || {
@@ -16503,7 +16503,7 @@ mod tests {
         config.save(&repo.root).unwrap();
         let file = crate::config::Config::path_in(&repo.root);
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
         let keys = || {
             let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
@@ -17425,7 +17425,7 @@ mod tests {
         let pid = runs
             .start(&key, "sleep 30", &repo.root, &BTreeMap::new())
             .unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_picking(&repo, &edited, RowAction::Restart, &[]);
@@ -17458,7 +17458,7 @@ mod tests {
         runs.start(&key, "sleep 30", &repo.root, &BTreeMap::new())
             .unwrap();
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_picking(&repo, &pipelines, RowAction::Restart, &[]);
@@ -17511,7 +17511,7 @@ mod tests {
         let mut board = board_after(&repo, &edited, &[crate::screen::Key::Down]);
         assert!(menu_items(&mut board, &repo, &edited).contains(&RowAction::Restart));
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
         assert!(!menu_items(&mut board, &repo, &edited).contains(&RowAction::Restart));
     }
@@ -18616,7 +18616,7 @@ mod tests {
             add(&repo, "settings", &["profile"], None);
             let worktree = paused_in_worktree(&repo, "sessions");
             let _held = dispatching
-                .then(|| crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap());
+                .then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
 
             let mut board = Board::for_test();
             board.cursor = Some("sessions".into());

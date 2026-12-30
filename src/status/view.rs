@@ -4714,15 +4714,15 @@ mod tests {
             Some("config changed: pipelines updated")
         );
         assert_eq!(
-            plain(&waiting(&[], &["unattended.enabled"])).as_deref(),
+            plain(&waiting(&[], &["unattended.blocked_model"])).as_deref(),
             Some("config changed: config.toml updated")
         );
         assert_eq!(
-            plain(&waiting(&["t.yml"], &["unattended.enabled"])).as_deref(),
+            plain(&waiting(&["t.yml"], &["unattended.blocked_model"])).as_deref(),
             Some("config changed: pipelines updated, config.toml updated")
         );
         assert_eq!(
-            config_notice(&waiting(&["t.yml"], &["unattended.enabled"])).unwrap(),
+            config_notice(&waiting(&["t.yml"], &["unattended.blocked_model"])).unwrap(),
             format!("{BOLD}config changed:{RESET} pipelines updated, config.toml updated")
         );
     }

@@ -2228,7 +2228,7 @@ fn refuse_retired_step_keys(pipeline: &Pipeline) -> Result<()> {
 /// Appended last, so `priority()` ranks it exactly as a pipeline that
 /// declared its own trailing `blocked` step always has. Safe to run twice:
 /// a second pass finds every key already filled.
-fn materialise_blocked(pipeline: &mut Pipeline, unattended: &crate::config::UnattendedConfig) {
+pub(crate) fn materialise_blocked(pipeline: &mut Pipeline, unattended: &crate::config::UnattendedConfig) {
     match pipeline.steps.iter_mut().find(|s| s.id == BLOCKED) {
         Some(step) => apply_blocked_config_fallback(step, unattended),
         None => pipeline.steps.push(blocked_step_from_config(unattended)),

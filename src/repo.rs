@@ -601,19 +601,14 @@ impl Repo {
             || message.starts_with("this checkout is in no workspace spoolway can read, and ")
     }
 
-    /// Whether work here stops for a person: the mode the run in progress is in
-    /// now — what it started as, until a reload switches it to
-    /// `unattended.enabled` — and the project's own setting when there is no
-    /// run.
+    /// Whether work here is unattended: always. Every run stops for nobody, so
+    /// a block goes to the unblocker lane whatever `unattended.enabled` says and
+    /// whether or not a dispatcher is running.
     ///
-    /// The run wins because `spoolway dispatch --unattended` is a decision about
-    /// *tonight*, taken after config.toml was last written, and every lane it
-    /// starts has to take the same one. Only a reload, which reads config.toml
-    /// afresh, hands that decision back to the file — a lane that parked itself on `blocked`
-    /// inside a run whose dispatcher never stops for anybody is a task nothing
-    /// will ever come back to.
+    /// Still a question rather than a constant because routing, escalation, the
+    /// board, the prompts and doctor ask it and pass the answer on.
     pub fn unattended(&self) -> bool {
-        crate::lock::Lock::unattended(&self.lock_file()).unwrap_or(self.config.unattended.enabled)
+        true
     }
 
     /// Does this repo have a remote to push to and fetch from at all?
@@ -8646,7 +8641,7 @@ mod tests {
     /// A dispatcher's lock over `repo`'s home, with `claude` capped at
     /// `concurrency` in the config it recorded.
     fn dispatcher_recording(repo: &Repo, concurrency: usize) -> crate::lock::Lock {
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut config = Config::default();
         config.agents.get_mut("claude").unwrap().concurrency = concurrency;
         crate::pipeline_snapshot::record_config(repo, &config).unwrap();
@@ -8930,7 +8925,7 @@ mod tests {
                 );
             }
             let runner = Repo::discover(&own).unwrap();
-            let lock = crate::lock::Lock::acquire(&runner.lock_file(), false, None).unwrap();
+            let lock = crate::lock::Lock::acquire(&runner.lock_file(), None).unwrap();
             crate::pipeline_snapshot::write(
                 &runner,
                 &crate::pipeline::Pipelines::builtin(),
@@ -8999,7 +8994,7 @@ mod tests {
         let project = source_project("lane-edits-setup");
         crate::platform::test_home::with_home(&project.home, || {
             let runner = Repo::discover(&project.work).unwrap();
-            let lock = crate::lock::Lock::acquire(&runner.lock_file(), false, None).unwrap();
+            let lock = crate::lock::Lock::acquire(&runner.lock_file(), None).unwrap();
             crate::pipeline_snapshot::write(
                 &runner,
                 &crate::pipeline::Pipelines::builtin(),
@@ -9711,7 +9706,7 @@ mod tests {
             // A dispatcher that never recorded one — its record write
             // failed, or it started over this missing file — holds the lock.
             let unrecorded = {
-                let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+                let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
                 Repo::discover_live(&work)
             };
             let lock = dispatcher_recording(&repo, 7);
@@ -11172,7 +11167,7 @@ mod tests {
             )
         });
 
-        let lock = crate::lock::Lock::acquire(&from_home.join(crate::lock::LOCK_FILE), false, None)
+        let lock = crate::lock::Lock::acquire(&from_home.join(crate::lock::LOCK_FILE), None)
             .unwrap();
         let err =
             crate::platform::test_home::with_home(&home, || move_clone(&root_a, &to_name, None))

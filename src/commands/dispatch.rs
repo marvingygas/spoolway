@@ -156,34 +156,17 @@ fn run_dispatch(
     args: &DispatchArgs,
     started: &mut bool,
 ) -> Result<i32> {
-    // The mode is settled here, and written into the lock — every lane's
-    // own `spoolway report` reads it back from there, so a `--unattended` typed
-    // on this command line reaches the processes that actually decide what a
-    // block does. A reload switches it to `unattended.enabled` later.
-    let unattended = args.unattended(&repo.config);
-
-    // An unattended run staffs `blocked` instead of parking a task for a
-    // person, on the model `unattended.blocked_model` names — and a blank
-    // one means no lane could ever launch there. Refused up front, ahead of
-    // the lock and the queue: a config problem is true whether or not
-    // anything is queued right now, and starting the run to let the first
-    // block discover this is a run that has to be found and stopped by
-    // hand, at whatever hour the block happened to land.
-    //
-    // `unattended` here can come from either of two places — the
-    // `--unattended` flag on this command line, or `unattended.enabled` in
-    // config.toml — and only one of them is actually true right now. Naming
-    // the wrong one would tell somebody to flip a switch that is already off.
-    if unattended && repo.config.unattended.blocked_model.trim().is_empty() {
-        let (cause, fix) = if args.unattended {
-            ("the --unattended flag is set", "drop --unattended")
-        } else {
-            ("unattended.enabled is on", "turn unattended.enabled off")
-        };
+    // Every run is unattended: it staffs `blocked` instead of parking a task
+    // for a person, on the model `unattended.blocked_model` names — and a
+    // blank one means no lane could ever launch there. Refused up front,
+    // ahead of the lock and the queue: a config problem is true whether or
+    // not anything is queued right now, and starting the run to let the first
+    // block discover this is a run that has to be found and stopped by hand,
+    // at whatever hour the block happened to land.
+    if repo.config.unattended.blocked_model.trim().is_empty() {
         bail!(
-            "{cause} and unattended.blocked_model is blank — an unattended run has nobody to \
-             clear a block, so `blocked` has to be staffed. set unattended.blocked_model, or \
-             {fix}."
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed. set unattended.blocked_model."
         );
     }
 
@@ -306,10 +289,7 @@ fn run_dispatch(
         if !overrides_gate(repo)? {
             return Ok(0);
         }
-        // Judged in the mode this run settled on, not the config's: a
-        // `--unattended` flag staffs `blocked` whatever `unattended.enabled`
-        // says.
-        if !warnings_gate(repo, pipelines, args.unattended(&repo.config))? {
+        if !warnings_gate(repo, pipelines, true)? {
             return Ok(0);
         }
     }
@@ -327,7 +307,7 @@ fn run_dispatch(
     // first, but two starts can both pass that look before either has
     // written the file, and the loser must read exactly as one that looked a
     // moment later.
-    let lock = match crate::lock::Lock::acquire(&repo.lock_file(), unattended, pane_id.as_deref()) {
+    let lock = match crate::lock::Lock::acquire(&repo.lock_file(), pane_id.as_deref()) {
         Ok(lock) => lock,
         Err(err) if err.downcast_ref::<crate::lock::HeldBy>().is_some() => {
             match args.screen {
@@ -1410,7 +1390,7 @@ pub(crate) fn warnings_popup(repo: &Repo, pipelines: &Pipelines) -> Option<GateP
     let (settings, files, problems) = cheap_sections(
         repo,
         pipelines,
-        repo.config.unattended.enabled,
+        true,
         &crate::release::dispatcher_bin_dir_now(),
     );
     if settings.is_empty() && files.is_empty() && problems.is_empty() {
@@ -2139,7 +2119,7 @@ mod tests {
         assert_eq!(said(&repo), 1, "the same failure was written twice");
         assert!(record_reported.is_some());
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         reload_config(&mut repo, &mut reported, &mut record_reported);
         assert!(
             record_reported.is_none(),
@@ -2168,7 +2148,7 @@ mod tests {
                 .unwrap();
         };
         backdate(&config);
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let record = crate::pipeline_snapshot::config_record_path(&repo);
         let (mut reported, mut record_reported) = (None, None);
         let mut watch = ConfigWatch::default();
@@ -2240,7 +2220,7 @@ mod tests {
     #[test]
     fn a_reload_stops_waiting_when_the_dispatcher_goes_away() {
         let (repo, _root_guard) = fixture("reload-dispatcher-gone");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let lock_file = repo.lock_file();
         let requests = crate::reload::requests_dir(&repo);
         let remover = std::thread::spawn(move || {
@@ -2270,7 +2250,7 @@ mod tests {
     #[test]
     fn a_dispatch_finding_the_lock_held_never_takes_it() {
         let (repo, _root_guard) = fixture("lock-held-never-taken");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let args = DispatchArgs::default();
         let result = dispatch(&repo, &Pipelines::builtin(), &args);
@@ -2289,7 +2269,7 @@ mod tests {
     #[test]
     fn a_held_lock_is_refused_the_same_way_every_time() {
         let (repo, _root_guard) = fixture("repeated-refusal");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let args = DispatchArgs::default();
 
@@ -2302,6 +2282,26 @@ mod tests {
         }
     }
 
+    /// A blank `unattended.blocked_model` refuses the start with the model as
+    /// the only cause and the only fix, whatever `unattended.enabled` says.
+    /// Fails before the change: with the key off the run started, and with it
+    /// on the refusal named the key and offered turning it off.
+    #[test]
+    fn a_blank_blocked_model_refuses_whatever_enabled_says() {
+        for enabled in [false, true] {
+            let (mut repo, _root_guard) = fixture("blank-model-refuses");
+            repo.config.unattended.enabled = enabled;
+            repo.config.unattended.blocked_model = String::new();
+            let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default())
+                .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+                 block, so `blocked` has to be staffed. set unattended.blocked_model."
+            );
+        }
+    }
+
     /// A refused start writes `dispatcher.refused` with the refusal's own
     /// sentence, and a second start against a held lock writes the one line
     /// it prints. Fails while a refusal reaches only stderr.
@@ -2309,14 +2309,10 @@ mod tests {
     fn a_refused_start_is_written_to_the_problem_log() {
         let (mut repo, _root_guard) = fixture("refused-start-logged");
         repo.config.unattended.blocked_model = String::new();
-        let args = DispatchArgs {
-            unattended: true,
-            ..DispatchArgs::default()
-        };
-        assert!(dispatch(&repo, &Pipelines::builtin(), &args).is_err());
+        assert!(dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).is_err());
 
         let (held, _held_guard) = fixture("refused-held-logged");
-        let _lock = crate::lock::Lock::acquire(&held.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&held.lock_file(), None).unwrap();
         let code = dispatch(&held, &Pipelines::builtin(), &DispatchArgs::default()).unwrap();
         assert_eq!(code, EXIT_ALREADY_RUNNING);
 
@@ -2616,7 +2612,7 @@ mod tests {
     #[test]
     fn a_lock_already_held_exits_four() {
         let (repo, _root_guard) = fixture("lock-held-exit");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let args = DispatchArgs::default();
         assert_eq!(
             dispatch(&repo, &Pipelines::builtin(), &args).unwrap(),
@@ -2631,7 +2627,7 @@ mod tests {
     #[test]
     fn a_live_screen_lock_refuses_a_typed_dispatch() {
         let (repo, _root_guard) = fixture("screen-lock-refuses");
-        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         let args = DispatchArgs::default();
         assert_eq!(
             dispatch(&repo, &Pipelines::builtin(), &args).unwrap(),
@@ -2647,7 +2643,7 @@ mod tests {
     fn a_screen_started_child_is_not_refused_by_its_own_parent() {
         let (repo, _root_guard) = fixture("screen-child-not-refused");
         let _screen_lock =
-            crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+            crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         assert!(!already_running(&repo, true).unwrap());
         assert!(already_running(&repo, false).unwrap());
     }

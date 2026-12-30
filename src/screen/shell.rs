@@ -440,7 +440,7 @@ pub(crate) fn run(repo: &Repo, pipelines: &Pipelines, cwd: &Path) -> Result<()> 
         println!("{}", crate::commands::ALREADY_RUNNING);
         return Ok(());
     }
-    let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None)?;
+    let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None)?;
 
     crate::platform::stop::catch_interrupt();
     let _term = crate::platform::TermGuard::screen();
@@ -1734,7 +1734,7 @@ mod tests {
     fn a_live_dispatcher_lock_refuses_the_screen() {
         let (repo, _root_guard) =
             crate::status::testutil::fixture("shell-already-running-dispatch");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         assert!(crate::commands::already_running(&repo, false).unwrap());
     }
 
@@ -1743,7 +1743,7 @@ mod tests {
     #[test]
     fn a_live_screen_lock_refuses_a_second_screen() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-already-running-screen");
-        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         assert!(crate::commands::already_running(&repo, false).unwrap());
     }
 
@@ -3413,7 +3413,7 @@ mod tests {
     fn u_on_the_dispatch_tab_asks_for_one_reload_and_waits_for_it() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-update-asks");
         crate::config::Config::default().save(&repo.root).unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         // The edit, made one the reload can load.
         std::fs::write(
@@ -3461,7 +3461,7 @@ mod tests {
     #[test]
     fn the_reload_wait_opens_the_answer_as_it_lands() {
         let (repo, _root_guard) = servable("shell-update-lands");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         tab.ask_reload(&repo);
@@ -3503,7 +3503,7 @@ mod tests {
     #[test]
     fn the_reload_wait_ends_on_a_stop_or_a_question() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-update-wait-ends");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         tab.wait_for_reload(&repo, || true);
@@ -3527,7 +3527,7 @@ mod tests {
     #[test]
     fn u_on_the_dispatch_tab_with_nothing_to_reload_does_nothing() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-update-nothing");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let pipelines = Pipelines::builtin();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
         let mut board = crate::status::Board::for_test();
@@ -3572,7 +3572,7 @@ mod tests {
     #[test]
     fn a_good_reload_shows_successfully_loaded_and_closes_itself() {
         let (mut repo, _root_guard) = servable("shell-update-loaded");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         assert_eq!(served(&mut repo), crate::reload::Outcome::Loaded);
@@ -3640,7 +3640,7 @@ mod tests {
     fn a_refused_reload_holds_its_popup_until_enter() {
         let (mut repo, _root_guard) = servable("shell-update-refused");
         std::fs::write(crate::config::Config::path_in(&repo.root), "[[[").unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         assert!(matches!(
@@ -3673,7 +3673,7 @@ mod tests {
     #[test]
     fn a_dispatcher_gone_before_answering_says_so() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-update-gone");
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         drop(lock);
@@ -3753,7 +3753,7 @@ mod tests {
     #[test]
     fn a_reload_waiting_under_the_stop_popup_is_answered_once_it_closes() {
         let (mut repo, _root_guard) = servable("shell-update-under-stop");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let pipelines = Pipelines::builtin();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
@@ -3828,7 +3828,7 @@ mod tests {
     #[test]
     fn an_answer_that_cannot_be_read_says_what_to_do() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-update-unreadable");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut tab = DispatchTab::default();
         tab.ask_reload(&repo);
         let id = &tab.asked.as_ref().expect("a request is waiting").id;

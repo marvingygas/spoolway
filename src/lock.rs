@@ -23,12 +23,12 @@ pub const LOCK_FILE: &str = "dispatch.pid";
 /// [`crate::repo::Repo::screen_lock_file`].
 pub const SCREEN_LOCK_FILE: &str = "spoolway.pid";
 
-/// The third line of the lock file: how the run answers to a task that cannot
-/// go on. Words rather than a bare bool, because this file is read by people
-/// looking for a wedged dispatcher and `true` on a line of its own answers a
-/// question they cannot see.
-const UNATTENDED: &str = "unattended";
-const ATTENDED: &str = "attended";
+/// The third line of the lock file. Every run is unattended, so the word is
+/// always the same. The line stays because a spoolway older than the one that
+/// dropped attended mode reads it back, and takes a missing line as "no run"
+/// and falls back to the project's config, where a run that stops for nobody
+/// would then park its blocks on a person.
+const MODE: &str = "unattended";
 
 /// What [`Lock::acquire`] fails with when a live process holds the lock.
 ///
@@ -57,6 +57,7 @@ impl std::fmt::Display for HeldBy {
 impl std::error::Error for HeldBy {}
 
 /// Held for as long as a dispatcher is running; released on drop.
+/// Held for as long as a dispatcher is running; released on drop.
 #[derive(Debug)]
 pub struct Lock {
     path: PathBuf,
@@ -64,43 +65,6 @@ pub struct Lock {
     /// [`Lock::still_held`] can tell this process's own record from a later one
     /// that happens to reuse the pid.
     started: String,
-}
-
-/// A mode line [`Lock::switch_mode`] replaced, kept so a reload that fails
-/// after the switch can put the lock back exactly as it was.
-#[derive(Debug)]
-pub(crate) struct ModeSwitch {
-    path: PathBuf,
-    previous: String,
-    modified: std::time::SystemTime,
-}
-
-/// What [`ModeSwitch::undo`] could not put back. The two differ in what the
-/// run is left with, so the caller has to be able to tell them apart.
-#[derive(Debug)]
-pub(crate) enum UndoError {
-    /// The old text is not back: the lock still has the new mode line.
-    Text(anyhow::Error),
-    /// The old text is back, and so is the mode, but the modified time is
-    /// still the switch's.
-    Time(anyhow::Error),
-}
-
-impl ModeSwitch {
-    /// Put the old text back, and the old modified time with it. The time is
-    /// restored because it starts the run's spend window: a switch that was
-    /// undone must not have moved it.
-    pub(crate) fn undo(self) -> std::result::Result<(), UndoError> {
-        crate::task::write_atomic(&self.path, self.previous).map_err(UndoError::Text)?;
-        let file = std::fs::File::options()
-            .write(true)
-            .open(&self.path)
-            .with_context(|| format!("reopening {}", self.path.display()))
-            .map_err(UndoError::Time)?;
-        file.set_modified(self.modified)
-            .with_context(|| format!("restoring the modified time of {}", self.path.display()))
-            .map_err(UndoError::Time)
-    }
 }
 
 /// The line a dispatcher prints when [`Lock::still_held`] says it lost its
@@ -161,13 +125,6 @@ impl Lock {
     /// `path` is the lock file itself — [`crate::repo::Repo::lock_file`] for
     /// every real caller, and a scratch path a test builds by hand.
     ///
-    /// `unattended` is written down rather than kept in the dispatcher's memory
-    /// because it is not only the dispatcher's business: every lane runs
-    /// `spoolway report` as its own process, and that command decides for itself
-    /// whether a block parks the task or resumes it. A `--unattended` that lived
-    /// on the dispatcher alone would give a run whose dispatcher never stopped
-    /// and whose lanes parked themselves anyway.
-    ///
     /// `pane_id` is the fourth line: the pane the dispatcher is running in,
     /// if it has one, off [`crate::mux::Mux::own_pane_id`] — for a person
     /// reading the file to find the run by; nothing reads it back since a
@@ -175,21 +132,17 @@ impl Lock {
     /// caller with no pane to record — headless, or a test — and left as an
     /// empty line rather than omitted, so the line count a reader splits on
     /// never depends on whether this run had one.
-    pub fn acquire(path: &Path, unattended: bool, pane_id: Option<&str>) -> Result<Lock> {
+    pub fn acquire(path: &Path, pane_id: Option<&str>) -> Result<Lock> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let pid = std::process::id();
-        let mode = match unattended {
-            true => UNATTENDED,
-            false => ATTENDED,
-        };
         // Read once: the file's second line and `Lock.started` must be the
         // same string, or `still_held` would read a failed second `/proc`
         // read as a lost lock and stop a healthy dispatcher.
         let started = started_at(pid).unwrap_or_default();
         let contents = format!(
-            "{pid}\n{started}\n{mode}\n{}\n",
+            "{pid}\n{started}\n{MODE}\n{}\n",
             pane_id.unwrap_or_default()
         );
 
@@ -250,72 +203,6 @@ impl Lock {
         let pid: Option<u32> = lines.next().unwrap_or_default().trim().parse().ok();
         let started = lines.next().unwrap_or_default().trim();
         pid == Some(std::process::id()) && started == self.started
-    }
-
-    /// Whether the run in progress stops for a person, or `None` when there is
-    /// no run — no lock, a stale one, or one written before this line existed.
-    ///
-    /// The lock is the right place to ask because the question is about *this
-    /// run*, not about the project: `spoolway dispatch --unattended` is a
-    /// decision somebody made this afternoon, and config.toml does not hear
-    /// about it until a reload makes the run follow the file. A lane's
-    /// `spoolway report` reads it here and gets the answer its own dispatcher
-    /// is in now, however the two disagree with the file.
-    ///
-    /// `None` from a stale lock is the honest answer rather than a cautious
-    /// one: a person running `spoolway report` by hand in their own checkout
-    /// with no dispatcher up is not in a run at all, and the project's own
-    /// setting is what should speak for them.
-    pub fn unattended(path: &Path) -> Option<bool> {
-        // Through `holder`, so a lock file a crashed dispatcher left behind
-        // cannot keep answering for a run that ended.
-        Lock::holder(path).ok().flatten()?;
-        let raw = std::fs::read_to_string(path).ok()?;
-        match raw.lines().nth(2)?.trim() {
-            UNATTENDED => Some(true),
-            ATTENDED => Some(false),
-            _ => None,
-        }
-    }
-
-    /// Rewrite the mode line of the lock this process holds, when it differs
-    /// from `unattended`, and hand back the means to put the old line back.
-    /// `None` when the mode already matches, or when the file does not name
-    /// this process, whose lock it is then not to edit.
-    ///
-    /// Only the third line changes. The pid and start lines are what
-    /// [`Lock::still_held`] compares, so a rewrite that touched them would
-    /// make the dispatcher stop itself on the next pass.
-    ///
-    /// The file is replaced only when the mode changes, because its modified
-    /// time is the start of the run's spend window — see
-    /// [`crate::status::run_start`]. A rewrite that changed nothing would
-    /// forget everything the unattended ceilings had counted so far.
-    pub(crate) fn switch_mode(path: &Path, unattended: bool) -> Result<Option<ModeSwitch>> {
-        let previous = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let mut lines: Vec<&str> = previous.lines().collect();
-        let ours = lines.first().map(|pid| pid.trim()) == Some(&std::process::id().to_string());
-        let wanted = match unattended {
-            true => UNATTENDED,
-            false => ATTENDED,
-        };
-        if !ours || lines.len() < 3 || lines[2].trim() == wanted {
-            return Ok(None);
-        }
-        let modified = std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .with_context(|| format!("reading {}", path.display()))?;
-        lines[2] = wanted;
-        crate::task::write_atomic(path, format!("{}\n", lines.join("\n")))?;
-        Ok(Some(ModeSwitch {
-            path: path.to_path_buf(),
-            previous,
-            modified,
-        }))
     }
 
     /// The pid of a live dispatcher, if there is one.
@@ -1279,8 +1166,8 @@ mod tests {
     #[test]
     fn a_held_lock_is_refused_with_the_holder_named() {
         let (path, dir) = scratch("held-by");
-        let _held = Lock::acquire(&path, false, None).unwrap();
-        let err = Lock::acquire(&path, false, None).unwrap_err();
+        let _held = Lock::acquire(&path, None).unwrap();
+        let err = Lock::acquire(&path, None).unwrap_err();
         let held = err.downcast_ref::<HeldBy>().expect("a HeldBy error");
         assert_eq!(held.pid, std::process::id());
         assert!(err.to_string().contains("already running for this repo"));
@@ -1292,48 +1179,9 @@ mod tests {
     #[test]
     fn the_refusal_does_not_advise_deleting_the_lock_file() {
         let (path, dir) = scratch("no-delete-advice");
-        let _held = Lock::acquire(&path, false, None).unwrap();
-        let err = Lock::acquire(&path, false, None).unwrap_err();
+        let _held = Lock::acquire(&path, None).unwrap();
+        let err = Lock::acquire(&path, None).unwrap_err();
         assert!(!err.to_string().contains("delete"), "{err}");
-        drop(dir);
-    }
-
-    /// A switch changes the mode line and nothing else, so the dispatcher
-    /// still holds its lock, and a switch to the mode it already has leaves
-    /// the file and its modified time alone.
-    #[test]
-    fn switching_the_mode_rewrites_only_the_mode_line_and_only_on_a_change() {
-        let (path, dir) = scratch("switch-mode");
-        let lock = Lock::acquire(&path, false, Some("w1:p1")).unwrap();
-        let before = std::fs::read_to_string(&path).unwrap();
-        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-
-        assert!(Lock::switch_mode(&path, false).unwrap().is_none());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
-
-        let switch = Lock::switch_mode(&path, true).unwrap().expect("a change");
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(after, before.replacen("\nattended\n", "\nunattended\n", 1));
-        assert_eq!(Lock::unattended(&path), Some(true));
-        assert!(lock.still_held());
-
-        switch.undo().unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
-        drop(dir);
-    }
-
-    /// A lock that names another process is not this one's to edit.
-    #[test]
-    fn a_lock_another_process_holds_is_not_switched() {
-        let (path, dir) = scratch("switch-foreign");
-        std::fs::write(&path, "1\nstart\nattended\n\n").unwrap();
-        assert!(Lock::switch_mode(&path, true).unwrap().is_none());
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "1\nstart\nattended\n\n"
-        );
         drop(dir);
     }
 
@@ -1342,7 +1190,7 @@ mod tests {
     #[test]
     fn an_unchanged_lock_stays_held_across_many_checks() {
         let (path, dir) = scratch("check-unchanged");
-        let lock = Lock::acquire(&path, false, None).unwrap();
+        let lock = Lock::acquire(&path, None).unwrap();
         for _ in 0..200 {
             assert!(lock.still_held());
         }
@@ -1353,7 +1201,7 @@ mod tests {
     #[test]
     fn a_deleted_lock_file_is_reported_gone() {
         let (path, dir) = scratch("check-gone");
-        let lock = Lock::acquire(&path, false, None).unwrap();
+        let lock = Lock::acquire(&path, None).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(!lock.still_held());
         drop(dir);
@@ -1365,7 +1213,7 @@ mod tests {
     #[test]
     fn a_lock_naming_another_process_is_reported_taken() {
         let (path, dir) = scratch("check-taken");
-        let lock = Lock::acquire(&path, false, None).unwrap();
+        let lock = Lock::acquire(&path, None).unwrap();
         std::fs::write(&path, "4242\n1\nattended\n\n").unwrap();
         assert!(!lock.still_held());
         let pid = std::process::id();
@@ -1437,7 +1285,7 @@ mod tests {
         assert_eq!(Lock::holder(&path).unwrap(), None);
         // And so the lock is takeable, rather than wedged until someone finds
         // the file and deletes it.
-        assert!(Lock::acquire(&path, false, None).is_ok());
+        assert!(Lock::acquire(&path, None).is_ok());
     }
 
     /// Written by a version that recorded only the pid, or on a platform with
@@ -1466,41 +1314,34 @@ mod tests {
     #[test]
     fn a_second_acquire_is_refused_while_the_first_is_held() {
         let (path, _guard) = scratch("held");
-        let _first = Lock::acquire(&path, false, None).unwrap();
-        assert!(Lock::acquire(&path, false, None).is_err());
+        let _first = Lock::acquire(&path, None).unwrap();
+        assert!(Lock::acquire(&path, None).is_err());
     }
 
     #[test]
     fn the_lock_is_released_on_drop() {
         let (path, _guard) = scratch("drop");
         {
-            let _lock = Lock::acquire(&path, false, None).unwrap();
+            let _lock = Lock::acquire(&path, None).unwrap();
             assert!(Lock::holder(&path).unwrap().is_some());
         }
         assert!(Lock::holder(&path).unwrap().is_none());
-        Lock::acquire(&path, false, None).unwrap();
+        Lock::acquire(&path, None).unwrap();
     }
 
-    /// The run's mode is what a lane's own `spoolway report` reads to decide
-    /// whether a block parks or resumes, so it has to survive the trip through
-    /// the file — and has to stop being an answer the moment the run is over.
+    /// The third line names an unattended run, so a spoolway that still reads
+    /// the mode back finds the same answer it found from a run started with
+    /// `--unattended`.
     #[test]
-    fn the_lock_carries_the_runs_mode_and_only_while_the_run_is_live() {
+    fn the_lock_keeps_its_mode_line_as_unattended() {
         let (path, _guard) = scratch("mode");
-        {
-            let _lock = Lock::acquire(&path, true, None).unwrap();
-            assert_eq!(Lock::unattended(&path), Some(true));
-        }
-        // Released: there is no run to have a mode, so the project's own
-        // setting is what speaks.
-        assert_eq!(Lock::unattended(&path), None);
-
-        let _attended = Lock::acquire(&path, false, None).unwrap();
-        assert_eq!(Lock::unattended(&path), Some(false));
+        let _lock = Lock::acquire(&path, Some("w1:p1")).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().nth(2), Some("unattended"), "{raw}");
+        assert_eq!(raw.lines().nth(3), Some("w1:p1"), "{raw}");
     }
 
-    /// A lock written before the third line existed still names its holder, and
-    /// simply has nothing to say about the mode.
+    /// A lock written before the third line existed still names its holder.
     #[test]
     fn a_lock_file_with_no_mode_line_is_still_a_holder() {
         let (path, _guard) = scratch("pid-and-time-only");
@@ -1512,7 +1353,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(Lock::holder(&path).unwrap(), Some(pid));
-        assert_eq!(Lock::unattended(&path), None);
     }
 
     /// Both shapes a fourth line can take are still a live holder, whether
@@ -1551,7 +1391,7 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    Lock::acquire(&path, false, None)
+                    Lock::acquire(&path, None)
                 })
             })
             .collect();
@@ -1570,7 +1410,7 @@ mod tests {
         // crashed dispatcher leaves behind.
         std::fs::write(&path, "0\n").unwrap();
         assert!(Lock::holder(&path).unwrap().is_none());
-        Lock::acquire(&path, false, None).unwrap();
+        Lock::acquire(&path, None).unwrap();
     }
 
     /// The per-task lock releases on drop, and a second acquire then
@@ -1707,7 +1547,7 @@ mod tests {
     #[test]
     fn a_late_reaper_leaves_a_live_holders_lock_in_place() {
         let (path, _dir) = scratch("late-reaper");
-        let held = Lock::acquire(&path, false, None).unwrap();
+        let held = Lock::acquire(&path, None).unwrap();
         reap_stale(&path, "0\n", std::time::Instant::now() + REAP_WAIT).unwrap();
         assert!(held.still_held());
         assert_eq!(Lock::holder(&path).unwrap(), Some(std::process::id()));
@@ -1757,7 +1597,7 @@ mod tests {
         let (path, _dir) = scratch("dead-claim");
         std::fs::write(&path, "0\n").unwrap();
         std::fs::write(path.with_file_name("dispatch.pid.reap"), "0\n").unwrap();
-        Lock::acquire(&path, false, None)
+        Lock::acquire(&path, None)
             .expect("a dead reaper's claim kept the stale lock in place");
     }
 
@@ -1765,7 +1605,7 @@ mod tests {
     #[test]
     fn a_crashed_dispatchers_lock_is_taken_over_by_only_one_waiter() {
         stale_lock_has_one_taker("stale-race-lock", LOCK_FILE, |p| {
-            Lock::acquire(p, false, None)
+            Lock::acquire(p, None)
         });
     }
 
