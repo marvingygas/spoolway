@@ -293,8 +293,7 @@ even when the dispatcher's shell exports it. See
 
 `spoolway doctor` prints one `FAIL` row for each pipeline step that cannot take the threshold.
 The dispatcher refuses to start the same step with the same words and runs no lane for it.
-The dispatcher judges the `blocked` step in every run. `spoolway doctor` judges it only while
-`unattended.enabled` is on.
+The dispatcher and `spoolway doctor` both judge the `blocked` step.
 
 | Step | Why it is refused | What to change |
 |---|---|---|

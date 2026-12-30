@@ -309,9 +309,8 @@ lane without a session, set `blocked_session = false` in the config.
   Only a person closes a task, as described in
   [Closing a stuck task](tasks.md#closing-a-stuck-task).
 - `spoolway dispatch` and `spoolway dispatch reload` refuse a blank `blocked_model`.
-- `spoolway doctor` and `spoolway pipeline check` judge the `blocked` step only while
-  `enabled = true`. While it is off, the step's compaction pairing and its unblocker prompt raise no `FAIL`. A
-  project made with `spoolway init --no-examples` and command-only steps then passes both.
+- `spoolway doctor` and `spoolway pipeline check` judge the `blocked` step's model, its compaction
+  pairing and its unblocker prompt in every project, whatever `enabled` says.
 - `spoolway pipeline show` marks where each pipeline's `blocked` step comes from.
 
 The shipped `unblocker` prompt clears whatever is in the way. It never merges, stops the

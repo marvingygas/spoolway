@@ -99,9 +99,9 @@ Warnings come from the same checks `doctor` runs. They cover only the keys you s
 | Key set | Warned when |
 |---|---|
 | `unattended.blocked_agent` | The name has no profile in `[agents]` |
-| `unattended.*` | `unattended.enabled` is on and `unattended.blocked_model` is blank |
-| `unattended.enabled`, `unattended.blocked_agent`, `unattended.blocked_model` | `unattended.enabled` is on and the `blocked` step would be blocked before it compacts. The warning is the line `doctor` fails that step with. |
-| `unattended.enabled`, `unattended.blocked_prompt` | `unattended.enabled` is on and the prompt file of the `blocked` step is missing |
+| `unattended.*` | `unattended.blocked_model` is blank |
+| `unattended.enabled`, `unattended.blocked_agent`, `unattended.blocked_model` | The `blocked` step would be blocked before it compacts. The warning is the line `doctor` fails that step with. |
+| `unattended.enabled`, `unattended.blocked_prompt` | The prompt file of the `blocked` step is missing |
 | `issue_tracking.*` | Any issue-tracking check of `doctor` fails, such as a missing hook script or a blank `project_key` beside a hook |
 | `models.<glob>.compact_ctx`, `agents.<profile>.session_blocked_ctx` | A pipeline step would be blocked before it compacts. The warning is the line `doctor` fails that step with. |
 
@@ -542,7 +542,7 @@ These keys apply only when nobody is watching. See [Unattended runs](pipelines.m
 
 | Key | Default | What it controls |
 |---|---|---|
-| `enabled` | `false` | Does not change how a run behaves. Every run staffs `blocked` with the unblocker lane, and `gate:` still pauses the task for a person. `spoolway doctor` and `spoolway prompt contract` read it. |
+| `enabled` | `false` | Does not change how a run behaves. Every run staffs `blocked` with the unblocker lane, and `gate:` still pauses the task for a person. `spoolway doctor` reads it to note a run with no ceiling. |
 | `max_output_tokens` | `0` | Output tokens one unattended run may spend before the dispatcher stops starting lanes. `0` is no limit. Live lanes finish. |
 | `max_cost_usd` | `0.0` | Dollars one unattended run may spend before the dispatcher stops starting lanes. `0.0` is no limit. Whichever limit is hit first stops the run. See [Cost accounting](cost.md). |
 | `blocked_agent` | `claude` | The `[agents.*]` profile that runs the `blocked` step. A pipeline may override these five keys in its own `blocked` step. `spoolway init`, run again with no `--provider`, reads this key as the project's own provider; pointing it at a profile `init` did not create falls back to the menu's default, `claude`. |
@@ -1187,7 +1187,7 @@ The note appears once per row, however many models the row matches. A hosted mod
 covers is named by its hosted glob, `claude-*` or `gpt-*`. Any other model with no row is named by
 its own name. Any value ends the note, including `"0"`. A model with
 `local = true` is never named. The models checked are those that agent steps name in any
-pipeline, and `unattended.blocked_model` while `unattended.enabled` is on. The "before
+pipeline, and `unattended.blocked_model`. The "before
 dispatching" popup shows the same note under `settings`, and `hide until these change` hides it
 like any other note.
 
