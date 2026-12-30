@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs", "src/collapsed_groups.rs"]
 ---
 
 # The dispatcher
@@ -408,7 +408,10 @@ first task stacks onto another group's own last task reads `▌<group>  after <g
 `←` collapses the cursor's group into one row, such as `▹▌checkout  ██░░░░ 1/3`. `→` on that row
 expands the group again, with the cursor on its first task. `c` collapses every named group, or
 expands them all when every one is already collapsed. A group queued after `c` arrives expanded.
-The `no group` block cannot be collapsed. Collapsed groups last as long as the board runs.
+The `no group` block cannot be collapsed. The board saves the collapsed groups in
+`~/.spoolway/<project>/collapsed-groups.json`. Bare `spoolway` and `spoolway dispatch` read and write
+the same file, so a group stays collapsed when spoolway restarts. A missing, empty or unreadable
+file means no group is collapsed.
 
 | Cell of the collapsed row | What it shows |
 |---|---|
@@ -421,7 +424,9 @@ If none waits, it is the first running one. If none runs, it is the first queued
 
 The group's total line and any `after <group>` are not drawn while it is collapsed. The `▌` sits
 in the column an open group's line uses. `▹` stands in front of it, or `▸` while the cursor is on
-the row. A collapsed group stays collapsed, however its tasks move, until `→` or `c` expands it.
+the row. A collapsed group stays collapsed, however its tasks move, until `→` or `c` expands it. The dispatcher
+removes a group from the file when it archives the group's last task. When it starts, it also removes
+every group that has no task left in the queue.
 
 The row has no task of its own, and the keys act as follows. `spoolway queue list` always prints
 every row.
