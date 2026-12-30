@@ -930,7 +930,7 @@ fn config_owner_label(repo: &Repo) -> &'static str {
 /// by the same code.
 pub(crate) fn config_value_checks(config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
-    // A run resumes a block by staffing `blocked` with a lane —
+    // An unattended run resumes a block by staffing `blocked` with a lane —
     // every pipeline has one now, materialised by `Pipelines::assemble` from
     // `[unattended]`'s own keys, or overridden by the pipeline itself — and a
     // lane needs a model to run on. Checked here rather than left to
@@ -938,7 +938,7 @@ pub(crate) fn config_value_checks(config: &Config) -> Vec<Finding> {
     // one missing model that stops a *run* from starting at all rather than
     // just one step of it.
     findings.push(Finding::Check(
-        "a run staffs `blocked`".into(),
+        "an unattended run staffs `blocked`".into(),
         match config.unattended.blocked_model.trim().is_empty() {
             true => Err(anyhow::anyhow!("unattended.blocked_model is blank")),
             false => Ok(None),
