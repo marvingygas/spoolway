@@ -696,12 +696,11 @@ pub struct Frontmatter {
 
     /// When the last of those lanes was launched, in epoch seconds.
     ///
-    /// Only an unattended run reads it for the backoff, and only for the one
-    /// case it has no person to hand to: a lane that dies at launch, leaving
-    /// no session and no pane, so the task looks unstarted again on the very
-    /// next pass. Attended, `attempts` alone answers that — the task stops
-    /// and waits for somebody. Unattended there is nobody, so the task is
-    /// tried again, and this is what spaces the tries out.
+    /// The dispatcher reads it for the backoff, for the one case it has no
+    /// person to hand to: a lane that dies at launch, leaving no session and
+    /// no pane, so the task looks unstarted again on the very next pass.
+    /// There is nobody to stop for, so the task is tried again, and this is
+    /// what spaces the tries out.
     ///
     /// The board borrows it too, as a live lane's clock — `now - launched_at`
     /// for as long as the lane is running. That reading outlives the

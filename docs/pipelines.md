@@ -122,7 +122,7 @@ Every pipeline may route to `done` and `blocked` without declaring them.
 |---|---|
 | `queued` | Where every task starts. It waits for its dependencies and a free slot. |
 | `done` | The task finished. Its worktree is removed and its file is archived. |
-| `blocked` | The task needs help. Attended, `spoolway resume <task>` resumes it. Unattended, a lane is started on it. See [Staffing `blocked`](#staffing-blocked). |
+| `blocked` | The task needs help. A lane is started on it. See [Staffing `blocked`](#staffing-blocked). |
 | `paused` | A `gate:` step reported the outcome its gate holds and the task waits for `spoolway resume <task>`. See [Gates](#gates). |
 | `hook_failed` | An `[issue_tracking]` hook failed on `queued`, `started` or `done`. `spoolway resume <task>` runs the hook again. `spoolway resume <task> --skip-hook`, or `k` on the board, carries the task on without it. |
 
@@ -140,7 +140,7 @@ pipeline picks the destination.
 |---|---|
 | `<step id>` | The task moves to that step. |
 | `done` | The task finishes. |
-| `blocked` | The task parks for a person, or for the unblocker in an unattended run. |
+| `blocked` | The task parks for the unblocker. |
 
 A step never names its own id in `on_pass` or `on_fail` — a lap goes through another step or
 not at all. `spoolway pipeline check` refuses a file that tries it, naming the step and the
@@ -204,8 +204,7 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
   stopped at, which is the command step itself, or the agent step behind a gate that failed
   back to it. A command that passes ends its own count and no other. So does a pass whose
   road does not lead back to a failing command: an agent step that blocked on its own, or a
-  `--stage` to a step past the command. Attended runs are not counted: a person at the board
-  is the bound.
+  `--stage` to a step past the command.
 - `loop: 0` is refused, naming the step. A loop is 1 or more. A step with no `loop:` has no
   limit, so delete the line to keep the meaning 0.7 gave `loop: 0`. `loop: 1` is not the same:
   it blocks the task on its second arrival. `spoolway sync` refuses a file carrying it, and
@@ -233,20 +232,15 @@ end a command's count the way the dispatcher does when that command passes.
 
 ## Unattended runs
 
-Set `enabled = true` under `[unattended]` in `config.toml`, or pass `--unattended` to
-`spoolway dispatch`. A task that blocks still lands on `blocked`. A lane is then started there
-to clear it.
-
-The run keeps that mode until a [reload](dispatcher.md#reloading), which sets it to the value of
-`enabled`. A reload that turns unattended on restarts the count of `max_output_tokens` and
-`max_cost_usd` at zero. A reload that turns it off stops new lanes on `blocked`. A lane already
-there finishes its turn.
+Every run is unattended. A task that blocks lands on `blocked`, and a lane is started there to
+clear it. `spoolway dispatch` takes no flag for this, and no setting changes it.
+A [reload](dispatcher.md#reloading) does not restart the count of `max_output_tokens` and
+`max_cost_usd`.
 
 ```mermaid
 flowchart LR
   A[a step blocks] --> B[blocked]
-  B -->|attended| C[a person runs spoolway resume]
-  B -->|unattended| D[the unblocker lane]
+  B --> D[the unblocker lane]
   D -->|pass| E[the blocked step's on_pass]
   D -->|pause| F[paused, for a person]
 ```
@@ -314,11 +308,9 @@ lane without a session, set `blocked_session = false` in the config.
 - An unblocker cannot close a task. `spoolway report --pass --stage done` from its lane exits 1.
   Only a person closes a task, as described in
   [Closing a stuck task](tasks.md#closing-a-stuck-task).
-- `spoolway dispatch` refuses an unattended run with a blank `blocked_model`.
-- `spoolway doctor` and `spoolway pipeline check` judge the `blocked` step only while unattended
-  is on. That means `enabled = true`, or a run started with `spoolway dispatch --unattended`.
-  While it is off, the step's compaction pairing and its unblocker prompt raise no `FAIL`. A
-  project made with `spoolway init --no-examples` and command-only steps then passes both.
+- `spoolway dispatch` and `spoolway dispatch reload` refuse a blank `blocked_model`.
+- `spoolway doctor` and `spoolway pipeline check` judge the `blocked` step's model, its compaction
+  pairing and its unblocker prompt in every project, whatever `enabled` says.
 - `spoolway pipeline show` marks where each pipeline's `blocked` step comes from.
 
 The shipped `unblocker` prompt clears whatever is in the way. It never merges, stops the
@@ -331,7 +323,6 @@ ceiling.
 
 ```toml
 [unattended]
-enabled = true
 max_output_tokens = 2_000_000
 max_cost_usd = 20.0
 ```

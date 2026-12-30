@@ -76,9 +76,10 @@ fi
 # before either happens, exactly per this task's own acceptance criteria.
 # Forced here by resetting the worktree back to what it was cut from, right
 # where the task is held before `handover` runs — `spoolway stack` refuses,
-# and its `on_fail` routes straight to `blocked` now, the same as any other
-# refusal: there is no fallback lane left to decide the empty diff is fine
-# and wave the task through on its own, so it parks for a person instead.
+# and its `on_fail` routes to `blocked`, the same as any other refusal. Every
+# run is unattended, so the unblocker lane gets its laps at it; the diff stays
+# empty, each lap fails the same way, and the task parks on `paused` for a
+# person once the laps are spent.
 #
 # The window this needs is made rather than caught. A task's `stage:` reads
 # `handover` both before the dispatcher launches `spoolway stack` and while it
@@ -119,8 +120,10 @@ must "the branch is wound back to its cut point, leaving nothing to hand over" \
   git -C "$SPOOLWAY_PROJECT_HOME/worktrees/task-handed" reset -q --hard plan/live
 : > "$HOLD"
 
-if drive handed blocked 150; then ok "a lane with nothing to hand over blocks for a person instead of guessing"
-else bad "a lane with nothing to hand over blocks for a person instead of guessing (at \`$(stage_of handed)\`)"; fi
+if drive handed paused 150; then ok "a lane with nothing to hand over parks for a person instead of guessing"
+else bad "a lane with nothing to hand over parks for a person instead of guessing (at \`$(stage_of handed)\`)"; fi
+
+has "and it is parked at the hand-off, not somewhere earlier" "paused_at: handover" "$SPOOLWAY_PROJECT_HOME/queue/handed.md"
 
 has "and the command log says why, rather than a bare git failure" \
   "three-dot diff is empty" "$SPOOLWAY_PROJECT_HOME/commands/handed · handover.log"

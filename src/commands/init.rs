@@ -1621,9 +1621,14 @@ pub fn init_in(root: &Path, at: &Path, args: &InitArgs) -> Result<()> {
     } else if !already_initialized {
         println!("Project initialized successfully.");
         if answers.examples {
+            // `unattended.blocked_model` is written blank on purpose, and
+            // every dispatch needs it: a fresh project would otherwise meet
+            // the refusal of a blank unblocker model on its first run.
             println!(
-                "Set model and effort on every agent step in {}/*.yml before dispatching.",
-                shown(at, &Pipelines::dir_in(at))
+                "Set model and effort on every agent step in {}/*.yml, and \
+                 unattended.blocked_model in {}, before dispatching.",
+                shown(at, &Pipelines::dir_in(at)),
+                shown(at, &Config::path_in(at))
             );
         } else {
             // No pipeline exists yet, so there is no step to set anything on:

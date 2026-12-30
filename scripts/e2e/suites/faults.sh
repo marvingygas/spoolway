@@ -231,8 +231,11 @@ if [ -d "$RMA_WT" ] && [ ! -e "$RMA_WT/.git" ]; then
   printf 'gitdir: %s\n' "$LIVE/proj/.git/worktrees/$(basename "$RMA_WT")" > "$RMA_WT/.git"
 fi
 # `rmb` blocks at `create-pr`, which is what keeps `task/rma`, the branch it is
-# cut from, in place for the checks below.
+# cut from, in place for the checks below. Every run is unattended, so the
+# block starts an unblocker lane; that lane hangs, which keeps `rmb` on
+# `blocked` for the checks instead of letting the unblocker send it on.
 echo bail > "$CTL/rmb.create-pr"
+echo hang > "$CTL/rmb.blocked"
 if settle rma gone 120 && settle rmb blocked 120; then
   ok "the restart finishes both tasks"
 else bad "the restart finishes both tasks"; fi
@@ -417,8 +420,7 @@ forget aa-slow
 forget zz-free
 
 # ------------------------------- R-11: resume under a live unblocker
-must "unattended, so \`blocked\` is staffed" "$SPOOLWAY" config set unattended.enabled true
-must "by an agent that honours the ctl files" "$SPOOLWAY" config set unattended.blocked_agent pi
+must "\`blocked\` is staffed by an agent that honours the ctl files" "$SPOOLWAY" config set unattended.blocked_agent pi
 # The unblocker waits out its linger, then leaves a change and passes: the
 # task is cut onto `blocked` without ever having run `implement`, so its branch
 # would otherwise hold nothing for `create-pr` to open a pull request for.
@@ -453,7 +455,6 @@ if drive stuck gone 90 && [ -f "$SPOOLWAY_PROJECT_HOME/archive/stuck.md" ] \
   ok "the unblocker's own report still lands"
 else bad "the unblocker's own report still lands"; fi
 dispatcher_stop
-must "attended again" "$SPOOLWAY" config set unattended.enabled false
 forget stuck
 
 # ------------------- D-2: a terminal on the dispatcher, a job, a missing tool

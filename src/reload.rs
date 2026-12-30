@@ -20,10 +20,6 @@
 //! one file under `reload/answers/`, and [`answer`] reads that answer back by
 //! id.
 //!
-//! A reload also sets the run's mode to `unattended.enabled`, whatever flag the
-//! run started with, because the mode is the one setting the lock records. See
-//! [`crate::lock::Lock::switch_mode`].
-//!
 //! A reload is refused, and changes nothing, when the new pipelines do not
 //! load, or when a task in the queue is recorded on a step, or names a
 //! pipeline, the new pipelines lack. A running lane whose step is gone is no
@@ -260,10 +256,9 @@ pub(crate) struct Served {
 ///
 /// Returns `None` when there were none. Otherwise it loads the pipelines from
 /// `live`'s root with the config as it now stands, checks them, and on a good
-/// load switches the run's mode to `unattended.enabled`, rewrites the snapshot
-/// and then replaces `pipelines` and `live.config`. The snapshot is written
-/// before the swap and before anything else runs, so no lane launches on a
-/// graph its own `report` would not route on.
+/// load rewrites the snapshot and then replaces `pipelines` and `live.config`.
+/// The snapshot is written before the swap and before anything else runs, so
+/// no lane launches on a graph its own `report` would not route on.
 ///
 /// All of it is built and checked before anything is touched. A refusal, or a
 /// snapshot that cannot be written, leaves `pipelines`, `live.config`, the lock
@@ -286,16 +281,12 @@ pub(crate) fn serve(live: &mut Repo, pipelines: &mut Pipelines) -> Option<Served
     })
 }
 
-/// Put a checked reload in force: the run's mode, then the snapshot, then the
-/// swap, then the record of the last good config.
+/// Put a checked reload in force: the snapshot, then the swap, then the record
+/// of the last good config.
 ///
-/// The mode comes first because the snapshot and the record both hold the
-/// lock's text, and either written under the old mode line would no longer
-/// match the lock, so every reader would fall back to the files. The snapshot
-/// is done before the caller builds the pass, so no lane launches on a lock and
-/// snapshot that disagree. A snapshot that cannot be written puts the lock
-/// back, so a refusal still changes nothing; if the lock cannot be put back
-/// either, the refusal says which mode the run is now in.
+/// The snapshot is done before the caller builds the pass, so no lane launches
+/// on a graph its own `report` would not route on. A snapshot that cannot be
+/// written refuses the reload and changes nothing.
 ///
 /// The record comes last and cannot refuse. It only serves a command that runs
 /// while `config.toml` is broken, and the reload is already in force by then,
@@ -307,44 +298,11 @@ fn apply(
     loaded: Pipelines,
     problems: &mut Vec<Problem>,
 ) -> Outcome {
-    let enabled = config.unattended.enabled;
-    let switch = match crate::lock::Lock::switch_mode(&live.lock_file(), enabled) {
-        Ok(switch) => switch,
-        Err(err) => {
-            return Outcome::Refused(vec![Reason {
-                what: format!("the run's mode could not be changed: {err:#}"),
-                fix: "make the project home writable, then reload again.".to_string(),
-            }]);
-        }
-    };
     if let Err(err) = crate::pipeline_snapshot::write(live, &loaded, &config.unattended) {
-        let mut reasons = vec![Reason {
+        return Outcome::Refused(vec![Reason {
             what: format!("the new pipelines could not be recorded: {err:#}"),
             fix: "make the project home writable, then reload again.".to_string(),
-        }];
-        let fix = "make the project home writable, then reload again.".to_string();
-        match switch.map(crate::lock::ModeSwitch::undo) {
-            Some(Err(crate::lock::UndoError::Text(undo))) => {
-                let mode = if enabled { "unattended" } else { "attended" };
-                reasons.push(Reason {
-                    what: format!(
-                        "the lock could not be put back: {undo:#}. the run is now {mode}, and \
-                         its snapshot no longer matches the lock"
-                    ),
-                    fix,
-                });
-            }
-            Some(Err(crate::lock::UndoError::Time(undo))) => reasons.push(Reason {
-                what: format!(
-                    "the lock's modified time could not be put back: {undo:#}. the run is \
-                     still in its old mode and the snapshot still matches, but the spend \
-                     ceilings now count from this reload"
-                ),
-                fix,
-            }),
-            _ => {}
-        }
-        return Outcome::Refused(reasons);
+        }]);
     }
     live.config = config;
     *pipelines = loaded;
@@ -352,9 +310,9 @@ fn apply(
         problems.push(Problem::new(
             Kind::ConfigRecordFailed,
             format!(
-                "the last good config could not be recorded under the run's new mode: {err:#}. a \
-                 lane that reports while config.toml is broken fails until it is; reload again \
-                 once the project home is writable"
+                "the last good config could not be recorded: {err:#}. a lane that reports \
+                 while config.toml is broken fails until it is; reload again once the \
+                 project home is writable"
             ),
         ));
     }
@@ -373,17 +331,15 @@ fn try_reload(
             fix: "fix config.toml, then reload again.".to_string(),
         }]
     })?;
-    // The state a dispatch start refuses, refused here too: a reload that
-    // turned unattended on over a blank model would leave the next block on a
-    // staffed `blocked` step that no lane can launch on, with nobody there.
-    if config.unattended.enabled && config.unattended.blocked_model.trim().is_empty() {
+    // The state a dispatch start refuses, refused here too: a reload over a
+    // blank model would leave the next block on a staffed `blocked` step that
+    // no lane can launch on, with nobody there.
+    if config.unattended.blocked_model.trim().is_empty() {
         return Err(vec![Reason {
-            what: "unattended.enabled is on and unattended.blocked_model is blank — an \
-                   unattended run has nobody to clear a block, so `blocked` has to be staffed"
+            what: "unattended.blocked_model is blank — an unattended run has nobody to \
+                   clear a block, so `blocked` has to be staffed"
                 .to_string(),
-            fix: "set unattended.blocked_model, or turn unattended.enabled off, then reload \
-                  again."
-                .to_string(),
+            fix: "set unattended.blocked_model, then reload again.".to_string(),
         }]);
     }
     let loaded = Pipelines::load(&live.setup_source(), &config).map_err(|err| {
@@ -615,7 +571,7 @@ mod tests {
         let held = Pipelines::load(&repo.root, &repo.config).unwrap();
         let text = format!("---\nid: fix-login\npipeline: feature\nstage: {stage}\n---\nbody\n");
         std::fs::write(repo.queue_dir().join("fix-login.md"), text).unwrap();
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         (repo, held, root, lock)
     }
 
@@ -711,44 +667,37 @@ mod tests {
         assert!(pending(&repo).is_empty());
     }
 
-    /// A reload that changes `unattended.enabled` rewrites the lock's mode line
-    /// and the snapshot together, so the snapshot still matches the lock. One
-    /// that leaves the mode alone does not touch the lock, whose modified time
-    /// starts the spend window.
+    /// A reload never touches the lock: the run has no mode to switch, and
+    /// the lock's modified time starts the spend window.
     #[test]
-    fn a_reload_follows_the_configs_mode_and_leaves_the_lock_alone_otherwise() {
+    fn a_reload_leaves_the_lock_alone_whatever_the_config_says() {
         let (mut repo, mut held, _root, _lock) = served_project("reload-mode", "build");
         let lock_file = repo.lock_file();
+        let text = std::fs::read_to_string(&lock_file).unwrap();
         let stamp = std::fs::metadata(&lock_file).unwrap().modified().unwrap();
-        request(&repo).unwrap();
-        serve(&mut repo, &mut held).unwrap();
-        assert_eq!(
-            std::fs::metadata(&lock_file).unwrap().modified().unwrap(),
-            stamp
-        );
-        assert_eq!(crate::lock::Lock::unattended(&lock_file), Some(false));
 
-        let mut edited = repo.config.clone();
-        edited.unattended.enabled = true;
-        edited.save(&repo.root).unwrap();
-        request(&repo).unwrap();
-        let served = serve(&mut repo, &mut held).unwrap();
+        for cost in [0.0, 5.0] {
+            let mut edited = repo.config.clone();
+            edited.unattended.max_cost_usd = cost;
+            edited.save(&repo.root).unwrap();
+            request(&repo).unwrap();
+            let served = serve(&mut repo, &mut held).unwrap();
 
-        assert_eq!(served.answer.outcome, Outcome::Loaded);
-        assert_eq!(crate::lock::Lock::unattended(&lock_file), Some(true));
-        assert!(crate::pipeline_snapshot::LoadedPipelines::live(&repo).is_some());
-        assert!(
-            crate::pipeline_snapshot::recorded_config(&repo)
-                .unwrap()
-                .is_some()
-        );
-        assert!(repo.unattended());
+            assert_eq!(served.answer.outcome, Outcome::Loaded);
+            assert_eq!(std::fs::read_to_string(&lock_file).unwrap(), text);
+            assert_eq!(
+                std::fs::metadata(&lock_file).unwrap().modified().unwrap(),
+                stamp
+            );
+            assert!(crate::pipeline_snapshot::LoadedPipelines::live(&repo).is_some());
+        }
     }
 
-    /// A snapshot that cannot be written refuses the reload and puts the lock
-    /// back: its text, its modified time and the mode it answers.
+    /// A snapshot that cannot be written refuses the reload and changes
+    /// nothing: the lock keeps its text and its modified time, and the run
+    /// keeps its config.
     #[test]
-    fn a_snapshot_that_cannot_be_written_puts_the_lock_back() {
+    fn a_snapshot_that_cannot_be_written_refuses_and_changes_nothing() {
         let (mut repo, mut held, _root, _lock) = served_project("reload-mode-rollback", "build");
         let lock_file = repo.lock_file();
         let text = std::fs::read_to_string(&lock_file).unwrap();
@@ -756,7 +705,6 @@ mod tests {
         // A directory where the snapshot belongs, so the rename onto it fails.
         std::fs::create_dir_all(crate::pipeline_snapshot::path(&repo)).unwrap();
         let mut edited = repo.config.clone();
-        edited.unattended.enabled = true;
         edited.unattended.blocked_model = "claude-sonnet-5-5".to_string();
         edited.save(&repo.root).unwrap();
         request(&repo).unwrap();
@@ -772,17 +720,15 @@ mod tests {
             std::fs::metadata(&lock_file).unwrap().modified().unwrap(),
             stamp
         );
-        assert_eq!(crate::lock::Lock::unattended(&lock_file), Some(false));
-        assert!(!repo.config.unattended.enabled);
+        assert_ne!(repo.config.unattended.blocked_model, "claude-sonnet-5-5");
     }
 
-    /// Unattended on over a blank `unattended.blocked_model` is the state a
-    /// start refuses, so a reload refuses it too and leaves the mode alone.
+    /// A blank `unattended.blocked_model` is the state a start refuses, so a
+    /// reload refuses it too, and the model is its only fix.
     #[test]
-    fn a_reload_to_unattended_with_no_blocked_model_is_refused() {
+    fn a_reload_with_no_blocked_model_is_refused() {
         let (mut repo, mut held, _root, _lock) = served_project("reload-blank-model", "build");
         let mut edited = repo.config.clone();
-        edited.unattended.enabled = true;
         edited.unattended.blocked_model = " ".to_string();
         edited.save(&repo.root).unwrap();
         request(&repo).unwrap();
@@ -792,16 +738,15 @@ mod tests {
         let Outcome::Refused(reasons) = served.answer.outcome else {
             panic!("reload was not refused");
         };
-        assert!(
-            reasons[0]
-                .what
-                .contains("unattended.blocked_model is blank")
-                && reasons[0].fix.contains("turn unattended.enabled off"),
-            "{reasons:?}"
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(
+            reasons[0].what,
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed"
         );
         assert_eq!(
-            crate::lock::Lock::unattended(&repo.lock_file()),
-            Some(false)
+            reasons[0].fix,
+            "set unattended.blocked_model, then reload again."
         );
     }
 

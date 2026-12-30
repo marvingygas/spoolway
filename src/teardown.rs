@@ -1032,7 +1032,6 @@ impl<'a> Dispatcher<'a> {
         let parked = crate::commands::cleanup_hold_repeated(
             task,
             self.pipelines.for_task(task).ok(),
-            self.unattended,
             reason,
         );
         if parked {

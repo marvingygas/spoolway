@@ -302,7 +302,6 @@ mod tests {
     /// context (this) rather than eight loose arguments.
     struct Walk<'a> {
         pipeline: &'a Pipeline,
-        unattended: bool,
         /// Lane bound — property 4's own "stated bound". See [`lane_bound`].
         cap: usize,
         /// The bounded steps whose own `arrivals` count can still affect
@@ -506,7 +505,6 @@ mod tests {
             ctx.pipeline,
             current,
             outcome,
-            ctx.unattended,
             None,
             // The walk's tasks have no dependents, so no `last:` step is hidden.
             0,
@@ -594,7 +592,6 @@ mod tests {
             &mut branch,
             current,
             proposed,
-            ctx.unattended,
             &mut Vec::new(),
         );
         branch.set_stage(&destination, None);
@@ -618,7 +615,7 @@ mod tests {
     }
 
     /// What [`walk`] knows about a `State` it has already visited on this
-    /// (pipeline, unattended) run.
+    /// pipeline's run.
     #[derive(Clone, Copy)]
     enum Seen {
         /// Still on the call stack that is proving it bounded — a repeat
@@ -716,36 +713,26 @@ mod tests {
             .and_then(|step| step.arrival_limit())
             .expect("implement carries the loop this case relies on");
 
-        for unattended in [false, true] {
-            let mut task = fresh_task("review");
-            task.front.skip = vec!["implement".into()];
-            let mut hops = 0;
-            while task.stage() != crate::pipeline::BLOCKED {
-                hops += 1;
-                assert!(
-                    hops <= limit + 2,
-                    "review failed {hops} times past a skipped `implement` and was never \
-                     stopped (unattended: {unattended}): {:?}",
-                    task.front.arrivals
-                );
-                let current = task.stage().to_string();
-                let routed = route(
-                    &mut task,
-                    pipeline,
-                    &current,
-                    Outcome::Fail,
-                    unattended,
-                    None,
-                    0,
-                )
+        let mut task = fresh_task("review");
+        task.front.skip = vec!["implement".into()];
+        let mut hops = 0;
+        while task.stage() != crate::pipeline::BLOCKED {
+            hops += 1;
+            assert!(
+                hops <= limit + 2,
+                "review failed {hops} times past a skipped `implement` and was never \
+                 stopped: {:?}",
+                task.front.arrivals
+            );
+            let current = task.stage().to_string();
+            let routed = route(&mut task, pipeline, &current, Outcome::Fail, None, 0)
                 .expect("route accepts a failed review");
-                task.set_stage(&routed.destination, None);
-                // Unattended with `blocked` unstaffed, the bound is skipped by
-                // design (see `apply_loop_budget`); only the attended run owes
-                // a stop.
-                if unattended && !pipeline.blocked_is_staffed(unattended) {
-                    break;
-                }
+            task.set_stage(&routed.destination, None);
+            // With `blocked` unstaffed the bound is skipped by design (see
+            // `apply_loop_budget`); only a pipeline that staffs it owes a
+            // stop.
+            if !pipeline.blocked_is_staffed() {
+                break;
             }
         }
     }
@@ -803,37 +790,34 @@ mod tests {
 
         for (label, pipeline) in &suites {
             let cap = lane_bound(pipeline);
-            for unattended in [false, true] {
-                let ctx = Walk {
-                    pipeline,
-                    unattended,
-                    cap,
-                    relevant_arrivals: relevant_arrivals(pipeline),
+            let ctx = Walk {
+                pipeline,
+                cap,
+                relevant_arrivals: relevant_arrivals(pipeline),
+            };
+            // Shared across every starting step: a state this walk has
+            // already proven safe from one start is exactly as safe
+            // reached from another, and most states are — see `walk`'s
+            // own doc for why this is what keeps the whole thing inside
+            // the five-second budget.
+            let mut seen: HashMap<State, Seen> = HashMap::new();
+            for step in pipeline.step_ids() {
+                // `blocked` needs a candidate `blocked_from` to route
+                // correctly at all — see `fresh_task_blocked_from`'s own
+                // doc — so it is walked by `walk_from_blocked`, once per
+                // origin, rather than as one more plain starting step.
+                let result = if step == crate::pipeline::BLOCKED {
+                    walk_from_blocked(&ctx, &mut seen)
+                } else {
+                    let task = fresh_task(step);
+                    let mut path = Vec::new();
+                    walk(&ctx, &task, step, 0, &mut path, &mut seen)
                 };
-                // Shared across every starting step: a state this walk has
-                // already proven safe from one start is exactly as safe
-                // reached from another, and most states are — see `walk`'s
-                // own doc for why this is what keeps the whole thing inside
-                // the five-second budget.
-                let mut seen: HashMap<State, Seen> = HashMap::new();
-                for step in pipeline.step_ids() {
-                    // `blocked` needs a candidate `blocked_from` to route
-                    // correctly at all — see `fresh_task_blocked_from`'s own
-                    // doc — so it is walked by `walk_from_blocked`, once per
-                    // origin, rather than as one more plain starting step.
-                    let result = if step == crate::pipeline::BLOCKED {
-                        walk_from_blocked(&ctx, &mut seen)
-                    } else {
-                        let task = fresh_task(step);
-                        let mut path = Vec::new();
-                        walk(&ctx, &task, step, 0, &mut path, &mut seen)
-                    };
-                    if let Err(detail) = result {
-                        panic!(
-                            "{label} (unattended: {unattended}), starting from `{step}`, seed \
-                             {base_seed:#018x}, bound {cap}: {detail}"
-                        );
-                    }
+                if let Err(detail) = result {
+                    panic!(
+                        "{label}, starting from `{step}`, seed \
+                         {base_seed:#018x}, bound {cap}: {detail}"
+                    );
                 }
             }
         }

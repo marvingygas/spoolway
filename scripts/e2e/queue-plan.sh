@@ -82,10 +82,10 @@ echo "queueing $selected of $count task(s) from $(basename "$PLAN") (pass $WANT_
 #
 # A group is one chain, and `queue add` refuses a group with two roots. So a
 # plan whose tasks are not one line — `gates.html`'s two independent flags,
-# `escalation.html`'s pass-2 `staffed` — is split here the way a planner
-# would split it: the first root keeps the plan's name, every later root
-# starts a group of its own named `<plan>-<id>`, and a dependent joins the
-# group of the first task it names. Worked out over every task, whatever its
+# `escalation.html`'s three independent roads — is split here the way a
+# planner would split it: the first root keeps the plan's name, every later
+# root starts a group of its own named `<plan>-<id>`, and a dependent joins
+# the group of the first task it names. Worked out over every task, whatever its
 # pass, so a later pass lands in the same group it would have in one call.
 groups=$(jq -c --arg plan "$group" '
   reduce .tasks[] as $t ({};
@@ -102,11 +102,10 @@ for i in $(seq 0 $((count - 1))); do
   [ -n "$pipeline" ] || { echo "task $id names no pipeline" >&2; exit 1; }
 
   # A task marked `"pass": 2` belongs to a later dispatcher pass — queued on
-  # its own, usually after a config change the plan's own card spells out
-  # (`escalation.html`'s `staffed` flips `unattended.enabled` between
-  # passes). The prose always said so; queueing it here anyway put it in
-  # front of the first pass's own lanes, where the config it assumes is not
-  # set and the scenario it exists for cannot happen.
+  # its own, usually after a config change the plan's own card spells out.
+  # The prose always said so; queueing it here anyway put it in front of the
+  # first pass's own lanes, where the config it assumes is not set and the
+  # scenario it exists for cannot happen.
   pass=$(jq -r '.pass // 1' <<<"$task")
   if [ "$pass" != "$WANT_PASS" ]; then
     case "$pass" in

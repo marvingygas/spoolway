@@ -103,12 +103,6 @@ pub const REFERENCE: &[Reference] = &[
                     ~-relative or relative to the repo root.",
     },
     Reference {
-        key: "unattended.enabled",
-        values: "true, false",
-        sentence: "Run without a person: a blocked task goes to an agent (the unblocker) \
-                    instead of waiting for you.",
-    },
-    Reference {
         key: "unattended.max_output_tokens",
         values: "number",
         sentence: "Stop starting new work once an unattended run has used this many \
@@ -1410,6 +1404,17 @@ mod tests {
     fn skip_blocked_lane_is_refused_rather_than_resolved() {
         let err = get(&Config::default(), "unattended.skip_blocked_lane").unwrap_err();
         assert!(err.to_string().contains("no config key"), "{err}");
+    }
+
+    /// `unattended.enabled` is retired the same way: `config set` refuses it
+    /// with the same `no config key`, and the reference table has no row.
+    #[test]
+    fn unattended_enabled_is_refused_rather_than_resolved() {
+        let get_err = get(&Config::default(), "unattended.enabled").unwrap_err();
+        assert!(get_err.to_string().contains("no config key"), "{get_err}");
+        let set_err = set(&Config::default(), "unattended.enabled", "true").unwrap_err();
+        assert!(set_err.to_string().contains("no config key"), "{set_err}");
+        assert!(!reference_table().contains("unattended.enabled"));
     }
 
     /// A config naming the retired `dispatch.tear_lanes_on_stop` is refused

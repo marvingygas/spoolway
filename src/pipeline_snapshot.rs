@@ -546,9 +546,8 @@ pub fn changed_since_start(repo: &Repo) -> Vec<String> {
 
 /// The config keys whose value in `config.toml` differs from the one the
 /// running dispatcher is using, and which wait for a reload or a restart:
-/// `unattended.enabled` against the mode in the lock, and each
-/// `unattended.blocked_*` key against what the snapshot recorded. Every other
-/// key reaches the run on its next pass, so it never waits to be named.
+/// each `unattended.blocked_*` key against what the snapshot recorded. Every
+/// other key reaches the run on its next pass, so it never waits to be named.
 ///
 /// Nothing when no dispatcher is running, as for [`changed_since_start`].
 /// Nothing either while `config.toml` does not load: there is no value to
@@ -561,21 +560,16 @@ pub fn config_changed_since_start(repo: &Repo) -> Vec<String> {
         return Vec::new();
     };
     let mut changed = Vec::new();
-    if crate::lock::Lock::unattended(&repo.lock_file()).is_some_and(|run| run != unattended.enabled)
-    {
-        changed.push("unattended.enabled".to_string());
-    }
     if let Some(run) = &loaded.written.blocked {
         changed.extend(run.changed(&unattended.blocked));
     }
     changed
 }
 
-/// The two values [`config_changed_since_start`] compares, as `config.toml`
-/// and its override patch now give them.
+/// The values [`config_changed_since_start`] compares, as `config.toml` and its
+/// override patch now give them.
 #[derive(Clone)]
 struct Unattended {
-    enabled: bool,
     blocked: BlockedKeys,
 }
 
@@ -615,7 +609,6 @@ fn cached_unattended(setup: &Path) -> Option<Unattended> {
     let keys = crate::config::Config::load_present(setup)
         .ok()
         .map(|config| Unattended {
-            enabled: config.unattended.enabled,
             blocked: BlockedKeys::of(&config.unattended),
         });
     held(&CONFIG_CACHE).insert(setup.to_path_buf(), (files, keys.clone()));
@@ -813,7 +806,7 @@ mod tests {
         assert!(LoadedPipelines::live(&repo).is_none());
 
         {
-            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
             // Held, but nothing written under it yet: the files still rule.
             assert!(LoadedPipelines::live(&repo).is_none());
             write(&repo, &pipelines, &repo.config.unattended).unwrap();
@@ -827,10 +820,10 @@ mod tests {
 
         // A new run under a new lock does not read the old run's snapshot
         // until it writes its own over it. This test is one process, so the
-        // pid and start time match the old lock's and only the mode line
+        // pid and start time match the old lock's and only the pane line
         // tells the two apart. A real new dispatcher differs by start time
         // even when it is handed the dead one's pid.
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), true, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), Some("w1:p1")).unwrap();
         assert!(LoadedPipelines::live(&repo).is_none());
     }
 
@@ -848,7 +841,7 @@ mod tests {
         assert!(recorded_config(&repo).unwrap().is_none());
 
         {
-            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
             assert!(recorded_config(&repo).unwrap().is_none(), "nothing yet");
             record_config(&repo, &config).unwrap();
             let back = recorded_config(&repo).unwrap().expect("recorded");
@@ -859,7 +852,7 @@ mod tests {
         // current for a new run under another lock either.
         assert!(config_record_path(&repo).exists());
         assert!(recorded_config(&repo).unwrap().is_none());
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), true, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), Some("w1:p1")).unwrap();
         assert!(recorded_config(&repo).unwrap().is_none());
 
         // Under the live lock, a record this build cannot decode names itself.
@@ -889,7 +882,7 @@ mod tests {
                 private: "local/t.yml".into(),
             },
         );
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         let task = crate::task::Task::parse(
@@ -906,17 +899,15 @@ mod tests {
         );
     }
 
-    /// `unattended.enabled` is named once `config.toml` disagrees with the
-    /// mode in the lock, and an `unattended.blocked_*` key once it disagrees
+    /// An `unattended.blocked_*` key is named once `config.toml` disagrees
     /// with what the snapshot recorded; a key the run takes up on its own
-    /// next pass is never named, and nothing is with no dispatcher running.
-    /// Fails before the change: nothing compared the config with the run.
+    /// next pass is never named, and nothing is named with no dispatcher
+    /// running.
     #[test]
     fn config_keys_that_wait_for_a_reload_are_named_once_they_differ() {
         let (repo, _root, pipelines) = project("snapshot-config-keys");
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut config = repo.config.clone();
-        config.unattended.enabled = false;
         config.save(&repo.root).unwrap();
         write(&repo, &pipelines, &config.unattended).unwrap();
         assert!(config_changed_since_start(&repo).is_empty());
@@ -925,17 +916,13 @@ mod tests {
         config.save(&repo.root).unwrap();
         assert!(config_changed_since_start(&repo).is_empty());
 
-        config.unattended.enabled = true;
+        config.unattended.max_cost_usd = 5.0;
         config.unattended.blocked_model = "another-model".into();
         config.unattended.blocked_session = !config.unattended.blocked_session;
         config.save(&repo.root).unwrap();
         assert_eq!(
             config_changed_since_start(&repo),
-            [
-                "unattended.enabled",
-                "unattended.blocked_model",
-                "unattended.blocked_session"
-            ]
+            ["unattended.blocked_model", "unattended.blocked_session"]
         );
 
         drop(lock);
@@ -950,7 +937,7 @@ mod tests {
     #[test]
     fn a_pipeline_deleted_before_the_run_is_held_not_sent_to_a_restart() {
         let (repo, _root, pipelines) = project("snapshot-deleted-pipeline");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
         std::fs::write(
             Pipelines::file_in(&repo.root, "added"),
@@ -1005,7 +992,7 @@ mod tests {
     #[test]
     fn a_snapshot_is_compared_with_the_folder_the_dispatcher_read() {
         let (repo, root, pipelines) = project("snapshot-source");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         // The dispatcher read a folder of its own, which still holds the file
@@ -1033,7 +1020,7 @@ mod tests {
     #[test]
     fn a_snapshot_routes_on_what_was_loaded_not_what_is_on_disk() {
         let (repo, _root, pipelines) = project("snapshot-routes");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         // The file is broken mid-run. The snapshot does not care.
@@ -1055,7 +1042,7 @@ mod tests {
     #[test]
     fn a_pipeline_the_dispatcher_never_loaded_is_refused_naming_the_restart() {
         let (repo, _root, pipelines) = project("snapshot-unknown");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         let err = LoadedPipelines::live(&repo)
@@ -1073,7 +1060,7 @@ mod tests {
         let (repo, _root, pipelines) = project("snapshot-changed");
         let dir = Pipelines::dir_in(&repo.root);
         std::fs::write(dir.join("gone.yml"), "steps: []\n").unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         write(&repo, &pipelines, &repo.config.unattended).unwrap();
         assert!(changed_since_start(&repo).is_empty());
 
@@ -1092,7 +1079,7 @@ mod tests {
     fn nothing_is_waiting_on_a_restart_with_no_dispatcher_running() {
         let (repo, _root, pipelines) = project("snapshot-no-run");
         {
-            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+            let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
             write(&repo, &pipelines, &repo.config.unattended).unwrap();
         }
         std::fs::write(Pipelines::file_in(&repo.root, "t"), "# edited\n").unwrap();

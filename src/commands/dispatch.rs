@@ -156,34 +156,17 @@ fn run_dispatch(
     args: &DispatchArgs,
     started: &mut bool,
 ) -> Result<i32> {
-    // The mode is settled here, and written into the lock — every lane's
-    // own `spoolway report` reads it back from there, so a `--unattended` typed
-    // on this command line reaches the processes that actually decide what a
-    // block does. A reload switches it to `unattended.enabled` later.
-    let unattended = args.unattended(&repo.config);
-
-    // An unattended run staffs `blocked` instead of parking a task for a
-    // person, on the model `unattended.blocked_model` names — and a blank
-    // one means no lane could ever launch there. Refused up front, ahead of
-    // the lock and the queue: a config problem is true whether or not
-    // anything is queued right now, and starting the run to let the first
-    // block discover this is a run that has to be found and stopped by
-    // hand, at whatever hour the block happened to land.
-    //
-    // `unattended` here can come from either of two places — the
-    // `--unattended` flag on this command line, or `unattended.enabled` in
-    // config.toml — and only one of them is actually true right now. Naming
-    // the wrong one would tell somebody to flip a switch that is already off.
-    if unattended && repo.config.unattended.blocked_model.trim().is_empty() {
-        let (cause, fix) = if args.unattended {
-            ("the --unattended flag is set", "drop --unattended")
-        } else {
-            ("unattended.enabled is on", "turn unattended.enabled off")
-        };
+    // Every run is unattended: it staffs `blocked` instead of parking a task
+    // for a person, on the model `unattended.blocked_model` names — and a
+    // blank one means no lane could ever launch there. Refused up front,
+    // ahead of the lock and the queue: a config problem is true whether or
+    // not anything is queued right now, and starting the run to let the first
+    // block discover this is a run that has to be found and stopped by hand,
+    // at whatever hour the block happened to land.
+    if repo.config.unattended.blocked_model.trim().is_empty() {
         bail!(
-            "{cause} and unattended.blocked_model is blank — an unattended run has nobody to \
-             clear a block, so `blocked` has to be staffed. set unattended.blocked_model, or \
-             {fix}."
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed. set unattended.blocked_model."
         );
     }
 
@@ -306,10 +289,7 @@ fn run_dispatch(
         if !overrides_gate(repo)? {
             return Ok(0);
         }
-        // Judged in the mode this run settled on, not the config's: a
-        // `--unattended` flag staffs `blocked` whatever `unattended.enabled`
-        // says.
-        if !warnings_gate(repo, pipelines, args.unattended(&repo.config))? {
+        if !warnings_gate(repo, pipelines)? {
             return Ok(0);
         }
     }
@@ -327,7 +307,7 @@ fn run_dispatch(
     // first, but two starts can both pass that look before either has
     // written the file, and the loser must read exactly as one that looked a
     // moment later.
-    let lock = match crate::lock::Lock::acquire(&repo.lock_file(), unattended, pane_id.as_deref()) {
+    let lock = match crate::lock::Lock::acquire(&repo.lock_file(), pane_id.as_deref()) {
         Ok(lock) => lock,
         Err(err) if err.downcast_ref::<crate::lock::HeldBy>().is_some() => {
             match args.screen {
@@ -779,8 +759,7 @@ impl ConfigWatch {
 /// their new value at once: `unattended.blocked_agent`, `blocked_model`,
 /// `blocked_prompt`, `blocked_effort` and `blocked_session` are baked into
 /// the pipelines when they load, so only a reload or a restart brings them
-/// in; `unattended.enabled` is written into the lock, so only a reload or a
-/// restart changes the run's mode; `SPOOLWAY_TEST_BACKEND` picks the multiplexer once, from the
+/// in; `SPOOLWAY_TEST_BACKEND` picks the multiplexer once, from the
 /// environment the dispatcher started with, and only a restart changes it.
 fn reload_config(
     live: &mut Repo,
@@ -1132,23 +1111,20 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 /// print with a bare `println!` and lose to `Board::draw`'s own clear screen
 /// a moment later (task `warnings-screen`).
 ///
-/// An unattended run with no ceiling gets no block of its own here any
-/// more: doctor's own `unattended.enabled` note (see
-/// `pipeline_graph_checks`) already lands under `settings`, since both read
-/// the same string. That note still fires on `config.unattended.enabled`
-/// alone. The `blocked` step's unblocker prompt and compaction pairing are
-/// judged for `unattended`, the mode the run settled on, so a `--unattended`
-/// flag with the config setting left off sees them.
+/// An unattended run with no ceiling gets no block of its own here:
+/// doctor's own no-ceiling note (see `pipeline_graph_checks`) already lands
+/// under `settings`, since both read the same string. That note fires
+/// whenever both ceilings are 0. The `blocked` step's unblocker prompt and
+/// compaction pairing are always judged, so every run sees them.
 ///
 /// `Ok(true)` to go on and start the run, `Ok(false)` only for `esc`.
 /// After [`overrides_gate`], and — like it — before `Lock::acquire`: `esc`
 /// here must still mean "nothing has happened yet", which is only true ahead
 /// of the lock.
-fn warnings_gate(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Result<bool> {
+fn warnings_gate(repo: &Repo, pipelines: &Pipelines) -> Result<bool> {
     warnings_gate_with(
         repo,
         pipelines,
-        unattended,
         crate::ask::interactive(),
         &mut crate::screen::RawStdin,
         &mut std::io::stdout(),
@@ -1170,18 +1146,13 @@ fn warnings_gate(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Result
 fn warnings_gate_with(
     repo: &Repo,
     pipelines: &Pipelines,
-    unattended: bool,
     interactive: bool,
     input: &mut impl PollableRead,
     out: &mut impl std::io::Write,
     term: Option<impl FnOnce() -> crate::platform::TermGuard>,
 ) -> Result<bool> {
-    let (settings, files, problems) = cheap_sections(
-        repo,
-        pipelines,
-        unattended,
-        crate::release::dispatcher_bin_dir(),
-    );
+    let (settings, files, problems) =
+        cheap_sections(repo, pipelines, crate::release::dispatcher_bin_dir());
 
     if settings.is_empty() && files.is_empty() && problems.is_empty() {
         return Ok(true);
@@ -1236,15 +1207,13 @@ fn warnings_gate_with(
 fn cheap_sections(
     repo: &Repo,
     pipelines: &Pipelines,
-    unattended: bool,
     bin_dir: &Result<Option<std::path::PathBuf>, String>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     use crate::commands::doctor::Warning;
 
     let (mut settings, mut files, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     let mut shown: Vec<(String, String)> = Vec::new();
-    for (check, warning) in
-        crate::commands::doctor::checked_findings(repo, pipelines, &repo.config, unattended)
+    for (check, warning) in crate::commands::doctor::checked_findings(repo, pipelines, &repo.config)
     {
         let (text, section) = match warning {
             Warning::Setting(text) => (text, &mut settings),
@@ -1407,12 +1376,8 @@ const WARNINGS_POPUP_WRAP: usize = 70;
 /// The warnings popup, or `None` when [`warnings_gate`] would not ask:
 /// nothing to say, or the same findings already hidden.
 pub(crate) fn warnings_popup(repo: &Repo, pipelines: &Pipelines) -> Option<GatePopup> {
-    let (settings, files, problems) = cheap_sections(
-        repo,
-        pipelines,
-        repo.config.unattended.enabled,
-        &crate::release::dispatcher_bin_dir_now(),
-    );
+    let (settings, files, problems) =
+        cheap_sections(repo, pipelines, &crate::release::dispatcher_bin_dir_now());
     if settings.is_empty() && files.is_empty() && problems.is_empty() {
         return None;
     }
@@ -2139,7 +2104,7 @@ mod tests {
         assert_eq!(said(&repo), 1, "the same failure was written twice");
         assert!(record_reported.is_some());
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         reload_config(&mut repo, &mut reported, &mut record_reported);
         assert!(
             record_reported.is_none(),
@@ -2168,7 +2133,7 @@ mod tests {
                 .unwrap();
         };
         backdate(&config);
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let record = crate::pipeline_snapshot::config_record_path(&repo);
         let (mut reported, mut record_reported) = (None, None);
         let mut watch = ConfigWatch::default();
@@ -2240,7 +2205,7 @@ mod tests {
     #[test]
     fn a_reload_stops_waiting_when_the_dispatcher_goes_away() {
         let (repo, _root_guard) = fixture("reload-dispatcher-gone");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let lock_file = repo.lock_file();
         let requests = crate::reload::requests_dir(&repo);
         let remover = std::thread::spawn(move || {
@@ -2270,7 +2235,7 @@ mod tests {
     #[test]
     fn a_dispatch_finding_the_lock_held_never_takes_it() {
         let (repo, _root_guard) = fixture("lock-held-never-taken");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let args = DispatchArgs::default();
         let result = dispatch(&repo, &Pipelines::builtin(), &args);
@@ -2289,7 +2254,7 @@ mod tests {
     #[test]
     fn a_held_lock_is_refused_the_same_way_every_time() {
         let (repo, _root_guard) = fixture("repeated-refusal");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
 
         let args = DispatchArgs::default();
 
@@ -2302,6 +2267,20 @@ mod tests {
         }
     }
 
+    /// A blank `unattended.blocked_model` refuses the start with the model as
+    /// the only cause and the only fix.
+    #[test]
+    fn a_blank_blocked_model_refuses() {
+        let (mut repo, _root_guard) = fixture("blank-model-refuses");
+        repo.config.unattended.blocked_model = String::new();
+        let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed. set unattended.blocked_model."
+        );
+    }
+
     /// A refused start writes `dispatcher.refused` with the refusal's own
     /// sentence, and a second start against a held lock writes the one line
     /// it prints. Fails while a refusal reaches only stderr.
@@ -2309,14 +2288,10 @@ mod tests {
     fn a_refused_start_is_written_to_the_problem_log() {
         let (mut repo, _root_guard) = fixture("refused-start-logged");
         repo.config.unattended.blocked_model = String::new();
-        let args = DispatchArgs {
-            unattended: true,
-            ..DispatchArgs::default()
-        };
-        assert!(dispatch(&repo, &Pipelines::builtin(), &args).is_err());
+        assert!(dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).is_err());
 
         let (held, _held_guard) = fixture("refused-held-logged");
-        let _lock = crate::lock::Lock::acquire(&held.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&held.lock_file(), None).unwrap();
         let code = dispatch(&held, &Pipelines::builtin(), &DispatchArgs::default()).unwrap();
         assert_eq!(code, EXIT_ALREADY_RUNNING);
 
@@ -2616,7 +2591,7 @@ mod tests {
     #[test]
     fn a_lock_already_held_exits_four() {
         let (repo, _root_guard) = fixture("lock-held-exit");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let args = DispatchArgs::default();
         assert_eq!(
             dispatch(&repo, &Pipelines::builtin(), &args).unwrap(),
@@ -2631,7 +2606,7 @@ mod tests {
     #[test]
     fn a_live_screen_lock_refuses_a_typed_dispatch() {
         let (repo, _root_guard) = fixture("screen-lock-refuses");
-        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         let args = DispatchArgs::default();
         assert_eq!(
             dispatch(&repo, &Pipelines::builtin(), &args).unwrap(),
@@ -2646,8 +2621,7 @@ mod tests {
     #[test]
     fn a_screen_started_child_is_not_refused_by_its_own_parent() {
         let (repo, _root_guard) = fixture("screen-child-not-refused");
-        let _screen_lock =
-            crate::lock::Lock::acquire(&repo.screen_lock_file(), false, None).unwrap();
+        let _screen_lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         assert!(!already_running(&repo, true).unwrap());
         assert!(already_running(&repo, false).unwrap());
     }
@@ -3545,8 +3519,7 @@ mod tests {
     /// The warnings popup: the same shape, its own second answer.
     #[test]
     fn the_warnings_popup_reads_as_the_dispatch_tab_draws_it() {
-        let (mut repo, _root_guard) = fixture("warnings-popup-layout");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-popup-layout");
         let panel = warnings_popup(&repo, &Pipelines::builtin())
             .expect("unattended with no ceiling is worth a warning")
             .panel();
@@ -3573,8 +3546,7 @@ mod tests {
     /// screen, though the popup wraps the same findings narrower.
     #[test]
     fn hiding_the_warnings_popup_hides_the_cli_screen_too() {
-        let (mut repo, _root_guard) = fixture("warnings-popup-hide");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-popup-hide");
         let pipelines = Pipelines::builtin();
         warnings_popup(&repo, &pipelines)
             .expect("something to warn about")
@@ -3586,7 +3558,6 @@ mod tests {
         let proceed = warnings_gate_with(
             &repo,
             &pipelines,
-            true,
             true,
             &mut keys(""),
             &mut out,
@@ -3605,13 +3576,13 @@ mod tests {
         let pipelines = Pipelines::builtin();
 
         let refused = Err("lanes use the `spoolway` on PATH: gone".to_string());
-        let (settings, _, _) = cheap_sections(&repo, &pipelines, false, &refused);
+        let (settings, _, _) = cheap_sections(&repo, &pipelines, &refused);
         assert!(
             settings.contains(&"lanes use the `spoolway` on PATH: gone".to_string()),
             "{settings:?}"
         );
 
-        let (settings, _, _) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (settings, _, _) = cheap_sections(&repo, &pipelines, &Ok(None));
         assert!(
             settings.iter().all(|s| !s.contains("lanes use")),
             "{settings:?}"
@@ -3636,7 +3607,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         let first = log(&repo);
         let retention: Vec<&String> = first
             .iter()
@@ -3649,11 +3620,11 @@ mod tests {
             retention[0]
         );
 
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         assert_eq!(log(&repo), first, "a finding shown again adds no line");
 
         repo.config.housekeeping.retention_days = 30;
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         let after = log(&repo);
         assert_eq!(after.len(), first.len() + 1, "{after:#?}");
         let closing = after.last().unwrap();
@@ -3664,12 +3635,10 @@ mod tests {
         );
     }
 
-    /// The warnings screen judges the `blocked` step for the mode the run
-    /// settled on: a `--unattended` flag with `unattended.enabled` left off
-    /// names the missing unblocker prompt, and an attended run does not.
-    /// Fails if the screen reads the config's setting instead of the mode.
+    /// The warnings screen names the missing unblocker prompt of the
+    /// `blocked` step every pipeline gets.
     #[test]
-    fn the_warnings_screen_judges_blocked_for_the_mode_the_run_settled_on() {
+    fn the_warnings_screen_judges_blocked() {
         let (repo, _root_guard) = fixture("warnings-settled-mode");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3679,14 +3648,12 @@ mod tests {
         )
         .unwrap();
         let pipelines = Pipelines::load_tracked(&repo.checkout, &repo.config).unwrap();
-        assert!(!repo.config.unattended.enabled);
 
-        let named = |unattended| {
-            let (_, _, problems) = cheap_sections(&repo, &pipelines, unattended, &Ok(None));
-            problems.iter().any(|p| p.contains("unblocker"))
-        };
-        assert!(named(true));
-        assert!(!named(false));
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
+        assert!(
+            problems.iter().any(|p| p.contains("unblocker")),
+            "{problems:?}"
+        );
     }
 
     /// A failing task hook lands under `problems`, and a second failure
@@ -3720,13 +3687,13 @@ mod tests {
             body.contains(&"issue tracker: first stopped because its issue could not be marked"),
             "{body:#?}"
         );
-        let (_, _, problems) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
         let first = warnings_fingerprint(&[], &[], &problems);
         popup.hide(&repo).unwrap();
         assert!(warnings_popup(&repo, &pipelines).is_none());
 
         fail("second");
-        let (_, _, problems) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
         assert_ne!(warnings_fingerprint(&[], &[], &problems), first);
         assert!(
             warnings_popup(&repo, &pipelines).is_some(),
@@ -3840,7 +3807,6 @@ mod tests {
             &repo,
             &pipelines,
             false,
-            false,
             &mut input,
             &mut out,
             Some(crate::platform::TermGuard::inert),
@@ -3855,13 +3821,12 @@ mod tests {
     /// `enter` on the first answer starts the run without writing an
     /// acknowledgement — that is the second answer's alone, the same rule
     /// `overrides_gate_with` follows, and `x`, the letter that used to hide
-    /// the screen, is ignored on the way. `unattended.enabled` with no
-    /// ceiling set is what guarantees this screen has a setting worth
+    /// the screen, is ignored on the way. A fixture's config has no ceiling
+    /// set, which is what guarantees this screen has a setting worth
     /// reading, rather than skipping itself for having nothing to say.
     #[test]
     fn warnings_gate_enter_proceeds_without_acknowledging() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-enter");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-enter");
         let pipelines = Pipelines::builtin();
         let mut input = keys("x\r");
         let mut out = Vec::new();
@@ -3869,7 +3834,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3887,8 +3851,7 @@ mod tests {
     /// anything below it in `dispatch` ever spawns a lane.
     #[test]
     fn warnings_gate_esc_declines() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-esc");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-esc");
         let pipelines = Pipelines::builtin();
         let mut input = keys("\x1b");
         let mut out = Vec::new();
@@ -3896,7 +3859,6 @@ mod tests {
             !warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3912,8 +3874,7 @@ mod tests {
     /// than pass, and it draws nothing.
     #[test]
     fn warnings_gate_hide_acknowledges_and_is_not_asked_again() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-x");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-x");
         let pipelines = Pipelines::builtin();
 
         let mut input = keys("\x1b[B\r");
@@ -3922,7 +3883,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3937,7 +3897,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut no_input,
                 &mut out,
@@ -3957,15 +3916,13 @@ mod tests {
     /// screen's headings are not.
     #[test]
     fn warnings_gate_footer_is_flush_left() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-footer");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-footer");
         let pipelines = Pipelines::builtin();
         let mut input = keys("\x1b");
         let mut out = Vec::new();
         warnings_gate_with(
             &repo,
             &pipelines,
-            false,
             true,
             &mut input,
             &mut out,

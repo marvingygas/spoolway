@@ -5441,7 +5441,7 @@ fn slots_used<'a>(
         let Ok(pipeline) = pipelines.for_task(task) else {
             continue;
         };
-        if !crate::dispatch::lane_counts(task, pipeline, step_id, repo.unattended()) {
+        if !crate::dispatch::lane_counts(task, pipeline, step_id) {
             continue;
         }
         let Some(step) = pipeline.step(step_id) else {
@@ -5523,15 +5523,7 @@ fn held_slots(
         .iter()
         .map(|(step, task)| (step.as_str(), task.as_str()))
         .collect();
-    crate::dispatch::slot_holds(
-        repo,
-        pipelines,
-        repo.unattended(),
-        graph,
-        tasks,
-        &[],
-        &lane_steps,
-    )
+    crate::dispatch::slot_holds(repo, pipelines, graph, tasks, &[], &lane_steps)
 }
 
 /// The NEXT-column line for a queued task a slot hold keeps out:
@@ -6135,8 +6127,8 @@ fn rows_on(
         // Parked in front of a person, rather than a lane spoolway is about to
         // start there — the one question that decides whether a task on
         // `blocked` reads as a row like any other running step or as a wait.
-        let parked_on_blocked = task.stage() == crate::pipeline::BLOCKED
-            && !pipeline.blocked_is_staffed(repo.unattended());
+        let parked_on_blocked =
+            task.stage() == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed();
         // The step a stopped row came from, and the stage itself on every
         // other row. STEP, the arrival count and the ledger's figures all
         // read it, so a stopped row describes one step throughout.
@@ -6492,12 +6484,7 @@ fn rows_on(
                         // The dispatcher bounds this move by the
                         // destination's `loop:` too, and lands on its exit
                         // when that is spent.
-                        let to = crate::commands::budgeted_destination(
-                            pipeline,
-                            task,
-                            to,
-                            repo.unattended(),
-                        );
+                        let to = crate::commands::budgeted_destination(pipeline, task, to);
                         format!("→ {to}")
                     }
                     _ => onward(task, pipeline, &step.id, dependents),
@@ -7967,6 +7954,17 @@ mod tests {
     }
     use crate::status::view::{GUTTER, Move, OSC8, RecentEvent, ST, ticker};
 
+    /// The shipped pipelines minus their `blocked` step. Every run is
+    /// unattended, so a block is parked for a person only where no `blocked`
+    /// step stages a lane for it, which a pipeline built by hand can lack.
+    fn unstaffed_builtin() -> Pipelines {
+        let mut pipelines = Pipelines::builtin();
+        for pipeline in pipelines.pipelines.values_mut() {
+            pipeline.steps.retain(|s| s.id != crate::pipeline::BLOCKED);
+        }
+        pipelines
+    }
+
     // ---- Unqueuing a started task ----
 
     /// Only a task parked on `paused`, `blocked` or `hook_failed` counts as
@@ -8486,8 +8484,7 @@ mod tests {
     /// pipelines now do.
     #[test]
     fn a_staffed_blocked_lane_keeps_its_slot() {
-        let (mut repo, _root_guard) = fixture("slots-staffed-blocked");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("slots-staffed-blocked");
         let pipelines = Pipelines::builtin();
         add(&repo, "blocked-one", &[], Some(crate::pipeline::BLOCKED));
 
@@ -8570,7 +8567,7 @@ mod tests {
     #[test]
     fn the_next_column_names_a_step_for_a_moving_task_and_a_reason_for_a_stuck_one() {
         let (repo, _root_guard) = fixture("next-column");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "login", &[], Some("implement"));
         add(&repo, "sessions", &["login"], None);
 
@@ -9653,7 +9650,7 @@ mod tests {
         let (repo, _root_guard) = fixture("key-hint-update");
         let pipelines = Pipelines::builtin();
         let _hosting = crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch);
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
         let mut board = Board::for_test();
         // Hosted, the key line sits under the box, the frame's last row.
@@ -10094,7 +10091,7 @@ mod tests {
     fn the_update_pair_alone_is_drawn_out_of_the_dim() {
         let (repo, _root_guard) = fixture("key-hint-update-lit");
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         let watching = Phase::Watching {
             holder: Some(4242),
@@ -11036,7 +11033,7 @@ mod tests {
             Some(crate::pipeline::QUEUED),
             Some("profile"),
         );
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut claims = crate::claim::Claims::new(&repo);
         claims.claim("login", "implement");
 
@@ -11663,7 +11660,7 @@ mod tests {
     fn a_stopped_rows_step_names_the_step_the_stop_came_from() {
         use crate::pipeline::{BLOCKED, PAUSED};
         let (repo, _root_guard) = fixture("stopped-row-origin");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         let stop = |id: &str, then: &dyn Fn(&mut crate::task::Task)| {
             add_to(&repo, id, &[], Some("implement"), Some(id));
             let mut task = repo.task(id).unwrap();
@@ -11672,7 +11669,7 @@ mod tests {
             task.save().unwrap();
         };
 
-        // Attended, review blocked: nobody staffs `blocked` here.
+        // Review blocked: nobody staffs `blocked` here.
         stop("add-api", &|task| {
             task.front.blocked_from = Some("review".into());
             task.set_stage(BLOCKED, None);
@@ -11789,8 +11786,7 @@ mod tests {
     /// row on it keeps STEP `blocked` even with `blocked_from` on file.
     #[test]
     fn a_staffed_blocked_row_with_a_live_lane_keeps_its_step() {
-        let (mut repo, _root_guard) = fixture("staffed-blocked-step");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("staffed-blocked-step");
         let pipelines = Pipelines::builtin();
         add_to(&repo, "fix-auth", &[], Some("review"), Some("fix-auth"));
         let mut task = repo.task("fix-auth").unwrap();
@@ -11819,12 +11815,12 @@ mod tests {
         assert_eq!(row.stage, crate::pipeline::BLOCKED);
     }
 
-    /// An attended block reads OUT, COST and TIME at the step it blocked
+    /// A block no lane staffs reads OUT, COST and TIME at the step it blocked
     /// from, the same step STEP names: no lane banks under `blocked` there.
     #[test]
-    fn an_attended_blocked_rows_figures_read_the_step_it_blocked_from() {
+    fn an_unstaffed_blocked_rows_figures_read_the_step_it_blocked_from() {
         let (repo, _root_guard) = fixture("blocked-row-reads-its-own-step");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add_to(&repo, "add-api", &[], Some("review"), Some("add-api"));
         let mut task = repo.task("add-api").unwrap();
         task.front.blocked_from = Some("review".into());
@@ -12941,8 +12937,7 @@ mod tests {
         let current = task.stage().to_string();
         let pipeline = pipelines.for_task(&task).unwrap().clone();
         let routed =
-            crate::commands::route(&mut task, &pipeline, &current, outcome, false, None, 0)
-                .unwrap();
+            crate::commands::route(&mut task, &pipeline, &current, outcome, None, 0).unwrap();
         let now = jiff::Timestamp::now();
         let mut report = crate::task::LastReport::neutral();
         report.step = current;
@@ -13060,7 +13055,6 @@ mod tests {
                     &mut task,
                     "test",
                     "suite".into(),
-                    false,
                     &mut Vec::new(),
                 );
                 task.set_stage(&to, None);
@@ -13317,7 +13311,6 @@ mod tests {
                     &pipeline,
                     crate::pipeline::BLOCKED,
                     Outcome::Pass,
-                    true,
                     None,
                     0,
                 )
@@ -14551,8 +14544,7 @@ mod tests {
     /// and a refused zoom still names `restart`.
     #[test]
     fn a_staffed_blocked_row_focuses_its_unblocker_lane() {
-        let (mut repo, _root_guard) = fixture("options-focus-unblocker");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("options-focus-unblocker");
         let pipelines = Pipelines::builtin();
         add_to(&repo, "stuck", &[], Some("implement"), Some("stuck"));
         let mut stuck = repo.task("stuck").unwrap();
@@ -15065,7 +15057,7 @@ mod tests {
     #[test]
     fn a_parked_blocked_row_is_resumable_by_the_same_rule_as_a_paused_one() {
         let (repo, _root_guard) = fixture("resume-blocked");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -15176,7 +15168,7 @@ mod tests {
     #[test]
     fn a_blocked_rows_resume_hint_names_the_step_resume_goes_to() {
         let (repo, _root_guard) = fixture("blocked-hint-matches-resume");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -15211,7 +15203,7 @@ mod tests {
     #[test]
     fn a_parked_block_not_yet_resumable_names_the_same_step_as_when_ready() {
         let (repo, _root_guard) = fixture("blocked-not-ready");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "base", &[], None);
         add(&repo, "wall", &["base"], None);
         let mut task = repo.task("wall").unwrap();
@@ -15260,7 +15252,7 @@ mod tests {
     #[test]
     fn r_on_a_resumable_blocked_row_unblocks_it() {
         let (repo, _root_guard) = fixture("resume-key-unblock");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("implement".into());
@@ -16215,7 +16207,7 @@ mod tests {
         loaded.pipelines.insert("renamed".into(), default);
         hook_failed_task(&repo, "retry-flag", crate::pipeline::QUEUED, None);
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k')]);
@@ -16254,7 +16246,7 @@ mod tests {
         hook_failed_task(&repo, "retry-flag", crate::pipeline::QUEUED, None);
         let before = std::fs::read_to_string(&repo.task("retry-flag").unwrap().path).unwrap();
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &renamed, &repo.config.unattended).unwrap();
 
         let board = board_after(&repo, &renamed, &[Key::Down, Key::Char('k')]);
@@ -16325,7 +16317,7 @@ mod tests {
                 .contains(&"edited")
         );
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &Pipelines::builtin(), &repo.config.unattended)
             .unwrap();
         assert_eq!(
@@ -16374,7 +16366,7 @@ mod tests {
         resume_task(&repo, &edited, "unwatched").unwrap();
         assert_eq!(repo.task("unwatched").unwrap().stage(), "document");
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
         gate("running");
         resume_task(&repo, &edited, "running").unwrap();
@@ -16415,7 +16407,7 @@ mod tests {
         task.set_stage(crate::pipeline::PAUSED, None);
         task.save().unwrap();
 
-        let lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(repo, &loaded, &repo.config.unattended).unwrap();
         (edited, loaded_next, lock)
     }
@@ -16457,7 +16449,7 @@ mod tests {
         std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
         repo.config.save(&repo.root).unwrap();
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
 
         let waiting = || {
@@ -16482,12 +16474,13 @@ mod tests {
         std::fs::write(dir.join("t.yml"), "# as loaded\n").unwrap();
         assert_eq!(waiting().0, Vec::<String>::new());
 
-        // `config.toml` is read again once it changes: the lock records the
-        // mode it started in, and the file now says the other one.
+        // `config.toml` is read again once it changes: the snapshot records
+        // the model the unblocker started with, and the file now names
+        // another.
         let mut config = repo.config.clone();
-        config.unattended.enabled = !config.unattended.enabled;
+        config.unattended.blocked_model = "another-model".into();
         config.save(&repo.root).unwrap();
-        assert_eq!(waiting().1, vec!["unattended.enabled".to_string()]);
+        assert_eq!(waiting().1, vec!["unattended.blocked_model".to_string()]);
     }
 
     /// A `config.toml` that could not be read when a reading cached it is read
@@ -16499,11 +16492,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (repo, _root_guard) = fixture("reading-sees-chmod");
         let mut config = repo.config.clone();
-        config.unattended.enabled = !config.unattended.enabled;
+        config.unattended.blocked_model = "another-model".into();
         config.save(&repo.root).unwrap();
         let file = crate::config::Config::path_in(&repo.root);
         let pipelines = Pipelines::builtin();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &pipelines, &repo.config.unattended).unwrap();
         let keys = || {
             let reading = build(&repo, &pipelines, None, &mut Memory::new()).unwrap();
@@ -16517,7 +16510,7 @@ mod tests {
         }
         assert_eq!(keys(), Vec::<String>::new());
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(keys(), vec!["unattended.enabled".to_string()]);
+        assert_eq!(keys(), vec!["unattended.blocked_model".to_string()]);
     }
 
     /// A row's NEXT — the board's column and `queue list`'s — names the step
@@ -17425,7 +17418,7 @@ mod tests {
         let pid = runs
             .start(&key, "sleep 30", &repo.root, &BTreeMap::new())
             .unwrap();
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_picking(&repo, &edited, RowAction::Restart, &[]);
@@ -17458,7 +17451,7 @@ mod tests {
         runs.start(&key, "sleep 30", &repo.root, &BTreeMap::new())
             .unwrap();
         define_since_start(&repo, "default");
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
 
         let mut board = board_picking(&repo, &pipelines, RowAction::Restart, &[]);
@@ -17511,7 +17504,7 @@ mod tests {
         let mut board = board_after(&repo, &edited, &[crate::screen::Key::Down]);
         assert!(menu_items(&mut board, &repo, &edited).contains(&RowAction::Restart));
 
-        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         crate::pipeline_snapshot::write(&repo, &loaded, &repo.config.unattended).unwrap();
         assert!(!menu_items(&mut board, &repo, &edited).contains(&RowAction::Restart));
     }
@@ -17866,7 +17859,7 @@ mod tests {
     #[test]
     fn the_step_column_reads_blocked_for_a_teardown_hold() {
         let (repo, _root_guard) = fixture("teardown-held-step-column");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         for (id, from) in [("t3", "done"), ("t5", "handover")] {
             add_to(&repo, id, &[], Some(from), Some(id));
             let mut task = repo.task(id).unwrap();
@@ -18615,8 +18608,8 @@ mod tests {
             add(&repo, "profile", &["sessions"], None);
             add(&repo, "settings", &["profile"], None);
             let worktree = paused_in_worktree(&repo, "sessions");
-            let _held = dispatching
-                .then(|| crate::lock::Lock::acquire(&repo.lock_file(), false, None).unwrap());
+            let _held =
+                dispatching.then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
 
             let mut board = Board::for_test();
             board.cursor = Some("sessions".into());
@@ -19602,7 +19595,7 @@ mod tests {
     #[test]
     fn r_enter_lands_each_kind_of_hold_on_its_next_step() {
         let (repo, _root_guard) = fixture("picker-next-roads");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
 
         add_to(&repo, "gate", &[], None, Some("gate"));
         caught_at_step(&repo, "gate", "review", "pass");
@@ -19712,7 +19705,7 @@ mod tests {
     fn a_blocked_tasks_picker_ends_with_a_done_row_that_closes_it() {
         let (repo, _root_guard) = fixture("picker-close");
         crate::mux::force_headless_for_test();
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "b-noop", &[], None);
         let mut task = repo.task("b-noop").unwrap();
         task.set_stage("handover", None);
@@ -19958,7 +19951,7 @@ mod tests {
     #[test]
     fn enter_on_a_picker_whose_task_moved_on_refuses() {
         let (repo, _root_guard) = fixture("picker-stale");
-        let pipelines = Pipelines::builtin();
+        let pipelines = unstaffed_builtin();
         add(&repo, "wall", &[], None);
         let mut task = repo.task("wall").unwrap();
         task.front.blocked_from = Some("review".into());

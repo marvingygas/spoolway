@@ -369,7 +369,7 @@ and routes to `blocked`, or when a lane fails to start three times. The reason a
 `report --block -m …` is written to the `→ blocked` entry of `## Status Log`, not to `## Blocker`.
 The reason for a lane that fails to start, or for a spent `loop:`, is the `## Status Log` entry just
 above that one. The dispatcher writes `## Blocker` when it
-escalates a task, whether it stopped a lane or its launch guard gave up, and, when it stopped a
+escalates a task, whether it stopped a lane or a launch failed, and, when it stopped a
 lane, adds that lane's last output. A lane may add its own notes there. Putting the task back adds the
 `- Cleared` line described below. The board pins the task at the top of its group.
 

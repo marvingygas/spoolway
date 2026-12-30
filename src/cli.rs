@@ -1068,43 +1068,6 @@ pub struct DispatchArgs {
     #[command(subcommand)]
     pub command: Option<DispatchCommand>,
 
-    /// Stop for nobody: a block starts a lane on `blocked` instead of parking
-    /// the task in front of a person. Every pipeline stages `blocked` —
-    /// `Pipelines::assemble` materialises one from `[unattended]`'s `blocked_*`
-    /// keys onto any pipeline that does not declare its own — so this always has
-    /// a step to route to. The lane is staffed by `unattended.blocked_agent` and
-    /// its four companion keys (or by the five keys a declared `blocked` step
-    /// overrides), `loop` applies to it as usual, and nothing bounds how many
-    /// times it round-trips. Where its own report lands follows the verb it
-    /// reports, the same as attended: a `--pass` carries an *agent* step one
-    /// step past where the block was hit, on the unblocker's word that the
-    /// work is done; a command step always runs again, since the unblocker's
-    /// word is not a `git push` or a pull request. Anything else it
-    /// reports — `--pause`, `--fail` or `--block` — parks the task in front
-    /// of a person the same as it would attended, since nobody here can
-    /// stand in for one twice. A step's `gate:` is not one of the things this
-    /// lifts — a gate is a person's decision by design, so a gated pass still
-    /// parks on `paused` and still waits for `spoolway resume`.
-    ///
-    /// Overrides `unattended.enabled` for this run only, which is the shape
-    /// the setting wants — the overnight run and the one you sit with are the
-    /// same project on the same afternoon. `--attended` is the other direction,
-    /// for a project that leaves the config on. Both hold until the next
-    /// `spoolway dispatch reload`, which sets the mode back to what
-    /// `unattended.enabled` says.
-    ///
-    /// With neither `unattended.max_output_tokens` nor `unattended.max_cost_usd`
-    /// set this run has no ceiling of any kind: no block can park a task, so
-    /// nothing but you, a gate, or an empty queue with no job waiting on it
-    /// ends it.
-    #[arg(long, overrides_with = "attended")]
-    pub unattended: bool,
-
-    /// Park blocked tasks in front of a person for this run, whatever
-    /// `unattended.enabled` says, until the next `spoolway dispatch reload`.
-    #[arg(long, overrides_with = "unattended")]
-    pub attended: bool,
-
     /// Started by bare `spoolway`'s dispatch tab — never typed. The screen
     /// has already answered the overrides and warnings gates as popups of
     /// its own, so this run asks neither again. It also owns no terminal:
@@ -1125,22 +1088,6 @@ pub enum DispatchCommand {
     /// exits 1, and the run stays exactly as it was. With no dispatcher running
     /// it writes no request and exits 1.
     Reload,
-}
-
-impl DispatchArgs {
-    /// Whether this run stops for a person: the flags first, the config when
-    /// neither was given.
-    ///
-    /// `overrides_with` on the pair means the last flag typed wins rather than
-    /// clap refusing the combination, so `--unattended --attended` is the
-    /// attended run somebody most recently asked for.
-    pub fn unattended(&self, config: &crate::config::Config) -> bool {
-        match (self.unattended, self.attended) {
-            (true, _) => true,
-            (_, true) => false,
-            _ => config.unattended.enabled,
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -2584,22 +2531,24 @@ mod tests {
             .to_string()
     }
 
-    /// `--unattended` help describes the assembled-`blocked` behaviour, not the
-    /// "pipeline that does not stage `blocked`" a real binary never has any
-    /// more — `Pipelines::assemble` materialises one onto every pipeline
-    /// (finding 23).
+    /// Every run is unattended, so `dispatch` has no flag to pick a mode: clap
+    /// refuses both old spellings as unknown arguments, and neither is in
+    /// the help. Fails before the change: both parsed, and both were listed.
     #[test]
-    fn unattended_help_matches_assembled_blocked() {
+    fn dispatch_has_no_mode_flags() {
+        for flag in ["--unattended", "--attended"] {
+            let err = Cli::try_parse_from(["spoolway", "dispatch", flag]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+            assert_eq!(err.exit_code(), 2, "{flag}");
+            assert!(err.to_string().contains(flag), "{err}");
+        }
         let help = subcommand_long_help("dispatch");
-        assert!(
-            !help.contains("does not stage `blocked`"),
-            "stale two-branch description is back: {help}"
-        );
-        assert!(
-            help.contains("one step past where the block was hit"),
-            "{help}"
-        );
-        assert!(help.contains("materialises"), "{help}");
+        assert!(!help.contains("--unattended"), "{help}");
+        assert!(!help.contains("--attended"), "{help}");
     }
 
     /// `update --help` describes what `src/update.rs` does now that it is

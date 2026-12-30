@@ -311,6 +311,29 @@ assert_dispatch_keys_written() {
   done
 }
 
+# assert_unattended_enabled_dropped <version>
+#
+# Every released config spells `unattended.enabled` out, in the reference
+# header and as the first line of `[unattended]`. The key is retired, so the
+# sync names it among the retired settings it dropped and leaves neither
+# behind. The section is cut out first: `[shared]` has an `enabled` of its
+# own, which stays.
+assert_unattended_enabled_dropped() {
+  local version=$1 section="$WORK/$1/unattended-section.toml"
+  # One line holding both: an older fixture also drops other retired keys, and
+  # the load note on stderr names `unattended.enabled` too, so two separate
+  # matches would pass without the dropped line naming it.
+  works "the $version sync reports unattended.enabled among the retired settings it dropped" \
+    grep -Eq 'retired setting\(s\) dropped:.*unattended\.enabled' "$WORK/$version/real.out"
+  lacks "the $version config's reference header lost the unattended.enabled row" \
+    "unattended.enabled" .spoolway/config.toml
+  awk '/^\[/{in_unattended = ($0 == "[unattended]")} in_unattended' \
+    .spoolway/config.toml >"$section"
+  has "the $version project's [unattended] table is still there" \
+    "max_output_tokens = " "$section"
+  lacks "and holds no enabled line" "enabled" "$section"
+}
+
 # ---------------------------------------------------------- 0.6.0: the floor
 #
 # The oldest release this binary still upgrades from. Its own `spoolway
@@ -410,6 +433,7 @@ lacks "and its row in the reference header" \
 has "the housekeeping value the 0.6.0 fixture set survives the sync" \
   "retention_days = 45" .spoolway/config.toml
 assert_dispatch_keys_written 0.6.0
+assert_unattended_enabled_dropped 0.6.0
 
 # The fixture's project has a `claude` profile and no `[models]` row, so the
 # sync writes the cache-lifetime example as a comment. A row holding a blank
@@ -566,6 +590,7 @@ for fixture_dir in "$FIXTURES"/*/; do
       "dispatch.lane_layout" "$WORK/$version/real.out"
   fi
   assert_dispatch_keys_written "$version"
+  assert_unattended_enabled_dropped "$version"
   # Every fixture's shipped command step carried `headless: true`, so the sync
   # renames it, once per file it was in, and the project's pipelines load.
   if grep -rq '^    headless:' "$fixture_dir/.spoolway/pipelines"; then

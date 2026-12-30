@@ -888,63 +888,32 @@ impl Default for DispatchConfig {
 }
 
 /// Tab 1½ — everything that means something only in an unattended run:
-/// `spoolway dispatch --unattended`, or this table's own [`Self::enabled`]
-/// left on so every run is one. Split out of [`DispatchConfig`] because every
-/// other key there applies whether or not a person is watching, and these
-/// three — plus the five below, still unread — do not.
+/// every `spoolway dispatch` run is one. Split out of [`DispatchConfig`]
+/// because every other key there applies whether or not a person is
+/// watching, and these do not.
+///
+/// There is nobody to park a task in front of, so a task that cannot go on
+/// lands on `blocked` and the unblocker answers it. Leaving `blocked` by any
+/// road starts every step's `loop:` count again, so a spent limit never stops
+/// the run. A step's `gate:` still holds: a gate is a person's decision by
+/// design, and a run with nobody in it is a reason to wait longer for the
+/// person who will. **The brakes are `max_output_tokens` and
+/// `max_cost_usd`**: a pipeline that cannot converge spends until one of the
+/// two says stop.
+///
+/// `enabled` was a key of this table once and is retired: see
+/// [`RETIRED_KEYS`]. It is not a field, so a file that still names it is
+/// loaded past it by [`strip_refused_keys`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnattendedConfig {
-    /// Whether this run stops for a person, or for nobody.
-    ///
-    /// Off, a task that cannot go on parks on `blocked`, its pane is kept, you
-    /// are told, and `spoolway resume` resumes it. On, there is nobody to park
-    /// in front of. Where a lane staffs `blocked` — the normal case, since
-    /// every loaded pipeline gets one — the task goes there and the unblocker
-    /// answers it; leaving `blocked` by any road starts every step's `loop:`
-    /// count again, so a spent limit never stops the run. Only where nothing
-    /// staffs `blocked` does every road to it instead resume the lane that hit
-    /// it — on a `session: true` step the same session, the blocker in its
-    /// prompt, continued rather than replaced; on any other step a fresh
-    /// conversation with the opening prompt and the not-clean notice — which
-    /// is exactly what `spoolway resume` does by hand, minus
-    /// the person. A task never sits on `blocked` in that case, so no count is
-    /// reset and nothing this resumes hands any budget back.
-    ///
-    /// Two things stop meaning anything with it on, because both exist only to
-    /// hand a decision to somebody who is not there: a `loop` whose exit
-    /// resolves to `blocked` — the run answers its own exit by resuming itself
-    /// straight back onto the spent step, so `apply_loop_budget` skips the
-    /// bound outright rather than spending it against a wall this resume could
-    /// only walk back into — and the launch ceiling that parks a task whose
-    /// lane keeps dying (that one backs off instead — see
-    /// [`crate::dispatch::relaunch_backoff`]). What still holds is every check
-    /// that catches a lane going wrong rather than a person being needed: the
-    /// reminder loop, and a command step's own `timeout:`.
-    ///
-    /// A step's `gate:` still holds too, and is not one of the things this
-    /// lifts. A gate is a person's decision by design, and a run with nobody
-    /// in it is not a reason to take that decision unattended — it is a reason
-    /// to wait longer for the person who will.
-    ///
-    /// **The brakes are `max_output_tokens` and `max_cost_usd`.** A task that
-    /// cannot go on lands on `blocked` and the unblocker answers it, which
-    /// parks nothing, so a pipeline that cannot converge will spend until one
-    /// of the two says stop, and in an unattended run nobody is watching to
-    /// say it.
-    ///
-    /// Off by default, and a per-run decision as much as a per-project one:
-    /// `spoolway dispatch --unattended` is the overnight run, `--attended` the
-    /// one you sit with, without either editing this file.
-    pub enabled: bool,
-
     /// Output tokens one unattended run may spend before the dispatcher stops
     /// starting work. `0` — the default — is no ceiling at all.
     ///
-    /// Read only when `enabled` is on. An attended run has a person at a
-    /// keyboard and `ctrl-c` is their brake; this is the brake for the run that
-    /// has neither, and the failure it catches is the one autonomy creates —
-    /// two agents that will not converge, looping until morning.
+    /// Every run reads it, whatever `enabled` says. `ctrl-c` is a person's
+    /// brake; this is the brake for the run nobody is watching, and the failure
+    /// it catches is the one autonomy creates — two agents that will not
+    /// converge, looping until morning.
     ///
     /// Output alone, of the four token classes, for the reason the board's own
     /// footer counts it: it tracks work done rather than context carried. A
@@ -969,15 +938,14 @@ pub struct UnattendedConfig {
     /// about an existing config changes by this shipping off.
     ///
     /// `max_output_tokens`'s own counterpart in money rather than tokens, read
-    /// the same way and under the same two conditions: only when `enabled` is
-    /// on, and only against lines a lane actually banked. Once thought
-    /// impossible to meter honestly — `[models]` used to ship empty, so a
-    /// priced ceiling would silently never fire on an install that never
-    /// filled the table in — until `assets/model-prices.json` started
-    /// vendoring the litellm price list into the binary itself: every ledger
-    /// line already prices itself off that table when `[models]` says
-    /// nothing, so this ceiling reads figures that were already being
-    /// computed rather than asking for a new one.
+    /// the same way and under the same condition: only against lines a lane
+    /// actually banked. Once thought impossible to meter honestly — `[models]`
+    /// used to ship empty, so a priced ceiling would silently never fire on an
+    /// install that never filled the table in — until
+    /// `assets/model-prices.json` started vendoring the litellm price list into
+    /// the binary itself: every ledger line already prices itself off that
+    /// table when `[models]` says nothing, so this ceiling reads figures that
+    /// were already being computed rather than asking for a new one.
     ///
     /// A model the table has never heard of, and that `[models]` does not
     /// price either, contributes nothing to the sum — never estimated, the
@@ -1016,10 +984,10 @@ pub struct UnattendedConfig {
     /// [`Self::blocked_agent`].
     ///
     /// Blank is allowed here — a blank config still has to load, so
-    /// `spoolway config set` can be used to fix it — but blank and
-    /// `unattended.enabled = true` together refuse to start a run: an
-    /// unattended run with nothing to clear a block is a run that cannot
-    /// finish once one lands. See `spoolway dispatch` and `spoolway doctor`.
+    /// `spoolway config set` can be used to fix it — but a blank one
+    /// refuses to start a run, and to reload one: an unattended run with
+    /// nothing to clear a block is a run that cannot finish once one lands.
+    /// See `spoolway dispatch` and `spoolway doctor`.
     pub blocked_model: String,
 
     /// How hard that model thinks, staffing `blocked`. See
@@ -1039,7 +1007,6 @@ pub struct UnattendedConfig {
 impl Default for UnattendedConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             max_output_tokens: 0,
             max_cost_usd: 0.0,
             skip_blocked_lane: false,
@@ -1349,10 +1316,9 @@ pub struct AgentProfile {
     /// rather than one already settled.
     ///
     /// A person may turn the agent's own compaction off and let this be the
-    /// brake instead: a lane stopped here lands its task on `paused` in an
-    /// attended run, and on `blocked` in an unattended one, rather than
-    /// compacting away the `spoolway report` contract, or degrading quietly as
-    /// its window fills.
+    /// brake instead: a lane stopped here lands its task on `blocked`, for the
+    /// unblocker lane, rather than compacting away the `spoolway report`
+    /// contract, or degrading quietly as its window fills.
     ///
     /// **The reading exists only at turn boundaries, so the ceiling can be
     /// overshot.** A lane at 79% can end its next turn well past 100% before
@@ -1705,7 +1671,7 @@ fn leftover_placeholder(rendered: &str) -> Option<String> {
 /// [`is_retired_key`] matches by its last segment alone because a glob may
 /// hold dots. These are the `skip_serializing` fields kept on the config
 /// structs (in `src/usage.rs` for a models row) only so an old file still
-/// parses (each under every spelling serde accepts for it), plus the two
+/// parses (each under every spelling serde accepts for it), plus the three
 /// [`strip_refused_keys`] removes before the parse.
 ///
 /// [`crate::overrides::retired_config_patch_keys`] drops only keys on this
@@ -1734,6 +1700,7 @@ const RETIRED_KEYS: &[(&str, &str)] = &[
     ("housekeeping", "price_max_age_days"),
     ("housekeeping", "calibrate_window"),
     ("unattended", "skip_blocked_lane"),
+    ("unattended", "enabled"),
     ("issue_tracking", "on_fail"),
     ("agents.*", "args"),
     ("agents.*", "model"),
@@ -1878,9 +1845,10 @@ pub(crate) fn keep_finished_lanes_note(
 /// Every key `raw` holds that the structs below would refuse, stripped from
 /// the text, with one note per key.
 ///
-/// Two groups. `dispatch.interval` and `issue_tracking.on_fail` are retired
-/// hard enough that `DispatchConfig` and [`IssueTrackingConfig`]'s own
-/// `deny_unknown_fields` refuses a file that still names either, rather than
+/// Two groups. `dispatch.interval`, `issue_tracking.on_fail` and
+/// `unattended.enabled` are retired hard enough that `DispatchConfig`,
+/// [`IssueTrackingConfig`] and [`UnattendedConfig`]'s own
+/// `deny_unknown_fields` refuses a file that still names one of them, rather than
 /// quietly dropping it the way every other retired key does — on purpose, so
 /// a project only discovers a key is gone the moment something tries to read
 /// it. The other group is every key [`unknown_keys`] finds inside a table
@@ -1897,12 +1865,16 @@ pub(crate) fn keep_finished_lanes_note(
 /// ignored.
 ///
 /// Every caller that loads the file runs this before its parse, which is how
-/// a project upgraded from 0.6.0 with either retired key still set can run
+/// a project upgraded with any of those retired keys still set can run
 /// more than `spoolway sync`. `spoolway sync` is still the one command that
 /// writes a retired key away for good, so its note sends a person there.
 /// Stripping a key the file never had is a no-op.
 fn strip_refused_keys(raw: &str, path: &Path) -> Result<(String, Vec<String>)> {
-    const RETIRED: [(&str, &str); 2] = [("dispatch", "interval"), ("issue_tracking", "on_fail")];
+    const RETIRED: [(&str, &str); 3] = [
+        ("dispatch", "interval"),
+        ("issue_tracking", "on_fail"),
+        ("unattended", "enabled"),
+    ];
     let mut stripped = raw.to_string();
     let mut notices = Vec::new();
     for (table, key) in RETIRED {
@@ -2235,19 +2207,19 @@ impl Config {
         let path = Config::path_in(root);
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
-                // `dispatch.interval` and `issue_tracking.on_fail` fail every
-                // caller outright otherwise — see `strip_refused_keys`'s
-                // own doc — so this strips them before the struct ever sees
-                // the file, and the notices it returns say so, naming
-                // `spoolway sync` as the one command that writes the key
-                // away for good.
+                // `dispatch.interval`, `issue_tracking.on_fail` and
+                // `unattended.enabled` fail every caller outright otherwise
+                // — see `strip_refused_keys`'s own doc — so this strips them
+                // before the struct ever sees the file, and the notices it
+                // returns say so, naming `spoolway sync` as the one command
+                // that writes the key away for good.
                 let (stripped, mut notices) = strip_refused_keys(&raw, &path)?;
                 let mut config: Config = toml::from_str(&stripped)
                     .with_context(|| format!("parsing {}", path.display()))?;
                 // `dispatch.worktree_root` still parses — the field stays on
                 // `DispatchConfig` for exactly this — but nothing reads it
                 // any more, so a project that set it to a real path deserves
-                // the same kind of note the two hard-retired keys above earn,
+                // the same kind of note the three hard-retired keys above earn,
                 // not silence until `doctor` or `sync` happens to mention it.
                 // A blank value was never a real decision — nothing to say
                 // until it names a path. `spoolway sync`'s own note on the
@@ -3860,7 +3832,7 @@ mod tests {
     /// parses on its own, with no `deny_unknown_fields` to trip — so it
     /// never needed `strip_refused_keys` to load. The plan's own
     /// `d-upgrade-floor` still asks for a note naming `spoolway sync` on
-    /// every ordinary load, the same as the two hard-retired keys, so an
+    /// every ordinary load, the same as the three hard-retired keys, so an
     /// otherwise silent command (`queue list`, before this fix) still says
     /// something.
     #[test]
@@ -4160,6 +4132,32 @@ mod tests {
                 .unwrap()
                 .contains("skip_blocked_lane")
         );
+    }
+
+    /// `unattended.enabled` retired once every run became unattended. A
+    /// config that still names it loads, earns the retired-key note naming
+    /// `spoolway sync`, and never writes the key back out. Fails before the
+    /// change: the key was a field, so nothing noted it and a save kept it.
+    #[test]
+    fn a_config_naming_unattended_enabled_loads_with_a_note_and_never_saves_it() {
+        for value in ["true", "false"] {
+            let dir = crate::scratch::root(&format!("config-unattended-enabled-{value}"));
+            std::fs::create_dir_all(dir.join(STATE_DIR)).unwrap();
+            std::fs::write(
+                Config::path_in(&dir),
+                format!("[unattended]\nenabled = {value}\nmax_cost_usd = 5.0\n"),
+            )
+            .unwrap();
+
+            let (config, notices, _) = Config::load_with_notices(&dir, None).unwrap();
+            assert_eq!(config.unattended.max_cost_usd, 5.0);
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("unattended.enabled"), "{notices:?}");
+            assert!(notices[0].contains("spoolway sync"), "{notices:?}");
+            let saved: toml::Value = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert!(saved["unattended"].get("enabled").is_none(), "{saved}");
+            assert!(is_retired_key("unattended.enabled"));
+        }
     }
 
     /// A config naming `tear_lanes_on_stop`, or its own predecessor
@@ -4708,7 +4706,6 @@ mod tests {
                 &repo,
                 &crate::pipeline::Pipelines::builtin(),
                 &repo.config,
-                false,
             )
             .into_iter()
             .map(|warning| match warning {
@@ -5116,18 +5113,21 @@ mod tests {
     fn an_override_merges_by_dotted_key_onto_the_tracked_config() {
         with_override_fixture(
             "dotted-key",
-            "[unattended]\nenabled = false\nblocked_agent = \"tracked\"\n",
+            "[unattended]\nmax_cost_usd = 0.0\nblocked_agent = \"tracked\"\n",
             |root| {
                 let overrides = crate::overrides::dir_for(root).unwrap();
                 std::fs::create_dir_all(&overrides).unwrap();
                 std::fs::write(
                     overrides.join(CONFIG_FILE),
-                    "[unattended]\nenabled = true\n",
+                    "[unattended]\nmax_cost_usd = 5.0\n",
                 )
                 .unwrap();
 
                 let config = Config::load(root).unwrap();
-                assert!(config.unattended.enabled, "the patched key must win");
+                assert_eq!(
+                    config.unattended.max_cost_usd, 5.0,
+                    "the patched key must win"
+                );
                 assert_eq!(
                     config.unattended.blocked_agent, "tracked",
                     "a key the patch never named must still come from the tracked file"
@@ -5175,20 +5175,20 @@ mod tests {
     fn a_config_key_the_tracked_config_would_refuse_is_skipped_with_the_rest_applied() {
         with_override_fixture(
             "bad-value",
-            "[unattended]\nenabled = false\nblocked_agent = \"tracked\"\n",
+            "[unattended]\nmax_cost_usd = 2.0\nblocked_agent = \"tracked\"\n",
             |root| {
                 let overrides = crate::overrides::dir_for(root).unwrap();
                 std::fs::create_dir_all(&overrides).unwrap();
                 std::fs::write(
                     overrides.join(CONFIG_FILE),
-                    "[unattended]\nenabled = \"not-a-bool\"\nblocked_agent = \"patched\"\n",
+                    "[unattended]\nmax_cost_usd = \"not-a-number\"\nblocked_agent = \"patched\"\n",
                 )
                 .unwrap();
 
                 let (config, _notices, ignored) =
                     Config::load_with_notices(root, Some(&overrides)).unwrap();
-                assert!(
-                    !config.unattended.enabled,
+                assert_eq!(
+                    config.unattended.max_cost_usd, 2.0,
                     "the refused key must never have applied — the tracked value stands"
                 );
                 assert_eq!(
@@ -5196,7 +5196,7 @@ mod tests {
                     "a key in the same patch that the config accepts still applies"
                 );
                 assert_eq!(ignored.len(), 1, "{ignored:?}");
-                assert_eq!(ignored[0].fields, "unattended.enabled");
+                assert_eq!(ignored[0].fields, "unattended.max_cost_usd");
             },
         );
     }
@@ -5206,18 +5206,25 @@ mod tests {
     /// there on disk, for a caller that must not see the merge.
     #[test]
     fn load_tracked_ignores_a_patch_on_disk() {
-        with_override_fixture("load-tracked", "[unattended]\nenabled = false\n", |root| {
-            let overrides = crate::overrides::dir_for(root).unwrap();
-            std::fs::create_dir_all(&overrides).unwrap();
-            std::fs::write(
-                overrides.join(CONFIG_FILE),
-                "[unattended]\nenabled = true\n",
-            )
-            .unwrap();
+        with_override_fixture(
+            "load-tracked",
+            "[unattended]\nmax_cost_usd = 0.0\n",
+            |root| {
+                let overrides = crate::overrides::dir_for(root).unwrap();
+                std::fs::create_dir_all(&overrides).unwrap();
+                std::fs::write(
+                    overrides.join(CONFIG_FILE),
+                    "[unattended]\nmax_cost_usd = 5.0\n",
+                )
+                .unwrap();
 
-            assert!(!Config::load_tracked(root).unwrap().unattended.enabled);
-            assert!(Config::load(root).unwrap().unattended.enabled);
-        });
+                assert_eq!(
+                    Config::load_tracked(root).unwrap().unattended.max_cost_usd,
+                    0.0
+                );
+                assert_eq!(Config::load(root).unwrap().unattended.max_cost_usd, 5.0);
+            },
+        );
     }
 
     /// A patch on disk does not silence the retired-table notices: they are
@@ -5229,7 +5236,7 @@ mod tests {
     fn a_patch_on_disk_does_not_silence_the_retired_table_notices() {
         let tracked = "[agents.pi]\nkind = \"pi\"\n\
                        [agents.pi.env]\nFOO = \"bar\"\n\
-                       [unattended]\nenabled = false\n";
+                       [unattended]\nmax_cost_usd = 0.0\n";
         with_override_fixture("keeps-notices", tracked, |root| {
             let bare = Config::load_with_notices(root, None).unwrap().1;
             assert_eq!(
@@ -5242,13 +5249,16 @@ mod tests {
             std::fs::create_dir_all(&overrides).unwrap();
             std::fs::write(
                 overrides.join(CONFIG_FILE),
-                "[unattended]\nenabled = true\n",
+                "[unattended]\nmax_cost_usd = 5.0\n",
             )
             .unwrap();
 
             let (config, patched, _ignored) =
                 Config::load_with_notices(root, Some(&overrides)).unwrap();
-            assert!(config.unattended.enabled, "the patch still applies");
+            assert_eq!(
+                config.unattended.max_cost_usd, 5.0,
+                "the patch still applies"
+            );
             assert_eq!(
                 patched, bare,
                 "a patch on an unrelated key must not change which notices print"
@@ -5264,10 +5274,10 @@ mod tests {
     /// exactly what it did before this layer existed.
     #[test]
     fn with_no_overrides_directory_load_is_unchanged() {
-        with_override_fixture("absent", "[unattended]\nenabled = true\n", |root| {
+        with_override_fixture("absent", "[unattended]\nmax_cost_usd = 5.0\n", |root| {
             assert_eq!(
-                Config::load(root).unwrap().unattended.enabled,
-                Config::load_tracked(root).unwrap().unattended.enabled,
+                Config::load(root).unwrap().unattended.max_cost_usd,
+                Config::load_tracked(root).unwrap().unattended.max_cost_usd,
             );
         });
     }

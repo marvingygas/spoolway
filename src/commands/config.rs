@@ -1445,15 +1445,14 @@ mod tests {
     }
 
     /// The checks after a set judge the merged config, as `doctor` does: a
-    /// layer that enables `unattended` makes blanking `blocked_model` a
-    /// failure the set itself causes, which the tracked file alone (where
-    /// `unattended` is off) would not show.
+    /// layer that sets `blocked_model` means blanking the tracked one is no
+    /// failure, though the tracked file alone would report one.
     #[test]
     fn follow_up_lines_judge_the_config_the_layer_is_merged_into() {
         with_layer(
             "follow-up-merged",
-            "[unattended]\nenabled = false\nblocked_model = \"opus\"\n",
-            "[unattended]\nenabled = true\n",
+            "[unattended]\nblocked_model = \"opus\"\n",
+            "[unattended]\nblocked_model = \"layered\"\n",
             |root| {
                 let tracked = Config::load_tracked(root).unwrap();
                 let updated = crate::confkv::set(&tracked, "unattended.blocked_model", "").unwrap();
@@ -1470,7 +1469,7 @@ mod tests {
                     follow_up_lines(&repo, &repo.root, "unattended.blocked_model", &updated)
                         .unwrap();
                 assert!(
-                    lines.iter().any(|l| l.contains("blocked_model is blank")),
+                    !lines.iter().any(|l| l.contains("blocked_model is blank")),
                     "{lines:?}"
                 );
             },

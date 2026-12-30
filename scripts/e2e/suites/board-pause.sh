@@ -927,8 +927,6 @@ has "and so does the one after it" "id: unq-tail" "$SPOOLWAY_PROJECT_HOME/pendin
 # reads the same ctl file for one mode of its own, `decline`, and answers
 # with a real pass for anything else, `hang` included.
 board_stop
-must "unattended, so \`blocked\` is staffed by the unblocker" \
-  "$SPOOLWAY" config set unattended.enabled true
 must "the unblocker's agent, so its own \`hang\` ctl mode is honoured" \
   "$SPOOLWAY" config set unattended.blocked_agent pi
 echo hang > "$CTL/stuck"

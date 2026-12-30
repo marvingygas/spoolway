@@ -445,17 +445,17 @@ works "pipelines, prompts and templates are empty folders" \
 works "none writes no hooks folder" test ! -e "$INITDIR/bare/.spoolway/hooks"
 works "and no workflow" test ! -e "$INITDIR/bare/.github"
 
-# A command-only pipeline in that bare project is attended: nothing staffs the
-# `blocked` step the pipeline carries, so no unblocker prompt is missing and
-# neither `pipeline check` nor `doctor` fails over it.
+# A command-only pipeline in that bare project still carries the `blocked`
+# step, which every run staffs: with no unblocker prompt and no
+# `unattended.blocked_model`, `pipeline check` and `doctor` both fail on it.
 printf 'steps:\n  - id: build\n    run: "true"\n    on_pass: done\n' \
   > "$INITDIR/bare/.spoolway/pipelines/default.yml"
 BARE_CHECK="$INITDIR/bare-check.out"
-works "pipeline check passes a command-only pipeline with no unblocker prompt" \
+refuses "pipeline check fails a command-only pipeline with no unblocker prompt" "needs prompt" \
   env -C "$INITDIR/bare" "$SPOOLWAY" pipeline check
 env -C "$INITDIR/bare" "$SPOOLWAY" doctor >"$BARE_CHECK" 2>&1 || true
 has "and doctor ran through to its summary" "checks passed" "$BARE_CHECK"
-lacks "and doctor names no unblocker prompt" "unblocker" "$BARE_CHECK"
+has "and doctor names the unblocker prompt" "unblocker" "$BARE_CHECK"
 
 # `spoolway sync` never touches a hook `init` has already written — the
 # same rule a prompt or a task skeleton already follows once a project has
@@ -915,6 +915,8 @@ rm -f "$PICHECK/.spoolway/pipelines/bugfix.yml"
 rm -rf "$PICHECK/.spoolway/prompts/reproducer"
 must "filling in the three models its own pipeline needs" \
   sed -i 's/model: ""/model: fake-local/' "$PICHECK/.spoolway/pipelines/default.yml"
+must "and the model the unblocker's own step is built from" \
+  env -C "$PICHECK" "$SPOOLWAY" config set unattended.blocked_model fake-local
 
 PICHECK_OUT="$LIVE/picheck.out"
 if env -C "$PICHECK" "$SPOOLWAY" pipeline check >"$PICHECK_OUT" 2>&1; then
@@ -1011,6 +1013,35 @@ says "prompt contract renders the restart state" \
   "This is \`restart\`:" "$SPOOLWAY" prompt contract --pipeline default
 says "and its briefing says the worktree is not clean" \
   "its changes are" "$SPOOLWAY" prompt contract --pipeline default
+
+# One mode only: no line names a mode, and `--block` carries the unblocker
+# text.
+silent_about "prompt contract names no mode line under section 2" \
+  "The mode is the one" "$SPOOLWAY" prompt contract --pipeline default
+silent_about "prompt contract names no mode line under section 6" \
+  "differs by mode" "$SPOOLWAY" prompt contract --pipeline default
+silent_about "prompt contract names no attended or unattended run" \
+  "Rendered for" "$SPOOLWAY" prompt contract --pipeline default
+says "prompt contract renders the unblocker --block text" \
+  "An unblocker lane picks it up next." "$SPOOLWAY" prompt contract --pipeline default
+
+# With `--task`, section 2's first line names no mode either.
+MODELESS_DOC="$LIVE/prompt-contract-task.md"
+{
+  echo "---"
+  echo "id: prompt-contract-task"
+  echo "title: prompt contract names no mode"
+  echo "group: live"
+  echo "base: main"
+  echo "pipeline: default"
+  echo "---"
+  echo "## Context"
+  echo "Nothing."
+} > "$MODELESS_DOC"
+must "a task to render the contract against" "$SPOOLWAY" queue add --from "$MODELESS_DOC"
+says "prompt contract --task ends section 2's first line without a mode" \
+  "as a lane receives it." "$SPOOLWAY" prompt contract --pipeline default --task prompt-contract-task
+rm -f "$SPOOLWAY_PROJECT_HOME/queue/prompt-contract-task.md"
 
 # A gated step's report contract carries no "not available to you" block at
 # all: `--stage` is refused by `spoolway report` itself off every step but

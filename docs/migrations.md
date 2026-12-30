@@ -12,6 +12,7 @@ install the current release and run `spoolway init`; none of the earlier-version
 
 | Upgrade | What changes | What you need to do |
 |---|---|---|
+| 0.21.0 to 0.22.0 | `unattended.enabled` is retired: `sync` drops it from `config.toml` and the private override layer, `config set unattended.enabled` is refused, `spoolway doctor` notes a run with neither `unattended.max_output_tokens` nor `unattended.max_cost_usd` set whatever else is set, and `init` tells a new project to set `unattended.blocked_model`. | Run `spoolway sync` and commit what it writes, delete `unattended.enabled` from scripts that run `config set`, and set a ceiling or accept the note. |
 | 0.20.0 to 0.21.0 | `sync` adds the `[shared]` table; every problem log line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, and a lasting problem writes one line when it starts and one `cleared` line when it ends; the log is trimmed at every command start; a home-mode clone's log moves to `<workspace>/logs/`; camelCase task keys are refused; a plain resume of a cleanup hold goes to `done`; an unattended cleanup hold met twice parks on `paused`; every tab keeps its view until quit and the eval tab rereads only on `[r]` or a filter; the loading spool waits 300 ms. | Run `spoolway sync` and commit what it writes, update scripts that read the problem log, delete a home-mode clone's `dispatchers/logs/`, respell camelCase task keys, resume a cleanup hold with `--stage <step>` to run a step again, and update pty scripts that expect a fresh tab on each visit or the spool on short work. |
 | 0.19.0 to 0.20.0 | `sync` adds `dispatch.add_dirs` and the `add_dirs` rows of the pipeline key block; with `archive_retention_days` above 0 the archive sweep deletes plan pages and mockup folders no task names any more; `init` in a linked worktree writes that worktree while the main checkout has no setup; bare `spoolway` opens a source picker where it refused; `focus` moves from the options menu to `f`; the config reload, the issue hook and the eval tab's ledger read turn the loading spool in place of their own boxes; the restart panel's closing sentence changes; issue hook failures are worded in plain English under the label `issue tracker`. | Run `spoolway sync` and commit what it writes, copy out any plan you want to keep, run `init` in the main checkout to set that up, and update pty scripts that pick `focus` from the options menu, wait for `updating config…`, the issue hook's `progress:` bar or the eval tab's `loading…` box, expect bare `spoolway`'s refusal or match the restart panel, and scripts that match the old hook failure label, lines or reasons. |
 | 0.18.1 to 0.19.0 | `sync` adds `dispatch.tips` and `issue_tracking.ask_to_deactivate`; `pipeline check` fails a prompt that tells its lane to run a command spoolway refuses in a lane; a home-mode lane is refused the setup commands a repo-mode lane is; `queue add`, the queue screen and routines refuse a task whose `task/<id>` branch `origin` still has; the clean `queued` popup closes on its own and passes keys to the screen beneath; popups are coloured and dim the screen behind them; the dispatch tab ends on a tip row; the strip narrows its gap and wraps between labels; keys typed under the loading spool are thrown away; a task on a missing pipeline reads `held`. | Run `spoolway sync` and commit what it writes, rewrite prompts that name a refused command, run setup commands from your own checkout, drop or rename a leftover `task/<id>` branch on `origin`, and update pty scripts that close the clean `queued` popup with `enter`, match raw popup or board text, read the dispatch tab's last rows, match the strip on a narrow pty, type ahead of slow work, or match `unknown` for a task on a missing pipeline. |
@@ -61,6 +62,23 @@ package. On Windows, install the Linux package under WSL:
 ```
 wsl npm install -g spoolway
 ```
+
+## 0.21.0 to 0.22.0
+
+Run `spoolway sync` in each project and commit what it writes. It drops `unattended.enabled` from
+`config.toml` and from the private override layer, and prints `1 retired setting(s) dropped:
+unattended.enabled` even where the value was `false`. Every run was already unattended, so nothing
+about how a run behaves changes. Until you run `sync`, a config that still names the key loads
+with a note.
+
+- `spoolway config set unattended.enabled` fails with `no config key`. Delete the call from any
+  script.
+- `spoolway doctor` and the dispatch warnings screen print `unattended has no ceiling: set
+  unattended.max_output_tokens or unattended.max_cost_usd` whenever both ceilings are 0. They used
+  to print it only where `unattended.enabled` was on.
+- `spoolway init` with the example pipelines ends by telling you to set `unattended.blocked_model`
+  in `.spoolway/config.toml` as well as the model and effort of each agent step. Init still writes
+  that model blank, and every dispatch refuses to start until you set it.
 
 ## 0.20.0 to 0.21.0
 

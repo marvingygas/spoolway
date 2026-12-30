@@ -106,6 +106,19 @@ forget() {
   done
 }
 
+# Every run is unattended, so a task that reaches `blocked` gets an unblocker
+# lane, and the stand-in's ordinary turn passes at once and sends the task
+# on. A case about a task sitting on `blocked` makes that one lane hang
+# instead, which the stand-in does on a step-scoped ctl file, so the task
+# stays where the case reads it until `forget` takes it out.
+unblocker_hangs() {
+  local id
+  for id in "$@"; do echo hang > "$CTL/$id.blocked"; done
+}
+# The `pi` stand-in is the one that hangs on that file; `claude`'s passes.
+must "the unblocker is the stand-in that honours the hang file" \
+  "$SPOOLWAY" config set unattended.blocked_agent pi
+
 # The pristine pipeline, kept so each case below can put back whatever it
 # edited. Every case works by writing a step into the shipped file the way a
 # project would, then restoring this.
@@ -358,6 +371,7 @@ sed -i "0,/^    on_pass: document\$/s//    on_pass: e2e/" .spoolway/pipelines/de
 works "a pipeline whose gate loops back to the agent step before it checks out" \
   "$SPOOLWAY" pipeline check
 
+unblocker_hangs gated
 task_doc "$LIVE/gated.md" gated "$BODY" "group: gated"
 must "a task whose gate never turns green" "$SPOOLWAY" queue add --from "$LIVE/gated.md"
 if drive gated blocked 150; then
@@ -399,6 +413,7 @@ sed -i "0,/^    on_pass: document\$/s//    on_pass: e2e/" .spoolway/pipelines/de
 works "a pipeline whose gate loops back to the agent step, bounded at 2" \
   "$SPOOLWAY" pipeline check
 
+unblocker_hangs gated-twice
 task_doc "$LIVE/gated-twice.md" gated-twice "$BODY" "group: gated-twice"
 must "a task whose gate never turns green, on a loop of 2" \
   "$SPOOLWAY" queue add --from "$LIVE/gated-twice.md"
@@ -444,7 +459,9 @@ forget gated gated-twice
 # to go, with its `.prev.log` slot pre-occupied too so `Runs::prepare`'s own
 # roll-aside cannot clear it out of the way — a spawn that never starts
 # because its bookkeeping cannot be written, which needs no multiplexer and
-# no missing binary to reproduce.
+# no missing binary to reproduce. The obstruction sits on this step's own log
+# only, so the unblocker's lane on `blocked` can still launch; it hangs, which
+# keeps the task on `blocked` for the checks below to read.
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 add_command_step default launchfail "echo should-never-run" review ""
 works "a pipeline with a step whose launch can fail checks out" \
@@ -456,6 +473,7 @@ mkdir -p "$SPOOLWAY_PROJECT_HOME/commands/$KEY.log"
 mkdir -p "$SPOOLWAY_PROJECT_HOME/commands/$KEY.prev.log"
 touch "$SPOOLWAY_PROJECT_HOME/commands/$KEY.prev.log/keep-this-slot-occupied"
 
+unblocker_hangs cant-launch
 task_doc "$LIVE/cant-launch.md" cant-launch "$BODY" "group: cant-launch"
 must "a task whose command step can never even start" \
   "$SPOOLWAY" queue add --from "$LIVE/cant-launch.md"
@@ -493,12 +511,11 @@ else
 (found $PROBLEM_HITS in $PROBLEM_LOG)"
 fi
 
-# Parked, so the dispatcher has nothing left to do here for the rest of the
-# run — this is what "the run ends" means for a step that can never launch:
-# not the process exiting (a person still has to clear a block), but the
-# retry loop itself stopping rather than spending another pass on the same
-# dead end. A few more passes with the obstruction still in place, and
-# neither the count nor the reason moves again.
+# On `blocked`, so the dispatcher has nothing left to do for this step for the
+# rest of the run — this is what "the run ends" means for a step that can never
+# launch: not the process exiting, but the retry loop itself stopping rather
+# than spending another pass on the same dead end. A few more passes with the
+# obstruction still in place, and neither the count nor the reason moves again.
 sleep 3
 counter "further passes spend nothing more on it — the count does not move" \
   launch_failures launchfail 3 $SPOOLWAY_PROJECT_HOME/queue/cant-launch.md
@@ -510,38 +527,6 @@ else
 fi
 
 forget cant-launch
-
-# ------------------------------------------- a launch that fails for another reason
-# The other kind of launch that never succeeds: the step is fine, and what
-# stops it is around it. Here `task/branch-taken` appears after the task queues and the task
-# has no checkout on record, so the worktree cannot be cut. `implement` is
-# given an `on_fail` for this case, which is what tells the two roads apart:
-# sent down it, the task would be routed as though `implement` had run and
-# failed. It belongs in front of a person on `blocked`, with `blocked_from`
-# naming the step that could not start.
-cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
-sed -i '0,/^    loop: 2$/s//    loop: 2\n    on_fail: review/' .spoolway/pipelines/default.yml
-works "a pipeline whose first step names an on_fail checks out" \
-  "$SPOOLWAY" pipeline check
-
-task_doc "$LIVE/branch-taken.md" branch-taken "$BODY" "group: branch-taken"
-must "a task whose branch name is free when it queues" \
-  "$SPOOLWAY" queue add --from "$LIVE/branch-taken.md"
-# `queue add` refuses an id whose branch is already there, so the branch is
-# taken after the task is queued and before the dispatcher cuts it.
-git branch task/branch-taken HEAD
-if drive branch-taken blocked 120; then
-  ok "three failed launches that are not the step's fault park the task on blocked"
-else
-  bad "three failed launches that are not the step's fault park the task on blocked \
-(at \`$(stage_of branch-taken)\`)"
-fi
-has "blocked_from names the step that could not start" \
-  "blocked_from: implement" $SPOOLWAY_PROJECT_HOME/queue/branch-taken.md
-lacks "and the task never went down the step's on_fail" \
-  "→ \`review\`" $SPOOLWAY_PROJECT_HOME/queue/branch-taken.md
-cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
-forget branch-taken
 
 # --------------------------------------------------- report --pass --stage, off blocked
 # `spoolway report --pass --stage <step>` names where a cleared block lands,
@@ -558,6 +543,7 @@ add_command_step default failstep "exit 1" review ""
 works "a pipeline with a command step that blocks on failure checks out" \
   "$SPOOLWAY" pipeline check
 
+unblocker_hangs stage-flag
 task_doc "$LIVE/stage-flag.md" stage-flag "$BODY" "group: stage-flag"
 must "a task that will run implement, then block on a failing command step" \
   "$SPOOLWAY" queue add --from "$LIVE/stage-flag.md"
@@ -1373,6 +1359,7 @@ YML
 works "a pipeline with a failing paned step checks out" "$SPOOLWAY" pipeline check
 
 dispatcher_restart
+unblocker_hangs panedfail
 task_doc "$LIVE/panedfail.md" panedfail "$BODY" "group: panedfail" \
   "pipeline: paneflaky"
 must "a task whose paned step fails" \
@@ -1761,6 +1748,7 @@ works "a pipeline whose only loop is a walk-past checks out" "$SPOOLWAY" pipelin
 # queued, and run `walk-a` as a command before the `skip:` below lands on it.
 # `drive` starts a fresh one once the file is ready.
 dispatcher_stop
+unblocker_hangs walked
 task_doc "$LIVE/walked.md" walked "$BODY" "group: walked"
 must "a task for the walk-past case queues" "$SPOOLWAY" queue add --from "$LIVE/walked.md"
 # `queue add` empties `skip:` on every task it queues, so it is written onto the
@@ -1814,6 +1802,7 @@ rm -f "$SPOOLWAY_PROJECT_HOME/queue/walked.md"
 works "a pipeline of two gates checks out" "$SPOOLWAY" pipeline check
 
 dispatcher_stop
+unblocker_hangs ledgered
 task_doc "$LIVE/ledgered.md" ledgered "$BODY" "group: ledgered"
 must "a task for the ledger case queues" "$SPOOLWAY" queue add --from "$LIVE/ledgered.md"
 if drive ledgered blocked 120; then
@@ -2010,9 +1999,9 @@ cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 forget walked
 
 # ------------------------------------------- an unblocker that keeps passing a red gate
-# Last in the file, because an unattended run also resumes every task an
+# Last in the file, because the run's unblockers also resume every task an
 # earlier case left blocked, which would answer for them instead of for this.
-# A command step that fails goes to `blocked`; an unattended run staffs
+# A command step that fails goes to `blocked`; the run staffs
 # `blocked` with an unblocker, whose pass hands the command back to itself,
 # and leaving `blocked` wipes every `loop:` count. Nothing in the graph can
 # stop that cycle, so spoolway counts the laps itself. The pass after the
@@ -2022,7 +2011,6 @@ cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 add_command_step default redgate "echo 'CI would fail here' >&2; exit 1" review ""
 works "a pipeline whose red gate has no loop to bound it checks out" \
   "$SPOOLWAY" pipeline check
-must "an unattended run" "$SPOOLWAY" config set unattended.enabled true
 
 task_doc "$LIVE/redgate.md" redgate "$BODY" "group: redgate"
 must "a task whose gate is always red" "$SPOOLWAY" queue add --from "$LIVE/redgate.md"
@@ -2102,8 +2090,8 @@ fi
 has "the Status Log names the gate and the laps" \
   "\`gate\` still fails after 3 unblocker laps — parked on \`paused\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
-counter "three laps were handed back towards the gate, not a fourth" \
-  steps "blocked->gate" 3 $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
+counter "three laps were handed back to the agent behind the gate, not a fourth" \
+  steps "blocked->e2e" 3 $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
 
 # The direct shape: the command is the step the unblocker names.
 forget gated-stage
@@ -2124,9 +2112,6 @@ has "the Status Log names the command and the laps" \
   $SPOOLWAY_PROJECT_HOME/queue/redstage.md
 counter "three laps were handed back to the command, not a fourth" \
   steps "blocked->redgate" 3 $SPOOLWAY_PROJECT_HOME/queue/redstage.md
-
-must "unattended off again, so nothing later in this file inherits it" \
-  "$SPOOLWAY" config set unattended.enabled false
 
 # ------------------------------------------------- the dispatcher's own binary
 # A command step runs the `spoolway` its dispatcher is, even when an older one

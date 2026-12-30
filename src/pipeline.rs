@@ -477,7 +477,8 @@ pub struct Step {
     ///
     /// Holds in an unattended run too — a gate is a person's decision by
     /// design, and nobody staffing the run is a reason to wait longer for
-    /// them, not a reason to let the pass through. See `unattended.enabled`.
+    /// them, not a reason to let the pass through. See
+    /// [`crate::config::UnattendedConfig`].
     ///
     /// Only an agent step can carry one: a command has no lane to tell the
     /// person what it did, so `validate` refuses `gate:` on a `run:` step and
@@ -2113,23 +2114,21 @@ impl Pipeline {
         out
     }
 
-    /// Whether an unattended run staffs this pipeline's `blocked` step with a
-    /// lane, rather than parking the task there for a person.
+    /// Whether this pipeline's `blocked` step is staffed with a lane, rather
+    /// than the task resting there.
     ///
-    /// One predicate for every place that used to read a task's stage as a
-    /// proxy for "parked, waiting on a person": the scheduler's own skip, the
-    /// pane-holding arm of `finish_lanes`, the concurrency tally in
-    /// `start_lanes`, `sweep_on_stop`, and `slots_used` on the board. The
-    /// proxy and the reality agreed until `blocked` could carry a lane —
-    /// and now that `Pipelines::assemble` materialises it from `[unattended]`
-    /// for every pipeline that does not declare its own, `step(BLOCKED)` is
-    /// `Some` for any pipeline that actually went through `Pipelines::load`,
-    /// so this is `unattended` in practice. It stays a method on `Pipeline`
-    /// rather than collapsing to that bare bool because a `Pipeline` built by
-    /// hand — every test in this module, `install.rs` — never runs
-    /// `assemble` and may genuinely have no `blocked` step at all.
-    pub fn blocked_is_staffed(&self, unattended: bool) -> bool {
-        unattended && self.step(BLOCKED).is_some()
+    /// One predicate for every place that would otherwise read a task's stage
+    /// as a proxy for "resting, with nobody to pick it up": the scheduler's own
+    /// skip, the pane-holding arm of `finish_lanes`, the concurrency tally in
+    /// `start_lanes`, `sweep_on_stop`, and `slots_used` on the board. Every
+    /// pipeline that went through `Pipelines::load` has a `blocked` step,
+    /// because `Pipelines::assemble` materialises one from `[unattended]` for
+    /// each pipeline that does not declare its own. It stays a method on
+    /// `Pipeline` because a `Pipeline` built by hand — every test in this
+    /// module, `install.rs` — never runs `assemble` and may genuinely have no
+    /// `blocked` step at all.
+    pub fn blocked_is_staffed(&self) -> bool {
+        self.step(BLOCKED).is_some()
     }
 
     fn reaches_terminal(&self, from: &str, terminals: &HashSet<&str>) -> bool {
@@ -2228,7 +2227,10 @@ fn refuse_retired_step_keys(pipeline: &Pipeline) -> Result<()> {
 /// Appended last, so `priority()` ranks it exactly as a pipeline that
 /// declared its own trailing `blocked` step always has. Safe to run twice:
 /// a second pass finds every key already filled.
-fn materialise_blocked(pipeline: &mut Pipeline, unattended: &crate::config::UnattendedConfig) {
+pub(crate) fn materialise_blocked(
+    pipeline: &mut Pipeline,
+    unattended: &crate::config::UnattendedConfig,
+) {
     match pipeline.steps.iter_mut().find(|s| s.id == BLOCKED) {
         Some(step) => apply_blocked_config_fallback(step, unattended),
         None => pipeline.steps.push(blocked_step_from_config(unattended)),
@@ -3745,8 +3747,7 @@ mod tests {
         )
         .unwrap();
         assert!(pipeline.step(BLOCKED).is_some());
-        assert!(pipeline.blocked_is_staffed(true));
-        assert!(!pipeline.blocked_is_staffed(false));
+        assert!(pipeline.blocked_is_staffed());
     }
 
     /// The other four reserved names are exactly as reserved as before —

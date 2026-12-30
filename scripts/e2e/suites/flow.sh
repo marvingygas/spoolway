@@ -609,12 +609,12 @@ for outcome in pause block; do
       "$task" "$task"
   } > "$SPOOLWAY_PROJECT_HOME/queue/$task.md"
 
-  # Nobody staffs `blocked` in an attended run, so the row names the step it
-  # blocked from, and `state` is the field that says it is blocked.
+  # Every run staffs `blocked`, so the row names `blocked` itself, and its
+  # `state` is queued: it waits for the unblocker lane to start.
   if "$SPOOLWAY" queue list --json | jq -e --arg id "$task" \
-    '.tasks[] | select(.id == $id) | .stage == "implement" and .state == "blocked"' >/dev/null
-  then ok "queue list names the step a block came from, with state blocked"
-  else bad "queue list names the step a block came from, with state blocked"
+    '.tasks[] | select(.id == $id) | .stage == "blocked" and .state == "queued"' >/dev/null
+  then ok "queue list names blocked as the step a staffed block waits on, with state queued"
+  else bad "queue list names blocked as the step a staffed block waits on, with state queued"
     "$SPOOLWAY" queue list --json | sed 's/^/        /'; fi
 
   OUT=$("$SPOOLWAY" report "$task" --"$outcome" -m "only the owner can clear this" 2>&1)

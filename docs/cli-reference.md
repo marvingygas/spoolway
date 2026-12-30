@@ -190,13 +190,13 @@ described below; the routines tab draws the routine list, see
 [Routines](planning.md#routines). Typed bare, `spoolway queue`, `spoolway jobs` and `spoolway
 eval` print their usage or their tables instead.
 
-The dispatch tab runs no pass itself. `enter` starts dispatching the way `unattended.enabled`
-says, asking the overrides and warnings gates as popups first, each only when it has something
-to say, then spawns a `spoolway dispatch` child. The warnings gate reads the pipelines from disk
-when `enter` is pressed, so it never reports a pipeline deleted since the screen opened, and it
-does report one added since. When the pipelines on disk do not load, a popup shows the load
-error and no child starts. The moment the child starts, a `Starting
-dispatcher` popup covers the board, naming no key: `enter`, the arrow keys and every other key
+The dispatch tab runs no pass itself. `enter` starts dispatching, asking the overrides and
+warnings gates as popups first, each only when it has something to say, then spawns a
+`spoolway dispatch` child. The warnings gate reads the pipelines from disk when `enter` is
+pressed, so it never reports a pipeline deleted since the screen opened, and it does report one
+added since. When the pipelines on disk do not load, a popup shows the load error and no child
+starts. The moment the child starts, a `Starting dispatcher` popup covers the board, naming no
+key: `enter`, the arrow keys and every other key
 on this page still reach the board underneath it. It closes once the child's first pass is over,
 whatever that pass did, or earlier when the dispatcher starts a lane or a command step. The child
 says so by writing its pid to a `first-pass` file in the project's home. The popup does not open again on
@@ -818,10 +818,9 @@ Run the pipeline. It prints one line per pass and keeps running until the queue 
 `ctrl-c` stops the run. Bare `spoolway`'s dispatch tab draws the board instead of printing —
 see [`spoolway`](#spoolway).
 
-| Flag | Default | What it does |
-|---|---|---|
-| `--unattended` | `unattended.enabled` | Start a lane on `blocked` for every blocked task. Nothing waits for a person. Holds until the first `spoolway dispatch reload`. See [Unattended runs](pipelines.md#unattended-runs) |
-| `--attended` | | Park blocked tasks for a person, whatever the config says. Holds until the first `spoolway dispatch reload`. |
+Every run is unattended: a lane starts on `blocked` for every blocked task, and nothing waits for
+a person. `spoolway dispatch` takes no flags. It refuses to start while `unattended.blocked_model`
+is blank. See [Unattended runs](pipelines.md#unattended-runs).
 
 `spoolway dispatch` asks herdr which pane it is running in and refuses to start outside one.
 See [The dispatcher](dispatcher.md#running-it).
@@ -932,7 +931,7 @@ an answer:
 before this run starts
 
 settings
-  unattended.enabled is on with no unattended.max_output_tokens and no
+  unattended has no ceiling: set unattended.max_output_tokens or
     unattended.max_cost_usd
 
 files
@@ -996,9 +995,7 @@ Ask the running dispatcher to load every pipeline file and `config.toml` again, 
 any lane. It writes a request, waits for the answer to that request and prints it. It does not
 start a run, and it takes no flags. `--json` is refused.
 
-A good reload also sets the run to attended or unattended, as `unattended.enabled` says, even when
-the run started with `--unattended` or `--attended`. A reload refuses a config that turns
-`unattended.enabled` on with a blank `unattended.blocked_model`.
+A reload refuses a config whose `unattended.blocked_model` is blank.
 
 ```
 $ spoolway dispatch reload
@@ -1760,9 +1757,6 @@ spoolway prompt contract [--step <STEP>] [--pipeline <PIPELINE>] [--task <TASK>]
 | `--step <STEP>` | `--pipeline`'s first agent step | Which step to render for |
 | `--pipeline <PIPELINE>` | required unless `--task` names one | Which pipeline the step belongs to |
 | `--task <TASK>` | a sample task | Render against a real queued task |
-
-The system prompt, the typed messages and the `--block` text are rendered for the mode that
-`unattended.enabled` sets in `config.toml`. The output names that mode above the report forms.
 
 With `--task` and no `--step`, a task on a step renders that step. A queued task renders the
 pipeline's first agent step. A paused task renders the step `spoolway resume` sends it to, the

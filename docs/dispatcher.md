@@ -512,10 +512,10 @@ stateDiagram-v2
 | `running` | A lane is working the current step. The row reads `● running`. For a command step that runs with no pane, TIME shows how long it has run. |
 | `prompt` | A live lane's pane is holding a permission prompt. Read fresh off the lane list every redraw, and gone the instant the prompt is answered. Not resumable: the task has not stopped. NEXT reads ``press a key in pane `<task> · <step>` ``. A Claude lane that started in a folder Claude does not trust is on Claude's trust dialog. Its NEXT names that folder from `~` instead: ``trust ~/.spoolway/shop/worktrees/login: press Yes in pane `login · implement` ``. The dispatcher reads Claude's config file once, before the lane starts, and writes nothing to it. A Yes in the pane saves trust for the lane's repo, so later lanes there start without asking. The folders a lane is granted with `--add-dir` are never named, because Claude does not ask about them. Any other prompt, the pre-approved-settings dialog included, keeps the plain line. |
 | `silent` | A live lane has not answered the last reminder the dispatcher sent it. Drawn `● silent`. The task stays on its step and the lane is reminded again. A usage limit clears by itself, and the row reads `running` once the lane writes a turn. A lane that will never answer, such as a dead pane, stays silent: restart the step with `restart` in the board's options menu. See [A lane that settles without reporting](#a-lane-that-settles-without-reporting). |
-| `paused` | The task's own stage is `paused`: a gate, a `pause` from the options menu or the dispatch tab's stop, or a cleanup hold that an unattended run met a second time. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). |
+| `paused` | The task's own stage is `paused`: a gate, a `pause` from the options menu or the dispatch tab's stop, or a cleanup hold met a second time. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). |
 | `hook_failed` | The task's own stage is `hook_failed`: an issue-tracking hook failed on `queued`, `started` or `done`. Drawn `● hook failed`. NEXT reads `[r] rerun hook  [k] skip hook`. |
 | `waiting` | The task cannot start its step yet. NEXT names why, for example `serial: after <task>`. See [Background and headless](pipelines.md#background-and-headless). |
-| `blocked` | A step reported a block, a launch failed, a loop budget ran out, or, in an unattended run, the dispatcher stopped a lane that ended without reporting or crossed a ceiling. Read the latest `## Status Log` entry that contains `→ blocked`, and the entries just above it, for the reason. A failed launch or a spent `loop:` logs its reason on the entry above. `## Blocker` holds a stop the dispatcher made. Entries above a `Cleared` line belong to a stop that is over. Cleanup also holds a task here when its worktree is off its branch or its work cannot be committed. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). A task cut without the commits of a dependency that opened no pull request stops here before its next step. See [A task cut without its parent's commits](#a-task-cut-without-its-parents-commits). |
+| `blocked` | A step reported a block, a launch failed, a loop budget ran out, or the dispatcher stopped a lane that ended without reporting or crossed a ceiling. Read the latest `## Status Log` entry that contains `→ blocked`, and the entries just above it, for the reason. A failed launch or a spent `loop:` logs its reason on the entry above. `## Blocker` holds a stop the dispatcher made. Entries above a `Cleared` line belong to a stop that is over. Cleanup also holds a task here when its worktree is off its branch or its work cannot be committed. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). A task cut without the commits of a dependency that opened no pull request stops here before its next step. See [A task cut without its parent's commits](#a-task-cut-without-its-parents-commits). |
 | `unknown` | The task file's `stage:` names a step the task's pipeline does not have. `spoolway resume <task> --stage <step>` puts it on a step the pipeline has, and the refusal says so. Or correct `stage:` in the task file. A task whose `pipeline:` is missing also reads `unknown`. NEXT says so, and the other rows are drawn as usual. The dispatcher does not start such a task. A task that names a pipeline that does not exist reads `held` instead. See `held` below. |
 | `held` | The dispatcher starts nothing for the task, and other tasks run as usual. Drawn `○ held`. Two causes. The task's pipeline name belongs to both a tracked and a private pipeline, and NEXT reads ``private `<name>` clashes with the tracked one: spoolway pipeline rename <name> <new-name>``. Or the task's `pipeline:` names a pipeline that does not exist, and NEXT reads ``<name> is gone: set `pipeline:` in the task file (board: open task) to one that exists, then resume it. Branch and commits kept``. A task that is not paused or blocked ends ``it then carries on by itself`` instead, because `resume` refuses a task that is not stopped. See [`pipeline rename`](cli-reference.md#spoolway-pipeline-rename-old-new). |
 | `done` | Finished and archived. The row stays, dimmed, until the whole group is done. A group with a live copy of a routine draws no `done` rows. |
@@ -553,8 +553,8 @@ A panel's body still names a file by the task's id.
 | `stopped on <step>, moved to paused (manually)` | A person picked `pause` from the board's options menu, or pressed Escape in the lane's pane. |
 | `stopped before starting, moved to paused (manually)` | A person paused the task before it started. |
 | `stopped on <step>, moved to paused (dispatching stopped)` | The dispatch tab's stop popup parked the task. |
-| `stopped on <step>, moved to paused (escalated)` | The dispatcher stopped the lane in an attended run. The task file's `## Status Log` gives the exact reason. |
-| `stopped on <step>, moved to blocked (escalated)` | The dispatcher stopped the lane in an unattended run, and the unblocker takes the task. The `## Blocker` section gives the exact reason. |
+| `stopped on <step>, moved to paused (escalated)` | The dispatcher stopped the lane of the `blocked` step. The task file's `## Status Log` gives the exact reason. |
+| `stopped on <step>, moved to blocked (escalated)` | The dispatcher stopped the lane, and the unblocker takes the task. The `## Blocker` section gives the exact reason. |
 | `stopped before starting, moved to paused (branch <name> missing)` | The branch the task starts from does not exist. |
 | `stopped on <step>, moved to paused` | The task file names no cause for the step the task left. A cause counts only when the file names that step. |
 | `passed blocked, moved to paused` | The `blocked` lane reported a pass and the task still stopped on `paused`. This is the unblocker lap limit, or the dispatcher stopping a later `blocked` lane. The `## Status Log` gives the exact reason. |
@@ -1080,7 +1080,7 @@ starts with a bold `config changed:` and names the kinds of change, joined by `,
 | Kind | Shown while |
 |---|---|
 | `pipelines updated` | A pipeline file differs from the copy the dispatcher loaded. |
-| `config.toml updated` | `config.toml` holds a different value than the run is using for `unattended.enabled` or an `unattended.blocked_*` key. |
+| `config.toml updated` | `config.toml` holds a different value than the run is using for an `unattended.blocked_*` key. |
 
 ```
 config changed: pipelines updated, config.toml updated
@@ -1783,15 +1783,9 @@ on the new pipelines, and `spoolway pipeline check` stops naming the reloaded
 files and keys. The `config changed` line goes. Edited steps, the private layer, pipeline override patches and the `unattended.blocked_*`
 keys all take effect.
 
-A good reload also sets the run to attended or unattended, as `unattended.enabled` says. This
-replaces the mode that `--unattended` or `--attended` chose at the start. The dispatcher acts on
-the new mode from its next pass. A lane already running on `blocked` finishes its turn when the
-run goes attended, and the dispatcher starts no further lane on `blocked`.
-
-The mode is the third line of the lock file `dispatch.pid`. A reload that leaves the mode as it is
-does not touch that file. A reload that changes the mode rewrites that line and moves the file's
-modified time. The ceilings `unattended.max_output_tokens` and `unattended.max_cost_usd` add up the
-spend since that time, so a reload that turns unattended on starts their count at zero.
+A reload does not touch the lock file `dispatch.pid`. The ceilings `unattended.max_output_tokens`
+and `unattended.max_cost_usd` add up the spend since that file's modified time, so a reload does
+not restart their count.
 
 The dispatcher refuses a reload and changes nothing when one of these is true:
 
@@ -1802,10 +1796,10 @@ The dispatcher refuses a reload and changes nothing when one of these is true:
 | A task sits on a step the new pipelines lack, or is held at one | The task and the missing step, and to put the step back or wait until the task has left it. |
 | A task names a pipeline the new pipelines lack, and the running pipelines have it | The task and the pipeline, and to put its file back or wait until the task is done. A task on a pipeline the running pipelines lack too does not refuse a reload. The dispatcher already holds it. |
 | A queue file does not parse, or the queue cannot be read | The file and the error, and to fix or remove it. |
-| `unattended.enabled` is on and `unattended.blocked_model` is blank | Both keys, and to set the model or turn `unattended.enabled` off. |
+| `unattended.blocked_model` is blank | The key, and to set the model. |
 | The project home cannot be written | That the new pipelines could not be recorded. |
 
-A refusal leaves the pipelines, the config, the run's mode and `dispatch-pipelines.json` as they were. It prints
+A refusal leaves the pipelines, the config and `dispatch-pipelines.json` as they were. It prints
 the answer and adds one line to the [problem log](#the-problem-log). A good reload prints the
 answer and adds nothing to the log.
 
@@ -1831,7 +1825,7 @@ used only while the dispatcher that wrote it is running. The dispatcher writes i
 pass whose load succeeds. If it cannot write the record, it prints that once, and lanes then stop on a broken config.
 
 The pass-by-pass check does not apply two groups of keys. `spoolway config get` shows a new
-value for them at once. The running dispatcher keeps the old value of `unattended.enabled` and of
+value for them at once. The running dispatcher keeps the old value of
 the `unattended.blocked_*` keys until you restart it or it reloads on a request.
 
 ## Gates: when the pipeline waits for you
@@ -1891,12 +1885,12 @@ messages to receive, the pass types the next one instead. Otherwise:
    turn must be the model's own. The reply Claude Code writes itself, such as a usage-limit
    notice, does not answer anything.
 3. A reminder that was not answered is sent again after the next `lane_quiet` of silence. The
-   task stays on its step, in attended and unattended runs alike, and the repeat is not counted.
+   task stays on its step, and the repeat is not counted.
    The lane record in `lanes.json` holds whether the last reminder is unanswered and when the
    model last wrote a turn.
 4. A lane that has answered three reminders and still has not reported is escalated in place of
-   a fourth, with the last of what the pane said in the task's `## Blocker`. An attended run
-   parks the task on `paused`. An unattended run sends it to `blocked`. `spoolway resume`
+   a fourth, with the last of what the pane said in the task's `## Blocker`. The task goes to
+   `blocked`. `spoolway resume`
    restarts the step on the same session if the step declares `session: true`, unless its last
    reply is past `prompt_cache_ttl`, in which case it opens fresh. A step without
    `session: true` opens fresh.
@@ -1947,7 +1941,7 @@ passes the same age check but not the size bound. See [When a task needs a perso
 
 | Limit | What it bounds | Reset by |
 |---|---|---|
-| Launch guard | A lane that dies at launch and leaves no session blocks the task. In an unattended run it is retried on a doubling delay, capped at one hour. | A pass that sees the lane; every stage transition; a dispatcher stop. |
+| Launch guard | A lane that dies at launch and leaves no session is launched again on a doubling delay, capped at one hour. | A pass that sees the lane; every stage transition; a dispatcher stop. |
 | Launch-failure ceiling | A launch that cannot start at all, such as a refused tab, an unconfigured model or a worktree that cannot be cut, is retried twice. The third failure in a row routes the task to `blocked`. Only a command step whose own process will not start goes to its `on_fail`, or `blocked` when it names none. If the `blocked` lane itself cannot start, the task stops on `paused` for a person. | A launch that starts; arriving at the step again; re-queueing the task. |
 | Pane-busy wait | A pane that has not reached its shell prompt refuses `agent start`. On the headless backend, a step revisited while its old lane is still finishing a turn is refused the same way. The task waits. After ten minutes it routes the task to the step's `on_fail`, or to `blocked` when the step names none. | A launch that starts; arriving at the step again; re-queueing the task. |
 | A step's `loop:` | How many times a task may arrive at the step by a lane's report, a command step's exit, a walk-past or a failed launch; a resume that walks past nothing is not checked. A walk-past and a failed launch count like a lane's report. A walk-past also counts at each step it skips that has a `loop:`. | The task leaving `blocked`, by any road. Every step's count starts again from zero. A resume from any other step refunds nothing. |
@@ -1962,19 +1956,16 @@ When a loop budget runs out, the task parks on `blocked`.
 ## Escalation
 
 An escalation stops a task that the pipeline cannot move on by itself. The task goes to `blocked`
-or to `paused`, depending on the cause and the run.
+or to `paused`, depending on the cause.
 
-| Cause | Attended run | [Unattended run](pipelines.md#unattended-runs) |
-|---|---|---|
-| A step reported a block, a launch failed, or a loop budget ran out | `blocked` | `blocked` |
-| A lane answered three reminders without reporting, held a child past `dispatch.lane_child_ceiling`, or crossed `session_blocked_ctx` | `paused` | `blocked` |
-| The `blocked` lane itself answered three reminders without reporting, or could not be started | `paused` | `paused` |
+| Cause | Lands on |
+|---|---|
+| A step reported a block, a launch failed, or a loop budget ran out | `blocked` |
+| A lane answered three reminders without reporting, held a child past `dispatch.lane_child_ceiling`, or crossed `session_blocked_ctx` | `blocked` |
+| The `blocked` lane itself answered three reminders without reporting, or could not be started | `paused` |
 
-In an attended run the board marks a `blocked` row amber and names the pane in NEXT. The task
-waits for `spoolway resume`. A task on `paused` waits for `spoolway resume` too.
-
-In an unattended run a lane starts on the `blocked` step, using the `[unattended]` `blocked_*`
-settings.
+A lane starts on the `blocked` step, using the `[unattended]` `blocked_*` settings. A task on
+`paused` waits for `spoolway resume`. See [Unattended runs](pipelines.md#unattended-runs).
 
 A staffed `blocked` lane answers with `--pass` when it cleared the way, or `--pause` when the
 cause lies outside spoolway and nothing a lane can do removes it. A `--fail` or `--block` from it is read as
@@ -2329,8 +2320,8 @@ When a task reaches `done`:
    and keeps every pane open. See [A worktree that is off its
    branch](#a-worktree-that-is-off-its-branch).
    Otherwise leftover work is committed as `wip(<task>): <step>`. If that fails, the task is
-   held on `blocked` and keeps every pane open. An unattended run that meets either hold a
-   second time parks the task on `paused`.
+   held on `blocked` and keeps every pane open. A second meeting with either hold parks the
+   task on `paused`.
 3. Every lane of the task is stopped, its pane closes, and its spend is banked.
 4. The dispatcher writes the file `removing/<task>` in the project home. The file holds the
    task's run. Then the worktree is removed, unless it was borrowed.
@@ -2368,7 +2359,7 @@ the command that resumes the task:
 
 ### A cleanup hold met a second time
 
-In an unattended run, the first cleanup hold sends the task to an unblocker. Cleanup runs
+The first cleanup hold sends the task to an unblocker. Cleanup runs
 again when the unblocker passes. If it meets the same hold, the task parks on `paused` and no
 second unblocker starts. This applies to the off-branch hold, the hold for work that cannot be
 committed, and the same hold when a step reports it.
@@ -2386,7 +2377,7 @@ passed without fixing it`. A person fixes the worktree, then resumes the task.
 Each hold writes its reason under `## Blocker`. A hold counts as a second meeting only when
 that reason is already there below the last `Cleared` line. A resume writes a `Cleared` line,
 so the same hold met after a resume sends the unblocker again. A pipeline with no `blocked`
-step, and an attended run, hold on `blocked` every time.
+step holds on `blocked` every time.
 
 Put the work on `task/<id>`, or finish or abort the operation, then resume the task. A plain
 `spoolway resume <task>` sends it straight back to `done`, held on `blocked` or parked on

@@ -221,25 +221,19 @@ has "and proceeds without anybody there to answer" \
 # against a scripted reader, but only a real process piped the way every
 # script here pipes it can show that doctor's cheap findings, once they are
 # real data rather than a fixture, still never block a `spoolway dispatch`
-# with nothing there to answer. Turning on `unattended.enabled` and leaving
-# both ceilings at their default of 0 is also the mockup's own example line
-# — doctor's own `unattended.enabled` note, which the gate now carries
-# under `settings` with nothing of its own added — so this is the one
-# config shape in this file guaranteed to give the new screen something to
-# say.
-must "unattended, with neither ceiling set — the mockup's own case" \
-  "$SPOOLWAY" config set unattended.enabled true
-
+# with nothing there to answer. Both ceilings sit at their default of 0 in
+# this project, so doctor's no-ceiling note, which the gate carries under
+# `settings` with nothing of its own added, gives the screen something to
+# say without any setting being turned on.
 gate_run
 has "dispatch prints the warnings screen's own heading with no tty to ask" \
   "before this run starts" "$GATE_LOG"
-has "and doctor's own unattended note the mockup draws" \
-  "unattended.enabled is on with no unattended.max_output_tokens" "$GATE_LOG"
+has "and doctor's own no-ceiling note" \
+  "unattended has no ceiling: set unattended.max_output_tokens or" "$GATE_LOG"
+has "wrapped onto a second line at the screen's width" \
+  "  unattended.max_cost_usd" "$GATE_LOG"
 has "and proceeds without anybody there to answer, same as the overrides gate beside it" \
   "$PAST_THE_GATES" "$GATE_LOG"
-
-must "unattended off again, so nothing later in this file inherits it" \
-  "$SPOOLWAY" config set unattended.enabled false
 
 # Taken back out rather than left behind: the three runs above each started
 # a real lane on it and were stopped mid-turn, so it is sitting on

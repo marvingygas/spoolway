@@ -346,6 +346,7 @@ task_doc "$WS2/config/routines/shared/shared-audit.md" shared-audit "$BODY" "gro
 # its own, so the identity is set there and not in either clone.
 must "a git identity for the dispatchers" git config --global user.name "spoolway tests"
 must "a git identity for the dispatchers" git config --global user.email spoolway@example.invalid
+(cd "$FRESH" && must "the unblocker's model, which a dispatcher refuses to start without" "$SPOOLWAY" config set unattended.blocked_model fake-local)
 # Each in its own session, so stopping it is one signal to one process group.
 for clone in "$FRESH" "$SECOND"; do
   name=$(basename "$clone")
