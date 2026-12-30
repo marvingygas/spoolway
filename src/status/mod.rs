@@ -361,6 +361,28 @@ impl Row {
     }
 }
 
+/// The task a collapsed group's one row speaks for: its most urgent. A task
+/// waiting on a person comes first, then one with a lane up, then the first
+/// queued one. Rows of the same rank go by `group`'s own order, which is the
+/// board's, so the row a person would have found first open is the one shown.
+///
+/// `Silent` and `Starting` rank with `Running`: each is a lane that is up,
+/// only quiet or not yet talking, and the row says so in its own STATE. Every
+/// other state still gives the group a lead, a live one before an archived
+/// one, so a group whose tasks are all waiting, held or done still draws a
+/// row with something in its cells. `None` only for an empty group.
+fn lead_task<'r>(group: impl IntoIterator<Item = &'r Row>) -> Option<&'r Row> {
+    let rank = |row: &Row| match row.state {
+        State::Paused | State::Blocked | State::HookFailed | State::Prompt => 0,
+        State::Running | State::Silent | State::Starting => 1,
+        State::Queued => 2,
+        State::Done => 4,
+        State::Finished | State::Unknown | State::Waiting | State::Held => 3,
+    };
+    // `min_by_key` keeps the first of equal keys, which is the group's order.
+    group.into_iter().min_by_key(|row| rank(row))
+}
+
 /// The board's memory between frames: what it last saw, so it can say what
 /// changed, and whatever news the run handed it.
 ///
@@ -392,13 +414,22 @@ pub struct Board {
     /// pressed. `None` again only once the board has nothing left to show at
     /// all.
     cursor: Option<String>,
+    /// The groups `←` has collapsed into one row each, by name — see
+    /// [`view::table_laid_out`]. Held in the board's memory only, so a group
+    /// stays collapsed through every reading, however its tasks move, until
+    /// `→` expands it: one that expanded by itself as a task paused would
+    /// move rows a person was not looking at. A cursor on one of these
+    /// groups always names the group's first task — see
+    /// [`Board::settle_cursor`].
+    collapsed: BTreeSet<String>,
     /// What an `o`, `r`, `f` or `k` keypress is waiting on, if anything — see
     /// [`BoardMode`]. `Browsing` on every other key, including the plain
     /// cursor moves, which never open a panel at all.
     mode: BoardMode,
     /// The id of every row the last reading composed, in the order it
     /// composed them — the live queue and the archived rows beside it,
-    /// exactly as [`paint`] laid them out. A full board draws only a window
+    /// exactly as [`paint`] laid them out — with each collapsed group's
+    /// tasks standing as one stop, its first task — see [`cursor_stops`]. A full board draws only a window
     /// of these rows, but the list holds them all, so `↑`/`↓` walk rows
     /// scrolled out of view too and the window follows the cursor. A cursor
     /// move is a step through a list already in memory rather than a fresh
@@ -449,6 +480,7 @@ impl Board {
         Board {
             _term: term,
             cursor: None,
+            collapsed: BTreeSet::new(),
             mode: BoardMode::Browsing,
             drawn: Vec::new(),
             current: None,
@@ -633,6 +665,7 @@ impl Board {
             self.takes_enter(tab_takes_enter),
             snapshot,
             self.cursor.as_deref(),
+            &self.collapsed,
             name.as_deref(),
             tip,
         );
@@ -726,6 +759,7 @@ impl Board {
             self.takes_enter(true),
             &snapshot,
             self.cursor.as_deref(),
+            &self.collapsed,
             name.as_deref(),
             tip,
         );
@@ -761,10 +795,81 @@ impl Board {
         if !cursor_still_shown {
             self.cursor = snapshot.rows.first().map(|row| row.id.clone());
         }
+        self.current = Some(Arc::clone(snapshot));
+        self.settle_cursor();
+    }
+
+    /// Puts [`Board::drawn`] and the cursor right for [`Board::collapsed`]
+    /// over the last reading, after a new reading or a group collapsing or
+    /// expanding. A collapsed group is one stop for `↑`/`↓`, named by its
+    /// first task, so a cursor on any of its tasks moves onto that one: left
+    /// on a task the group hides, `↓` would not find it among the stops and
+    /// would send the cursor back to the board's first row instead.
+    fn settle_cursor(&mut self) {
+        let Some(snapshot) = self.current.as_ref() else {
+            return;
+        };
+        let folded_group = self
+            .cursor
+            .as_deref()
+            .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
+            .map(Row::group)
+            .filter(|group| *group != NO_GROUP && self.collapsed.contains(*group));
+        if let Some(group) = folded_group {
+            self.cursor = first_of_group(&snapshot.rows, group);
+        }
         // What `↑`/`↓` will walk until the next reading replaces it — see
         // [`Board::drawn`].
-        self.drawn = snapshot.rows.iter().map(|row| row.id.clone()).collect();
-        self.current = Some(Arc::clone(snapshot));
+        self.drawn = cursor_stops(&snapshot.rows, &self.collapsed);
+    }
+
+    /// The task the keys that act on a task act on: the cursor's, or `None`
+    /// while the cursor is on a collapsed group's row, which draws no task of
+    /// its own — the same reading [`paint`] draws the key line and the panel
+    /// from, so `o`, `r`, `f` and `k` do nothing there, as the key line says.
+    fn selected(&self) -> Option<String> {
+        let id = self.cursor.clone()?;
+        let hidden = self
+            .current
+            .as_ref()
+            .is_some_and(|snapshot| on_collapsed_row(&snapshot.rows, &self.collapsed, &id));
+        (!hidden).then_some(id)
+    }
+
+    /// `←`: collapse the cursor's group into one row, with the cursor on it.
+    /// A no-op on the `no group` block, which has no band to fold into, and
+    /// on a row already collapsed.
+    fn collapse_cursor_group(&mut self) {
+        let Some(group) = self.cursor_group() else {
+            return;
+        };
+        if group != NO_GROUP {
+            self.collapsed.insert(group);
+            self.settle_cursor();
+        }
+    }
+
+    /// `→`: expand the cursor's collapsed group again, with the cursor on its
+    /// first task. A no-op on a task row, whose group is open already.
+    fn expand_cursor_group(&mut self) {
+        let Some(group) = self.cursor_group() else {
+            return;
+        };
+        if self.collapsed.remove(&group) {
+            if let Some(snapshot) = self.current.as_ref() {
+                self.cursor = first_of_group(&snapshot.rows, &group);
+            }
+            self.settle_cursor();
+        }
+    }
+
+    /// The group of the cursor's task in the last reading, `None` with no
+    /// cursor or with the task gone from it.
+    fn cursor_group(&self) -> Option<String> {
+        let snapshot = self.current.as_ref()?;
+        let id = self.cursor.as_deref()?;
+        let row = snapshot.rows.iter().find(|row| row.id == id)?;
+        Some(row.group().to_string())
     }
 
     /// Whether the frame on screen offers `[u] update config` — the same
@@ -995,6 +1100,8 @@ impl Board {
             // cannot fail, whatever a pass is doing to the queue right now.
             Key::Up => self.cursor = shift_cursor(&self.drawn, self.cursor.as_deref(), -1),
             Key::Down => self.cursor = shift_cursor(&self.drawn, self.cursor.as_deref(), 1),
+            Key::Left => self.collapse_cursor_group(),
+            Key::Right => self.expand_cursor_group(),
             Key::Char('o') => self.open_options(repo, pipelines)?,
             Key::Char('r') => self.resume_cursor(repo, pipelines)?,
             Key::Char('f') => self.focus_cursor(repo, pipelines)?,
@@ -1011,7 +1118,7 @@ impl Board {
     /// nothing in it: `o` always answers with a popup, so a press never
     /// seems lost.
     fn open_options(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.cursor.clone() else {
+        let Some(id) = self.selected() else {
             return Ok(());
         };
         let items = row_actions(repo, pipelines, &id, &*crate::mux::backend(repo)?)?;
@@ -1033,7 +1140,7 @@ impl Board {
     /// no-op with no cursor, and with no pane to find, which a row the
     /// footer drew `[f] focus` for may have lost since the last reading.
     fn focus_cursor(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.cursor.clone() else {
+        let Some(id) = self.selected() else {
             return Ok(());
         };
         let mux = crate::mux::backend(repo)?;
@@ -1104,7 +1211,7 @@ impl Board {
     /// `started` hook failed before it ever started. `--stage`
     /// names neither, so a picker there could offer only the one answer.
     fn resume_cursor(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.cursor.clone() else {
+        let Some(id) = self.selected() else {
             return Ok(());
         };
         let rows = match rows(repo, pipelines) {
@@ -1479,7 +1586,7 @@ impl Board {
     /// step read on the board's own copy in its place. When neither copy
     /// can place the task, `k` shows the refusal in a popup instead.
     fn begin_skip_hook(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.cursor.clone() else {
+        let Some(id) = self.selected() else {
             return Ok(());
         };
         let Ok(task) = repo.task(&id) else {
@@ -4117,6 +4224,40 @@ fn shift_cursor(ids: &[String], current: Option<&str>, delta: i32) -> Option<Str
     Some(ids[next as usize].clone())
 }
 
+/// Whether the task `id` is drawn only inside its collapsed group's one row —
+/// see [`Board::collapsed`]. `false` for a task not in `rows` at all.
+fn on_collapsed_row(rows: &[Row], collapsed: &BTreeSet<String>, id: &str) -> bool {
+    rows.iter()
+        .find(|row| row.id == id)
+        .is_some_and(|row| row.group() != NO_GROUP && collapsed.contains(row.group()))
+}
+
+/// The id of `group`'s first task in `rows`, the board's own order.
+fn first_of_group(rows: &[Row], group: &str) -> Option<String> {
+    rows.iter()
+        .find(|row| row.group() == group)
+        .map(|row| row.id.clone())
+}
+
+/// The rows `↑`/`↓` stop on, by id, in the board's order: every task row,
+/// and one stop for each collapsed group, its first task standing for the
+/// whole group — the task [`Board::settle_cursor`] keeps a cursor on that
+/// group on.
+fn cursor_stops(rows: &[Row], collapsed: &BTreeSet<String>) -> Vec<String> {
+    let mut stops = Vec::new();
+    let mut previous: Option<&str> = None;
+    for row in rows {
+        let folded = row.group() != NO_GROUP && collapsed.contains(row.group());
+        let seen = previous == Some(row.group());
+        previous = Some(row.group());
+        if folded && seen {
+            continue;
+        }
+        stops.push(row.id.clone());
+    }
+    stops
+}
+
 /// Where the cursor lands once an `unqueue` chain leaves the table together —
 /// the nearest row `↓` would reach that survives the whole carry, not just the
 /// row directly beneath the chain's head. Walks [`shift_cursor`] forward
@@ -4841,7 +4982,11 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// `cursor` is live rather than carried in the snapshot, since moving it is
 /// the one thing a key does that never needs a fresh reading behind it —
 /// see [`Board::apply`] — and it is also the row the task panel under the
-/// table describes. `takes_enter` is whether `enter` would reach the tab
+/// table describes. `collapsed` is the board's collapsed groups, live for the
+/// same reason — see [`Board::collapsed`]. A cursor on a collapsed group's
+/// row selects no task: the key line and the panel then read as they would
+/// with no cursor at all, and the key line drops `[o] options` too, since `o`
+/// does nothing there. `takes_enter` is whether `enter` would reach the tab
 /// and start or stop dispatching — see
 /// [`Board::takes_enter`] — and the key line names it only then. `tip` is
 /// the one the board's deck has up, drawn on the box's last row inside the
@@ -4854,6 +4999,7 @@ fn paint(
     takes_enter: bool,
     snapshot: &Snapshot,
     cursor: Option<&str>,
+    collapsed: &BTreeSet<String>,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
 ) -> String {
@@ -4864,6 +5010,7 @@ fn paint(
         takes_enter,
         snapshot,
         cursor,
+        collapsed,
         name,
         tip,
         pane_height(),
@@ -4894,6 +5041,7 @@ fn paint_at(
     takes_enter: bool,
     snapshot: &Snapshot,
     cursor: Option<&str>,
+    collapsed: &BTreeSet<String>,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
     height: Option<usize>,
@@ -4980,8 +5128,13 @@ fn paint_at(
 
     // Built before anything under it is pushed, although it is drawn first,
     // because how many rows it gets is what the rest of the frame leaves.
-    let (table, layout) =
-        table_laid_out(&snapshot.rows, Style::board(pane), &snapshot.totals, cursor);
+    let (table, layout) = table_laid_out(
+        &snapshot.rows,
+        Style::board(pane),
+        &snapshot.totals,
+        cursor,
+        collapsed,
+    );
 
     // A queue file that would not parse is skipped rather than freezing the
     // board — see [`crate::task::load_dir`] — and named here so the fix is
@@ -5026,13 +5179,15 @@ fn paint_at(
     let hosted = crate::screen::shell::hosted().is_some();
     let last = last_row(&snapshot.waiting, tip, hosted);
     // The key hint, last of all. Every row action but resume and focus sits
-    // behind `[o] options`, drawn whenever the board has a row: the menu
-    // itself lists what that row can do. `[r] resume` is drawn only while the
-    // cursor's row is `resumable`, the same flag `r` checks before it acts,
-    // so it shows exactly where the key would do something. `[f] focus` is
-    // drawn only while the cursor's row is in [`Snapshot::focusable`], the
-    // reading's answer to the check `f` makes again before it acts. A board
-    // with no row drops all three in `paint_empty`.
+    // behind `[o] options`, drawn whenever the board has a row and the
+    // cursor is not on a collapsed group's: the menu itself lists what that
+    // row can do. `[r] resume` is drawn only while the cursor's row is
+    // `resumable`, the same flag `r` checks before it acts, so it shows
+    // exactly where the key would do something. `[f] focus` is drawn only
+    // while the cursor's row is in [`Snapshot::focusable`], the reading's
+    // answer to the check `f` makes again before it acts. A collapsed row
+    // selects no task, so it draws none of the three, and a board with no
+    // row drops all three in `paint_empty`.
     //
     // Built by `crate::screen::key_hint_lit`, `crate::screen::key_hint` with
     // the `u` pair out of the dim — see `key_hint`'s own doc comment for why
@@ -5049,24 +5204,30 @@ fn paint_at(
     // has been asked — see [`enter_hint`]. `[u] update config` sits between
     // `[o] options` and `q` while a dispatcher holds the lock and a reload
     // has something to load, drawn out of the dim — see [`update_hint`].
-    let resumable = cursor
+    let on_collapsed = cursor.is_some_and(|id| on_collapsed_row(&snapshot.rows, collapsed, id));
+    let selected = cursor.filter(|_| !on_collapsed);
+    let resumable = selected
         .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
         .is_some_and(|row| row.resumable);
     let resume: &[(&str, &str)] = match resumable {
         true => &[("r", "resume")],
         false => &[],
     };
-    let focusable = cursor.is_some_and(|id| snapshot.focusable.contains(id));
+    let focusable = selected.is_some_and(|id| snapshot.focusable.contains(id));
     let focus: &[(&str, &str)] = match focusable {
         true => &[("f", "focus")],
         false => &[],
+    };
+    let options: &[(&str, &str)] = match on_collapsed {
+        true => &[],
+        false => &[("o", "options")],
     };
     let enter = enter_hint(phase, takes_enter);
     let keys = [
         enter.as_slice(),
         resume,
         focus,
-        &[("o", "options")],
+        options,
         update_hint(phase, &snapshot.waiting),
         crate::screen::shell::quit_hint(),
     ]
@@ -5101,9 +5262,10 @@ fn paint_at(
     // marker under it, and then it goes whole, never cut short, and the
     // table takes every row back.
     //
-    // No cursor row, no panel: a board whose cursor names no row on it has
-    // no task to describe, and an empty bracket would say nothing.
-    let panel = cursor
+    // No cursor row, no panel: a board whose cursor names no row on it, or
+    // sits on a collapsed group's, has no task to describe, and an empty
+    // bracket would say nothing.
+    let panel = selected
         .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
         .map(|row| task_panel(row.name(), snapshot.details.get(&row.id), pane))
         .filter(|panel| match rows {

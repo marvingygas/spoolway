@@ -21,7 +21,9 @@ pub(crate) const GUTTER: &str = "   ";
 /// Right after it comes the two-column cursor gutter — see
 /// [`CURSOR_GUTTER_WIDTH`] — on every one of those lines but the band, which
 /// sits at the margin itself, outdented past the gutter so it reads as a
-/// heading rather than a row.
+/// heading rather than a row. A collapsed group's row draws its mark here in
+/// place of the margin — see [`COLLAPSED_MARK`] — so its `▌` lands where a
+/// band's does.
 const MARGIN: &str = " ";
 
 /// The gap that stands between TASK and STEP once PIPELINE has been dropped
@@ -55,6 +57,30 @@ const CURSOR_MARK: &str = "▸ ";
 /// otherwise occupy — the header and a group's closing total line included,
 /// since neither is ever the row the cursor sits on.
 const NO_CURSOR: &str = "  ";
+
+/// What a collapsed group's row draws in [`MARGIN`]'s column, right before
+/// its `▌`: a hollow arrow, so a folded group reads as one that opens. The
+/// `▌` stays in the column an open group's band has, and the margin is the
+/// one column left of it to carry a mark.
+const COLLAPSED_MARK: &str = "▹";
+
+/// [`COLLAPSED_MARK`], filled, while the board's cursor is on that row — the
+/// same arrow [`CURSOR_MARK`] draws on a task row.
+const COLLAPSED_CURSOR_MARK: &str = "▸";
+
+/// How many cells a collapsed group's progress bar has.
+const BAR_CELLS: usize = 6;
+
+/// A collapsed group's TASK text: `▌<group>`, a [`BAR_CELLS`]-cell bar of
+/// its archived tasks, and `<archived>/<all>`. Drawn from the cursor gutter
+/// onward — the `▌` in the column an open group's band has — rather than from
+/// TASK's own first column.
+fn collapsed_task_text(group: &str, done: usize, all: usize) -> String {
+    // Rounded down, so the bar fills only once every task is archived.
+    let filled = (done * BAR_CELLS).checked_div(all).unwrap_or(0);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(BAR_CELLS - filled));
+    format!("▌{group}  {bar} {done}/{all}")
+}
 
 /// The lockup — the spool mark and the pixel wordmark — as half-block art, one
 /// row set per frame of the mark.
@@ -1306,7 +1332,7 @@ pub(super) fn table(
     totals: &BTreeMap<String, GroupTotal>,
     cursor: Option<&str>,
 ) -> String {
-    table_laid_out(rows, style, totals, cursor).0
+    table_laid_out(rows, style, totals, cursor, &BTreeSet::new()).0
 }
 
 /// Where [`table`]'s lines sit: the line each task row is drawn on, and the
@@ -1326,11 +1352,19 @@ pub(super) struct TableLayout {
 /// [`table`], with the [`TableLayout`] of what it drew. The layout is noted
 /// in the same loop that pushes each line, so it cannot fall out of step
 /// with a band or a total line the table draws or leaves off.
+///
+/// Every group named in `collapsed` draws one row in place of its band, its
+/// task rows and its total line — see [`collapsed_task_text`] for its TASK
+/// cell. Only the board passes any: [`table`], and so `queue list`, passes
+/// none, and the `no group` block is never collapsed, having no band to fold
+/// into. Each of a collapsed group's tasks is noted in the layout on that one
+/// row, so a cursor on any of them scrolls the view to it.
 pub(super) fn table_laid_out(
     rows: &[Row],
     style: Style,
     totals: &BTreeMap<String, GroupTotal>,
     cursor: Option<&str>,
+    collapsed: &BTreeSet<String>,
 ) -> (String, TableLayout) {
     let width = |of: &dyn Fn(&Row) -> usize, header: usize| {
         rows.iter().map(of).max().unwrap_or(0).max(header)
@@ -1338,7 +1372,31 @@ pub(super) fn table_laid_out(
     let total_width =
         |of: &dyn Fn(&GroupTotal) -> usize| totals.values().map(of).max().unwrap_or(0);
 
-    let id_w_natural = width(&|r| style.task_name(r).chars().count(), 4);
+    // Every collapsed group on the table, with its archived tasks and all of
+    // them, for its TASK cell.
+    let mut folded: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for row in rows {
+        if row.group() != NO_GROUP && collapsed.contains(row.group()) {
+            let (done, all) = folded.entry(row.group()).or_default();
+            *done += usize::from(row.state == State::Done);
+            *all += 1;
+        }
+    }
+
+    // Sized to fit a collapsed group's TASK text as well as every task name,
+    // so a long group name pushes PIPELINE out rather than into it. That text
+    // starts at the cursor gutter, where the `▌` sits, so it has the gutter's
+    // width more room than a name does.
+    let id_w_natural = width(&|r| style.task_name(r).chars().count(), 4).max(
+        folded
+            .iter()
+            .map(|(group, &(done, all))| {
+                let text = collapsed_task_text(group, done, all).chars().count();
+                text.saturating_sub(CURSOR_GUTTER_WIDTH)
+            })
+            .max()
+            .unwrap_or(0),
+    );
     // "PIPELINE", 8 characters — the widest thing in the column on almost
     // every board, since a project's pipeline names are usually shorter than
     // the header naming them.
@@ -1709,25 +1767,13 @@ pub(super) fn table_laid_out(
     // Every line `out` holds ends in a newline, so the count of them is the
     // index the next line pushed will have.
     let next_line = |out: &str| out.matches('\n').count();
-    let mut layout = TableLayout::default();
-    let mut band_line: Option<usize> = None;
-    let mut group: Option<&str> = None;
-    for row in rows {
-        if group != Some(row.group()) {
-            if let Some(prev) = group {
-                close_group(&mut out, prev);
-            }
-            group = Some(row.group());
-            out.push('\n');
-            band_line = (row.group() != NO_GROUP).then(|| next_line(&out));
-            band(
-                &mut out,
-                group.unwrap(),
-                group_urls.get(group.unwrap()).copied(),
-                group_after.get(group.unwrap()).copied(),
-            );
-        }
 
+    // One task's line from PIPELINE onward, after `head` — the margin, the
+    // cursor gutter and the TASK cell, which a task row and a collapsed
+    // group's row draw differently — with `next` in NEXT. A collapsed row
+    // draws its lead task's cells through this too, so they line up with
+    // the task rows around it.
+    let task_line = |row: &Row, head: String, next: &str| -> String {
         // A cell padded to its column and, for an archived row, dimmed whole
         // — `● done` reads as history next to rows still in play.
         let cell = |text: &str, width: usize| -> String {
@@ -1737,8 +1783,6 @@ pub(super) fn table_laid_out(
                 false => padded,
             }
         };
-        let id_text = clip(style.task_name(row), id_w);
-        let id_cell = cell(&id_text, id_w);
         // Always dim, on the board and nowhere else — the same `paint` every
         // other plain-text cell uses, just never conditioned on the row's
         // own state the way `cell` dims a `Done` row whole: PIPELINE reads
@@ -1788,16 +1832,7 @@ pub(super) fn table_laid_out(
         let cost = figure(row.cost.map(|usd| crate::fmt::money(Some(usd))));
         let lane_time = figure(row.lane_time.map(human_secs));
 
-        // The cursor gutter carries the mark on the row it sits on and its
-        // own blank everywhere else — see [`CURSOR_GUTTER_WIDTH`] — so a
-        // highlighted row costs the rest of the line nothing: every column
-        // still starts in the same place it would without a cursor on the
-        // board at all.
-        let cursor_gutter = match cursor == Some(row.id.as_str()) {
-            true => CURSOR_MARK,
-            false => NO_CURSOR,
-        };
-        let mut line = format!("{lead}{cursor_gutter}{id_cell}");
+        let mut line = head;
         match show_pipeline {
             true => {
                 line.push_str(GUTTER);
@@ -1827,8 +1862,8 @@ pub(super) fn table_laid_out(
 
         if show_next {
             let next = match style.clip_to {
-                Some(pane) => clip(&row.next, pane.saturating_sub(columns)),
-                None => row.next.clone(),
+                Some(pane) => clip(next, pane.saturating_sub(columns)),
+                None => next.to_string(),
             };
             let next = match row.state {
                 State::Done => style.paint(DIM, &next),
@@ -1838,11 +1873,102 @@ pub(super) fn table_laid_out(
             line.push_str(&next);
         }
         line.push('\n');
+        line
+    };
+
+    let mut layout = TableLayout::default();
+    let mut band_line: Option<usize> = None;
+    // The line a collapsed group's one row is drawn on, while the loop is in
+    // that group.
+    let mut folded_line: Option<usize> = None;
+    let mut group: Option<&str> = None;
+    for (at, row) in rows.iter().enumerate() {
+        if group != Some(row.group()) {
+            // A collapsed group closes with nothing: its total line goes
+            // with its task rows until it is expanded.
+            if let Some(prev) = group.filter(|prev| !folded.contains_key(prev)) {
+                close_group(&mut out, prev);
+            }
+            group = Some(row.group());
+            out.push('\n');
+            match folded.get(row.group()) {
+                Some(&(done, all)) => {
+                    let members: Vec<&Row> = rows[at..]
+                        .iter()
+                        .take_while(|member| member.group() == row.group())
+                        .collect();
+                    // Never `None`: `members` holds `row` itself.
+                    let lead_row = lead_task(members.iter().copied()).unwrap_or(row);
+                    // The cursor sits on a collapsed group's row while it
+                    // holds any of the group's tasks, since none of them has
+                    // a row of its own to carry the mark.
+                    let on_cursor = members
+                        .iter()
+                        .any(|member| cursor == Some(member.id.as_str()));
+                    let mark = match on_cursor {
+                        true => COLLAPSED_CURSOR_MARK,
+                        false => COLLAPSED_MARK,
+                    };
+                    // The TASK text starts at the cursor gutter, where the
+                    // band's `▌` is, so it gets the gutter's room on top of
+                    // TASK's own, and clips the way a task name does.
+                    let room = CURSOR_GUTTER_WIDTH + id_w;
+                    let text = clip(&collapsed_task_text(row.group(), done, all), room);
+                    let head = format!(
+                        "{mark}{}",
+                        pad(&style.paint(DIM, &text), &text, room, false)
+                    );
+                    let name = style.task_name(lead_row);
+                    let next = match lead_row.next.is_empty() {
+                        true => name.to_string(),
+                        false => format!("{name} {}", lead_row.next),
+                    };
+                    band_line = None;
+                    folded_line = Some(next_line(&out));
+                    out.push_str(&task_line(lead_row, head, &next));
+                }
+                None => {
+                    folded_line = None;
+                    band_line = (row.group() != NO_GROUP).then(|| next_line(&out));
+                    band(
+                        &mut out,
+                        group.unwrap(),
+                        group_urls.get(group.unwrap()).copied(),
+                        group_after.get(group.unwrap()).copied(),
+                    );
+                }
+            }
+        }
+        if let Some(line) = folded_line {
+            layout.tasks.push(line);
+            layout.bands.push(None);
+            continue;
+        }
+
+        let id_text = clip(style.task_name(row), id_w);
+        let id_cell = pad(&id_text, &id_text, id_w, false);
+        let id_cell = match row.state == State::Done {
+            true => style.paint(DIM, &id_cell),
+            false => id_cell,
+        };
+        // The cursor gutter carries the mark on the row it sits on and its
+        // own blank everywhere else — see [`CURSOR_GUTTER_WIDTH`] — so a
+        // highlighted row costs the rest of the line nothing: every column
+        // still starts in the same place it would without a cursor on the
+        // board at all.
+        let cursor_gutter = match cursor == Some(row.id.as_str()) {
+            true => CURSOR_MARK,
+            false => NO_CURSOR,
+        };
         layout.tasks.push(next_line(&out));
         layout.bands.push(band_line);
-        out.push_str(&line);
+        out.push_str(&task_line(
+            row,
+            format!("{lead}{cursor_gutter}{id_cell}"),
+            &row.next,
+        ));
     }
-    if let Some(last) = group {
+    if let Some(last) = group.filter(|last| !folded.contains_key(last)) {
         close_group(&mut out, last);
     }
     (out, layout)
