@@ -121,7 +121,7 @@ a quiet lane is asked to report after "dispatch.lane_quiet".
 "dispatch.autofocus_panes" raises a pane that needs you.
 "dispatch.lane_layout = tabs" gives each step its own tab.
 "dispatch.tips = false" hides these tips.
-"unattended.enabled" hands blocked tasks to an agent.
+"unattended.blocked_model" picks the model that clears blocked tasks.
 "unattended.max_output_tokens" caps a run's output tokens.
 "unattended.max_cost_usd" caps what a run may spend.
 "housekeeping.update_check" tells you about new releases.

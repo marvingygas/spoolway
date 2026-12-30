@@ -284,7 +284,6 @@ tips = true                  # false draws no tip row at the foot of the dispatc
 add_dirs = []                # extra folders given to every claude and codex lane as --add-dir
 
 [unattended]
-enabled = false              # read by doctor; every run is unattended
 max_output_tokens = 0        # output-token ceiling for a run with nobody watching; 0 is none
 max_cost_usd = 0.0           # dollar ceiling for the same run; 0 is none
 blocked_agent = "claude"     # who staffs `blocked` when nobody is at the keyboard

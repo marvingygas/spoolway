@@ -96,7 +96,6 @@ works "and the task finished, archived out of the queue" \
 # unblocker once. The stand-in unblocker passes without putting it back, so the
 # same hold met again, in an unattended run, parks the task on `paused` and
 # starts no second unblocker: nothing else bounds the laps.
-must "the run is unattended" "$SPOOLWAY" config set unattended.enabled true
 must "and its unblocker is the stand-in" "$SPOOLWAY" config set unattended.blocked_agent pi
 task_doc "$LIVE/strayed.md" strayed "$BODY" "group: live2" \
   "gate_at: document"

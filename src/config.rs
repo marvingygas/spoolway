@@ -1852,7 +1852,7 @@ pub(crate) fn keep_finished_lanes_note(
 /// Two groups. `dispatch.interval`, `issue_tracking.on_fail` and
 /// `unattended.enabled` are retired hard enough that `DispatchConfig`,
 /// [`IssueTrackingConfig`] and [`UnattendedConfig`]'s own
-/// `deny_unknown_fields` refuses a file that still names either, rather than
+/// `deny_unknown_fields` refuses a file that still names one of them, rather than
 /// quietly dropping it the way every other retired key does — on purpose, so
 /// a project only discovers a key is gone the moment something tries to read
 /// it. The other group is every key [`unknown_keys`] finds inside a table
@@ -2212,11 +2212,11 @@ impl Config {
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
                 // `dispatch.interval`, `issue_tracking.on_fail` and
-                // `unattended.enabled` fail every caller outright otherwise — see `strip_refused_keys`'s
-                // own doc — so this strips them before the struct ever sees
-                // the file, and the notices it returns say so, naming
-                // `spoolway sync` as the one command that writes the key
-                // away for good.
+                // `unattended.enabled` fail every caller outright otherwise
+                // — see `strip_refused_keys`'s own doc — so this strips them
+                // before the struct ever sees the file, and the notices it
+                // returns say so, naming `spoolway sync` as the one command
+                // that writes the key away for good.
                 let (stripped, mut notices) = strip_refused_keys(&raw, &path)?;
                 let mut config: Config = toml::from_str(&stripped)
                     .with_context(|| format!("parsing {}", path.display()))?;

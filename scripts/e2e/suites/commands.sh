@@ -1015,7 +1015,7 @@ says "and its briefing says the worktree is not clean" \
   "its changes are" "$SPOOLWAY" prompt contract --pipeline default
 
 # One mode only: no line names a mode, and `--block` carries the unblocker
-# text whatever `unattended.enabled` says.
+# text.
 silent_about "prompt contract names no mode line under section 2" \
   "The mode is the one" "$SPOOLWAY" prompt contract --pipeline default
 silent_about "prompt contract names no mode line under section 6" \

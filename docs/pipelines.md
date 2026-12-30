@@ -233,7 +233,7 @@ end a command's count the way the dispatcher does when that command passes.
 ## Unattended runs
 
 Every run is unattended. A task that blocks lands on `blocked`, and a lane is started there to
-clear it. `spoolway dispatch` takes no flag for this, and `unattended.enabled` does not change it.
+clear it. `spoolway dispatch` takes no flag for this, and no setting changes it.
 A [reload](dispatcher.md#reloading) does not restart the count of `max_output_tokens` and
 `max_cost_usd`.
 
