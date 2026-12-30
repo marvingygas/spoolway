@@ -12251,9 +12251,18 @@ pub(crate) fn reset_for_reuse(name: &str, doc: &str) -> Result<String> {
         let Some(key_str) = key.as_str() else {
             continue;
         };
+        // A retired key has no typed field any more, so it lands in `extra`
+        // like a project's own metadata. It is dropped here all the same:
+        // this text is written to a routine file without passing through
+        // `parse_submission`, which is what strips it elsewhere.
+        let retired = crate::task::RETIRED_PARK_KEYS
+            .iter()
+            .chain(crate::task::RETIRED_HOOK_KEYS)
+            .any(|retired| *retired == key_str);
         let keep = AUTHORED_FIELDS.contains(&key_str)
             || (front.extra.contains_key(key_str)
-                && !DROPPED_PASSTHROUGH_FIELDS.contains(&key_str));
+                && !DROPPED_PASSTHROUGH_FIELDS.contains(&key_str)
+                && !retired);
         if keep {
             kept.insert(key.clone(), val.clone());
         }
@@ -33147,6 +33156,18 @@ body\n";
             assert_eq!(reset, doc);
         }
 
+        /// A task file written by an older spoolway may carry `hook_skipped:`,
+        /// and a routine saved from it must not copy the key along: the
+        /// reset text is written to the routine file as it is.
+        #[test]
+        fn a_retired_key_is_not_carried_into_the_reset() {
+            let doc = task_text("old", "hook_skipped: done\nparked_at: 5\ngroup: g\n", BODY);
+            let reset = reset_for_reuse("old.md", &doc).unwrap();
+            assert!(!reset.contains("hook_skipped"), "{reset}");
+            assert!(!reset.contains("parked_at"), "{reset}");
+            assert!(reset.contains("group: g"), "{reset}");
+        }
+
         /// `parse_submission` refuses `STAMPED_DOC` outright, over `stage:`
         /// — the exact refusal a re-used queued or archived task hits
         /// today. Resetting it first is what lets it reach `parse_submission`
@@ -33220,10 +33241,9 @@ body\n";
     }
 
     /// A hook-paused task carried back to pending loses `hook_paused:`,
-    /// `missing_start_branch:`, a skipped hook's `hook_skipped:` from an older
-    /// spoolway, and its
-    /// hook run files, so queuing it again fires the hooks over instead of
-    /// reading the old exit codes.
+    /// `missing_start_branch:`, a `hook_skipped:` left by an older spoolway,
+    /// and its hook run files, so queuing it again fires the hooks over
+    /// instead of reading the old exit codes.
     #[test]
     fn queue_unqueue_forgets_hook_state_of_the_old_run() {
         let (repo, _root_guard) = fixture("queue-unqueue-hook-state");

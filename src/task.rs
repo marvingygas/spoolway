@@ -1118,12 +1118,12 @@ impl Task {
         let mut front: Frontmatter =
             serde_norway::from_str(yaml).context("frontmatter is not valid task YAML")?;
 
-        // The quota-and-usage-limit park's five fields have no struct home
-        // any more, so a file that still carries one lands here — in
-        // `extra`, the catch-all every other unrecognised key survives a
-        // rewrite through. These do not get that mercy: they are retired,
-        // not merely unread, so a save must drop them rather than round-trip
-        // them forever.
+        // The quota-and-usage-limit park's five fields and the skipped-hook
+        // mark have no struct home any more, so a file that still carries one
+        // lands here — in `extra`, the catch-all every other unrecognised
+        // key survives a rewrite through. These do not get that mercy: they
+        // are retired, not merely unread, so a save must drop them rather
+        // than round-trip them forever.
         for key in RETIRED_PARK_KEYS.iter().chain(RETIRED_HOOK_KEYS) {
             front.extra.remove(*key);
         }

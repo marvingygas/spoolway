@@ -3906,8 +3906,8 @@ pub(crate) fn carry_to_pending(repo: &Repo, task: &crate::task::Task) -> Result<
             }
         }
         // The dispatcher's records of why it paused this task. They describe
-        // the run being left behind, and a copy that kept `hook_paused` would be sent straight to `done` by its
-        // first `resume`.
+        // the run being left behind, and a copy that kept `hook_paused` would
+        // be sent straight to `done` by its first `resume`.
         map.remove("hook_paused");
         map.remove("hook_error");
         map.remove("missing_start_branch");
