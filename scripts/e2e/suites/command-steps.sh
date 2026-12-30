@@ -514,8 +514,8 @@ fi
 # On `blocked`, so the dispatcher has nothing left to do for this step for the
 # rest of the run — this is what "the run ends" means for a step that can never
 # launch: not the process exiting, but the retry loop itself stopping rather
-# than spending another pass on the same dead end. A few more passes with the obstruction still in place, and
-# neither the count nor the reason moves again.
+# than spending another pass on the same dead end. A few more passes with the
+# obstruction still in place, and neither the count nor the reason moves again.
 sleep 3
 counter "further passes spend nothing more on it — the count does not move" \
   launch_failures launchfail 3 $SPOOLWAY_PROJECT_HOME/queue/cant-launch.md
