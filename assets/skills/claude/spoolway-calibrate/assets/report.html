@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>[[report-date]] — calibration</title>
+<title>Calibration [[report-date]]</title>
 
 <style>
 :root {
@@ -607,7 +607,7 @@ td.mono { font-family: var(--mono); font-size: .85rem; white-space: nowrap; }
     var svg = el('svg', { 'class': 'chart', viewBox: '0 0 120 40', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, null, true);
     var series = nums(t.series);
     if (series.length < 2) {
-      emptyLine(svg, 0, 120, 20);
+      emptyLine(svg, 40, 80, 20);
     } else {
       var pts = points(series, 0, 120, 6, 34).map(function (p) { return p[0] + ',' + p[1]; }).join(' ');
       svg.appendChild(el('polyline', { 'class': 'line ' + (t.tone === 'bad' ? 'up' : 'b2'), points: pts }, null, true));
@@ -645,7 +645,7 @@ td.mono { font-family: var(--mono); font-size: .85rem; white-space: nowrap; }
     var svg = el('svg', { 'class': 'chart', viewBox: '0 0 200 110', role: 'img', 'aria-label': p.name + ': USD per point over time' }, null, true);
     var series = nums(p.series);
     if (series.length < 2) {
-      emptyLine(svg, 10, 190, 43);
+      emptyLine(svg, 70, 130, 43);
       svg.appendChild(el('text', { x: 10, y: 104 }, 'not enough runs yet', true));
     } else {
       var xs = points(series, 10, 190, 14, 72);

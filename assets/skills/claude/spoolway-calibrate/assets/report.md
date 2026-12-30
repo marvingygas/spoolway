@@ -41,7 +41,8 @@ stays a count. Never write a raw total of dollars or tokens.
 
 ## The head slots
 
-- `<title>` and the rail's slug: the report date, `YYYY-MM-DD`, the same text twice.
+- `<title>` and the rail's slug: the report date, `YYYY-MM-DD`. The title reads "Calibration
+  <date>" and the slug is the date alone.
 - The path line: the absolute path the page is written to.
 - The meta line: where the findings start, where the trends start, and how many tasks were
   counted. It reads like "spoolway · findings from every run since the last report on 2026-12-16
@@ -140,8 +141,10 @@ Write one `change-row` for each finding that was applied. Each row has:
   sentence gives the numbers since the change, divided by complexity, and says what the next
   report should check.
 
-On a first run, or when nothing was applied, delete the table and write one sentence in its
-place: "No earlier report." or "Nothing from the last report was applied."
+On a first run there is no earlier report. Delete the heading sentence and the table, and write
+one sentence in their place: "No earlier report." When there was an earlier report but nothing
+was applied, keep the heading sentence, delete the table, and write "Nothing from the last
+report was applied."
 
 ## The Findings section
 
