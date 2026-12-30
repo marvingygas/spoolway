@@ -191,7 +191,8 @@ Which project does it file into?
 ```
 
 `--provider` becomes the project's one agent profile. Every pipeline step runs on it. Model
-and effort are left blank on every step, and you fill them in before dispatching. With `claude`,
+and effort are left blank on every step, and so is `unattended.blocked_model`. Fill them in before
+dispatching. With `claude`,
 `config.toml` also gets a commented `[models."claude-*"]` example with `prompt_cache_ttl = "1h"`.
 With `codex`, it gets the same comment for `[models."gpt-*"]`. With `pi`, it gets no example.
 
