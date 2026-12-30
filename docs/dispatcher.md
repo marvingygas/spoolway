@@ -405,17 +405,25 @@ When the group has an issue behind it, the group name is a link to that issue. A
 first task stacks onto another group's own last task reads `▌<group>  after <group>`. See
 [Stacking one group on another](tasks.md#stacking-one-group-on-another).
 
-`←` collapses the cursor's group into one row, such as `▹▌checkout  ██░░░░ 1/3`. TASK holds the
-group's name, a six-cell bar and its done tasks out of all of them. Every other cell is the lead
-task's own, figures included, and NEXT starts with the lead task's name. The lead task is the
-first one waiting on a person (paused, blocked, `hook_failed` or `prompt`), else the first
-running one, else the first queued one. The group's total line and any `after <group>` are not
-drawn while it is collapsed. The `▌` stays in the column an open group's line uses, with `▹` in
-front of it, or `▸` while the cursor is on the row. The row has no task of its own, so `o`, `r`,
-`f` and `k` do nothing on it, and their pairs and the task panel are left off. A collapsed group
-stays collapsed, however its tasks move, until `→` on its row expands it with the cursor on its
-first task. The `no group` block cannot be collapsed. Collapsed groups last as long as the board
-runs. `spoolway queue list` always prints every row.
+`←` collapses the cursor's group into one row, such as `▹▌checkout  ██░░░░ 1/3`. `→` on that row
+expands the group again, with the cursor on its first task. The `no group` block cannot be
+collapsed. Collapsed groups last as long as the board runs.
+
+| Cell of the collapsed row | What it shows |
+|---|---|
+| TASK | `▌<group>`, a six-cell bar, and the group's archived tasks out of all of them |
+| PIPELINE, STEP, STATE and the figures | The lead task's own |
+| NEXT | The lead task's name, then the lead task's own NEXT |
+
+The lead task is the first one waiting on a person (paused, blocked, `hook_failed` or `prompt`).
+If none waits, it is the first running one. If none runs, it is the first queued one.
+
+The group's total line and any `after <group>` are not drawn while it is collapsed. The `▌` sits
+in the column an open group's line uses. `▹` stands in front of it, or `▸` while the cursor is on
+the row. A collapsed group stays collapsed, however its tasks move, until `→` expands it.
+
+The row has no task of its own. `o`, `r`, `f` and `k` do nothing on it. Their pairs are left off
+the key line, and the task panel is not drawn. `spoolway queue list` always prints every row.
 
 ### A full board
 
