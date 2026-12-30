@@ -11167,8 +11167,8 @@ mod tests {
             )
         });
 
-        let lock = crate::lock::Lock::acquire(&from_home.join(crate::lock::LOCK_FILE), None)
-            .unwrap();
+        let lock =
+            crate::lock::Lock::acquire(&from_home.join(crate::lock::LOCK_FILE), None).unwrap();
         let err =
             crate::platform::test_home::with_home(&home, || move_clone(&root_a, &to_name, None))
                 .unwrap_err();

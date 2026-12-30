@@ -665,9 +665,8 @@ pub fn doctor(
         },
     ));
     report.record_all(agent_checks(repo, pipelines, &config));
-    // The mode a live `--unattended` run holds, else the config's own: the
-    // `blocked` step is judged for the mode that will staff it, and no other
-    // check here reads the flag.
+    // The mode every run holds: the `blocked` step is judged for the mode that
+    // will staff it.
     let unattended = repo.unattended();
     report.record_all(model_health_checks(pipelines, &config, unattended));
     report.record_all(unrouted_model_notes(pipelines, &config));

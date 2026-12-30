@@ -201,12 +201,8 @@ pub fn contract(repo: &Repo, pipelines: &Pipelines, args: &PromptContractArgs) -
         }
     }
 
-    // The mode `unattended.enabled` sets, on purpose and not the mode of a
-    // dispatcher that happens to be running: `Repo::unattended` would read a
-    // live run's own mode from its lock, and the same command would then
-    // print different text depending on whether one is up. A lane launched
-    // by `dispatch --unattended` or `--attended` against a different
-    // setting reads the other `--block` text, so the mode is named below.
+    // The mode `unattended.enabled` sets, so the text names the mode the
+    // contract is rendered for.
     let unattended = repo.config.unattended.enabled;
     let mode = if unattended { "unattended" } else { "attended" };
 

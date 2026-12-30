@@ -2538,7 +2538,11 @@ mod tests {
     fn dispatch_has_no_mode_flags() {
         for flag in ["--unattended", "--attended"] {
             let err = Cli::try_parse_from(["spoolway", "dispatch", flag]).unwrap_err();
-            assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{flag}");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
             assert_eq!(err.exit_code(), 2, "{flag}");
             assert!(err.to_string().contains(flag), "{err}");
         }

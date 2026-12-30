@@ -733,8 +733,7 @@ mod tests {
     #[test]
     fn a_reload_with_no_blocked_model_is_refused_whatever_enabled_says() {
         for enabled in [false, true] {
-            let (mut repo, mut held, _root, _lock) =
-                served_project("reload-blank-model", "build");
+            let (mut repo, mut held, _root, _lock) = served_project("reload-blank-model", "build");
             let mut edited = repo.config.clone();
             edited.unattended.enabled = enabled;
             edited.unattended.blocked_model = " ".to_string();

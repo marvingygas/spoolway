@@ -924,10 +924,7 @@ mod tests {
         config.save(&repo.root).unwrap();
         assert_eq!(
             config_changed_since_start(&repo),
-            [
-                "unattended.blocked_model",
-                "unattended.blocked_session"
-            ]
+            ["unattended.blocked_model", "unattended.blocked_session"]
         );
 
         drop(lock);

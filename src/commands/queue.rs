@@ -33346,8 +33346,7 @@ body\n";
         let before = std::fs::read_to_string(&task.path).unwrap();
 
         for held in [false, true] {
-            let _lock =
-                held.then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
+            let _lock = held.then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
             let (result, said) = unqueue_said(&repo, &pipelines, "solo");
             let err = format!("{:#}", result.unwrap_err());
             assert_eq!(

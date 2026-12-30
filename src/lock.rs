@@ -1597,16 +1597,13 @@ mod tests {
         let (path, _dir) = scratch("dead-claim");
         std::fs::write(&path, "0\n").unwrap();
         std::fs::write(path.with_file_name("dispatch.pid.reap"), "0\n").unwrap();
-        Lock::acquire(&path, None)
-            .expect("a dead reaper's claim kept the stale lock in place");
+        Lock::acquire(&path, None).expect("a dead reaper's claim kept the stale lock in place");
     }
 
     /// However many waiters judge a crashed dispatcher's lock stale, at most one holds it.
     #[test]
     fn a_crashed_dispatchers_lock_is_taken_over_by_only_one_waiter() {
-        stale_lock_has_one_taker("stale-race-lock", LOCK_FILE, |p| {
-            Lock::acquire(p, None)
-        });
+        stale_lock_has_one_taker("stale-race-lock", LOCK_FILE, |p| Lock::acquire(p, None));
     }
 
     /// However many waiters judge a crashed task lock stale, at most one holds it.

@@ -162,7 +162,10 @@ must "the bottom of the stack" "$SPOOLWAY" queue add --from "$LIVE/base.md"
 task_doc "$LIVE/top.md" top "$BODY" "group: live" \
   "depends_on: [base]"
 # Every run is unattended, so the failing `handover` below starts an unblocker
-# lane. It hangs, which keeps the task at `blocked` for the checks to read.
+# lane. It hangs, which keeps the task at `blocked` for the checks to read;
+# the `pi` stand-in is the one that hangs on that file, and `claude`'s passes.
+must "the unblocker is the stand-in that honours the hang file" \
+  "$SPOOLWAY" config set unattended.blocked_agent pi
 echo hang > "$CTL/top.blocked"
 must "the task above it" "$SPOOLWAY" queue add --from "$LIVE/top.md"
 
@@ -400,6 +403,7 @@ has "and the task's Status Log says why it walked past" \
 # reaches `base` (it depends on it), so the wrong order given below —
 # `base` before `top` — is exactly what `check_dependencies_set` has to
 # reorder for this to mean anything.
+echo hang > "$CTL/apex.blocked"
 task_doc "$LIVE/apex.md" apex "$BODY" "group: live" \
   "depends_on: [base, top]"
 must "a third task naming both parents, in either order" \

@@ -115,6 +115,9 @@ unblocker_hangs() {
   local id
   for id in "$@"; do echo hang > "$CTL/$id.blocked"; done
 }
+# The `pi` stand-in is the one that hangs on that file; `claude`'s passes.
+must "the unblocker is the stand-in that honours the hang file" \
+  "$SPOOLWAY" config set unattended.blocked_agent pi
 
 # The pristine pipeline, kept so each case below can put back whatever it
 # edited. Every case works by writing a step into the shipped file the way a
@@ -2004,8 +2007,8 @@ fi
 has "the Status Log names the gate and the laps" \
   "\`gate\` still fails after 3 unblocker laps — parked on \`paused\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
-counter "three laps were handed back towards the gate, not a fourth" \
-  steps "blocked->gate" 3 $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
+counter "three laps were handed back to the agent behind the gate, not a fourth" \
+  steps "blocked->e2e" 3 $SPOOLWAY_PROJECT_HOME/queue/gated-stage.md
 
 # The direct shape: the command is the step the unblocker names.
 forget gated-stage

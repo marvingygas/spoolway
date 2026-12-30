@@ -14444,7 +14444,9 @@ mod tests {
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml)
             .expect("a cycle bounded only on a skippable step is a valid pipeline");
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), staffed(pipeline));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         let path = add_task_with_worktree(&repo, "demo", "b");
         let mut task = reload(&path);
         task.front.skip = vec!["a".into()];
@@ -14483,7 +14485,9 @@ mod tests {
              on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), staffed(pipeline));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         let path = add_task_with_worktree(&repo, "demo", "b");
         let mut task = reload(&path);
         task.front.skip = vec!["a".into()];
@@ -14756,7 +14760,9 @@ mod tests {
              - id: closeout\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), staffed(pipeline));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -14769,7 +14775,9 @@ mod tests {
              - id: closeout\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), staffed(pipeline));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -15222,7 +15230,9 @@ mod tests {
              - id: work\n    run: x\n    on_pass: done\n";
         let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert("default".into(), staffed(pipeline));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         pipelines
     }
 
@@ -20104,7 +20114,10 @@ mod tests {
             flat.contains("An unblocker lane picks it up next."),
             "{written}"
         );
-        assert!(!flat.contains("goes up to a person, or to a stronger agent."), "{written}");
+        assert!(
+            !flat.contains("goes up to a person, or to a stronger agent."),
+            "{written}"
+        );
     }
 
     /// `blocked` is told the fix is its own job, in every project, whatever
@@ -25784,7 +25797,9 @@ mod tests {
         let mux = FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Working)]);
         let mut pipelines = session_pipelines();
         let default = pipelines.pipelines.remove("default").unwrap();
-        pipelines.pipelines.insert("default".into(), staffed(default));
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(default));
         Dispatcher::new(&repo, &pipelines, &mux)
             .pass(&mut || {})
             .unwrap();

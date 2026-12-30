@@ -18627,8 +18627,8 @@ mod tests {
             add(&repo, "profile", &["sessions"], None);
             add(&repo, "settings", &["profile"], None);
             let worktree = paused_in_worktree(&repo, "sessions");
-            let _held = dispatching
-                .then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
+            let _held =
+                dispatching.then(|| crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap());
 
             let mut board = Board::for_test();
             board.cursor = Some("sessions".into());

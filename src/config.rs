@@ -893,20 +893,19 @@ impl Default for DispatchConfig {
 }
 
 /// Tab 1½ — everything that means something only in an unattended run:
-/// `spoolway dispatch --unattended`, or this table's own [`Self::enabled`]
-/// left on so every run is one. Split out of [`DispatchConfig`] because every
+/// every `spoolway dispatch` run is one, whatever this table's own
+/// [`Self::enabled`] says. Split out of [`DispatchConfig`] because every
 /// other key there applies whether or not a person is watching, and these
 /// three — plus the five below, still unread — do not.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnattendedConfig {
-    /// Whether this run stops for a person, or for nobody.
+    /// Whether this run stops for a person, or for nobody. Nothing reads it to
+    /// decide that any more: every run stops for nobody, whatever this says.
     ///
-    /// Off, a task that cannot go on parks on `blocked`, its pane is kept, you
-    /// are told, and `spoolway resume` resumes it. On, there is nobody to park
-    /// in front of. Where a lane staffs `blocked` — the normal case, since
-    /// every loaded pipeline gets one — the task goes there and the unblocker
-    /// answers it; leaving `blocked` by any road starts every step's `loop:`
+    /// There is nobody to park a task in front of. Where a lane staffs
+    /// `blocked` — the normal case, since every loaded pipeline gets one — the
+    /// task goes there and the unblocker answers it; leaving `blocked` by any road starts every step's `loop:`
     /// count again, so a spent limit never stops the run. Only where nothing
     /// staffs `blocked` does every road to it instead resume the lane that hit
     /// it — on a `session: true` step the same session, the blocker in its
@@ -916,7 +915,7 @@ pub struct UnattendedConfig {
     /// the person. A task never sits on `blocked` in that case, so no count is
     /// reset and nothing this resumes hands any budget back.
     ///
-    /// Two things stop meaning anything with it on, because both exist only to
+    /// Two things mean nothing in a run, because both exist only to
     /// hand a decision to somebody who is not there: a `loop` whose exit
     /// resolves to `blocked` — the run answers its own exit by resuming itself
     /// straight back onto the spent step, so `apply_loop_budget` skips the
@@ -938,9 +937,6 @@ pub struct UnattendedConfig {
     /// of the two says stop, and in an unattended run nobody is watching to
     /// say it.
     ///
-    /// Off by default, and a per-run decision as much as a per-project one:
-    /// `spoolway dispatch --unattended` is the overnight run, `--attended` the
-    /// one you sit with, without either editing this file.
     pub enabled: bool,
 
     /// Output tokens one unattended run may spend before the dispatcher stops
@@ -1021,10 +1017,10 @@ pub struct UnattendedConfig {
     /// [`Self::blocked_agent`].
     ///
     /// Blank is allowed here — a blank config still has to load, so
-    /// `spoolway config set` can be used to fix it — but blank and
-    /// `unattended.enabled = true` together refuse to start a run: an
-    /// unattended run with nothing to clear a block is a run that cannot
-    /// finish once one lands. See `spoolway dispatch` and `spoolway doctor`.
+    /// `spoolway config set` can be used to fix it — but a blank one
+    /// refuses to start a run, and to reload one: an unattended run with
+    /// nothing to clear a block is a run that cannot finish once one lands.
+    /// See `spoolway dispatch` and `spoolway doctor`.
     pub blocked_model: String,
 
     /// How hard that model thinks, staffing `blocked`. See

@@ -759,8 +759,7 @@ impl ConfigWatch {
 /// their new value at once: `unattended.blocked_agent`, `blocked_model`,
 /// `blocked_prompt`, `blocked_effort` and `blocked_session` are baked into
 /// the pipelines when they load, so only a reload or a restart brings them
-/// in; `unattended.enabled` is written into the lock, so only a reload or a
-/// restart changes the run's mode; `SPOOLWAY_TEST_BACKEND` picks the multiplexer once, from the
+/// in; `SPOOLWAY_TEST_BACKEND` picks the multiplexer once, from the
 /// environment the dispatcher started with, and only a restart changes it.
 fn reload_config(
     live: &mut Repo,
@@ -1117,8 +1116,8 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 /// `pipeline_graph_checks`) already lands under `settings`, since both read
 /// the same string. That note still fires on `config.unattended.enabled`
 /// alone. The `blocked` step's unblocker prompt and compaction pairing are
-/// judged for `unattended`, the mode the run settled on, so a `--unattended`
-/// flag with the config setting left off sees them.
+/// judged for `unattended`, which is always true here, so every run sees
+/// them.
 ///
 /// `Ok(true)` to go on and start the run, `Ok(false)` only for `esc`.
 /// After [`overrides_gate`], and — like it — before `Lock::acquire`: `esc`
@@ -2292,8 +2291,7 @@ mod tests {
             let (mut repo, _root_guard) = fixture("blank-model-refuses");
             repo.config.unattended.enabled = enabled;
             repo.config.unattended.blocked_model = String::new();
-            let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default())
-                .unwrap_err();
+            let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).unwrap_err();
             assert_eq!(
                 format!("{err:#}"),
                 "unattended.blocked_model is blank — an unattended run has nobody to clear a \
@@ -2642,8 +2640,7 @@ mod tests {
     #[test]
     fn a_screen_started_child_is_not_refused_by_its_own_parent() {
         let (repo, _root_guard) = fixture("screen-child-not-refused");
-        let _screen_lock =
-            crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
+        let _screen_lock = crate::lock::Lock::acquire(&repo.screen_lock_file(), None).unwrap();
         assert!(!already_running(&repo, true).unwrap());
         assert!(already_running(&repo, false).unwrap());
     }
@@ -3660,10 +3657,11 @@ mod tests {
         );
     }
 
-    /// The warnings screen judges the `blocked` step for the mode the run
-    /// settled on: a `--unattended` flag with `unattended.enabled` left off
-    /// names the missing unblocker prompt, and an attended run does not.
-    /// Fails if the screen reads the config's setting instead of the mode.
+    /// The warnings screen judges the `blocked` step for the mode it is
+    /// handed: an unattended run names the missing unblocker prompt even with
+    /// `unattended.enabled` left off, and a mode that is not unattended does
+    /// not. Fails if the screen reads the config's setting instead of the
+    /// mode.
     #[test]
     fn the_warnings_screen_judges_blocked_for_the_mode_the_run_settled_on() {
         let (repo, _root_guard) = fixture("warnings-settled-mode");
