@@ -809,15 +809,10 @@ impl Board {
         let Some(snapshot) = self.current.as_ref() else {
             return;
         };
-        let folded_group = self
+        self.cursor = self
             .cursor
-            .as_deref()
-            .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
-            .map(Row::group)
-            .filter(|group| *group != NO_GROUP && self.collapsed.contains(*group));
-        if let Some(group) = folded_group {
-            self.cursor = first_of_group(&snapshot.rows, group);
-        }
+            .take()
+            .map(|id| stop_of(&snapshot.rows, &self.collapsed, id));
         // What `↑`/`↓` will walk until the next reading replaces it — see
         // [`Board::drawn`].
         self.drawn = cursor_stops(&snapshot.rows, &self.collapsed);
@@ -1726,7 +1721,33 @@ impl Board {
                     .collect();
                 let next = next_cursor_after_chain(&before, &confirm.chain);
                 match self.answer_unqueue(repo, pipelines, &confirm) {
-                    Ok(()) => self.cursor = next,
+                    Ok(()) => {
+                        self.cursor = next;
+                        // The walk above went row by row, so it can land on
+                        // a task a collapsed group hides, and the chain can
+                        // take a collapsed group's first task, the one its
+                        // stop was named by. Both are worked out again over
+                        // the last reading's rows less the chain — archived
+                        // rows included, as `Board::drawn` holds them — so
+                        // `↑`/`↓` find the cursor among the stops before the
+                        // next reading lands — see [`Board::settle_cursor`].
+                        if let Some(snapshot) = self.current.as_ref() {
+                            let removed: HashSet<&str> = confirm
+                                .chain
+                                .iter()
+                                .map(|entry| entry.id.as_str())
+                                .collect();
+                            let after = snapshot
+                                .rows
+                                .iter()
+                                .filter(|row| !removed.contains(row.id.as_str()));
+                            self.cursor = self
+                                .cursor
+                                .take()
+                                .map(|id| stop_of(after.clone(), &self.collapsed, id));
+                            self.drawn = cursor_stops(after, &self.collapsed);
+                        }
+                    }
                     // The dispatch loop drops an `Err` out of `on_key`
                     // without a word, so a refused unqueue would close the
                     // panel and look like it happened. It stays open with
@@ -4232,6 +4253,24 @@ fn on_collapsed_row(rows: &[Row], collapsed: &BTreeSet<String>, id: &str) -> boo
         .is_some_and(|row| row.group() != NO_GROUP && collapsed.contains(row.group()))
 }
 
+/// The stop `id` stands on among `rows`: its own row, or, for a task a
+/// collapsed group hides, that group's first task — see [`cursor_stops`].
+/// `id` itself for a task not in `rows`, which `shift_cursor` already treats
+/// as no cursor at all.
+fn stop_of<'r>(
+    rows: impl IntoIterator<Item = &'r Row> + Clone,
+    collapsed: &BTreeSet<String>,
+    id: String,
+) -> String {
+    rows.clone()
+        .into_iter()
+        .find(|row| row.id == id)
+        .map(Row::group)
+        .filter(|group| *group != NO_GROUP && collapsed.contains(*group))
+        .and_then(|group| rows.into_iter().find(|row| row.group() == group))
+        .map_or(id, |first| first.id.clone())
+}
+
 /// The id of `group`'s first task in `rows`, the board's own order.
 fn first_of_group(rows: &[Row], group: &str) -> Option<String> {
     rows.iter()
@@ -4243,7 +4282,10 @@ fn first_of_group(rows: &[Row], group: &str) -> Option<String> {
 /// and one stop for each collapsed group, its first task standing for the
 /// whole group — the task [`Board::settle_cursor`] keeps a cursor on that
 /// group on.
-fn cursor_stops(rows: &[Row], collapsed: &BTreeSet<String>) -> Vec<String> {
+fn cursor_stops<'r>(
+    rows: impl IntoIterator<Item = &'r Row>,
+    collapsed: &BTreeSet<String>,
+) -> Vec<String> {
     let mut stops = Vec::new();
     let mut previous: Option<&str> = None;
     for row in rows {
@@ -17750,6 +17792,47 @@ mod tests {
 
         assert_eq!(board.cursor.as_deref(), Some("month-instant"));
         assert!(!repo.queue_dir().join("chain-refusals.md").exists());
+    }
+
+    /// An `unqueue` whose chain takes a collapsed group's first task leaves
+    /// the cursor on that group's row, named by the task that is now its
+    /// first, and `↓` walks on from there to the next row rather than back
+    /// to the board's first: the stops are worked out again over the rows
+    /// that stay, without waiting for the next reading.
+    #[test]
+    fn unqueueing_a_collapsed_groups_first_task_lands_on_its_row_as_a_stop() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("unqueue-collapsed-first");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "api", &[], None, Some("api"));
+        add_to(&repo, "ui-shell", &["api"], None, Some("ui"));
+        add_to(
+            &repo,
+            "ui-forms",
+            &["ui-shell"],
+            Some("implement"),
+            Some("ui"),
+        );
+        add_to(&repo, "loose", &[], None, None);
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+
+        let mut board = Board::for_test();
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.cursor = Some("ui-forms".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert_eq!(board.cursor.as_deref(), Some("ui-shell"));
+
+        board.cursor = Some("api".to_string());
+        pick(&mut board, &repo, &pipelines, RowAction::Unqueue);
+        board.on_key(&repo, &pipelines, Key::Enter).unwrap();
+        assert!(!repo.queue_dir().join("ui-shell.md").exists());
+        assert_eq!(board.cursor.as_deref(), Some("ui-forms"));
+
+        board.on_key(&repo, &pipelines, Key::Down).unwrap();
+        assert_eq!(board.cursor.as_deref(), Some("loose"));
     }
 
     /// `unqueue` on the only row left clears the cursor rather than pointing it
