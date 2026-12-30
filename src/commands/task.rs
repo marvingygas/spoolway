@@ -258,7 +258,7 @@ const FIELD_SENTENCES: &[(&str, &str)] = &[
     ),
     (
         "complexity",
-        "Experimental: the planner's estimate of how complex this task is, a \
+        "The planner's estimate of how complex this task is, a \
          whole number from 1 to 100, 100 being extremely complex. There is no \
          rubric — weigh the task against the others cut beside it. Copied onto \
          every ledger row the task banks, so `spoolway eval --by task` shows it \
@@ -707,20 +707,15 @@ mod tests {
     }
 
     /// `complexity` is an optional key, and its sentence tells a planner it
-    /// is an experimental estimate on a scale whose top means extremely
-    /// complex. Fails without the key: it is in neither place.
+    /// is an estimate on a scale whose top means extremely complex. Fails
+    /// without the key: it is in neither place.
     #[test]
-    fn the_contract_lists_complexity_as_an_experimental_optional_key() {
+    fn the_contract_lists_complexity_as_an_optional_key() {
         let (repo, _root_guard) = fixture("contract-complexity");
         let contract = build_contract(&repo, &Pipelines::builtin(), &repo.root);
         assert!(contract.keys.optional.contains(&"complexity"));
         let sentence = contract.fields["complexity"];
-        for words in [
-            "Experimental",
-            "estimate",
-            "1 to 100",
-            "100 being extremely complex",
-        ] {
+        for words in ["estimate", "1 to 100", "100 being extremely complex"] {
             assert!(sentence.contains(words), "{words}: {sentence}");
         }
     }

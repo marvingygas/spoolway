@@ -125,12 +125,11 @@ pub(crate) const RETIRED_PARK_KEYS: &[&str] = &[
 pub(crate) const RETIRED_HOOK_KEYS: &[&str] = &["hook_skipped"];
 
 /// The values `complexity:` may take: the planner's estimate of how complex a
-/// task is, from 1 to 100, 100 being extremely complex. Experimental, and so
-/// carried in `extra` rather than as a typed field on [`Frontmatter`]: a
-/// typed field would stop a task file holding a quoted or fractional value
-/// from loading at all, where [`Task::complexity`] reads it as absent. A
-/// submitted task is held to this range by
-/// `commands::queue::parse_submission`.
+/// task is, from 1 to 100, 100 being extremely complex. Carried in `extra` rather
+/// than as a typed field on [`Frontmatter`]: a typed field would stop a task
+/// file holding a quoted or fractional value from loading at all, where
+/// [`Task::complexity`] reads it as absent. A submitted task is held to this
+/// range by `commands::queue::parse_submission`.
 pub(crate) const COMPLEXITY_RANGE: std::ops::RangeInclusive<u64> = 1..=100;
 
 /// `value` as a complexity, if it is a whole number within
