@@ -147,12 +147,19 @@ const SKILLS: &[Skill] = &[
         skill_md: include_str!("../assets/skills/claude/spoolway-calibrate/SKILL.md"),
         codex_skill_md: include_str!("../assets/skills/codex/spoolway-calibrate/SKILL.md"),
         pi_skill_md: include_str!("../assets/skills/pi/spoolway-calibrate/SKILL.md"),
-        // The report every run fills, so its findings table looks the same
-        // each time. The Claude copy: it names no provider's tools.
-        assets: &[(
-            "report.md",
-            include_str!("../assets/skills/claude/spoolway-calibrate/assets/report.md"),
-        )],
+        // The page every run copies and fills, and the note that says how to
+        // fill it, so each report looks the same. The Claude copy: it names no
+        // provider's tools.
+        assets: &[
+            (
+                "report.html",
+                include_str!("../assets/skills/claude/spoolway-calibrate/assets/report.html"),
+            ),
+            (
+                "report.md",
+                include_str!("../assets/skills/claude/spoolway-calibrate/assets/report.md"),
+            ),
+        ],
     },
 ];
 
@@ -648,6 +655,10 @@ mod tests {
                 skills.join("spoolway-tasks").join("SKILL.md"),
                 skills.join("spoolway-config").join("SKILL.md"),
                 skills.join("spoolway-calibrate").join("SKILL.md"),
+                skills
+                    .join("spoolway-calibrate")
+                    .join("assets")
+                    .join("report.html"),
                 skills
                     .join("spoolway-calibrate")
                     .join("assets")
