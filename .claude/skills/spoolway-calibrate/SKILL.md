@@ -79,6 +79,9 @@ Keep the report short. Present every grounded finding, wherever its fix lands. F
 state the problem, the evidence, the likely cause, and the fix. Say when the evidence is limited
 or another cause is still possible.
 
+The page `assets/report.html` ships beside this skill but this procedure does not use it yet.
+A later change moves the report onto it, and `assets/report.md` then says how to fill it.
+
 Write the report from `assets/report.md`, beside this skill: copy its shape and fill it, keeping
 its headings and its columns. The report is tables and nothing else. Print nothing above the
 first table and nothing below the last. This rule covers the findings report only. The report
