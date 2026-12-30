@@ -12,15 +12,17 @@ Then it applies the changes the person picks.
 ## 1. Find where to start
 
 1. Run `spoolway config path`. The `plans:` line is the plans folder.
-2. Take the newest `*-calibrate.html` file there. Read `"made"` in its data block. That date is
-   the start. It is not the file's own date, because a half-written report has a date too.
+2. Take the newest `*-calibrate.html` file there whose data block has `"made"`. Skip any file
+   without it, because that report was never finished. Its `"made"` date is the start.
 3. With no report, the start is the first run.
 
 ## 2. Read the runs
 
-Read every run since the start. Use real records and not memory.
+Read every run since the start for findings and verdicts. Use real records and not memory.
+The charts, the tile figures and every before and after figure need older runs too. Read them
+with the same commands and no `--since`.
 
-- `spoolway eval --by task --json --since <start>` lists every run. Use `--by step` and
+- `spoolway eval --by task --json --since <start>` lists the runs. Use `--by step` and
   `--by version` for steps and versions. `docs/eval.md` explains each column.
 - Archived task files are in the project home's `archive/`. The home is the folder above the
   `output.dir` that `spoolway task contract` prints. Read `## Status Log`, `## Handoff` and
