@@ -59,9 +59,9 @@ jobs:
         with:
           targets: ${{ matrix.target.triple }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target.triple }}
+      # No Rust build cache is restored here: a poisoned cache entry would
+      # end up inside a published binary, so releases build from a clean
+      # target directory.
 
       # Statically linked musl builds need the musl gcc wrapper for linking.
       - if: matrix.target.libc == 'musl'
