@@ -20,7 +20,6 @@
 # unattended.blocked_session              true, false            Let it continue its earlier conversation instead of starting fresh.
 # unattended.blocked_prompt               prompt name            Which prompt it is given.
 # housekeeping.update_check               true, false            Tell you when a newer spoolway release is out.
-# housekeeping.calibrate_window           time, e.g. 14d         How far back spoolway-calibrate looks at finished tasks.
 # housekeeping.retention_days             days                   Delete old logs, the problem log's old lines and temporary files after this many days. 0 = keep forever.
 # housekeeping.archive_retention_days     days                   Delete finished tasks from the archive after this many days, and the plan pages and mockup folders only they named or linked. 0 = keep forever.
 # watch.dirs                              folders                Extra folders whose agent sessions count toward this project's cost. The project folder always counts.
@@ -74,7 +73,6 @@ blocked_prompt = "unblocker"
 
 [housekeeping]
 update_check = true
-calibrate_window = "14d"
 retention_days = 30
 archive_retention_days = 30
 

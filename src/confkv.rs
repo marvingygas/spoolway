@@ -151,11 +151,6 @@ pub const REFERENCE: &[Reference] = &[
         sentence: "Tell you when a newer spoolway release is out.",
     },
     Reference {
-        key: "housekeeping.calibrate_window",
-        values: "time, e.g. 14d",
-        sentence: "How far back spoolway-calibrate looks at finished tasks.",
-    },
-    Reference {
         key: "housekeeping.retention_days",
         values: "days",
         sentence: "Delete old logs, the problem log's old lines and temporary files after this many days. 0 = keep forever.",
@@ -2213,6 +2208,7 @@ mod tests {
             "retention.days",
             "prices.max_age_days",
             "housekeeping.price_max_age_days",
+            "housekeeping.calibrate_window",
             "stack.summary.agent",
             "stack.summary.model",
             "stack.summary.effort",
@@ -2231,7 +2227,6 @@ mod tests {
         }
         for present in [
             "housekeeping.update_check",
-            "housekeeping.calibrate_window",
             "housekeeping.retention_days",
             "housekeeping.archive_retention_days",
         ] {

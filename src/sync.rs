@@ -4888,6 +4888,25 @@ mod tests {
         );
     }
 
+    /// A tracked config that still holds the retired `calibrate_window` loads,
+    /// and `sync` writes it back without the key while keeping the rest.
+    #[test]
+    fn sync_drops_the_retired_calibrate_window_key() {
+        let (repo, _root_guard) = fixture("config-retired-calibrate-window");
+        let path = crate::config::Config::path_in(&repo.root);
+        std::fs::write(
+            &path,
+            "[housekeeping]\ncalibrate_window = \"14d\"\nretention_days = 12\n",
+        )
+        .unwrap();
+
+        let mut outcomes = Vec::new();
+        config(&repo, &args(), &mut outcomes).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("calibrate_window"), "{after}");
+        assert!(after.contains("retention_days = 12"), "{after}");
+    }
+
     /// A queued task still has its own worktree cut under the old path —
     /// `sync` must name that task rather than call the old directory
     /// anybody's to remove, the same promise `doctor`'s own

@@ -125,7 +125,6 @@ a quiet lane is asked to report after "dispatch.lane_quiet".
 "unattended.max_output_tokens" caps a run's output tokens.
 "unattended.max_cost_usd" caps what a run may spend.
 "housekeeping.update_check" tells you about new releases.
-"housekeeping.calibrate_window" sets calibration's lookback.
 "housekeeping.retention_days" deletes logs past that age.
 "housekeeping.archive_retention_days" prunes old done tasks.
 "watch.dirs" adds folders whose sessions count toward cost.
