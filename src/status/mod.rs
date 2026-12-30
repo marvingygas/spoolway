@@ -415,9 +415,11 @@ pub struct Board {
     /// all.
     cursor: Option<String>,
     /// The groups `←` or `c` has collapsed into one row each, by name — see
-    /// [`view::table_laid_out`]. Held in the board's memory only, so a group
-    /// stays collapsed through every reading, however its tasks move, until
-    /// `→` or `c` expands it: one that expanded by itself as a task paused
+    /// [`view::table_laid_out`]. A copy of `collapsed-groups.json` in the
+    /// project home, read again with every new reading and written on every
+    /// change — see [`crate::collapsed_groups`] — so a group stays collapsed
+    /// through every reading and every restart, however its tasks move, until
+    /// `→` or `c` expands it, or the dispatcher drops it once it is finished: one that expanded by itself as a task paused
     /// would move rows a person was not looking at. A cursor on one of these
     /// groups always names the group's first task — see
     /// [`Board::settle_cursor`].
@@ -657,7 +659,7 @@ impl Board {
         tab_takes_enter: bool,
         snapshot: &Arc<Snapshot>,
     ) -> String {
-        self.apply(snapshot);
+        self.apply(repo, snapshot);
         let name = self.greeting_name(repo);
         let tip = self.current_tip(repo);
         let frame = paint(
@@ -751,7 +753,7 @@ impl Board {
             dispatching,
         } = phase;
         let snapshot = Arc::new(build(repo, pipelines, holder, &mut self.memory)?);
-        self.apply(&snapshot);
+        self.apply(repo, &snapshot);
         let name = self.greeting_name(repo);
         let tip = self.current_tip(repo);
         let frame = paint(
@@ -774,7 +776,7 @@ impl Board {
     /// a no-op, compared by pointer rather than by content, since two
     /// readings over an unchanged queue are allowed to agree down to the
     /// byte without this treating them as the same one.
-    fn apply(&mut self, snapshot: &Arc<Snapshot>) {
+    fn apply(&mut self, repo: &Repo, snapshot: &Arc<Snapshot>) {
         if self
             .current
             .as_ref()
@@ -782,6 +784,9 @@ impl Board {
         {
             return;
         }
+        // The file is the truth, so a group another board collapsed, or the
+        // dispatcher dropped on finishing, shows on this reading too.
+        self.collapsed = crate::collapsed_groups::load(repo);
         // Lands the cursor on the first row of the first group before the
         // very first reading this board ever draws is shown, rather than
         // leaving a person's first `↑`/`↓` press go to discover it — see
@@ -852,23 +857,40 @@ impl Board {
     /// `←`: collapse the cursor's group into one row, with the cursor on it.
     /// A no-op on the `no group` block, which has no band to fold into, and
     /// on a row already collapsed.
-    fn collapse_cursor_group(&mut self) {
+    fn collapse_cursor_group(&mut self, repo: &Repo) {
         let Some(group) = self.cursor_group() else {
             return;
         };
         if group != NO_GROUP {
-            self.collapsed.insert(group);
+            self.change_collapsed(repo, |groups| {
+                groups.insert(group.clone());
+            });
             self.settle_cursor();
+        }
+    }
+
+    /// Changes the collapsed groups through [`crate::collapsed_groups::update`],
+    /// which reads the file again first, and keeps the result as
+    /// [`Board::collapsed`]. A file that cannot be written leaves the change
+    /// in this board's memory only: the group still folds for as long as the
+    /// board is open, which beats a key that does nothing.
+    fn change_collapsed(&mut self, repo: &Repo, change: impl Fn(&mut BTreeSet<String>)) {
+        match crate::collapsed_groups::update(repo, &change) {
+            Ok(groups) => self.collapsed = groups,
+            Err(_) => change(&mut self.collapsed),
         }
     }
 
     /// `→`: expand the cursor's collapsed group again, with the cursor on its
     /// first task. A no-op on a task row, whose group is open already.
-    fn expand_cursor_group(&mut self) {
+    fn expand_cursor_group(&mut self, repo: &Repo) {
         let Some(group) = self.cursor_group() else {
             return;
         };
-        if self.collapsed.remove(&group) {
+        if self.collapsed.contains(&group) {
+            self.change_collapsed(repo, |groups| {
+                groups.remove(&group);
+            });
             if let Some(snapshot) = self.current.as_ref() {
                 self.cursor = first_of_group(&snapshot.rows, &group);
             }
@@ -884,17 +906,18 @@ impl Board {
     /// a task row moves onto its own group's collapsed row, which
     /// [`Board::settle_cursor`] sees to: left on a row the table no longer
     /// draws, it would mark nothing. A no-op on a board with no named group.
-    fn toggle_all_groups(&mut self) {
+    fn toggle_all_groups(&mut self, repo: &Repo) {
         let Some(snapshot) = self.current.as_ref() else {
             return;
         };
         match groups_folded(&snapshot.rows, &self.collapsed) {
             None => return,
-            Some(true) => self.collapsed.clear(),
+            Some(true) => self.change_collapsed(repo, BTreeSet::clear),
             Some(false) => {
                 let named = snapshot.rows.iter().map(Row::group);
                 let named = named.filter(|group| *group != NO_GROUP);
-                self.collapsed.extend(named.map(str::to_string));
+                let named: Vec<String> = named.map(str::to_string).collect();
+                self.change_collapsed(repo, |groups| groups.extend(named.iter().cloned()));
             }
         }
         self.settle_cursor();
@@ -1140,9 +1163,9 @@ impl Board {
             // cannot fail, whatever a pass is doing to the queue right now.
             Key::Up => self.cursor = shift_cursor(&self.drawn, self.cursor.as_deref(), -1),
             Key::Down => self.cursor = shift_cursor(&self.drawn, self.cursor.as_deref(), 1),
-            Key::Left => self.collapse_cursor_group(),
-            Key::Right => self.expand_cursor_group(),
-            Key::Char('c') => self.toggle_all_groups(),
+            Key::Left => self.collapse_cursor_group(repo),
+            Key::Right => self.expand_cursor_group(repo),
+            Key::Char('c') => self.toggle_all_groups(repo),
             Key::Char('o') => self.open_options(repo, pipelines)?,
             Key::Char('r') => self.resume_cursor(repo, pipelines)?,
             Key::Char('f') => self.focus_cursor(repo, pipelines)?,
@@ -12710,6 +12733,81 @@ mod tests {
         board.cursor = Some("loose".to_string());
         board.on_key(&repo, &pipelines, Key::Left).unwrap();
         assert!(board.collapsed.is_empty());
+    }
+
+    /// A collapse is written to the project home, and a board built afresh
+    /// over that file, as after spoolway restarts, draws the group collapsed.
+    /// Expanding writes the file again, and a group another board collapsed
+    /// shows on this one's next reading.
+    #[test]
+    fn collapsed_groups_are_saved_and_a_fresh_board_draws_them() {
+        use crate::screen::Key;
+
+        let (repo, _root_guard) = fixture("collapse-saved");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        add_to(&repo, "logout", &["login"], Some("implement"), Some("auth"));
+        add_to(&repo, "charge", &[], Some("implement"), Some("pay"));
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+
+        let mut board = Board::for_test();
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(crate::collapsed_groups::path(&repo))
+                .unwrap()
+                .split('"')
+                .nth(1),
+            Some("auth")
+        );
+
+        let mut restarted = Board::for_test();
+        let frame = strip(&restarted.frame(&repo, &pipelines, watching).unwrap());
+        assert!(!frame.contains("logout"), "{frame}");
+        assert!(frame.contains("charge"), "{frame}");
+
+        // The first board reads the file afresh before its own change, so
+        // the group the other board collapsed is not undone.
+        restarted.on_key(&repo, &pipelines, Key::Down).unwrap();
+        restarted.on_key(&repo, &pipelines, Key::Left).unwrap();
+        board.on_key(&repo, &pipelines, Key::Right).unwrap();
+        let saved: Vec<String> = crate::collapsed_groups::load(&repo).into_iter().collect();
+        assert_eq!(saved, ["pay"]);
+
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(frame.contains("logout"), "{frame}");
+        assert!(
+            frame.lines().any(|line| line.starts_with("▹▌pay")),
+            "{frame}"
+        );
+    }
+
+    /// A file that is missing, empty or broken never stops the board drawing.
+    #[test]
+    fn a_broken_collapsed_file_still_draws_the_board() {
+        let (repo, _root_guard) = fixture("collapse-broken-file");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        for text in [None, Some(""), Some("{broken")] {
+            let path = crate::collapsed_groups::path(&repo);
+            match text {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => drop(std::fs::remove_file(&path)),
+            }
+            let frame = strip(
+                &Board::for_test()
+                    .frame(&repo, &pipelines, watching)
+                    .unwrap(),
+            );
+            assert!(frame.contains("login"), "{text:?}\n{frame}");
+        }
     }
 
     /// `r` on a collapsed group's row resumes the task the row names, its

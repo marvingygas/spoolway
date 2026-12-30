@@ -256,6 +256,18 @@ fn run_dispatch(
     check_task_routes(pipelines, &live_tasks)?;
     check_task_bases(repo, &live_tasks)?;
 
+    // A group whose tasks are all gone, deleted by hand or archived while no
+    // dispatcher ran, must not stay collapsed in the file. Skipped while a
+    // task file fails to parse: its group is unknown, and dropping it would
+    // lose a person's collapsed group over a typo they are about to fix.
+    if live_problems.is_empty() {
+        let live: std::collections::BTreeSet<String> = live_tasks
+            .iter()
+            .filter_map(|task| task.front.group.clone())
+            .collect();
+        let _ = crate::collapsed_groups::retain_live(repo, &live);
+    }
+
     let mux = crate::mux::backend(repo)?;
     if !mux.is_available() {
         bail!("{}", mux.unavailable());

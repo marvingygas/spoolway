@@ -30754,6 +30754,30 @@ mod tests {
         assert!(repo.archive_dir().join("demo.md").exists());
     }
 
+    /// Archiving a group's last task drops the group from the collapsed-groups
+    /// file, and archiving one of several leaves it.
+    #[test]
+    fn archiving_a_groups_last_task_drops_it_from_the_collapsed_file() {
+        let (repo, _root_guard) = fixture("cleanup-collapsed-group");
+        for (id, group) in [("one", "login"), ("two", "login"), ("other", "billing")] {
+            add_task_with(&repo, id, "done", |f| f.group = Some(group.into()));
+        }
+        add_task_with(&repo, "later", "implement", |f| {
+            f.group = Some("billing".into())
+        });
+        std::fs::write(
+            crate::collapsed_groups::path(&repo),
+            "[\"billing\", \"login\"]",
+        )
+        .unwrap();
+
+        run_pass(&repo, &FakeMux::new(vec![]));
+
+        assert!(repo.archive_dir().join("two.md").exists());
+        let kept: Vec<String> = crate::collapsed_groups::load(&repo).into_iter().collect();
+        assert_eq!(kept, ["billing"], "login finished, billing has a task left");
+    }
+
     /// A blocked task a person closes with `spoolway resume --stage done` is
     /// torn down and archived by the next pass like any task that reaches
     /// `done`, and the task waiting on it is no longer held back.
