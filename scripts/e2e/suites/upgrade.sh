@@ -320,9 +320,11 @@ assert_dispatch_keys_written() {
 # own, which stays.
 assert_unattended_enabled_dropped() {
   local version=$1 section="$WORK/$1/unattended-section.toml"
-  has "the $version sync reports unattended.enabled among the retired settings it dropped" \
-    "retired setting(s) dropped:" "$WORK/$version/real.out"
-  has "and names the key" "unattended.enabled" "$WORK/$version/real.out"
+  # One line holding both: an older fixture also drops other retired keys, and
+  # the load note on stderr names `unattended.enabled` too, so two separate
+  # matches would pass without the dropped line naming it.
+  works "the $version sync reports unattended.enabled among the retired settings it dropped" \
+    grep -Eq 'retired setting\(s\) dropped:.*unattended\.enabled' "$WORK/$version/real.out"
   lacks "the $version config's reference header lost the unattended.enabled row" \
     "unattended.enabled" .spoolway/config.toml
   awk '/^\[/{in_unattended = ($0 == "[unattended]")} in_unattended' \

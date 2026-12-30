@@ -1883,8 +1883,8 @@ fn worktree_root_note(checkout: &Path, tasks: &[Task]) -> Vec<Finding> {
 }
 
 /// `pipelines are valid` and `task dependency graph` bracket one note about
-/// an unattended run with no ceiling at all — grouped together because all
-/// three read `config.unattended`, and `doctor` reports them in this order.
+/// an unattended run with no ceiling at all, and `doctor` reports the three in
+/// this order.
 fn pipeline_graph_checks(pipelines: &Pipelines, config: &Config, graph: &Graph) -> Vec<Finding> {
     let mut findings = vec![Finding::Check(
         "pipelines are valid".into(),

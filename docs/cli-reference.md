@@ -191,9 +191,9 @@ described below; the routines tab draws the routine list, see
 eval` print their usage or their tables instead.
 
 The dispatch tab runs no pass itself. `enter` starts dispatching, asking the overrides and warnings gates as popups first, each only
-when it has something to say, then spawns a `spoolway dispatch` child. The warnings gate reads the pipelines from disk
-when `enter` is pressed, so it never reports a pipeline deleted since the screen opened, and it
-does report one added since. When the pipelines on disk do not load, a popup shows the load
+when it has something to say, then spawns a `spoolway dispatch` child. The warnings gate reads
+the pipelines from disk when `enter` is pressed, so it never reports a pipeline deleted since the
+screen opened, and it does report one added since. When the pipelines on disk do not load, a popup shows the load
 error and no child starts. The moment the child starts, a `Starting
 dispatcher` popup covers the board, naming no key: `enter`, the arrow keys and every other key
 on this page still reach the board underneath it. It closes once the child's first pass is over,

@@ -3066,8 +3066,6 @@ mod tests {
     #[test]
     fn the_warnings_popup_names_no_prompt_of_a_pipeline_deleted_since_startup() {
         let (repo, _root_guard) = crate::status::testutil::fixture("shell-warnings-fresh");
-        // Guarantees the warnings gate has something to say, so nothing here
-        // reaches a start.
         let startup = Pipelines::builtin();
         let gone = startup
             .pipelines
