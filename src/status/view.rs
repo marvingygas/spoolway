@@ -6134,6 +6134,7 @@ mod tests {
             Style::board(120),
             &BTreeMap::new(),
             Some("alpha"),
+            &BTreeSet::new(),
         );
         assert_eq!(table.lines().count(), 5, "{table}");
         let shown: Vec<String> = table_window(&table, &layout, Some(0), 3, 120)

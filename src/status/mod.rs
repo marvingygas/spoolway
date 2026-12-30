@@ -8806,6 +8806,7 @@ mod tests {
             true,
             &snapshot,
             None,
+            &BTreeSet::new(),
             None,
             None,
             Some(60),
@@ -9106,7 +9107,15 @@ mod tests {
             ..Snapshot::empty()
         };
         let frame = strip(&paint(
-            &repo, &pipelines, false, true, &snapshot, None, None, None,
+            &repo,
+            &pipelines,
+            false,
+            true,
+            &snapshot,
+            None,
+            &BTreeSet::new(),
+            None,
+            None,
         ));
         assert!(!frame.contains("broken.md"), "{frame}");
         assert!(!frame.contains("default"), "{frame}");
@@ -9144,6 +9153,7 @@ mod tests {
                     ..Snapshot::empty()
                 },
                 Some("task-0"),
+                &BTreeSet::new(),
                 Some("Marvin"),
                 None,
             ));
@@ -9192,6 +9202,7 @@ mod tests {
                 ..full_board()
             },
             Some("cart-empty-state"),
+            &BTreeSet::new(),
             None,
             None,
             Some(60),
@@ -9208,6 +9219,7 @@ mod tests {
                     ..Snapshot::empty()
                 },
                 None,
+                &BTreeSet::new(),
                 None,
                 None,
             ))
@@ -9247,6 +9259,7 @@ mod tests {
                 true,
                 snapshot,
                 None,
+                &BTreeSet::new(),
                 None,
                 None,
                 Some(60),
@@ -9527,7 +9540,15 @@ mod tests {
                 .then(|| crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch));
             let draw = |snapshot: &Snapshot| {
                 strip(&paint(
-                    &repo, &pipelines, true, true, snapshot, None, None, None,
+                    &repo,
+                    &pipelines,
+                    true,
+                    true,
+                    snapshot,
+                    None,
+                    &BTreeSet::new(),
+                    None,
+                    None,
                 ))
             };
             let boards: [(&str, &dyn Fn(Waiting) -> Snapshot); 3] =
@@ -9607,7 +9628,17 @@ mod tests {
             keys: Vec::new(),
         };
         let draw = |snapshot: &Snapshot, tip: Option<crate::tips::Tip<'_>>| {
-            paint(&repo, &pipelines, true, true, snapshot, None, None, tip)
+            paint(
+                &repo,
+                &pipelines,
+                true,
+                true,
+                snapshot,
+                None,
+                &BTreeSet::new(),
+                None,
+                tip,
+            )
         };
         let boards: [(&str, &dyn Fn(Waiting) -> Snapshot); 3] =
             [("busy", &busy), ("short", &short), ("empty", &empty)];
@@ -9704,6 +9735,7 @@ mod tests {
                 board.takes_enter(true),
                 &snapshot,
                 board.cursor.as_deref(),
+                &BTreeSet::new(),
                 name.as_deref(),
                 None,
             );
@@ -9735,6 +9767,7 @@ mod tests {
                 true,
                 &snapshot,
                 Some("cart-empty-state"),
+                &BTreeSet::new(),
                 None,
                 tip,
             ))
@@ -9826,6 +9859,7 @@ mod tests {
             true,
             &snapshot,
             None,
+            &BTreeSet::new(),
             None,
             Some(tip),
         ));
@@ -13368,7 +13402,15 @@ mod tests {
         snapshot.focusable.insert(id.clone());
         let keys = |cursor: Option<&str>| {
             let frame = strip(&paint(
-                &repo, &pipelines, true, true, &snapshot, cursor, None, None,
+                &repo,
+                &pipelines,
+                true,
+                true,
+                &snapshot,
+                cursor,
+                &BTreeSet::new(),
+                None,
+                None,
             ));
             frame.lines().last().unwrap().trim().to_string()
         };
@@ -19089,6 +19131,7 @@ mod tests {
             true,
             &full_board(),
             Some(cursor),
+            &BTreeSet::new(),
             None,
             None,
             Some(height),
@@ -19455,6 +19498,7 @@ mod tests {
             true,
             &snapshot,
             Some("alpha"),
+            &BTreeSet::new(),
             None,
             None,
             Some(30),
@@ -19532,6 +19576,7 @@ mod tests {
                 true,
                 &snapshot,
                 cursor,
+                &BTreeSet::new(),
                 None,
                 None,
                 Some(30),
@@ -19559,6 +19604,7 @@ mod tests {
                 true,
                 &snapshot,
                 Some("alpha"),
+                &BTreeSet::new(),
                 None,
                 None,
                 Some(height),
