@@ -692,7 +692,6 @@ mod tests {
                 stamp
             );
             assert!(crate::pipeline_snapshot::LoadedPipelines::live(&repo).is_some());
-            assert!(repo.unattended());
         }
     }
 

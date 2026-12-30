@@ -5441,7 +5441,7 @@ fn slots_used<'a>(
         let Ok(pipeline) = pipelines.for_task(task) else {
             continue;
         };
-        if !crate::dispatch::lane_counts(task, pipeline, step_id, repo.unattended()) {
+        if !crate::dispatch::lane_counts(task, pipeline, step_id) {
             continue;
         }
         let Some(step) = pipeline.step(step_id) else {
@@ -5523,15 +5523,7 @@ fn held_slots(
         .iter()
         .map(|(step, task)| (step.as_str(), task.as_str()))
         .collect();
-    crate::dispatch::slot_holds(
-        repo,
-        pipelines,
-        repo.unattended(),
-        graph,
-        tasks,
-        &[],
-        &lane_steps,
-    )
+    crate::dispatch::slot_holds(repo, pipelines, graph, tasks, &[], &lane_steps)
 }
 
 /// The NEXT-column line for a queued task a slot hold keeps out:
@@ -6135,8 +6127,8 @@ fn rows_on(
         // Parked in front of a person, rather than a lane spoolway is about to
         // start there — the one question that decides whether a task on
         // `blocked` reads as a row like any other running step or as a wait.
-        let parked_on_blocked = task.stage() == crate::pipeline::BLOCKED
-            && !pipeline.blocked_is_staffed(repo.unattended());
+        let parked_on_blocked =
+            task.stage() == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed();
         // The step a stopped row came from, and the stage itself on every
         // other row. STEP, the arrival count and the ledger's figures all
         // read it, so a stopped row describes one step throughout.
@@ -6492,12 +6484,7 @@ fn rows_on(
                         // The dispatcher bounds this move by the
                         // destination's `loop:` too, and lands on its exit
                         // when that is spent.
-                        let to = crate::commands::budgeted_destination(
-                            pipeline,
-                            task,
-                            to,
-                            repo.unattended(),
-                        );
+                        let to = crate::commands::budgeted_destination(pipeline, task, to);
                         format!("→ {to}")
                     }
                     _ => onward(task, pipeline, &step.id, dependents),
@@ -12952,8 +12939,7 @@ mod tests {
         let current = task.stage().to_string();
         let pipeline = pipelines.for_task(&task).unwrap().clone();
         let routed =
-            crate::commands::route(&mut task, &pipeline, &current, outcome, false, None, 0)
-                .unwrap();
+            crate::commands::route(&mut task, &pipeline, &current, outcome, None, 0).unwrap();
         let now = jiff::Timestamp::now();
         let mut report = crate::task::LastReport::neutral();
         report.step = current;
@@ -13071,7 +13057,6 @@ mod tests {
                     &mut task,
                     "test",
                     "suite".into(),
-                    false,
                     &mut Vec::new(),
                 );
                 task.set_stage(&to, None);
@@ -13328,7 +13313,6 @@ mod tests {
                     &pipeline,
                     crate::pipeline::BLOCKED,
                     Outcome::Pass,
-                    true,
                     None,
                     0,
                 )

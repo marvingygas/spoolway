@@ -601,16 +601,6 @@ impl Repo {
             || message.starts_with("this checkout is in no workspace spoolway can read, and ")
     }
 
-    /// Whether work here is unattended: always. Every run stops for nobody, so
-    /// a block goes to the unblocker lane whatever `unattended.enabled` says and
-    /// whether or not a dispatcher is running.
-    ///
-    /// Still a question rather than a constant because routing, escalation, the
-    /// board, the prompts and doctor ask it and pass the answer on.
-    pub fn unattended(&self) -> bool {
-        true
-    }
-
     /// Does this repo have a remote to push to and fetch from at all?
     pub fn has_remote(&self) -> bool {
         self.git(&["remote"])
@@ -9688,22 +9678,6 @@ mod tests {
             "{said}"
         );
         assert_eq!(with.unwrap().config.agents["claude"].concurrency, 7);
-    }
-
-    /// Every run is unattended: with no dispatcher running, and with
-    /// `unattended.enabled` off in config.toml, `Repo::unattended` still says
-    /// so. Fails before the change: it answered the config's `false`.
-    #[test]
-    fn unattended_is_true_with_no_dispatcher_whatever_the_config_says() {
-        let (_origin, work, _base_guard) = fixture("unattended-always");
-        let (home, _home_guard) = scratch_home("unattended-always");
-        crate::platform::test_home::with_home(&home, || {
-            let mut repo = Repo::discover(&work).unwrap();
-            repo.config.unattended.enabled = false;
-            assert!(repo.unattended());
-            repo.config.unattended.enabled = true;
-            assert!(repo.unattended());
-        });
     }
 
     /// A `config.toml` that has gone missing is read as a broken one: the

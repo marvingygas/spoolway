@@ -667,7 +667,7 @@ pub fn doctor(
     report.record_all(agent_checks(repo, pipelines, &config));
     // The mode every run holds: the `blocked` step is judged for the mode that
     // will staff it.
-    let unattended = repo.unattended();
+    let unattended = true;
     report.record_all(model_health_checks(pipelines, &config, unattended));
     report.record_all(unrouted_model_notes(pipelines, &config));
     if let Some(sentences) = stack_deprecation(&repo.checkout, pipelines) {

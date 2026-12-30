@@ -257,17 +257,6 @@ pub fn relaunch_backoff(attempts: u32) -> Duration {
 /// somewhere.
 const RELAUNCH_SEED: Duration = Duration::from_secs(10);
 
-/// How long a launch this dispatcher never watched happen is given before
-/// the silence is read as proof of death — see the comment on
-/// [`LaneRecord::launch_grace_since`]'s own read site in `start_lanes`.
-///
-/// Ten seconds — the same figure `RELAUNCH_SEED` and [`PROBE_INTERVAL`]
-/// carry, for the same reason `RELAUNCH_SEED` is its own constant rather
-/// than a reference to either: it used to fall out of `dispatch.interval`
-/// for free ("one pass" cost about that long by default), and is now sized
-/// on its own so nothing here depends on how often a pass actually runs.
-const LAUNCH_GRACE: Duration = Duration::from_secs(10);
-
 /// A spend ceiling this run has reached, said two ways.
 #[derive(Debug, Clone)]
 pub struct Ceiling {
@@ -505,15 +494,6 @@ pub(crate) struct LaneRecord {
     /// ceiling's full hour, not whatever was left of an old one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child_since: Option<i64>,
-    /// When this dispatcher first found no record of a launch it did not
-    /// itself watch — `None` for a record made by an actual launch, which is
-    /// what tells [`LAUNCH_GRACE`] apart from a lane this dispatcher watched
-    /// die outright. Durable across a restart, the same as the rest of this
-    /// record: written to `lanes.json` the pass it is first set, and read
-    /// back from there by whichever dispatcher looks next, however long
-    /// that takes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    launch_grace_since: Option<i64>,
     /// The opening messages not yet typed into the pane, in order. Empty for
     /// every lane but one whose step lists `skills:`, or one that came up
     /// `Blocked` — see `boot_prompt` — whose whole opening waits here.
@@ -671,7 +651,6 @@ impl LaneRecord {
             person_turn_busy: false,
             kept: false,
             child_since: None,
-            launch_grace_since: None,
             opening: Vec::new(),
             verdict: None,
             task: String::new(),
@@ -926,11 +905,6 @@ pub struct Dispatcher<'a> {
     /// see [`PassMemory`]. A dispatcher built for one pass alone starts with
     /// none, so it asks everything.
     memory: PassMemory,
-    /// Whether this run stops for a person. Read off the lock when the pass is
-    /// built and carried here rather than re-read per decision, so that one
-    /// pass cannot make half its choices in each mode. A reload rewrites the
-    /// lock between passes, never during one.
-    pub(crate) unattended: bool,
     /// What each session in the usage ledger has already banked, by session
     /// id — folded once per pass out of [`Dispatcher::ledger`], rather than
     /// once per lane in [`Dispatcher::record_usage`], which used to re-read
@@ -1681,7 +1655,6 @@ impl<'a> Dispatcher<'a> {
             memory: PassMemory::default(),
             // From the lock this run already holds, so the dispatcher and every
             // lane's own `spoolway report` answer the question the same way.
-            unattended: repo.unattended(),
             usage_banked: None,
             ledger: None,
             run_window: Default::default(),
@@ -2021,7 +1994,6 @@ impl<'a> Dispatcher<'a> {
                 let holds = slot_holds(
                     self.repo,
                     self.pipelines,
-                    self.unattended,
                     &graph,
                     &tasks,
                     &archived,
@@ -2364,7 +2336,6 @@ impl<'a> Dispatcher<'a> {
                             &mut tasks[index],
                             &this_step.id,
                             destination,
-                            self.unattended,
                             &mut report.problems,
                         );
                         if destination == crate::pipeline::BLOCKED {
@@ -2461,12 +2432,10 @@ impl<'a> Dispatcher<'a> {
                         let repeated = task.body.contains(&format!("- {reason}\n"));
                         let unblocker = pipeline
                             .step(crate::pipeline::BLOCKED)
-                            .filter(|_| pipeline.blocked_is_staffed(self.unattended))
+                            .filter(|_| pipeline.blocked_is_staffed())
                             .cloned();
                         crate::commands::set_blocked_from(task, &step.id);
-                        if let (true, true, Some(unblocker)) =
-                            (repeated, self.unattended, unblocker)
-                        {
+                        if let (true, Some(unblocker)) = (repeated, unblocker) {
                             self.escalate(task, &pipeline, &unblocker, &reason, false)?;
                             report.actions.push(format!(
                                 "{}: parked at `{}` — {reason}",
@@ -2633,7 +2602,6 @@ impl<'a> Dispatcher<'a> {
                         &mut tasks[index],
                         &mut landing,
                         &step.id,
-                        self.unattended,
                         &mut report.problems,
                     );
                     let walked_past = landing.note();
@@ -2649,7 +2617,6 @@ impl<'a> Dispatcher<'a> {
                         &mut tasks[index],
                         &step.id,
                         destination,
-                        self.unattended,
                         &mut report.problems,
                     );
 
@@ -3221,7 +3188,6 @@ impl<'a> Dispatcher<'a> {
                         task,
                         crate::pipeline::QUEUED,
                         next,
-                        self.unattended,
                         &mut report.problems,
                     );
                     if next == crate::pipeline::BLOCKED {
@@ -3339,7 +3305,7 @@ impl<'a> Dispatcher<'a> {
         }
         // The other of the two ways a task waits for a person — an
         // unstaffed `blocked` waits on `spoolway resume` the same way.
-        if stage == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed(self.unattended) {
+        if stage == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed() {
             return Ok(Routed::NextTask);
         }
         // A staffed `blocked` whose stopped step the pipeline no longer has
@@ -3664,7 +3630,7 @@ impl<'a> Dispatcher<'a> {
     /// answered by another lane, not by a person, and settles like any other
     /// step.
     pub(crate) fn parked_for_a_person(&self, task: &Task) -> bool {
-        parked_for_a_person(self.pipelines, self.unattended, task)
+        parked_for_a_person(self.pipelines, task)
     }
 
     /// Add this pass's own interval to every owned lane's `busy_s`, for
@@ -5116,7 +5082,7 @@ impl<'a> Dispatcher<'a> {
             return Ok(());
         }
 
-        let nudge = crate::compose::reminder_prompt(task, pipeline, step, self.unattended);
+        let nudge = crate::compose::reminder_prompt(task, pipeline, step, true);
         if self.mux.prompt_noting_stall(&lane.name, &nudge)? {
             report.problems.push(prompt_stalled(task.id(), &step.id));
         }
@@ -5217,7 +5183,7 @@ impl<'a> Dispatcher<'a> {
         // coming to look at.
         // The exception is `blocked` itself: a silent unblocker lane has no
         // staffed step left to go back to, so it parks like any other.
-        if pipeline.blocked_is_staffed(self.unattended) && step.id != crate::pipeline::BLOCKED {
+        if pipeline.blocked_is_staffed() && step.id != crate::pipeline::BLOCKED {
             // `escalate` writes the `escalated` mark in the same save as the
             // move to `blocked`. It is what lets the board's RECENT line say a
             // lane was stopped rather than that a launch failed: both leave
@@ -5467,7 +5433,7 @@ impl<'a> Dispatcher<'a> {
             let Ok(pipeline) = self.pipelines.for_task(task) else {
                 continue;
             };
-            if !lane_counts(task, pipeline, step_id, self.unattended) {
+            if !lane_counts(task, pipeline, step_id) {
                 continue;
             }
             let Some(step) = pipeline.step(step_id) else {
@@ -5556,7 +5522,7 @@ impl<'a> Dispatcher<'a> {
             // dispatcher runs.
             let attempts = tasks[candidate.task_index].front.attempts;
             if attempts >= MAX_LAUNCHES {
-                // Unattended, the same fact gets the only answer available: try
+                // A lane that dies at launch gets the only answer available: try
                 // again, later each time. Escalating here would be worse than
                 // useless — the resume it performs zeroes `attempts` on its way
                 // through `set_stage`, so the very next pass would launch the
@@ -5569,122 +5535,26 @@ impl<'a> Dispatcher<'a> {
                 // climbs to an hour over a handful of tries regardless, not
                 // one that re-launches a dying agent as often as a pass runs
                 // if that rate ever moves.
-                if self.unattended {
-                    let wait = relaunch_backoff(attempts);
-                    let since = tasks[candidate.task_index]
-                        .front
-                        .launched_at
-                        .map(|at| now_secs().saturating_sub(at))
-                        .unwrap_or(i64::MAX);
-                    if since < wait.as_secs() as i64 {
-                        let left = crate::config::human_duration::format(Duration::from_secs(
-                            (wait.as_secs() as i64 - since).max(0) as u64,
-                        ));
-                        report.actions.push(format!(
-                            "{}: `{}` has been started {attempts} time(s) and left \
-                             nothing behind — trying again in {left}",
-                            tasks[candidate.task_index].id(),
-                            step.id,
-                        ));
-                        continue;
-                    }
-                    // Past the wait: fall through and launch, keeping `attempts`
-                    // so the next wait is longer than this one.
-                } else {
-                    // `lanes.json` is only written back at the end of a pass
-                    // — see `Dispatcher::pass` — so a dispatcher that dies
-                    // between launching a lane and finishing that pass loses
-                    // the record the very same launch just wrote. The very
-                    // next pass, from a dispatcher restarted in its place,
-                    // reads that silence exactly the way it would read a
-                    // genuinely dead launch — there is nothing left on disk
-                    // to say otherwise — and used to hand the task to a
-                    // person over a failure that never happened.
-                    //
-                    // `self.lanes` is this pass's own read of that same file,
-                    // taken fresh in `Dispatcher::new` before anything below
-                    // could have touched it: a name missing from it here is a
-                    // launch this dispatcher has not itself watched happen.
-                    // One launched by a run that watched it live and then
-                    // vanish carries a record from the pass that watched it,
-                    // so this is `false` for a launch that really did die —
-                    // which still escalates on the very pass that notices,
-                    // exactly as before.
-                    //
-                    // A wall-clock window measured against `launched_at`
-                    // used to stand here instead, and it was wrong: a real
-                    // restart lands whenever a person or an init system
-                    // notices, which is almost never inside any short window
-                    // of the launch, so a grace timed from the launch itself
-                    // never actually fired for the case it exists for — true
-                    // whatever the poll rate is set to, since a restart's own
-                    // timing has nothing to do with how often a pass runs.
-                    // What distinguishes "interrupted" from "failed" is not
-                    // how long ago the launch was — it is whether *this*
-                    // dispatcher has had a chance to look at all. So the mark
-                    // is durable rather than the timing: the first pass to
-                    // find no record marks this name seen, with its own
-                    // clock, in `self.lanes` — which `Dispatcher::pass`
-                    // writes back to `lanes.json` same as any other lane
-                    // record, surviving `prune_stale_lane_records` since the
-                    // task is still queued — so however long it takes the
-                    // next pass to land, whatever dispatcher runs it, that
-                    // mark is still there to read. [`LAUNCH_GRACE`] is timed
-                    // from *that* clock, not from the launch: a restart
-                    // finds the mark already waiting and picks the countdown
-                    // back up rather than restarting it or skipping it.
-                    //
-                    // Gated on `launched_at` being set at all:
-                    // `finish_launch_bookkeeping` never bumps `attempts`
-                    // without setting it in the same
-                    // breath, so a task that has one is, in practice, one
-                    // this dispatcher genuinely tried to launch — the case
-                    // the grace exists for. Without that gate, a task that
-                    // reaches `attempts >= MAX_LAUNCHES` some other way —
-                    // hand-edited, or carried over from a spoolway that
-                    // never wrote the field — would get a free pass with
-                    // nothing behind it to be graceful about.
-                    let lane = lane_name(&step.id, &tasks[candidate.task_index]);
-                    let marked_at = self.lanes.get(&lane).and_then(|r| r.launch_grace_since);
-                    if tasks[candidate.task_index].front.launched_at.is_some()
-                        && (!self.lanes.contains_key(&lane) || marked_at.is_some())
-                    {
-                        let since = marked_at.unwrap_or_else(now_secs);
-                        if now_secs().saturating_sub(since) < LAUNCH_GRACE.as_secs() as i64 {
-                            if marked_at.is_none() {
-                                let ledger = self.ledger();
-                                self.lanes.insert(
-                                    lane.clone(),
-                                    LaneRecord {
-                                        launch_grace_since: Some(since),
-                                        ..LaneRecord::readopted(self.repo, &lane, since, &ledger)
-                                    },
-                                );
-                            }
-                            report.actions.push(format!(
-                                "{}: `{}` has been started {attempts} time(s) and left \
-                                 nothing behind — this dispatcher never saw it launch, so \
-                                 giving it {} before asking a person",
-                                tasks[candidate.task_index].id(),
-                                step.id,
-                                crate::config::human_duration::format(LAUNCH_GRACE),
-                            ));
-                            continue;
-                        }
-                        // Past the grace: fall through and escalate below,
-                        // same as a launch this dispatcher watched die.
-                    }
-                    let reason = format!(
-                        "`{}` was started {attempts} time(s) and the task never left it — an \
-                         agent that dies at launch leaves no session to wait on, so spoolway \
-                         launches a step's lane once (max_launches) before asking a person",
-                        step.id
-                    );
-                    let task = &mut tasks[candidate.task_index];
-                    self.escalate(task, &pipeline, &step, &reason, false)?;
-                    report.actions.push(format!("{}: {reason}", task.id()));
+                let wait = relaunch_backoff(attempts);
+                let since = tasks[candidate.task_index]
+                    .front
+                    .launched_at
+                    .map(|at| now_secs().saturating_sub(at))
+                    .unwrap_or(i64::MAX);
+                if since < wait.as_secs() as i64 {
+                    let left = crate::config::human_duration::format(Duration::from_secs(
+                        (wait.as_secs() as i64 - since).max(0) as u64,
+                    ));
+                    report.actions.push(format!(
+                        "{}: `{}` has been started {attempts} time(s) and left \
+                         nothing behind — trying again in {left}",
+                        tasks[candidate.task_index].id(),
+                        step.id,
+                    ));
                     continue;
                 }
+                // Past the wait: fall through and launch, keeping `attempts`
+                // so the next wait is longer than this one.
             }
 
             let model_name = resolve_model(&step);
@@ -6181,7 +6051,6 @@ impl<'a> Dispatcher<'a> {
                             person_turn_busy: false,
                             kept: false,
                             child_since: None,
-                            launch_grace_since: None,
                             opening: started.opening,
                             verdict: None,
                             task: task.id().to_string(),
@@ -6332,7 +6201,6 @@ impl<'a> Dispatcher<'a> {
                     task,
                     &step.id,
                     destination,
-                    self.unattended,
                     &mut report.problems,
                 ),
                 Err(err) => {
@@ -6413,8 +6281,7 @@ impl<'a> Dispatcher<'a> {
     /// that had a person to stop for, and the task file recorded eight
     /// milliseconds on `blocked` between the two.
     fn queues_for_a_slot(&self, pipeline: &Pipeline, destination: &str) -> bool {
-        if destination == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed(self.unattended)
-        {
+        if destination == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed() {
             return false;
         }
         pipeline.step(destination).map(|s| s.kind()) == Some(StepKind::Agent)
@@ -7615,7 +7482,7 @@ impl<'a> Dispatcher<'a> {
             return Ok(());
         }
 
-        if self.unattended && !pipeline.blocked_is_staffed(self.unattended) {
+        if !pipeline.blocked_is_staffed() {
             let target = crate::commands::resume_target(task, pipeline);
             // The run resuming itself, not a person: the task never sits on
             // `blocked` here, so no road out of it resets the counts and the
@@ -7664,9 +7531,6 @@ impl<'a> Dispatcher<'a> {
     /// work. The ceiling is documented as the output tokens one unattended run
     /// may spend, and a lane is the only thing that run started.
     fn over_output_ceiling(&mut self) -> Option<Ceiling> {
-        if !self.unattended {
-            return None;
-        }
         let ceiling = self.repo.config.unattended.max_output_tokens;
         if ceiling == 0 {
             return None;
@@ -7712,9 +7576,6 @@ impl<'a> Dispatcher<'a> {
     /// sum rather than being estimated, the same rule `Entry::cost_usd` follows
     /// everywhere else: never invented, only read.
     fn over_cost_ceiling(&mut self) -> Option<Ceiling> {
-        if !self.unattended {
-            return None;
-        }
         let ceiling = self.repo.config.unattended.max_cost_usd;
         if ceiling <= 0.0 {
             return None;
@@ -9705,7 +9566,7 @@ fn prepare_boot(
     // pointed at the project's own file, so that spoolway's half of the system
     // prompt is unskippable — see [`system_prompt`].
     let system_prompt_text =
-        crate::compose::system_prompt(repo, task, pipeline, step, &prompt, repo.unattended())?;
+        crate::compose::system_prompt(repo, task, pipeline, step, &prompt, true)?;
     let prompt_file = write_system_prompt(repo, &name, &system_prompt_text)?;
 
     let model = resolve_model(step);
@@ -10122,11 +9983,7 @@ fn prepare_boot(
         (true, _, true) => vec![crate::compose::park_prompt(task, pipeline, escalated)],
         (true, true, false) => vec![crate::compose::carry_prompt(task, pipeline)],
         (true, false, false) => {
-            vec![crate::compose::resume_prompt(
-                task,
-                pipeline,
-                repo.unattended(),
-            )]
+            vec![crate::compose::resume_prompt(task, pipeline, true)]
         }
         // A resume that opens fresh comes back to a worktree that already
         // holds the earlier lane's work, which the new lane has no memory of.
@@ -10499,10 +10356,9 @@ pub(crate) fn lane_counts(
     task: &Task,
     pipeline: &crate::pipeline::Pipeline,
     step_id: &str,
-    unattended: bool,
 ) -> bool {
     let parked = task.stage() == crate::pipeline::PAUSED
-        || (task.stage() == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed(unattended));
+        || (task.stage() == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed());
     !parked && task.stage() == step_id
 }
 
@@ -10611,12 +10467,12 @@ fn tabs_to_sweep(
 /// [`crate::pipeline::Pipeline::blocked_is_staffed`] — because a staffed
 /// `blocked` lane is answered by another lane, not by a person, and settles
 /// like any other step.
-fn parked_for_a_person(pipelines: &Pipelines, unattended: bool, task: &Task) -> bool {
+fn parked_for_a_person(pipelines: &Pipelines, task: &Task) -> bool {
     match task.stage() {
         crate::pipeline::PAUSED | crate::pipeline::HOOK_FAILED => true,
         crate::pipeline::BLOCKED => pipelines
             .for_task(task)
-            .is_ok_and(|p| !p.blocked_is_staffed(unattended)),
+            .is_ok_and(|p| !p.blocked_is_staffed()),
         _ => false,
     }
 }
@@ -10683,7 +10539,6 @@ pub(crate) enum Cap {
 pub(crate) fn slot_holds(
     repo: &Repo,
     pipelines: &Pipelines,
-    unattended: bool,
     graph: &Graph,
     tasks: &[Task],
     archived: &[String],
@@ -10705,12 +10560,12 @@ pub(crate) fn slot_holds(
             continue;
         }
         let idle = members.iter().all(|task| {
-            !parked_for_a_person(pipelines, unattended, task)
+            !parked_for_a_person(pipelines, task)
                 && !running.iter().any(|(step, id)| {
                     *id == task.id()
                         && pipelines
                             .for_task(task)
-                            .is_ok_and(|p| lane_counts(task, p, step, unattended))
+                            .is_ok_and(|p| lane_counts(task, p, step))
                 })
         });
         if !idle {
@@ -23693,9 +23548,6 @@ mod tests {
         if let Some(at) = &mut record.quiet_since {
             *at -= how_long.as_secs() as i64;
         }
-        if let Some(at) = &mut record.launch_grace_since {
-            *at -= how_long.as_secs() as i64;
-        }
         save_lane_records(repo, &records).unwrap();
     }
 
@@ -26478,7 +26330,7 @@ mod tests {
     ) -> BTreeMap<Cap, Vec<String>> {
         let tasks = repo.tasks().unwrap();
         let graph = Graph::build(&tasks, &repo.archive_dir());
-        slot_holds(repo, pipelines, false, &graph, &tasks, &[], running)
+        slot_holds(repo, pipelines, &graph, &tasks, &[], running)
     }
 
     /// Two command steps and then an agent step. A task on `test` takes no
@@ -26748,7 +26600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_task_nobody_staffs_holds_nothing_and_a_staffed_one_holds_its_step() {
+    fn a_blocked_task_holds_the_slot_its_staffed_blocked_step_needs() {
         let (mut repo, _root_guard) = fixture("hold-blocked-staffing");
         repo.config.dispatch.priority = crate::config::Priority::Reserve;
         repo.config.agents.get_mut("pi").unwrap().concurrency = 2;
@@ -26765,14 +26617,10 @@ mod tests {
         let tasks = repo.tasks().unwrap();
         let graph = Graph::build(&tasks, &repo.archive_dir());
 
-        // Attended, a person answers a block, so the group gives its slot
-        // back; the unblocker's step would otherwise hold a slot overnight.
-        let attended = slot_holds(&repo, &pipelines, false, &graph, &tasks, &[], &[]);
-        assert!(attended.is_empty(), "{attended:?}");
-        // Unattended, the `blocked` step is staffed and the group waits on it.
-        let unattended = slot_holds(&repo, &pipelines, true, &graph, &tasks, &[], &[]);
+        // The `blocked` step is staffed, so the group waits on it.
+        let holds = slot_holds(&repo, &pipelines, &graph, &tasks, &[], &[]);
         assert_eq!(
-            unattended,
+            holds,
             BTreeMap::from([(Cap::Profile("pi".into()), vec!["cart".to_string()])])
         );
     }
@@ -26792,7 +26640,6 @@ mod tests {
         let holds = slot_holds(
             &repo,
             &pipelines,
-            false,
             &graph,
             &tasks,
             &["cart-totals".to_string()],
