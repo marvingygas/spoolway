@@ -11,7 +11,6 @@
 # dispatch.lane_layout                    panes, tabs            Show a task's steps as panes in one tab, or give each step its own tab.
 # dispatch.tips                           true, false            Show a tip on the dispatch tab's last row, changing every 30 seconds.
 # dispatch.add_dirs                       folders                Extra folders every lane of this project is given. Absolute, ~-relative or relative to the repo root.
-# unattended.enabled                      true, false            Run without a person: a blocked task goes to an agent (the unblocker) instead of waiting for you.
 # unattended.max_output_tokens            number                 Stop starting new work once an unattended run has used this many output tokens. 0 = no limit.
 # unattended.max_cost_usd                 dollars                Stop starting new work once an unattended run has spent this much. 0 = no limit.
 # unattended.blocked_agent                profile name           Which agent fixes blocked tasks in an unattended run.
@@ -62,7 +61,6 @@ tips = true
 add_dirs = []
 
 [unattended]
-enabled = true
 max_output_tokens = 10000000
 max_cost_usd = 1000.0
 blocked_agent = "claude"
