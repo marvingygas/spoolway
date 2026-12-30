@@ -323,7 +323,6 @@ ceiling.
 
 ```toml
 [unattended]
-enabled = true
 max_output_tokens = 2_000_000
 max_cost_usd = 20.0
 ```
