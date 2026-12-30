@@ -1373,6 +1373,38 @@ draws_since_waited "a newer executable on PATH asks for a restart" \
 draws_since "with the running build still the version it names" \
   "· v$RUNNING_VERSION" "$NEW_MARK"
 
+# ----------------- `r` on a collapsed group resumes the lead task its row names
+# A collapsed group has no task of its own, so `r` there acts on the lead task
+# the row draws: the first task of the group that waits on a person. `fold-a`
+# is parked by `queue pause` before the board starts dispatching, and `fold-b`
+# waits behind it, so the lead is `fold-a` and `r` has to reach it through a
+# row that names no task. The key line and the task panel must say the same
+# lead, and `f` must do nothing there.
+board_stop
+task_doc "$LIVE/fold-a.md" fold-a "$BODY" "group: fold"
+must "fold-a queues" "$SPOOLWAY" queue add --from "$LIVE/fold-a.md"
+task_doc "$LIVE/fold-b.md" fold-b "$BODY" "group: fold" "depends_on: [fold-a]"
+must "fold-b queues" "$SPOOLWAY" queue add --from "$LIVE/fold-b.md"
+must "the lead is parked before anything can start" "$SPOOLWAY" queue pause fold-a
+stage_reaches "fold-a is parked" fold-a paused 25
+board_start
+if cursor_to fold-a; then
+  press $'\x1b[D'
+  draws_now "\`←\` collapses the group into one row" "│▸▌fold" 10
+  draws_now "the key line offers \`[r] resume\` on the collapsed row" "[r] resume" 10
+  if _frame_now | grep -qF '[f] focus'; then bad "the key line draws no \`[f] focus\`"
+  else ok "the key line draws no \`[f] focus\`"; fi
+  draws_now "the task panel names the lead task" "· fold-a" 10
+  press f
+  stage_stays "\`f\` on the collapsed row does nothing" fold-a paused
+  press r
+  _fold_resumed() { [ "$(stage_of fold-a)" != paused ]; }
+  if poll_until 25 _fold_resumed; then ok "\`r\` on the collapsed row resumes its paused lead task"
+  else bad "\`r\` on the collapsed row resumes its paused lead task"; _frame_now | sed 's/^/        /'; fi
+else
+  bad "the cursor reaches the fold group's first row"
+fi
+
 # ------------------------------ `k` skips a failed hook, behind its panel
 # A task held on `hook_failed` by its `done` hook offers `[k] skip hook`, and
 # `k` opens a panel rather than skipping: `esc` there leaves the task held,
