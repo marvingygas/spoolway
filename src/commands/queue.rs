@@ -25395,13 +25395,12 @@ mod tests {
 
     /// `enter` only queues. A clean submission lands and the screen says
     /// what it queued in a popup: no overview, no overrides gate and no warnings
-    /// screen, even with `unattended.enabled` on and something to warn
-    /// about — asking those is the dispatch tab's `enter`, before it starts
-    /// a dispatcher, and this screen never starts one.
+    /// screen, even with something to warn about — asking those is the dispatch
+    /// tab's `enter`, before it starts a dispatcher, and this screen never
+    /// starts one.
     #[test]
     fn enter_only_queues_and_says_what_it_queued() {
-        let (mut repo, _root_guard) = fixture("screen-enter-only-queues");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("screen-enter-only-queues");
         write_pending(&repo, "wire", &task_text("wire", "group: one\n", BODY));
         let groups = listed(&repo);
 

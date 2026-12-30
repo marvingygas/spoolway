@@ -1156,9 +1156,9 @@ pub fn route(
     //
     // A gated *pass* never reaches here: it is turned into `paused` above,
     // before `destination` can equal `blocked`, and unattended does not
-    // change that — see `unattended.enabled`. A `--block` from a step whose
-    // only gate is `gate:` is a different report, though, and does
-    // reach this resume like any other block; a `gate:` only holds the
+    // change that — see [`crate::config::UnattendedConfig`]. A `--block` from
+    // a step whose only gate is `gate:` is a different report, though, and
+    // does reach this resume like any other block; a `gate:` only holds the
     // outcome it names, not the work that stopped short of it. A task's own
     // `gate_at` is not that step: it holds a `--block` the same as a pass, so
     // one caught by a schedule never reaches this resume at all — see the
@@ -4984,14 +4984,6 @@ mod tests {
         pipelines
     }
 
-    /// Sets `unattended.enabled`, which no routing reads any more: every run
-    /// is unattended. Kept so the unattended tests keep their setup unchanged.
-    fn unattended_fixture(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
-        let (mut repo, root_guard) = fixture(name);
-        repo.config.unattended.enabled = true;
-        (repo, root_guard)
-    }
-
     fn report_outcome(repo: &Repo, pipelines: &Pipelines, id: &str, outcome: Outcome) {
         report_outcome_from(repo, pipelines, id, outcome, None)
     }
@@ -5328,7 +5320,6 @@ mod tests {
     fn a_dirty_hold_met_again_after_an_unblockers_pass_parks_on_paused() {
         let (mut repo, _root_guard) = fixture("held-dirty-twice");
         repo.config.dispatch.auto_commit = false;
-        repo.config.unattended.enabled = true;
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -5549,7 +5540,7 @@ mod tests {
     /// the second lane.
     #[test]
     fn an_unattended_block_resumes_the_step_instead_of_reaching_a_person() {
-        let (repo, _root_guard) = unattended_fixture("unattended-roundtrip");
+        let (repo, _root_guard) = fixture("unattended-roundtrip");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -5581,7 +5572,7 @@ mod tests {
     /// it goes is `blocked_from`'s `on_pass`.
     #[test]
     fn a_staffed_blocked_steps_pass_carries_the_task_past_where_it_blocked() {
-        let (repo, _root_guard) = unattended_fixture("staffed-blocked-pass");
+        let (repo, _root_guard) = fixture("staffed-blocked-pass");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -5616,7 +5607,7 @@ mod tests {
     /// hands the task back to the step itself rather than past it.
     #[test]
     fn a_staffed_blocked_steps_pass_hands_a_command_step_back_to_itself() {
-        let (repo, _root_guard) = unattended_fixture("staffed-blocked-command-pass");
+        let (repo, _root_guard) = fixture("staffed-blocked-command-pass");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6290,7 +6281,7 @@ mod tests {
     /// unblocker choosing where this goes, not vouching for its work.
     #[test]
     fn a_staged_pass_from_blocked_lands_on_the_named_step_the_task_has_run() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-lands");
+        let (repo, _root_guard) = fixture("staged-pass-lands");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6331,7 +6322,7 @@ mod tests {
     /// naming it lands on it. A later step the task never ran stays refused.
     #[test]
     fn a_staged_pass_naming_the_step_blocked_at_lands_there_though_it_never_launched() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-unlaunched");
+        let (repo, _root_guard) = fixture("staged-pass-unlaunched");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6376,7 +6367,7 @@ mod tests {
     /// step is not refused for the arrivals that got the task stopped.
     #[test]
     fn a_staged_pass_from_blocked_into_a_spent_step_lands_there() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-spent");
+        let (repo, _root_guard) = fixture("staged-pass-spent");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6434,7 +6425,7 @@ mod tests {
     /// it, and nothing is written — not even the lane's `--handoff`.
     #[test]
     fn a_staged_pass_to_done_from_blocked_is_left_to_a_person() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-done");
+        let (repo, _root_guard) = fixture("staged-pass-done");
         add(&repo, "b-noop", &[]);
         let pipelines = three_step_staffed_pipelines();
 
@@ -6476,7 +6467,7 @@ mod tests {
     /// stderr alone.
     #[test]
     fn a_lane_s_refused_stage_is_written_to_the_problem_log() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-refused-logged");
+        let (repo, _root_guard) = fixture("staged-pass-refused-logged");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6521,7 +6512,7 @@ mod tests {
     /// says it has — in pipeline order, not the map's own key order.
     #[test]
     fn a_staged_pass_naming_a_step_never_run_is_refused() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-refused");
+        let (repo, _root_guard) = fixture("staged-pass-refused");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6630,7 +6621,7 @@ mod tests {
     /// its word, the same as an ungated one would be.
     #[test]
     fn a_pass_from_blocked_is_held_at_the_origins_own_gate() {
-        let (repo, _root_guard) = unattended_fixture("blocked-pass-origin-gate");
+        let (repo, _root_guard) = fixture("blocked-pass-origin-gate");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6685,7 +6676,7 @@ mod tests {
     /// route` and the board's `(next)` row read, names the same step.
     #[test]
     fn a_caught_unblocker_pass_resumes_where_the_pass_would_have_gone() {
-        let (repo, _root_guard) = unattended_fixture("gate-at-blocked-pass");
+        let (repo, _root_guard) = fixture("gate-at-blocked-pass");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6724,7 +6715,7 @@ mod tests {
     /// past the entry resumes to that step's `on_pass`, not the entry's.
     #[test]
     fn a_caught_unblocker_pass_keeps_a_stopped_step_past_the_entry() {
-        let (repo, _root_guard) = unattended_fixture("gate-at-blocked-mid");
+        let (repo, _root_guard) = fixture("gate-at-blocked-mid");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6764,7 +6755,7 @@ mod tests {
     /// runs that review again.
     #[test]
     fn a_held_unblocker_pass_resumes_on_the_step_it_named() {
-        let (repo, _root_guard) = unattended_fixture("gate-at-blocked-stage");
+        let (repo, _root_guard) = fixture("gate-at-blocked-stage");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6819,7 +6810,7 @@ mod tests {
     /// entry's `on_pass`.
     #[test]
     fn a_caught_unblocker_pass_at_a_gated_step_waits_at_that_gate() {
-        let (repo, _root_guard) = unattended_fixture("gate-at-blocked-gated");
+        let (repo, _root_guard) = fixture("gate-at-blocked-gated");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6852,7 +6843,7 @@ mod tests {
     /// before a held pass had a road of its own.
     #[test]
     fn a_caught_unblocker_block_is_not_carried_past_the_stopped_step() {
-        let (repo, _root_guard) = unattended_fixture("gate-at-blocked-block");
+        let (repo, _root_guard) = fixture("gate-at-blocked-block");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -6916,7 +6907,7 @@ mod tests {
     /// sends it to `done`.
     #[test]
     fn a_command_pass_an_unblocker_gave_is_resumed_onto_the_step() {
-        let (repo, _root_guard) = unattended_fixture("held-unblocker-command-pass");
+        let (repo, _root_guard) = fixture("held-unblocker-command-pass");
         let pipelines = deploy_pipelines();
         let task = held_at_deploy(&repo, crate::pipeline::BLOCKED);
 
@@ -6936,7 +6927,7 @@ mod tests {
     /// and still takes `on_pass` on resume.
     #[test]
     fn a_command_pass_the_command_gave_still_takes_on_pass() {
-        let (repo, _root_guard) = unattended_fixture("held-command-own-pass");
+        let (repo, _root_guard) = fixture("held-command-own-pass");
         let pipelines = deploy_pipelines();
         let task = held_at_deploy(&repo, "deploy");
 
@@ -6956,7 +6947,7 @@ mod tests {
         banked: &[(&str, &str)],
         stage: &str,
     ) -> String {
-        let (repo, _root_guard) = unattended_fixture(name);
+        let (repo, _root_guard) = fixture(name);
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7036,7 +7027,7 @@ mod tests {
     fn a_report_from_queued_says_no_lane_works_there() {
         let pipelines = gated_middle_staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
-        let (repo, _root_guard) = unattended_fixture("report-from-queued");
+        let (repo, _root_guard) = fixture("report-from-queued");
         add(&repo, "tab-shell", &[]);
         let mut task = queued(&repo, "tab-shell");
         let err = route(
@@ -7076,7 +7067,7 @@ mod tests {
     fn a_report_from_hook_failed_names_the_hook_rerun() {
         let pipelines = gated_middle_staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
-        let (repo, _root_guard) = unattended_fixture("report-from-hook-failed");
+        let (repo, _root_guard) = fixture("report-from-hook-failed");
         add(&repo, "tab-shell", &[]);
         let mut task = queued(&repo, "tab-shell");
         task.front.hook_paused = Some(crate::pipeline::QUEUED.into());
@@ -7151,7 +7142,7 @@ mod tests {
     /// again, and its own gate holds its own pass, same as any other visit.
     #[test]
     fn a_staged_pass_may_name_the_gated_step_itself() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-names-the-gate");
+        let (repo, _root_guard) = fixture("staged-pass-names-the-gate");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7243,7 +7234,7 @@ mod tests {
         banked: &[(&str, &str)],
         stage: &str,
     ) -> (anyhow::Result<()>, String) {
-        let (repo, _root_guard) = unattended_fixture(name);
+        let (repo, _root_guard) = fixture(name);
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7408,7 +7399,7 @@ mod tests {
     /// other step.
     #[test]
     fn a_staged_pass_is_refused_off_blocked() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-off-blocked");
+        let (repo, _root_guard) = fixture("staged-pass-off-blocked");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7455,7 +7446,7 @@ mod tests {
     /// already have pushed a branch or opened a pull request.
     #[test]
     fn a_staged_pass_naming_blocked_itself_is_refused_even_though_blocked_banked_its_own_launch() {
-        let (repo, _root_guard) = unattended_fixture("staged-pass-excludes-blocked");
+        let (repo, _root_guard) = fixture("staged-pass-excludes-blocked");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7633,7 +7624,7 @@ mod tests {
     /// is consulted first, and it knows where the task actually was.
     #[test]
     fn a_lost_origin_falls_back_to_the_last_report_not_the_entry() {
-        let (repo, _root_guard) = unattended_fixture("lost-origin");
+        let (repo, _root_guard) = fixture("lost-origin");
         let pipelines = staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
         add(&repo, "stuck", &[]);
@@ -7680,7 +7671,7 @@ mod tests {
     /// answer than a real origin and a far better one than a loop.
     #[test]
     fn a_last_report_naming_blocked_is_skipped_rather_than_resumed_into() {
-        let (repo, _root_guard) = unattended_fixture("blocked-last-report");
+        let (repo, _root_guard) = fixture("blocked-last-report");
         let pipelines = staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
         add(&repo, "stuck", &[]);
@@ -7720,7 +7711,7 @@ mod tests {
     /// resuming at the entry as it always did.
     #[test]
     fn a_plain_resume_of_a_task_on_a_renamed_step_is_refused_and_stage_rescues_it() {
-        let (repo, _root_guard) = unattended_fixture("renamed-step");
+        let (repo, _root_guard) = fixture("renamed-step");
         let pipelines = staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
         add(&repo, "stuck", &[]);
@@ -7774,7 +7765,7 @@ mod tests {
         let pipelines = staffed_pipelines();
         let pipeline = pipelines.pipelines.get("default").unwrap();
         for case in ["stage", "parked", "paused"] {
-            let (repo, _root_guard) = unattended_fixture(&format!("dropped-{case}"));
+            let (repo, _root_guard) = fixture(&format!("dropped-{case}"));
             add(&repo, "stuck", &[]);
             let mut task = queued(&repo, "stuck");
             task.front.worktree_path = Some("/tmp/spoolway-fake-worktree".into());
@@ -7817,7 +7808,7 @@ mod tests {
     /// dead step back as its stage.
     #[test]
     fn a_plain_resume_is_refused_for_a_park_on_a_dropped_step_named_started() {
-        let (repo, _root_guard) = unattended_fixture("dropped-started");
+        let (repo, _root_guard) = fixture("dropped-started");
         let pipelines = staffed_pipelines();
         add(&repo, "stuck", &[]);
         let mut task = queued(&repo, "stuck");
@@ -7842,7 +7833,7 @@ mod tests {
     #[test]
     fn a_staffed_blocked_steps_fail_block_or_pause_lands_on_paused() {
         for outcome in [Outcome::Fail, Outcome::Block, Outcome::Pause] {
-            let (repo, _root_guard) = unattended_fixture(&format!("staffed-blocked-{outcome}"));
+            let (repo, _root_guard) = fixture(&format!("staffed-blocked-{outcome}"));
             let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
             git(&["config", "user.email", "t@example.com"]);
             git(&["config", "user.name", "t"]);
@@ -7970,7 +7961,7 @@ mod tests {
     /// another go by the lane that knows what happened.
     #[test]
     fn an_unattended_fail_that_falls_through_to_blocked_resumes_too() {
-        let (repo, _root_guard) = unattended_fixture("unattended-fail");
+        let (repo, _root_guard) = fixture("unattended-fail");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -7996,7 +7987,7 @@ mod tests {
     /// a wall nothing can clear.
     #[test]
     fn a_budget_bound_for_a_person_does_not_bind_an_unattended_run_with_no_staffed_blocked_step() {
-        let (repo, _root_guard) = unattended_fixture("unattended-rounds");
+        let (repo, _root_guard) = fixture("unattended-rounds");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8040,7 +8031,7 @@ mod tests {
     /// starts again from the one that pass makes.
     #[test]
     fn an_unblockers_pass_lands_on_the_step_whose_loop_was_spent() {
-        let (repo, _root_guard) = unattended_fixture("unblocker-pass-spent-loop");
+        let (repo, _root_guard) = fixture("unblocker-pass-spent-loop");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8084,7 +8075,7 @@ mod tests {
     /// once-spent `e2e` lands instead of being refused.
     #[test]
     fn an_unblockers_block_resets_the_counts_before_a_person_resumes() {
-        let (repo, _root_guard) = unattended_fixture("unblocker-block-spent-loop");
+        let (repo, _root_guard) = fixture("unblocker-block-spent-loop");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8136,7 +8127,7 @@ mod tests {
     /// assertion saw it.
     #[test]
     fn a_resume_starts_the_unblock_lap_count_again() {
-        let (repo, _root_guard) = unattended_fixture("resume-ends-unblock-laps");
+        let (repo, _root_guard) = fixture("resume-ends-unblock-laps");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8177,7 +8168,7 @@ mod tests {
     /// `→ \`paused\`:` and joins the two lines.
     #[test]
     fn the_lap_limit_park_is_written_to_the_status_log_as_two_lines() {
-        let (repo, _root_guard) = unattended_fixture("lap-park-status-log");
+        let (repo, _root_guard) = fixture("lap-park-status-log");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8228,7 +8219,7 @@ mod tests {
     /// and the last assertion saw it.
     #[test]
     fn releasing_a_held_unblocker_pass_starts_the_unblock_lap_count_again() {
-        let (repo, _root_guard) = unattended_fixture("gate-release-ends-unblock-laps");
+        let (repo, _root_guard) = fixture("gate-release-ends-unblock-laps");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8271,7 +8262,7 @@ mod tests {
     /// limit binds.
     #[test]
     fn a_budget_bound_does_bind_an_unattended_run_that_staffs_blocked() {
-        let (repo, _root_guard) = unattended_fixture("unattended-rounds-staffed");
+        let (repo, _root_guard) = fixture("unattended-rounds-staffed");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8410,7 +8401,7 @@ mod tests {
     /// refund, not the escalation.
     #[test]
     fn the_unattended_self_resume_leaves_the_rounds_spent() {
-        let (repo, _root_guard) = unattended_fixture("unattended-resume-keeps-rounds");
+        let (repo, _root_guard) = fixture("unattended-resume-keeps-rounds");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8449,7 +8440,7 @@ mod tests {
     /// same line the dispatcher writes for a lane it stopped itself.
     #[test]
     fn a_lane_block_the_run_answers_itself_logs_route_sent_back() {
-        let (repo, _root_guard) = unattended_fixture("unattended-sent-back-logged");
+        let (repo, _root_guard) = fixture("unattended-sent-back-logged");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8485,7 +8476,7 @@ mod tests {
     /// other: there is nobody to park in front of.
     #[test]
     fn a_gated_step_blocks_like_any_other_when_nobody_is_there() {
-        let (repo, _root_guard) = unattended_fixture("unattended-gate");
+        let (repo, _root_guard) = fixture("unattended-gate");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -8596,7 +8587,7 @@ mod tests {
     /// `a_budget_bound_does_bind_an_unattended_run_that_staffs_blocked`.
     #[test]
     fn an_unattended_run_skips_a_budget_whose_exit_is_a_person() {
-        let (repo, _root_guard) = unattended_fixture("unattended-on-max-blocked");
+        let (repo, _root_guard) = fixture("unattended-on-max-blocked");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -9794,7 +9785,7 @@ mod tests {
     /// watching.
     #[test]
     fn an_unattended_gated_pass_still_parks_on_paused() {
-        let (repo, _root_guard) = unattended_fixture("gate-unattended");
+        let (repo, _root_guard) = fixture("gate-unattended");
         let pipelines = gate_pipelines();
         add(&repo, "ship", &[]);
         let mut task = queued(&repo, "ship");
@@ -11405,7 +11396,7 @@ mod tests {
     /// `review`, which had already run, instead of `look`.
     #[test]
     fn restarting_a_parked_unblocker_keeps_where_the_task_stopped() {
-        let (repo, _root_guard) = unattended_fixture("restart-parked-unblocker");
+        let (repo, _root_guard) = fixture("restart-parked-unblocker");
         let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
@@ -11446,7 +11437,7 @@ mod tests {
     /// resume that follows still lands on the stopped step's road.
     #[test]
     fn restarting_a_held_unblocker_pass_keeps_where_the_task_stopped() {
-        let (repo, _root_guard) = unattended_fixture("restart-held-unblocker");
+        let (repo, _root_guard) = fixture("restart-held-unblocker");
         add(&repo, "stuck", &[]);
         let pipelines = gated_middle_staffed_pipelines();
         let mut task = queued(&repo, "stuck");

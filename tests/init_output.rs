@@ -101,7 +101,8 @@ fn stdout(output: &Output) -> String {
 /// every line `init` prints — `docs/cli-reference.md` and
 /// `docs/installation.md` both document these to a person.
 const CLOSING_LINES: &str = "Project initialized successfully.\n\
-     Set model and effort on every agent step in .spoolway/pipelines/*.yml before dispatching.\n";
+     Set model and effort on every agent step in .spoolway/pipelines/*.yml, and \
+     unattended.blocked_model in .spoolway/config.toml, before dispatching.\n";
 
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr is utf-8")
@@ -1156,9 +1157,9 @@ fn pipeline_contract_and_prompt_contract_succeed_with_no_pipelines_defined() {
 }
 
 /// `prompt contract` renders the same `--block` text, and names no mode,
-/// whatever `unattended.enabled` says. Runs the real binary, because the key
-/// is read from `config.toml` in `main`'s own wiring and a unit test handed a
-/// `Repo` would pass whatever the command did with it.
+/// even for a config that still names the retired `unattended.enabled`. Runs
+/// the real binary, because the config is read in `main`'s own wiring and a
+/// unit test handed a `Repo` would pass whatever the command did with it.
 #[test]
 fn prompt_contract_renders_one_block_text_and_names_no_mode() {
     let project = Project::new("prompt-contract-mode");
@@ -1196,18 +1197,15 @@ fn prompt_contract_renders_one_block_text_and_names_no_mode() {
     };
     check(&flat(&project.run(&args)));
 
-    // `init` writes the table with `enabled = false`, so flip that line
-    // rather than append a second `[unattended]`, which would not parse.
-    let flipped = config.replacen(
-        "[unattended]\nenabled = false",
-        "[unattended]\nenabled = true",
-        1,
+    // A config from before the key retired still names it. The note on load
+    // is not on stdout, and the text stays the same.
+    assert!(
+        !config.contains("[unattended]\nenabled"),
+        "init writes no `unattended.enabled`: {config}"
     );
-    assert_ne!(
-        flipped, config,
-        "init no longer writes `unattended.enabled = false`"
-    );
-    std::fs::write(&config_path, flipped).unwrap();
+    let old = config.replacen("[unattended]\n", "[unattended]\nenabled = true\n", 1);
+    assert_ne!(old, config, "init no longer writes an `[unattended]` table");
+    std::fs::write(&config_path, old).unwrap();
     check(&flat(&project.run(&args)));
 }
 

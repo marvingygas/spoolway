@@ -1011,24 +1011,19 @@ pub(crate) fn failures_after_set(repo: &Repo, config: &Config, key: &str) -> Vec
     // Block lives on the profile and compaction on the model, so only a
     // pipeline step pairs them and `confkv::set` cannot order them.
     // `unattended.blocked_agent` and `blocked_model` choose the pair the
-    // `blocked` step is built from. `unattended.enabled` stays in the list so
-    // that setting it warns as it did while the key was on. Pipelines that
-    // do not load are `doctor`'s to report, not a reason to say more here.
+    // `blocked` step is built from. Pipelines that do not load are
+    // `doctor`'s to report, not a reason to say more here.
     let sets_compaction = key.ends_with(".session_blocked_ctx")
         || (key.starts_with("models.") && key.ends_with(".compact_ctx"))
         || matches!(
             key,
-            "unattended.enabled"
-                | "unattended.blocked_agent"
-                | "unattended.blocked_model"
-                | "unattended.blocked_prompt"
+            "unattended.blocked_agent" | "unattended.blocked_model" | "unattended.blocked_prompt"
         );
     if sets_compaction && let Ok(pipelines) = Pipelines::load(&repo.checkout, config) {
         findings.extend(step_compaction_checks(&pipelines, config));
         // Renaming the unblocker prompt is when a missing file starts to
-        // matter, and `unattended.enabled` stays so that setting it warns as
-        // it did while the key was on.
-        if matches!(key, "unattended.enabled" | "unattended.blocked_prompt") {
+        // matter.
+        if key == "unattended.blocked_prompt" {
             findings.extend(prompt_checks(repo, &pipelines));
         }
     }
@@ -1898,18 +1893,15 @@ fn pipeline_graph_checks(pipelines: &Pipelines, config: &Config, graph: &Graph) 
             .map(|()| Some(format!("{:?}", pipelines.names()))),
     )];
     // An unattended run has exactly two things that can stop it short of an
-    // empty queue — one in tokens, one in money — and a project that turned
-    // the mode on without setting either has asked for a run which nothing
-    // ends. Worth saying out loud here because it cannot be noticed anywhere
+    // empty queue — one in tokens, one in money — and every dispatch is one.
+    // A project that set neither has asked for a run which nothing ends.
+    // Worth saying out loud here because it cannot be noticed anywhere
     // else — every setting here is valid, each is fine on its own, and the
     // combination only shows up as a bill. Either ceiling alone is enough;
     // only their both being off is worth a note.
-    if config.unattended.enabled
-        && config.unattended.max_output_tokens == 0
-        && config.unattended.max_cost_usd <= 0.0
-    {
+    if config.unattended.max_output_tokens == 0 && config.unattended.max_cost_usd <= 0.0 {
         findings.push(Finding::Note(
-            "unattended.enabled is on with no unattended.max_output_tokens and no \
+            "unattended has no ceiling: set unattended.max_output_tokens or \
              unattended.max_cost_usd"
                 .into(),
         ));
@@ -3641,7 +3633,6 @@ mod tests {
                 .model = None;
         }
         let mut config = Config::default();
-        config.unattended.enabled = true;
         config.unattended.blocked_model.clear();
         let findings = agent_checks(&repo, &pipelines, &config);
 
@@ -3673,13 +3664,10 @@ mod tests {
         }
     }
 
-    /// A `blocked` step with no model fails its "has a model" row whatever
-    /// `unattended.enabled` says. Fails while the step is left out with the
-    /// key off.
+    /// A `blocked` step with no model fails its "has a model" row.
     #[test]
-    fn a_blocked_step_with_no_model_is_judged_whatever_unattended_enabled_says() {
-        let (repo, _root_guard) =
-            crate::commands::testutil::fixture("doctor-attended-blocked-no-model");
+    fn a_blocked_step_with_no_model_is_judged() {
+        let (repo, _root_guard) = crate::commands::testutil::fixture("doctor-blocked-no-model");
         let mut pipelines = crate::pipeline::Pipelines::builtin();
         for pipeline in pipelines.pipelines.values_mut() {
             pipeline
@@ -3692,19 +3680,13 @@ mod tests {
         let mut config = Config::default();
         config.unattended.blocked_model.clear();
 
-        for enabled in [false, true] {
-            config.unattended.enabled = enabled;
-            let findings = agent_checks(&repo, &pipelines, &config);
-            assert!(
-                findings.iter().any(|finding| match finding {
-                    Finding::Check(label, result) if label.ends_with("has a model") => {
-                        result.is_err()
-                    }
-                    _ => false,
-                }),
-                "enabled = {enabled}"
-            );
-        }
+        let findings = agent_checks(&repo, &pipelines, &config);
+        assert!(findings.iter().any(|finding| match finding {
+            Finding::Check(label, result) if label.ends_with("has a model") => {
+                result.is_err()
+            }
+            _ => false,
+        }));
     }
 
     /// The failing "has a model" row names the step that is missing one,
@@ -3724,7 +3706,6 @@ mod tests {
                 .model = None;
         }
         let mut config = Config::default();
-        config.unattended.enabled = true;
         config.unattended.blocked_model.clear();
 
         let findings = agent_checks(&repo, &pipelines, &config);
@@ -4341,12 +4322,11 @@ mod tests {
         );
     }
 
-    /// `unattended.blocked_model` is judged whatever `unattended.enabled`
-    /// says. Read off pipelines loaded the way `doctor` loads them, which
-    /// carry a `blocked` step built from `[unattended]`. Fails while the
-    /// step is left out with the key off: that case names no `claude-opus-5`.
+    /// `unattended.blocked_model` is judged. Read off pipelines loaded the
+    /// way `doctor` loads them, which carry a `blocked` step built from
+    /// `[unattended]`.
     #[test]
-    fn the_unattended_blocked_model_is_checked_whatever_unattended_enabled_says() {
+    fn the_unattended_blocked_model_is_checked() {
         let (repo, _root_guard) = scratch_repo("blocked-model-ttl");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4377,17 +4357,13 @@ mod tests {
                 .collect()
         };
 
-        for enabled in [false, true] {
-            config.unattended.enabled = enabled;
-            assert_eq!(
-                notes(&config),
-                [
-                    "models.'claude-*'.prompt_cache_ttl is not set; set it to your provider's \
-                     cache TTL (highly recommended)"
-                ],
-                "enabled = {enabled}"
-            );
-        }
+        assert_eq!(
+            notes(&config),
+            [
+                "models.'claude-*'.prompt_cache_ttl is not set; set it to your provider's \
+                 cache TTL (highly recommended)"
+            ]
+        );
     }
 
     /// A prompt directory no step runs is noted — the `summariser/` a 0.1.0
@@ -4893,7 +4869,6 @@ mod tests {
         let (repo, _root) = scratch_repo("failures-after-set");
         let mut config = Config::default();
         config.issue_tracking.hook = "ghost.sh".into();
-        config.unattended.enabled = true;
         config.unattended.blocked_model = String::new();
 
         let tracking = failures_after_set(&repo, &config, "issue_tracking.hook");
@@ -4914,13 +4889,31 @@ mod tests {
         assert!(failures_after_set(&repo, &config, "housekeeping.retention_days").is_empty());
     }
 
-    /// The materialised `blocked` step is judged for its compaction pairing
-    /// whatever `unattended.enabled` says, and `config set` of the keys that
-    /// choose its agent and model reports the pairing in `doctor`'s words.
-    /// Fails while the step is left out with the key off, and before the
-    /// `unattended.*` keys re-run the check.
+    /// Doctor notes a run with neither ceiling set, and says nothing once
+    /// either one is. Fails before the change: the note fired only where
+    /// `unattended.enabled` was on, and named that key.
     #[test]
-    fn the_blocked_steps_compaction_pairing_is_judged_whatever_unattended_enabled_says() {
+    fn the_no_ceiling_note_fires_exactly_when_both_ceilings_are_off() {
+        let graph = Graph::build(&[], std::path::Path::new("archive"));
+        let note = "unattended has no ceiling: set unattended.max_output_tokens or \
+                    unattended.max_cost_usd";
+        for (tokens, cost, noted) in [(0, 0.0, true), (10, 0.0, false), (0, 5.0, false)] {
+            let mut config = Config::default();
+            config.unattended.max_output_tokens = tokens;
+            config.unattended.max_cost_usd = cost;
+            let findings = pipeline_graph_checks(&Pipelines::builtin(), &config, &graph);
+            let said = findings
+                .iter()
+                .any(|f| matches!(f, Finding::Note(text) if text == note));
+            assert_eq!(said, noted, "tokens {tokens}, cost {cost}");
+        }
+    }
+
+    /// The materialised `blocked` step is judged for its compaction pairing,
+    /// and `config set` of the keys that choose its agent and model reports
+    /// the pairing in `doctor`'s words.
+    #[test]
+    fn the_blocked_steps_compaction_pairing_is_judged() {
         let (repo, _root) = scratch_repo("blocked-compaction");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4935,33 +4928,28 @@ mod tests {
         config.unattended.blocked_model = "blk-model".into();
         config.agents.get_mut("claude").unwrap().session_blocked_ctx = 40;
 
-        for enabled in [false, true] {
-            config.unattended.enabled = enabled;
-            for key in [
-                "unattended.enabled",
-                "unattended.blocked_agent",
-                "unattended.blocked_model",
-                "unattended.blocked_prompt",
-            ] {
-                let warned = failures_after_set(&repo, &config, key);
-                let pairing: Vec<&String> = warned
-                    .iter()
-                    .filter(|w| w.contains("pipeline `default` step `blocked`"))
-                    .collect();
-                assert_eq!(pairing.len(), 1, "enabled = {enabled}, {key}: {warned:?}");
-                assert!(
-                    pairing[0].contains("agents.claude.session_blocked_ctx = 40"),
-                    "enabled = {enabled}, {key}: {warned:?}"
-                );
-                // The project has no unblocker prompt, and only
-                // `unattended.enabled` and `unattended.blocked_prompt` re-run
-                // that check.
-                assert_eq!(
-                    warned.iter().any(|w| w.contains("prompt `unblocker`")),
-                    matches!(key, "unattended.enabled" | "unattended.blocked_prompt"),
-                    "enabled = {enabled}, {key}: {warned:?}"
-                );
-            }
+        for key in [
+            "unattended.blocked_agent",
+            "unattended.blocked_model",
+            "unattended.blocked_prompt",
+        ] {
+            let warned = failures_after_set(&repo, &config, key);
+            let pairing: Vec<&String> = warned
+                .iter()
+                .filter(|w| w.contains("pipeline `default` step `blocked`"))
+                .collect();
+            assert_eq!(pairing.len(), 1, "{key}: {warned:?}");
+            assert!(
+                pairing[0].contains("agents.claude.session_blocked_ctx = 40"),
+                "{key}: {warned:?}"
+            );
+            // The project has no unblocker prompt, and only
+            // `unattended.blocked_prompt` re-runs that check.
+            assert_eq!(
+                warned.iter().any(|w| w.contains("prompt `unblocker`")),
+                key == "unattended.blocked_prompt",
+                "{key}: {warned:?}"
+            );
         }
     }
 

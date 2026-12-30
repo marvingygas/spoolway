@@ -477,7 +477,8 @@ pub struct Step {
     ///
     /// Holds in an unattended run too — a gate is a person's decision by
     /// design, and nobody staffing the run is a reason to wait longer for
-    /// them, not a reason to let the pass through. See `unattended.enabled`.
+    /// them, not a reason to let the pass through. See
+    /// [`crate::config::UnattendedConfig`].
     ///
     /// Only an agent step can carry one: a command has no lane to tell the
     /// person what it did, so `validate` refuses `gate:` on a `run:` step and

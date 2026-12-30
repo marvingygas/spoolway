@@ -21,8 +21,8 @@
 //! non-zero exit. With no dispatcher running it writes nothing.
 //!
 //! A reload never changes the run's mode: every run is unattended, so the
-//! spend ceilings count from the start of the run whatever `unattended.enabled`
-//! says in the edited file.
+//! spend ceilings count from the start of the run, whatever else the edited
+//! file says.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -719,12 +719,12 @@ fn the_reload_command_with_no_dispatcher_and_a_broken_config_still_says_so() {
     );
 }
 
-/// A reload over `unattended.enabled = false` leaves the run unattended: the
-/// lock keeps its mode line, and the ceiling still counts from the start of
-/// the run, so the 5000 tokens banked after the reload stop the next lane.
+/// A reload leaves the run unattended: the lock keeps its mode line, and the
+/// ceiling still counts from the start of the run, so the 5000 tokens banked
+/// after the reload stop the next lane.
 #[cfg(unix)]
 #[test]
-fn a_reload_over_unattended_enabled_off_leaves_the_run_and_its_ceiling_alone() {
+fn a_reload_leaves_the_run_and_its_ceiling_alone() {
     let mut project = Project::new();
     project.set_up();
     project.run(&["config", "set", "unattended.max_output_tokens", "1000"]);
@@ -732,7 +732,7 @@ fn a_reload_over_unattended_enabled_off_leaves_the_run_and_its_ceiling_alone() {
     project.wait_for("the first lane to start", |p| p.started().len() == 1);
     assert_eq!(project.lock_mode(), "unattended");
 
-    project.run(&["config", "set", "unattended.enabled", "false"]);
+    project.run(&["config", "set", "unattended.max_cost_usd", "50"]);
     let answer = project.reload("2-1");
     assert!(answer.contains("Loaded"), "reload was not taken:\n{answer}");
     assert_eq!(project.lock_mode(), "unattended");

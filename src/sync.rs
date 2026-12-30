@@ -4583,6 +4583,58 @@ mod tests {
         );
     }
 
+    /// `unattended.enabled` is retired: a config whose only difference from a
+    /// fresh one is that line is rewritten without it, says so with the usual
+    /// retired-setting line, and the private override layer loses the key the
+    /// same way while keeping every other key it holds.
+    #[test]
+    fn sync_drops_unattended_enabled_from_the_config_and_the_private_layer() {
+        for value in ["true", "false"] {
+            let (repo, _root_guard) = fixture(&format!("config-unattended-enabled-{value}"));
+            crate::scratch::stamped(&repo.root);
+            let home =
+                crate::scratch::root(&format!("sync-config-unattended-enabled-{value}-home"));
+            let _ = std::fs::remove_dir_all(&home);
+            let path = crate::config::Config::path_in(&repo.root);
+            let fresh = crate::config::Config::default().render().unwrap();
+            let held = fresh.replacen(
+                "[unattended]\n",
+                &format!("[unattended]\nenabled = {value}\n"),
+                1,
+            );
+            assert_ne!(held, fresh);
+            std::fs::write(&path, &held).unwrap();
+
+            crate::platform::test_home::with_home(&home, || {
+                let overrides = crate::overrides::dir_for(&repo.root).unwrap();
+                std::fs::create_dir_all(&overrides).unwrap();
+                let layer = crate::overrides::config_patch_path(&overrides);
+                std::fs::write(
+                    &layer,
+                    format!("[unattended]\nenabled = {value}\nmax_cost_usd = 7.0\n"),
+                )
+                .unwrap();
+
+                let mut outcomes = Vec::new();
+                config(&repo, &args(), &mut outcomes).unwrap();
+
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
+                let layer_after = std::fs::read_to_string(&layer).unwrap();
+                assert!(!layer_after.contains("enabled"), "{layer_after}");
+                assert!(layer_after.contains("max_cost_usd = 7.0"), "{layer_after}");
+                let lines = outcome_lines(&outcomes);
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line
+                            .contains("1 retired setting(s) dropped: unattended.enabled")),
+                    "{lines:?}"
+                );
+            });
+            std::fs::remove_dir_all(&home).ok();
+        }
+    }
+
     /// `visible_lanes = 3` is written whatever the file held, so a retired
     /// `keep_finished_lanes` has to be converted and dropped in the same
     /// rewrite: left beside a default-valued `visible_lanes` it would be read

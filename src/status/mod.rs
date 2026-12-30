@@ -8484,8 +8484,7 @@ mod tests {
     /// pipelines now do.
     #[test]
     fn a_staffed_blocked_lane_keeps_its_slot() {
-        let (mut repo, _root_guard) = fixture("slots-staffed-blocked");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("slots-staffed-blocked");
         let pipelines = Pipelines::builtin();
         add(&repo, "blocked-one", &[], Some(crate::pipeline::BLOCKED));
 
@@ -11787,8 +11786,7 @@ mod tests {
     /// row on it keeps STEP `blocked` even with `blocked_from` on file.
     #[test]
     fn a_staffed_blocked_row_with_a_live_lane_keeps_its_step() {
-        let (mut repo, _root_guard) = fixture("staffed-blocked-step");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("staffed-blocked-step");
         let pipelines = Pipelines::builtin();
         add_to(&repo, "fix-auth", &[], Some("review"), Some("fix-auth"));
         let mut task = repo.task("fix-auth").unwrap();
@@ -14546,8 +14544,7 @@ mod tests {
     /// and a refused zoom still names `restart`.
     #[test]
     fn a_staffed_blocked_row_focuses_its_unblocker_lane() {
-        let (mut repo, _root_guard) = fixture("options-focus-unblocker");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("options-focus-unblocker");
         let pipelines = Pipelines::builtin();
         add_to(&repo, "stuck", &[], Some("implement"), Some("stuck"));
         let mut stuck = repo.task("stuck").unwrap();

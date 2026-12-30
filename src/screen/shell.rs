@@ -3028,12 +3028,11 @@ mod tests {
     // The overrides popup's second answer hides it and goes on to the
     // warnings gate, just as the first would — and the overrides gate does
     // not ask again. `x`, the letter that used to hide it, does nothing.
-    // `unattended.enabled` guarantees the warnings gate has something to
-    // say, so nothing here reaches a start.
+    // A fixture config sets no ceiling, which guarantees the warnings gate
+    // has something to say, so nothing here reaches a start.
     #[test]
     fn hiding_the_overrides_popup_asks_the_warnings_next() {
-        let (mut repo, _root_guard) = fixture_with_layer("shell-host-overrides-x");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture_with_layer("shell-host-overrides-x");
         let pipelines = Pipelines::builtin();
         let mut tab = DispatchTab::default();
         tab.enter(&repo, &pipelines, &repo.root);
@@ -3066,10 +3065,9 @@ mod tests {
     /// having missing prompts.
     #[test]
     fn the_warnings_popup_names_no_prompt_of_a_pipeline_deleted_since_startup() {
-        let (mut repo, _root_guard) = crate::status::testutil::fixture("shell-warnings-fresh");
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-warnings-fresh");
         // Guarantees the warnings gate has something to say, so nothing here
         // reaches a start.
-        repo.config.unattended.enabled = true;
         let startup = Pipelines::builtin();
         let gone = startup
             .pipelines
@@ -3113,8 +3111,7 @@ mod tests {
     /// changes.
     #[test]
     fn the_warnings_popup_names_the_missing_prompt_of_a_pipeline_added_since_startup() {
-        let (mut repo, _root_guard) = crate::status::testutil::fixture("shell-warnings-added");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = crate::status::testutil::fixture("shell-warnings-added");
         let dir = Pipelines::dir_in(&repo.root);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3309,8 +3306,7 @@ mod tests {
     /// gate runs doctor's checks, the slowest answer the tab has.
     #[test]
     fn only_enter_on_a_gate_or_a_stop_goes_under_the_spool() {
-        let (mut repo, _root_guard) = fixture_with_layer("shell-answer-works");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture_with_layer("shell-answer-works");
         let pipelines = Pipelines::builtin();
         let mut tab = DispatchTab::default();
         tab.enter(&repo, &pipelines, &repo.root);

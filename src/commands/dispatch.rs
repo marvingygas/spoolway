@@ -1111,12 +1111,11 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 /// print with a bare `println!` and lose to `Board::draw`'s own clear screen
 /// a moment later (task `warnings-screen`).
 ///
-/// An unattended run with no ceiling gets no block of its own here any
-/// more: doctor's own `unattended.enabled` note (see
-/// `pipeline_graph_checks`) already lands under `settings`, since both read
-/// the same string. That note still fires on `config.unattended.enabled`
-/// alone. The `blocked` step's unblocker prompt and compaction pairing are
-/// always judged, so every run sees them.
+/// An unattended run with no ceiling gets no block of its own here:
+/// doctor's own no-ceiling note (see `pipeline_graph_checks`) already lands
+/// under `settings`, since both read the same string. That note fires
+/// whenever both ceilings are 0. The `blocked` step's unblocker prompt and
+/// compaction pairing are always judged, so every run sees them.
 ///
 /// `Ok(true)` to go on and start the run, `Ok(false)` only for `esc`.
 /// After [`overrides_gate`], and — like it — before `Lock::acquire`: `esc`
@@ -2269,22 +2268,17 @@ mod tests {
     }
 
     /// A blank `unattended.blocked_model` refuses the start with the model as
-    /// the only cause and the only fix, whatever `unattended.enabled` says.
-    /// Fails before the change: with the key off the run started, and with it
-    /// on the refusal named the key and offered turning it off.
+    /// the only cause and the only fix.
     #[test]
-    fn a_blank_blocked_model_refuses_whatever_enabled_says() {
-        for enabled in [false, true] {
-            let (mut repo, _root_guard) = fixture("blank-model-refuses");
-            repo.config.unattended.enabled = enabled;
-            repo.config.unattended.blocked_model = String::new();
-            let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).unwrap_err();
-            assert_eq!(
-                format!("{err:#}"),
-                "unattended.blocked_model is blank — an unattended run has nobody to clear a \
-                 block, so `blocked` has to be staffed. set unattended.blocked_model."
-            );
-        }
+    fn a_blank_blocked_model_refuses() {
+        let (mut repo, _root_guard) = fixture("blank-model-refuses");
+        repo.config.unattended.blocked_model = String::new();
+        let err = dispatch(&repo, &Pipelines::builtin(), &DispatchArgs::default()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed. set unattended.blocked_model."
+        );
     }
 
     /// A refused start writes `dispatcher.refused` with the refusal's own
@@ -3525,8 +3519,7 @@ mod tests {
     /// The warnings popup: the same shape, its own second answer.
     #[test]
     fn the_warnings_popup_reads_as_the_dispatch_tab_draws_it() {
-        let (mut repo, _root_guard) = fixture("warnings-popup-layout");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-popup-layout");
         let panel = warnings_popup(&repo, &Pipelines::builtin())
             .expect("unattended with no ceiling is worth a warning")
             .panel();
@@ -3553,8 +3546,7 @@ mod tests {
     /// screen, though the popup wraps the same findings narrower.
     #[test]
     fn hiding_the_warnings_popup_hides_the_cli_screen_too() {
-        let (mut repo, _root_guard) = fixture("warnings-popup-hide");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-popup-hide");
         let pipelines = Pipelines::builtin();
         warnings_popup(&repo, &pipelines)
             .expect("something to warn about")
@@ -3643,12 +3635,11 @@ mod tests {
         );
     }
 
-    /// The warnings screen names the missing unblocker prompt whatever
-    /// `unattended.enabled` says. Fails if the screen skips the `blocked`
-    /// step while the key is off.
+    /// The warnings screen names the missing unblocker prompt of the
+    /// `blocked` step every pipeline gets.
     #[test]
-    fn the_warnings_screen_judges_blocked_whatever_unattended_enabled_says() {
-        let (mut repo, _root_guard) = fixture("warnings-settled-mode");
+    fn the_warnings_screen_judges_blocked() {
+        let (repo, _root_guard) = fixture("warnings-settled-mode");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3658,14 +3649,11 @@ mod tests {
         .unwrap();
         let pipelines = Pipelines::load_tracked(&repo.checkout, &repo.config).unwrap();
 
-        for enabled in [false, true] {
-            repo.config.unattended.enabled = enabled;
-            let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
-            assert!(
-                problems.iter().any(|p| p.contains("unblocker")),
-                "enabled = {enabled}: {problems:?}"
-            );
-        }
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
+        assert!(
+            problems.iter().any(|p| p.contains("unblocker")),
+            "{problems:?}"
+        );
     }
 
     /// A failing task hook lands under `problems`, and a second failure
@@ -3833,13 +3821,12 @@ mod tests {
     /// `enter` on the first answer starts the run without writing an
     /// acknowledgement — that is the second answer's alone, the same rule
     /// `overrides_gate_with` follows, and `x`, the letter that used to hide
-    /// the screen, is ignored on the way. `unattended.enabled` with no
-    /// ceiling set is what guarantees this screen has a setting worth
+    /// the screen, is ignored on the way. A fixture's config has no ceiling
+    /// set, which is what guarantees this screen has a setting worth
     /// reading, rather than skipping itself for having nothing to say.
     #[test]
     fn warnings_gate_enter_proceeds_without_acknowledging() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-enter");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-enter");
         let pipelines = Pipelines::builtin();
         let mut input = keys("x\r");
         let mut out = Vec::new();
@@ -3864,8 +3851,7 @@ mod tests {
     /// anything below it in `dispatch` ever spawns a lane.
     #[test]
     fn warnings_gate_esc_declines() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-esc");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-esc");
         let pipelines = Pipelines::builtin();
         let mut input = keys("\x1b");
         let mut out = Vec::new();
@@ -3888,8 +3874,7 @@ mod tests {
     /// than pass, and it draws nothing.
     #[test]
     fn warnings_gate_hide_acknowledges_and_is_not_asked_again() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-x");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-x");
         let pipelines = Pipelines::builtin();
 
         let mut input = keys("\x1b[B\r");
@@ -3931,8 +3916,7 @@ mod tests {
     /// screen's headings are not.
     #[test]
     fn warnings_gate_footer_is_flush_left() {
-        let (mut repo, _root_guard) = fixture("warnings-gate-footer");
-        repo.config.unattended.enabled = true;
+        let (repo, _root_guard) = fixture("warnings-gate-footer");
         let pipelines = Pipelines::builtin();
         let mut input = keys("\x1b");
         let mut out = Vec::new();

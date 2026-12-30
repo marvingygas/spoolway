@@ -18132,7 +18132,7 @@ mod tests {
     /// as it was written.
     #[test]
     fn the_pass_that_banks_a_lane_over_the_cost_ceiling_starts_no_other_lane() {
-        let (mut repo, _root_guard) = unattended_fixture("brake-counts-this-pass");
+        let (mut repo, _root_guard) = fixture("brake-counts-this-pass");
         repo.config.dispatch.visible_lanes = crate::config::VisibleLanes::Count(1);
         repo.config.unattended.max_cost_usd = 0.015;
         repo.config.models.insert(
@@ -19542,7 +19542,7 @@ mod tests {
     /// the reason written once, and no fourth start is tried.
     #[test]
     fn an_unblocker_that_cannot_start_parks_the_task_once() {
-        let (repo, _root_guard) = unattended_fixture("unblocker-cannot-start");
+        let (repo, _root_guard) = fixture("unblocker-cannot-start");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -19581,7 +19581,7 @@ mod tests {
     /// reason written to the Status Log.
     #[test]
     fn a_park_from_a_command_step_forgives_the_unblockers_strikes() {
-        let (repo, _root_guard) = unattended_fixture("unblocker-park-from-command");
+        let (repo, _root_guard) = fixture("unblocker-park-from-command");
         let mut pipelines = pipelines_of(
             "steps:\n  \
              - id: b\n    run: 'false'\n    on_pass: done\n",
@@ -19854,7 +19854,7 @@ mod tests {
     /// "could not be started" pause.
     #[test]
     fn a_busy_unblocker_pane_past_the_timeout_is_not_parked() {
-        let (repo, _root_guard) = unattended_fixture("unblocker-pane-busy");
+        let (repo, _root_guard) = fixture("unblocker-pane-busy");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -19993,7 +19993,7 @@ mod tests {
     /// call is reached.
     #[test]
     fn an_escalation_from_blocked_itself_lands_on_paused_not_back_on_blocked() {
-        let (repo, _root_guard) = unattended_fixture("blocked-escalates");
+        let (repo, _root_guard) = fixture("blocked-escalates");
         let pipelines = Pipelines::builtin();
         let pipeline = pipelines.get("default").unwrap();
         let path = add_task_with(&repo, "demo", crate::pipeline::BLOCKED, |f| {
@@ -20050,7 +20050,7 @@ mod tests {
     /// the move to `blocked`.
     #[test]
     fn escalate_keeps_a_parked_mark_and_writes_a_stopped_lane_mark_with_the_move() {
-        let (repo, _root_guard) = unattended_fixture("escalate-mark");
+        let (repo, _root_guard) = fixture("escalate-mark");
         let pipelines = Pipelines::builtin();
         let pipeline = pipelines.get("default").unwrap();
         let path = add_task_with(&repo, "demo", "implement", |f| {
@@ -20123,14 +20123,6 @@ mod tests {
         pass()
     }
 
-    /// Sets `unattended.enabled`, which no routing reads any more: every run
-    /// is unattended. Kept so the unattended tests keep their setup unchanged.
-    fn unattended_fixture(name: &str) -> (Repo, FixtureRoot) {
-        let (mut repo, root_guard) = fixture(name);
-        repo.config.unattended.enabled = true;
-        (repo, root_guard)
-    }
-
     /// A pipeline with no `blocked` step has no lane to hand an escalation to,
     /// so the task parks on `paused`.
     ///
@@ -20139,7 +20131,7 @@ mod tests {
     /// teeth on a pipeline that does not staff `blocked`.
     #[test]
     fn an_unattended_escalation_without_a_blocked_step_pauses() {
-        let (repo, _root_guard) = unattended_fixture("unattended-resume");
+        let (repo, _root_guard) = fixture("unattended-resume");
         let path = add_task_with(&repo, "demo", "implement", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -20172,7 +20164,7 @@ mod tests {
     /// one task at a time, and a team counts these across tasks.
     #[test]
     fn an_unattended_run_with_nobody_on_blocked_logs_route_sent_back() {
-        let (repo, _root_guard) = unattended_fixture("unattended-sent-back-log");
+        let (repo, _root_guard) = fixture("unattended-sent-back-log");
         let pipelines = unstaffed_builtin();
         let pipeline = pipelines.get("default").unwrap();
         let path = add_task_with(&repo, "demo", "implement", |_| {});
@@ -20201,7 +20193,7 @@ mod tests {
     /// with nobody coming to look.
     #[test]
     fn an_unattended_escalation_with_a_staffed_blocked_step_goes_to_blocked() {
-        let (repo, _root_guard) = unattended_fixture("unattended-to-blocked");
+        let (repo, _root_guard) = fixture("unattended-to-blocked");
         let path = add_task_with(&repo, "demo", "implement", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -20230,7 +20222,7 @@ mod tests {
     /// happened, since the stage move alone would not say why.
     #[test]
     fn an_unattended_escalation_still_records_what_stopped_the_task() {
-        let (repo, _root_guard) = unattended_fixture("unattended-blocker-kept");
+        let (repo, _root_guard) = fixture("unattended-blocker-kept");
         let path = add_task_with(&repo, "demo", "implement", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -20511,7 +20503,7 @@ mod tests {
     /// the ceiling exists to prevent.
     #[test]
     fn an_unattended_dead_launch_waits_instead_of_parking_or_spinning() {
-        let (repo, _root_guard) = unattended_fixture("unattended-backoff");
+        let (repo, _root_guard) = fixture("unattended-backoff");
         let path = add_task_with(&repo, "demo", "implement", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -20542,7 +20534,7 @@ mod tests {
     /// And once the wait is up, it really does try again.
     #[test]
     fn an_unattended_dead_launch_is_retried_once_its_wait_is_up() {
-        let (repo, _root_guard) = unattended_fixture("unattended-backoff-elapsed");
+        let (repo, _root_guard) = fixture("unattended-backoff-elapsed");
         let path = add_task_with(&repo, "demo", "implement", |f| {
             f.workspace_id = Some("w1".into());
             f.worktree_path = Some(stand_in_checkout(&repo));
@@ -21809,7 +21801,7 @@ mod tests {
     /// again where it is.
     #[test]
     fn a_silent_lane_on_blocked_is_reminded_again_not_paused() {
-        let (repo, _root_guard) = unattended_fixture("silence-on-blocked");
+        let (repo, _root_guard) = fixture("silence-on-blocked");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -22181,7 +22173,7 @@ mod tests {
     /// the new one. A claude lane is not asked to leave anything.
     #[test]
     fn a_self_routing_step_replaces_its_own_pane_with_its_restart() {
-        let (repo, _root_guard) = unattended_fixture("blocked-self-replace");
+        let (repo, _root_guard) = fixture("blocked-self-replace");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.worktree_path = Some(stand_in_checkout(&repo));
@@ -22249,7 +22241,7 @@ mod tests {
     /// conversation as the task's live lane and reminds it to report.
     #[test]
     fn a_returning_step_whose_boot_fails_keeps_its_old_lane_and_record() {
-        let (repo, _root_guard) = unattended_fixture("blocked-self-boot-fails");
+        let (repo, _root_guard) = fixture("blocked-self-boot-fails");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.pane_id = Some("w1:p1".into());
@@ -22309,7 +22301,7 @@ mod tests {
     /// identity check reads the report directly and retires the lane instead.
     #[test]
     fn a_settled_lane_that_reported_on_a_self_routing_step_is_replaced_not_reminded() {
-        let (repo, _root_guard) = unattended_fixture("blocked-self-route");
+        let (repo, _root_guard) = fixture("blocked-self-route");
         let path = add_task_with(&repo, "demo", "blocked", |f| {
             f.workspace_id = Some("w1".into());
             f.worktree_path = Some(stand_in_checkout(&repo));
@@ -23816,7 +23808,7 @@ mod tests {
     // covers: unattended.max_output_tokens — the ceiling counts what lanes spend, and stops the run starting more work
     #[test]
     fn the_output_ceiling_counts_lanes_and_not_the_person_watching() {
-        let (mut repo, _root_guard) = unattended_fixture("ceiling-interactive");
+        let (mut repo, _root_guard) = fixture("ceiling-interactive");
         repo.config.unattended.max_output_tokens = 1_000;
         let pipelines = Pipelines::builtin();
         let mux = FakeMux::new(vec![]);
@@ -23847,7 +23839,7 @@ mod tests {
     /// rather than `tokens.output` once set.
     #[test]
     fn the_cost_ceiling_is_off_by_default_and_counts_lanes_once_set() {
-        let (mut repo, _root_guard) = unattended_fixture("ceiling-cost");
+        let (mut repo, _root_guard) = fixture("ceiling-cost");
         let pipelines = Pipelines::builtin();
         let mux = FakeMux::new(vec![]);
 
@@ -25762,7 +25754,7 @@ mod tests {
         // `parked_for_a_person`. A staffed `blocked` settles like any other
         // step instead, which is the shape this test is about: a lane that
         // reported is finished before the context ceiling is ever read.
-        let (mut repo, _root_guard) = unattended_fixture("ctx-ceiling-reported");
+        let (mut repo, _root_guard) = fixture("ctx-ceiling-reported");
         // `blocked` is the shipped step that routes back to itself — a
         // `--block` report leaves the stage exactly where it found it — so
         // `Pipelines::builtin()` already carries the shape this test needs.
@@ -25855,7 +25847,7 @@ mod tests {
     // covers: dispatch.lane_quiet — a lane that reported at once is not read as silent
     #[test]
     fn a_report_filed_in_the_lanes_first_second_is_not_answered_with_a_reminder() {
-        let (repo, _root_guard) = unattended_fixture("same-second-report");
+        let (repo, _root_guard) = fixture("same-second-report");
         let pipelines = Pipelines::builtin();
 
         // `blocked` routes a `--block` report back onto itself, which is the
@@ -25943,7 +25935,7 @@ mod tests {
     // covers: agents.<profile>.session_blocked_ctx — an unattended stop goes to `blocked` for the unblocker
     #[test]
     fn an_unattended_ctx_ceiling_stop_goes_to_blocked_and_is_staffed() {
-        let (mut repo, _root_guard) = unattended_fixture("ctx-ceiling-unattended");
+        let (mut repo, _root_guard) = fixture("ctx-ceiling-unattended");
         // `implement` in the shipped pipeline names the placeholder model —
         // priced here under its own name, standing in for the real local
         // model a project would have named instead.
@@ -29148,7 +29140,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_unattended_run_blocks_a_cut_task_missing_a_parents_commits_once() {
-        let (repo, _root_guard) = unattended_fixture("block-cut-missing-parent-unattended");
+        let (repo, _root_guard) = fixture("block-cut-missing-parent-unattended");
         let (path, gh) = second_lacks_firsts_commits(&repo);
         let _gh = crate::platform::GhOverride::new(&gh);
         let mux = FakeMux::new(vec![]);
@@ -29210,7 +29202,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_staffed_unblocker_is_not_blocked_by_the_fault_and_a_repeat_parks() {
-        let (repo, _root_guard) = unattended_fixture("block-cut-missing-parent-staffed");
+        let (repo, _root_guard) = fixture("block-cut-missing-parent-staffed");
         let (path, gh) = second_lacks_firsts_commits(&repo);
         let _gh = crate::platform::GhOverride::new(&gh);
         let mux = FakeMux::new(vec![]);
@@ -29867,7 +29859,7 @@ mod tests {
     /// unblocker. After the unblocker passes without fixing the worktree,
     /// the second meeting parks it on `paused` and starts no lane.
     fn cleanup_hold_met_twice(name: &str, spoil: impl Fn(&std::path::Path)) {
-        let (repo, _root_guard) = unattended_fixture(name);
+        let (repo, _root_guard) = fixture(name);
         let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
         let _ = std::fs::remove_dir_all(&worktree);
         std::fs::create_dir_all(&worktree).unwrap();
@@ -30244,7 +30236,7 @@ mod tests {
     /// an unblocker whose pass could only go to the entry.
     #[test]
     fn a_block_on_a_step_the_pipeline_lost_parks_instead_of_starting_an_unblocker() {
-        let (repo, _root_guard) = unattended_fixture("blocked-step-gone");
+        let (repo, _root_guard) = fixture("blocked-step-gone");
         let yaml = "steps:\n  \
                      - id: implement\n    agent: pi\n    on_pass: done\n  \
                      - id: blocked\n    agent: pi\n    session: true\n";
@@ -30292,7 +30284,7 @@ mod tests {
     /// without the park: the task leaves `queued` and a lane starts.
     #[test]
     fn a_queued_task_with_a_gate_at_no_step_has_is_parked_before_it_starts() {
-        let (repo, _root_guard) = unattended_fixture("queued-stale-gate");
+        let (repo, _root_guard) = fixture("queued-stale-gate");
         let path = add_task_with(&repo, "demo", crate::pipeline::QUEUED, |f| {
             f.gate_at = Some("review-renamed".into());
         });
@@ -30316,7 +30308,7 @@ mod tests {
     /// `command_gate_at` in `stale_gate_at`: the task leaves `queued`.
     #[test]
     fn a_queued_task_with_a_gate_at_a_command_step_is_parked_before_it_starts() {
-        let (repo, _root_guard) = unattended_fixture("queued-command-gate");
+        let (repo, _root_guard) = fixture("queued-command-gate");
         let path = add_task_with(&repo, "demo", crate::pipeline::QUEUED, |f| {
             f.gate_at = Some("handover".into());
         });
@@ -30340,7 +30332,7 @@ mod tests {
     /// the lane is about to give.
     #[test]
     fn a_block_on_a_lost_step_is_not_parked_under_a_live_unblocker() {
-        let (repo, _root_guard) = unattended_fixture("blocked-step-gone-live-lane");
+        let (repo, _root_guard) = fixture("blocked-step-gone-live-lane");
         let yaml = "steps:\n  \
                      - id: implement\n    agent: pi\n    on_pass: done\n  \
                      - id: blocked\n    agent: pi\n    session: true\n";
@@ -30365,7 +30357,7 @@ mod tests {
     /// from `blocked` does, not on the entry.
     #[test]
     fn an_escalation_from_blocked_on_a_lost_step_parks_on_that_step() {
-        let (repo, _root_guard) = unattended_fixture("blocked-escalates-lost-step");
+        let (repo, _root_guard) = fixture("blocked-escalates-lost-step");
         let pipelines = Pipelines::builtin();
         let pipeline = pipelines.get("default").unwrap();
         let path = add_task_with(&repo, "demo", crate::pipeline::BLOCKED, |f| {
@@ -32827,7 +32819,7 @@ mod tests {
     /// `blocked` exactly as it always did.
     #[test]
     fn an_unattended_run_still_staffs_blocked_on_arrival() {
-        let (repo, _root_guard) = unattended_fixture("blocked-unattended");
+        let (repo, _root_guard) = fixture("blocked-unattended");
         let path = add_task_with_worktree(&repo, "demo", "implement");
         let mux = FakeMux::new(vec![]);
         let pipelines = pipelines_failing_to_blocked();
@@ -36476,7 +36468,7 @@ mod tests {
     // covers: pipeline.add_dirs — the unblocker gets the project's list only
     #[test]
     fn the_unblocker_gets_the_project_add_dirs_only() {
-        let (mut repo, _root_guard) = unattended_fixture("add-dirs-unblocker");
+        let (mut repo, _root_guard) = fixture("add-dirs-unblocker");
         for dir in ["proj", "pipe"] {
             std::fs::create_dir_all(repo.root.join(dir)).unwrap();
         }

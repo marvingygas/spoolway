@@ -901,15 +901,13 @@ mod tests {
 
     /// An `unattended.blocked_*` key is named once `config.toml` disagrees
     /// with what the snapshot recorded; a key the run takes up on its own
-    /// next pass is never named, `unattended.enabled` least of all, and
-    /// nothing is named with no dispatcher running. Fails before the change:
-    /// the notice named `unattended.enabled` once it differed from the lock.
+    /// next pass is never named, and nothing is named with no dispatcher
+    /// running.
     #[test]
     fn config_keys_that_wait_for_a_reload_are_named_once_they_differ() {
         let (repo, _root, pipelines) = project("snapshot-config-keys");
         let lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
         let mut config = repo.config.clone();
-        config.unattended.enabled = false;
         config.save(&repo.root).unwrap();
         write(&repo, &pipelines, &config.unattended).unwrap();
         assert!(config_changed_since_start(&repo).is_empty());
@@ -918,7 +916,7 @@ mod tests {
         config.save(&repo.root).unwrap();
         assert!(config_changed_since_start(&repo).is_empty());
 
-        config.unattended.enabled = true;
+        config.unattended.max_cost_usd = 5.0;
         config.unattended.blocked_model = "another-model".into();
         config.unattended.blocked_session = !config.unattended.blocked_session;
         config.save(&repo.root).unwrap();

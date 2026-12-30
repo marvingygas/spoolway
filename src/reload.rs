@@ -667,10 +667,8 @@ mod tests {
         assert!(pending(&repo).is_empty());
     }
 
-    /// A reload never touches the lock, whatever `unattended.enabled` says: the
-    /// run has no mode to switch, and the lock's modified time starts the
-    /// spend window. Fails before the change: a reload over `enabled = true`
-    /// rewrote the lock's mode line.
+    /// A reload never touches the lock: the run has no mode to switch, and
+    /// the lock's modified time starts the spend window.
     #[test]
     fn a_reload_leaves_the_lock_alone_whatever_the_config_says() {
         let (mut repo, mut held, _root, _lock) = served_project("reload-mode", "build");
@@ -678,9 +676,9 @@ mod tests {
         let text = std::fs::read_to_string(&lock_file).unwrap();
         let stamp = std::fs::metadata(&lock_file).unwrap().modified().unwrap();
 
-        for enabled in [false, true] {
+        for cost in [0.0, 5.0] {
             let mut edited = repo.config.clone();
-            edited.unattended.enabled = enabled;
+            edited.unattended.max_cost_usd = cost;
             edited.save(&repo.root).unwrap();
             request(&repo).unwrap();
             let served = serve(&mut repo, &mut held).unwrap();
@@ -726,35 +724,30 @@ mod tests {
     }
 
     /// A blank `unattended.blocked_model` is the state a start refuses, so a
-    /// reload refuses it too, whatever `unattended.enabled` says, and the
-    /// model is its only fix. Fails before the change: a reload over
-    /// `enabled = false` loaded, and the fix offered turning the key off.
+    /// reload refuses it too, and the model is its only fix.
     #[test]
-    fn a_reload_with_no_blocked_model_is_refused_whatever_enabled_says() {
-        for enabled in [false, true] {
-            let (mut repo, mut held, _root, _lock) = served_project("reload-blank-model", "build");
-            let mut edited = repo.config.clone();
-            edited.unattended.enabled = enabled;
-            edited.unattended.blocked_model = " ".to_string();
-            edited.save(&repo.root).unwrap();
-            request(&repo).unwrap();
+    fn a_reload_with_no_blocked_model_is_refused() {
+        let (mut repo, mut held, _root, _lock) = served_project("reload-blank-model", "build");
+        let mut edited = repo.config.clone();
+        edited.unattended.blocked_model = " ".to_string();
+        edited.save(&repo.root).unwrap();
+        request(&repo).unwrap();
 
-            let served = serve(&mut repo, &mut held).unwrap();
+        let served = serve(&mut repo, &mut held).unwrap();
 
-            let Outcome::Refused(reasons) = served.answer.outcome else {
-                panic!("reload was not refused");
-            };
-            assert_eq!(reasons.len(), 1, "{reasons:?}");
-            assert_eq!(
-                reasons[0].what,
-                "unattended.blocked_model is blank — an unattended run has nobody to clear a \
-                 block, so `blocked` has to be staffed"
-            );
-            assert_eq!(
-                reasons[0].fix,
-                "set unattended.blocked_model, then reload again."
-            );
-        }
+        let Outcome::Refused(reasons) = served.answer.outcome else {
+            panic!("reload was not refused");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(
+            reasons[0].what,
+            "unattended.blocked_model is blank — an unattended run has nobody to clear a \
+             block, so `blocked` has to be staffed"
+        );
+        assert_eq!(
+            reasons[0].fix,
+            "set unattended.blocked_model, then reload again."
+        );
     }
 
     /// A queue file that does not parse cannot be checked, so it refuses the
