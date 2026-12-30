@@ -504,7 +504,7 @@ impl Metrics {
     }
 
     fn pass_share(&self) -> Option<f64> {
-        (self.judged > 0).then(|| 100.0 * self.passed as f64 / self.judged as f64)
+        (self.judged > 0).then_some(100.0 * self.passed as f64 / self.judged as f64)
     }
 
     /// `value` over this row's tasks — `0.0` rather than a division by zero
@@ -2192,7 +2192,7 @@ impl CommandMetrics {
     }
 
     fn pass_share(&self) -> Option<f64> {
-        (self.judged > 0).then(|| 100.0 * self.passed as f64 / self.judged as f64)
+        (self.judged > 0).then_some(100.0 * self.passed as f64 / self.judged as f64)
     }
 }
 
@@ -2809,7 +2809,7 @@ struct DirRow {
 
 impl DirRow {
     fn per_session(&self, value: f64) -> Option<f64> {
-        (self.sessions > 0).then(|| value / self.sessions as f64)
+        (self.sessions > 0).then_some(value / self.sessions as f64)
     }
 
     fn tokens_per_session(&self, n: u64) -> Option<u64> {
