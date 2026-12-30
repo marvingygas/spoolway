@@ -161,6 +161,9 @@ task_doc "$LIVE/base.md" base "$BODY" "group: live"
 must "the bottom of the stack" "$SPOOLWAY" queue add --from "$LIVE/base.md"
 task_doc "$LIVE/top.md" top "$BODY" "group: live" \
   "depends_on: [base]"
+# Every run is unattended, so the failing `handover` below starts an unblocker
+# lane. It hangs, which keeps the task at `blocked` for the checks to read.
+echo hang > "$CTL/top.blocked"
 must "the task above it" "$SPOOLWAY" queue add --from "$LIVE/top.md"
 
 says "the task above says what it is waiting on" "waiting on: base" \
@@ -349,19 +352,11 @@ fi
 # went through for real, and only the stack registration call refused,
 # because this forge is a bare repo rather than github.com. `on_fail` is
 # `blocked` now, with no second, LLM-run step behind it to reconcile
-# anything — there is nothing left for one to do, and no lane is staffed to
-# say so on its own: this run is not unattended, so `top` simply waits at
-# `blocked` for a person, exactly as it does at any other step's failure.
+# anything — there is nothing left for one to do.
 has "spoolway stack committed, pushed and opened the pull request for real" \
   "pull req" "$SPOOLWAY_PROJECT_HOME/commands/top · handover.log"
 has "before the one call that needs a real github.com remote refused it" \
   "is not a github.com remote" "$SPOOLWAY_PROJECT_HOME/commands/top · handover.log"
-if [ -e "$SPOOLWAY_PROJECT_HOME/system-prompts/top · blocked.md" ]; then
-  bad "and nothing is staffed to paper over the block on its own"
-  cat "$SPOOLWAY_PROJECT_HOME/system-prompts/top · blocked.md" | sed 's/^/        /'
-else
-  ok "and nothing is staffed to paper over the block on its own"
-fi
 
 # ---------------------------------------------------- the top runs it, once
 # The task at the top carries every change beneath it, so its one run is the

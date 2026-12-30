@@ -102,11 +102,10 @@ for i in $(seq 0 $((count - 1))); do
   [ -n "$pipeline" ] || { echo "task $id names no pipeline" >&2; exit 1; }
 
   # A task marked `"pass": 2` belongs to a later dispatcher pass — queued on
-  # its own, usually after a config change the plan's own card spells out
-  # (`escalation.html`'s `staffed` flips `unattended.enabled` between
-  # passes). The prose always said so; queueing it here anyway put it in
-  # front of the first pass's own lanes, where the config it assumes is not
-  # set and the scenario it exists for cannot happen.
+  # its own, usually after a config change the plan's own card spells out.
+  # The prose always said so; queueing it here anyway put it in front of the
+  # first pass's own lanes, where the config it assumes is not set and the
+  # scenario it exists for cannot happen.
   pass=$(jq -r '.pass // 1' <<<"$task")
   if [ "$pass" != "$WANT_PASS" ]; then
     case "$pass" in
