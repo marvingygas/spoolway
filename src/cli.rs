@@ -613,7 +613,7 @@ impl EvalBy {
         mean of every lane's own peak context reading, each as a share of its model's \n  \
         window. Under --by task alone, CTX PEAK beside it is the highest share any one \n  \
         of the task's lanes reached, and COMPLEXITY is the task's own `complexity:`, \n  \
-        the planner's experimental estimate from 1 to 100, or - where it set none. \n  \
+        the planner's estimate from 1 to 100, or - where it set none. \n  \
         TURNS, IN, OUT, CACHE R, CACHE W, USD and TIME are each the row's total. With \n  \
         --per-task, TURNS/TASK, IN/TASK, OUT/TASK, CACHE R/TASK, CACHE W/TASK, \n  \
         USD/TASK and TIME/TASK are each that total over TASKS. IN USD, OUT USD, \n  \
