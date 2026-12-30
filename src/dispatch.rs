@@ -67,12 +67,12 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const BUSY_POLL_CEILING: Duration = Duration::from_secs(PROBE_INTERVAL.as_secs() * 6);
 
 /// How many times a task's lane may be *launched* at the step it is on
-/// before a person is asked instead.
+/// before each further launch waits on [`relaunch_backoff`].
 ///
 /// Not a retry budget for the work, which is why it is not called one. Work
-/// is never retried: a lane that finished its turn without reporting keeps
-/// its pane, gives its slot back, and waits for a person — nothing here
-/// watchdogs it, times it out, or starts it again. What this catches is the
+/// is never retried: a lane that finished its turn without reporting is
+/// reminded, and after the third reminder escalated to `blocked` — it is not
+/// started again. What this catches is the
 /// case with no session to wait on at all: an agent binary that dies at
 /// launch leaves nothing behind, so the task looks unstarted on the next
 /// pass and would be re-spawned every pass forever.
@@ -91,8 +91,9 @@ const MAX_LAUNCHES: u32 = 1;
 /// all — are retried before the task is routed on.
 ///
 /// Distinct from [`MAX_LAUNCHES`] beside it: that one counts a lane that
-/// *did* start and left nothing behind, and stops for a person because more
-/// launches of a dead binary are not going to fix it. This counts a launch
+/// *did* start and left nothing behind, and backs off rather than relaunching
+/// on every pass, because more launches of a dead binary are not going to fix
+/// it. This counts a launch
 /// that [`crate::mux::Mux::start_lane`] or a command's own start refused
 /// outright — a tab with no panes to split, a worktree that could not be
 /// prepared — and the task is retried a few times first, on the chance the
@@ -1653,8 +1654,6 @@ impl<'a> Dispatcher<'a> {
             mux,
             lanes: load_lane_records(repo),
             memory: PassMemory::default(),
-            // From the lock this run already holds, so the dispatcher and every
-            // lane's own `spoolway report` answer the question the same way.
             usage_banked: None,
             ledger: None,
             run_window: Default::default(),
@@ -2430,10 +2429,7 @@ impl<'a> Dispatcher<'a> {
                         // parks on `paused` for a person, as a spent
                         // unblocker lap limit does.
                         let repeated = task.body.contains(&format!("- {reason}\n"));
-                        let unblocker = pipeline
-                            .step(crate::pipeline::BLOCKED)
-                            .filter(|_| pipeline.blocked_is_staffed())
-                            .cloned();
+                        let unblocker = pipeline.step(crate::pipeline::BLOCKED).cloned();
                         crate::commands::set_blocked_from(task, &step.id);
                         if let (true, Some(unblocker)) = (repeated, unblocker) {
                             self.escalate(task, &pipeline, &unblocker, &reason, false)?;
@@ -6268,21 +6264,8 @@ impl<'a> Dispatcher<'a> {
     /// [`crate::command_step`].
     /// Whether arriving at `destination` means queueing for a worker slot.
     ///
-    /// Only an agent step runs a lane, and `blocked` is the one agent step
-    /// that may not: a pipeline that does not staff it parks the task there
-    /// for a person.
-    ///
-    /// The guard at the top of a pass already leaves a task *sitting* on
-    /// `blocked` alone. A task routed there during a pass never reached it —
-    /// it went straight into the slot allocator and a lane was started on it
-    /// in the same pass, which reported, sent the task back to where it
-    /// blocked from, and the whole flow came round again. A gate that never
-    /// turns green circled forever, and the task file recorded eight
-    /// milliseconds on `blocked` between the two.
+    /// Only an agent step runs a lane.
     fn queues_for_a_slot(&self, pipeline: &Pipeline, destination: &str) -> bool {
-        if destination == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed() {
-            return false;
-        }
         pipeline.step(destination).map(|s| s.kind()) == Some(StepKind::Agent)
     }
 
@@ -20149,10 +20132,8 @@ mod tests {
         pass()
     }
 
-    /// A repo whose runs stop for nobody.
-    ///
-    /// Set on the config rather than through a lock, because a fixture has no
-    /// dispatcher holding one.
+    /// Sets `unattended.enabled`, which no routing reads any more: every run
+    /// is unattended. Kept so the unattended tests keep their setup unchanged.
     fn unattended_fixture(name: &str) -> (Repo, FixtureRoot) {
         let (mut repo, root_guard) = fixture(name);
         repo.config.unattended.enabled = true;

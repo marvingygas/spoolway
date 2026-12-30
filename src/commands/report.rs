@@ -867,8 +867,7 @@ pub fn route(
         // that blocked on its own, or a `--stage` to a step whose road never
         // returns to the command, so the entry would otherwise outlive its
         // cycle. The count also ends when the command passes (the dispatcher
-        // clears that command's entry) and when a person resumes. Unattended
-        // runs only: with a person at the board, they are the bound.
+        // clears that command's entry) and when a person resumes.
         let is_command = |id: &str| {
             pipeline
                 .step(id)
@@ -1164,8 +1163,8 @@ pub fn route(
     // `gate_at` is not that step: it holds a `--block` the same as a pass, so
     // one caught by a schedule never reaches this resume at all — see the
     // `if scheduled` branch above.
-    // Skipped whenever the pipeline stages `blocked` and staffs it in this
-    // run — see `Pipeline::blocked_is_staffed`. There, going to `blocked`
+    // Skipped whenever the pipeline stages `blocked` and so staffs it — see
+    // `Pipeline::blocked_is_staffed`. There, going to `blocked`
     // starts an ordinary lane on it rather than resuming this one.
     let mut resumed = None;
     if destination == crate::pipeline::BLOCKED && !pipeline.blocked_is_staffed() {
@@ -4985,7 +4984,8 @@ mod tests {
         pipelines
     }
 
-    /// The same, for a project whose runs stop for nobody.
+    /// Sets `unattended.enabled`, which no routing reads any more: every run
+    /// is unattended. Kept so the unattended tests keep their setup unchanged.
     fn unattended_fixture(name: &str) -> (Repo, crate::scratch::ScratchRoot) {
         let (mut repo, root_guard) = fixture(name);
         repo.config.unattended.enabled = true;
