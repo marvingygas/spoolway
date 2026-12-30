@@ -55,11 +55,12 @@ const OPTIONAL_KEYS: &[&str] = &[
 /// any of them exist.
 ///
 /// Most of these are overwritten by one of the `front.<field> = ...`
-/// assignments in `parse_submission` — everything but the five quota-park
-/// keys at the end, which have no `Frontmatter` field left to assign: a
-/// task still carrying one of those five is a task file that predates
-/// their retirement, and `RETIRED_PARK_KEYS` (`src/task.rs`) strips it out
-/// of `extra` instead, the same way `Task::parse` drops one already queued.
+/// assignments in `parse_submission` — everything but `hook_skipped` and the
+/// five quota-park keys at the end, which have no `Frontmatter` field left
+/// to assign: a task still carrying one of those six is a task file that
+/// predates their retirement, and `RETIRED_HOOK_KEYS` and
+/// `RETIRED_PARK_KEYS` (`src/task.rs`) strip it out of `extra` instead, the
+/// same way `Task::parse` drops one already queued.
 const IGNORED_KEYS: &[&str] = &[
     "borrowed",
     "last_report",
@@ -81,7 +82,6 @@ const IGNORED_KEYS: &[&str] = &[
     "paused_by",
     "hook_paused",
     "hook_error",
-    "hook_skipped",
     "missing_start_branch",
     "parent_work_tip",
     "launched_at",
@@ -100,6 +100,7 @@ const IGNORED_KEYS: &[&str] = &[
     "parked_until",
     "parked_window",
     "parked_at",
+    "hook_skipped",
 ];
 
 /// What a task does with a key none of the four groups above name.

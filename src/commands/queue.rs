@@ -1328,10 +1328,13 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
         serde_norway::from_value(serde_norway::Value::Mapping(mapping))
             .with_context(|| format!("{name}: frontmatter is not valid task YAML"))?;
 
-    // The retired quota-and-usage-limit park fields, same as `Task::parse`
-    // strips them for a file already on disk — a submitted task copied
-    // from an older task carries them just as easily.
-    for key in crate::task::RETIRED_PARK_KEYS {
+    // The retired quota-and-usage-limit park fields and the skipped-hook
+    // mark, same as `Task::parse` strips them for a file already on disk — a
+    // submitted task copied from an older task carries them just as easily.
+    for key in crate::task::RETIRED_PARK_KEYS
+        .iter()
+        .chain(crate::task::RETIRED_HOOK_KEYS)
+    {
         front.extra.remove(*key);
     }
 
@@ -1426,9 +1429,6 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     // block and `resume` straight to `done`, past every step it never ran.
     front.hook_paused = None;
     front.hook_error = None;
-    // The mark of a skip in some earlier run, which says nothing true about
-    // a fresh task.
-    front.hook_skipped = None;
     front.missing_start_branch = None;
     front.parent_work_tip = None;
     front.resume = None;
@@ -33220,7 +33220,8 @@ body\n";
     }
 
     /// A hook-paused task carried back to pending loses `hook_paused:`,
-    /// `missing_start_branch:` and a skipped hook's `hook_skipped:`, and its
+    /// `missing_start_branch:`, a skipped hook's `hook_skipped:` from an older
+    /// spoolway, and its
     /// hook run files, so queuing it again fires the hooks over instead of
     /// reading the old exit codes.
     #[test]
@@ -33230,7 +33231,9 @@ body\n";
         let mut task = queued(&repo, "login");
         task.front.hook_paused = Some("done".to_string());
         task.front.missing_start_branch = Some("gone".to_string());
-        task.front.hook_skipped = Some("queued".to_string());
+        task.front
+            .extra
+            .insert("hook_skipped".into(), "queued".into());
         task.save().unwrap();
         std::fs::create_dir_all(repo.tracking_dir()).unwrap();
         let exit = repo.tracking_dir().join("login · queued.exit");

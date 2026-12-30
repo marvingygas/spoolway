@@ -117,6 +117,13 @@ pub(crate) const RETIRED_PARK_KEYS: &[&str] = &[
     "parked_at",
 ];
 
+/// Frontmatter keys a skipped hook used to leave behind, which no
+/// `Frontmatter` field answers to any more. Stripped out of `extra` in
+/// [`Task::parse`] so a task file written by an older spoolway still loads
+/// and drops the key on its next save, rather than round-tripping it
+/// forever. `pub(crate)` for the same reason as [`RETIRED_PARK_KEYS`].
+pub(crate) const RETIRED_HOOK_KEYS: &[&str] = &["hook_skipped"];
+
 /// The values `complexity:` may take: the planner's estimate of how complex a
 /// task is, from 1 to 100, 100 being extremely complex. Experimental, and so
 /// carried in `extra` rather than as a typed field on [`Frontmatter`]: a
@@ -655,20 +662,6 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_error: Option<String>,
 
-    /// `"queued"`, `"started"` or `"done"` — the hook event `spoolway resume
-    /// --skip-hook` (or the board's `k`) last carried this task past. Nothing
-    /// reads it any more. The skip clears [`Frontmatter::hook_paused`], and
-    /// nothing else left in the file tells a skip from any other way off
-    /// `hook_failed`.
-    ///
-    /// It outlives one more move than the skip itself. A skip at `queued` or
-    /// `started` puts the task back on `queued`, and the mark is still there
-    /// on the move from `queued` onto a step that follows — see
-    /// [`Task::set_stage`], which clears it on every other move.
-    /// [`Task::set_stage_unbanked`] clears it too. Nothing routes on it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook_skipped: Option<String>,
-
     /// The start branch that was missing when the dispatcher paused this task
     /// instead of cutting its worktree — the pause's own reason, which
     /// `queue show` prints with the rest of the front matter.
@@ -1131,7 +1124,7 @@ impl Task {
         // rewrite through. These do not get that mercy: they are retired,
         // not merely unread, so a save must drop them rather than round-trip
         // them forever.
-        for key in RETIRED_PARK_KEYS {
+        for key in RETIRED_PARK_KEYS.iter().chain(RETIRED_HOOK_KEYS) {
             front.extra.remove(*key);
         }
 
@@ -1319,12 +1312,6 @@ impl Task {
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
-        // A skipped hook's mark is kept on the move from `queued` onto a
-        // step that follows the skip, and is stale on any other: a later
-        // stop of the same task would otherwise still carry it.
-        if from != crate::pipeline::QUEUED || crate::pipeline::RESERVED.contains(&stage) {
-            self.front.hook_skipped = None;
-        }
         self.front.arrived_from = Some(from);
         self.front.attempts = 0;
         self.front.launched_at = None;
@@ -1362,10 +1349,6 @@ impl Task {
     /// Clearing a run is not counting an arrival: `rounds` stays as it was.
     pub fn set_stage_unbanked(&mut self, stage: &str, message: &str) {
         self.front.stage = stage.to_string();
-        // Every move this makes — a park, a put-back, a skip back onto
-        // `queued` — is a move away from the one a skip marked; a skip writes
-        // its own mark after this.
-        self.front.hook_skipped = None;
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
@@ -2490,29 +2473,17 @@ mod tests {
         assert_eq!(task.stage(), crate::pipeline::PAUSED);
     }
 
-    /// A skipped hook's `hook_skipped:` mark lives through exactly one more
-    /// move: the dispatcher's from `queued` onto a step. Any other move
-    /// clears it — the step's own pass, a move from `queued` onto a stage
-    /// that is not a step, a park — so a later stop never carries it.
+    /// A task file written by an older spoolway still carries `hook_skipped:`
+    /// after a skipped hook. It loads without error, and the key is gone from
+    /// the file the next time it is saved.
     #[test]
-    fn a_skip_mark_outlives_only_the_move_off_queued_onto_a_step() {
-        use crate::pipeline::{BLOCKED, QUEUED};
+    fn a_hook_skipped_key_loads_and_is_dropped_on_save() {
         let raw = "---\nid: demo\nstage: queued\nhook_skipped: queued\n---\n## Goal\nx\n";
-        let marked = || Task::parse(PathBuf::from("demo.md"), raw).unwrap();
-
-        let mut task = marked();
-        task.set_stage("implement", None);
-        assert_eq!(task.front.hook_skipped.as_deref(), Some(QUEUED));
-        task.set_stage("review", None);
-        assert_eq!(task.front.hook_skipped, None);
-
-        let mut task = marked();
-        task.set_stage(BLOCKED, None);
-        assert_eq!(task.front.hook_skipped, None);
-
-        let mut task = marked();
-        task.set_stage_unbanked(crate::pipeline::PAUSED, "parked");
-        assert_eq!(task.front.hook_skipped, None);
+        let task = Task::parse(PathBuf::from("demo.md"), raw).unwrap();
+        assert_eq!(task.stage(), crate::pipeline::QUEUED);
+        assert!(!task.front.extra.contains_key("hook_skipped"));
+        let saved = task.render().unwrap();
+        assert!(!saved.contains("hook_skipped"), "{saved}");
     }
 
     /// A task file already on disk carrying `rounds:` but no `arrivals:` of

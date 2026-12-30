@@ -3905,15 +3905,13 @@ pub(crate) fn carry_to_pending(repo: &Repo, task: &crate::task::Task) -> Result<
                 map.insert("starts_from".into(), given.as_str().into());
             }
         }
-        // The dispatcher's records of why it paused this task, and the mark a
-        // skipped hook leaves. They describe the run being left behind, and a
-        // copy that kept `hook_paused` would be sent straight to `done` by its
+        // The dispatcher's records of why it paused this task. They describe
+        // the run being left behind, and a copy that kept `hook_paused` would be sent straight to `done` by its
         // first `resume`.
         map.remove("hook_paused");
         map.remove("hook_error");
         map.remove("missing_start_branch");
         map.remove("parent_work_tip");
-        map.remove("hook_skipped");
         // A `gate_at:` that fired was cleared from the task so a loop back
         // onto the step would not gate twice, and `paused_at` with
         // `paused_by: schedule` is the mark it leaves. The person unqueueing
@@ -14509,7 +14507,7 @@ mod tests {
 
     /// `enter` on a `done` hook's skip panel skips it the way `spoolway
     /// resume --skip-hook` does — the task on `done`, the event recorded as
-    /// passed, `hook_skipped:` naming it.
+    /// passed.
     #[test]
     fn enter_on_the_skip_panel_skips_a_done_hook() {
         use crate::pipeline::DONE;
@@ -14524,12 +14522,16 @@ mod tests {
         let task = repo.task("release").unwrap();
         assert_eq!(task.stage(), DONE);
         assert!(task.front.hook_paused.is_none());
-        assert_eq!(task.front.hook_skipped.as_deref(), Some(DONE));
+        assert!(
+            !std::fs::read_to_string(&task.path)
+                .unwrap()
+                .contains("hook_skipped")
+        );
         assert_eq!(crate::tracking::exit_code(&repo, &task, DONE), Some(0));
     }
 
     /// `enter` on a `queued` hook's skip panel puts the task back on
-    /// `queued`, with `hook_skipped:` naming the event it passed.
+    /// `queued`, with nothing written to the file to say it was skipped.
     #[test]
     fn enter_on_the_skip_panel_skips_a_queued_hook() {
         use crate::pipeline::QUEUED;
@@ -14542,7 +14544,11 @@ mod tests {
 
         let task = repo.task("retry-flag").unwrap();
         assert_eq!(task.stage(), QUEUED);
-        assert_eq!(task.front.hook_skipped.as_deref(), Some(QUEUED));
+        assert!(
+            !std::fs::read_to_string(&task.path)
+                .unwrap()
+                .contains("hook_skipped")
+        );
         assert_eq!(crate::tracking::exit_code(&repo, &task, QUEUED), Some(0));
     }
 
@@ -14574,7 +14580,6 @@ mod tests {
             "{error}"
         );
         let task = repo.task("release").unwrap();
-        assert!(task.front.hook_skipped.is_none());
         assert_eq!(crate::tracking::exit_code(&repo, &task, DONE), None);
     }
 
@@ -14637,7 +14642,6 @@ mod tests {
         let task = repo.task("retry-flag").unwrap();
         assert_eq!(task.stage(), crate::pipeline::HOOK_FAILED);
         assert_eq!(task.front.hook_paused.as_deref(), Some(STARTED));
-        assert!(task.front.hook_skipped.is_none());
         assert_eq!(crate::tracking::exit_code(&repo, &task, QUEUED), None);
         assert_eq!(crate::tracking::exit_code(&repo, &task, STARTED), None);
     }
