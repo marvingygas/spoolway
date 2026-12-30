@@ -13,10 +13,11 @@
 //! `Board` and `Row` themselves, their state transitions and key handling,
 //! and everything that reads task files, the lane list and the ledger into
 //! rows. [`view`] holds the pure rendering that turns that data into
-//! terminal output — the table, the footer, the ticker, the masthead — and
+//! terminal output — the table, the task panel, the footer, the masthead —
+//! and
 //! nothing in it reads a task file or a lane list of its own.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 
 use crate::graph::Graph;
-use crate::pipeline::{Outcome, Pipelines};
+use crate::pipeline::Pipelines;
 use crate::problem_log::{Kind, Problem};
 use crate::repo::Repo;
 
@@ -40,11 +41,11 @@ pub use view::{banner, plain_table};
 // out a second time — see `screen::key_hint` — and bare `spoolway`'s tab strip
 // the same bold the wordmark is drawn in — see `screen::shell::strip_lines`.
 use view::{
-    AMBER, Cause, Move, RecentEvent, Reported, Style, board_header, board_masthead, boxed,
-    clamp_rows, config_notice, first_name, footer, greeting, greeting_screen, group_totals,
-    jobs_ledger, pane_height, pane_width, pause_answers, pause_confirm_panel,
-    restart_confirm_panel, resume_picker_panel, skip_hook_confirm_panel, spool_frame,
-    table_laid_out, table_window, ticker, tint_available, tip_row, unqueue_confirm_panel,
+    AMBER, Style, board_header, board_masthead, boxed, clamp_rows, config_notice, first_name,
+    footer, greeting, greeting_screen, group_totals, jobs_ledger, pane_height, pane_width,
+    pause_answers, pause_confirm_panel, restart_confirm_panel, resume_picker_panel,
+    skip_hook_confirm_panel, spool_frame, table_laid_out, table_window, task_panel, tint_available,
+    tip_row, unqueue_confirm_panel,
 };
 pub(crate) use view::{BOLD, DIM, GUTTER, MINT, PINK, RESET, TEAL, WHITE, strip_ansi};
 
@@ -88,9 +89,6 @@ const CTX_REFRESH: Duration = Duration::from_secs(10);
 /// position is fixed rather than alphabetical. Never gets a band or a
 /// closing total line — there is no group for the ledger to have grouped by.
 const NO_GROUP: &str = "no group";
-
-/// Transitions kept in the RECENT ticker.
-const RECENT: usize = 6;
 
 /// What one task is doing, reduced to the thing the board colors by.
 #[derive(Clone, Copy, PartialEq)]
@@ -413,11 +411,6 @@ pub struct Board {
     ///
     /// Empty until the first reading.
     drawn: Vec<String>,
-    /// The RECENT ticker's own lines as of the last reading this board has
-    /// folded in — what [`paint`] draws under the table. Copied off each new
-    /// [`Snapshot`] by [`Board::apply`], so it moves once per reading, the
-    /// same as it once moved once per frame.
-    recent: VecDeque<RecentEvent>,
     /// The last reading this board has folded into its own memory — compared
     /// by pointer against whatever [`Reader::latest`] or a synchronous
     /// [`build`] hands back, so [`Board::cursor`] and [`Board::drawn`] move
@@ -458,7 +451,6 @@ impl Board {
             cursor: None,
             mode: BoardMode::Browsing,
             drawn: Vec::new(),
-            recent: VecDeque::new(),
             current: None,
             reader: None,
             name: None,
@@ -641,7 +633,6 @@ impl Board {
             self.takes_enter(tab_takes_enter),
             snapshot,
             self.cursor.as_deref(),
-            &self.recent,
             name.as_deref(),
             tip,
         );
@@ -735,7 +726,6 @@ impl Board {
             self.takes_enter(true),
             &snapshot,
             self.cursor.as_deref(),
-            &self.recent,
             name.as_deref(),
             tip,
         );
@@ -774,7 +764,6 @@ impl Board {
         // What `↑`/`↓` will walk until the next reading replaces it — see
         // [`Board::drawn`].
         self.drawn = snapshot.rows.iter().map(|row| row.id.clone()).collect();
-        self.recent = snapshot.recent.clone();
         self.current = Some(Arc::clone(snapshot));
     }
 
@@ -825,7 +814,7 @@ impl Board {
                 // panel closes and the next frame is read fresh.
                 //
                 // Also opens on a blank spacer line, and has other blank
-                // rows through the ticker and the rule below it — a row
+                // rows through the task panel and the rule below it — a row
                 // `overlay` cannot write into at all, since it only ever
                 // replaces characters a row already has. Padding every row
                 // out to the widest one first, never shorter than
@@ -4219,8 +4208,7 @@ fn opening_rows(repo: &Repo, tasks: &[crate::task::Task]) -> Vec<Row> {
 /// Everything [`build`] read and computed once, for [`paint`] to draw from
 /// as many times as a key or an idle tick asks for a frame with no new
 /// reading behind it — see the `board-reader-thread` decision this split
-/// exists for. Carries the ticker's own RECENT lines forward too, since a
-/// frame draws them from here rather than from a second place of its own.
+/// exists for.
 struct Snapshot {
     holder: Option<u32>,
     rows: Vec<Row>,
@@ -4243,7 +4231,6 @@ struct Snapshot {
     /// because the check can list the multiplexer's lanes, and a herdr call
     /// on every redraw would slow the board.
     focusable: BTreeSet<String>,
-    recent: VecDeque<RecentEvent>,
 }
 
 impl Snapshot {
@@ -4264,7 +4251,6 @@ impl Snapshot {
             active_jobs: Vec::new(),
             waiting: Waiting::default(),
             focusable: BTreeSet::new(),
-            recent: VecDeque::new(),
         }
     }
 }
@@ -4311,11 +4297,6 @@ struct Memory {
     stages: BTreeMap<String, String>,
     arrived: BTreeMap<String, Instant>,
     frozen: BTreeMap<String, Option<i64>>,
-    recent: VecDeque<RecentEvent>,
-    /// Whether the queue as it stood at the first reading has been taken as
-    /// the starting point. Without this every task already in flight is
-    /// announced as news the moment the board opens.
-    adopted: bool,
     jobs_next: Option<crate::jobs::ActiveJobsMemo>,
     /// The lane list the multiplexer last gave, kept for a reading whose
     /// listing times out — see [`board_lanes`].
@@ -4328,8 +4309,6 @@ impl Memory {
             stages: BTreeMap::new(),
             arrived: BTreeMap::new(),
             frozen: BTreeMap::new(),
-            recent: VecDeque::new(),
-            adopted: false,
             jobs_next: None,
             lanes: Vec::new(),
         }
@@ -4385,44 +4364,20 @@ fn build(
     let mux = crate::mux::backend(repo)?;
     let lanes = board_lanes(&*mux, memory);
 
-    // The ticker sees the queue move: a stage that changed, or a task that
-    // left the queue finished. A task entering the queue is already a new row
-    // on the table above, so it earns no line here too.
-    let now = jiff::ZonedDateTime::now().strftime("%H:%M").to_string();
+    // Each task's stage as this reading found it, against the last reading's,
+    // so a stage that changed is seen the reading it changes.
     let mut current: BTreeMap<String, String> = BTreeMap::new();
     for task in &tasks {
         current.insert(task.id().to_string(), task.stage().to_string());
     }
-    let queue = QueueView {
-        repo,
-        tasks: &tasks,
-        graph: &graph,
-        pipelines,
-    };
     for (id, stage) in &current {
-        // Names both the step the task left and the one it moved to — see
-        // `arrival_event`. Clipped by `ticker` itself, so a long id or step
-        // name ends in `…` rather than wrapping.
         if let Some(was) = memory.stages.get(id)
             && was != stage
         {
-            push_recent(
-                &mut memory.recent,
-                arrival_event(&now, id, was, stage, &queue),
-            );
             // Starts this row's grace clock: `build_rows`' state arm reads it
             // back to tell a task that just handed off, with no lane up for
             // it yet, apart from one genuinely out of workers.
             memory.arrived.insert(id.clone(), Instant::now());
-        }
-    }
-    // Only for a task the last reading had and this one does not, so the
-    // archive file is opened once per task that leaves, not once per reading.
-    for (id, was) in &memory.stages {
-        if !current.contains_key(id)
-            && let Some(event) = finished_event(&now, id, was, &queue)
-        {
-            push_recent(&mut memory.recent, event);
         }
     }
     memory.stages = current;
@@ -4532,14 +4487,6 @@ fn build(
         &lanes,
     );
 
-    // Taken before the clear below, which must not erase the very news this
-    // reading is handing back — see `Memory::adopted`.
-    let recent = memory.recent.clone();
-    if !memory.adopted {
-        memory.recent.clear();
-        memory.adopted = true;
-    }
-
     Ok(Snapshot {
         holder,
         rows,
@@ -4553,7 +4500,6 @@ fn build(
         active_jobs,
         waiting,
         focusable,
-        recent,
     })
 }
 
@@ -4877,9 +4823,9 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// as it likes over the same [`Snapshot`], paying only for the string work.
 /// `cursor` is live rather than carried in the snapshot, since moving it is
 /// the one thing a key does that never needs a fresh reading behind it —
-/// see [`Board::apply`]. `recent` is the board's own ticker, copied off the
-/// snapshot once when the board folded it in. `takes_enter` is whether
-/// `enter` would reach the tab and start or stop dispatching — see
+/// see [`Board::apply`] — and it is also the row the task panel under the
+/// table describes. `takes_enter` is whether `enter` would reach the tab
+/// and start or stop dispatching — see
 /// [`Board::takes_enter`] — and the key line names it only then. `tip` is
 /// the one the board's deck has up, drawn on the box's last row inside the
 /// dispatch tab and nowhere else — see [`last_row`].
@@ -4891,7 +4837,6 @@ fn paint(
     takes_enter: bool,
     snapshot: &Snapshot,
     cursor: Option<&str>,
-    recent: &VecDeque<RecentEvent>,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
 ) -> String {
@@ -4902,7 +4847,6 @@ fn paint(
         takes_enter,
         snapshot,
         cursor,
-        recent,
         name,
         tip,
         pane_height(),
@@ -4933,7 +4877,6 @@ fn paint_at(
     takes_enter: bool,
     snapshot: &Snapshot,
     cursor: Option<&str>,
-    recent: &VecDeque<RecentEvent>,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
     height: Option<usize>,
@@ -5041,7 +4984,7 @@ fn paint_at(
         problems.push_str(&format!(" {AMBER}⚠ {name} {why} and was skipped{RESET}\n"));
     }
 
-    // Built before the table and the ticker although it is printed after
+    // Built before the table and the task panel although it is printed after
     // them, because the rows they share are what is left once this is counted.
     let mut tail = String::new();
     // The rule under the board, cut to the pane rather than wrapped: a rule
@@ -5113,7 +5056,7 @@ fn paint_at(
     .concat();
     let (keys, height) = hosted_keys(crate::screen::key_hint_lit(&keys, UPDATE_KEY), height);
 
-    // The rows the table's body and RECENT share: everything under the
+    // The rows the table's body and the task panel share: everything under the
     // column header but the parse warnings, the footer, and the blank row,
     // the last row and the key line pushed below. One more is held back for
     // the reason `clamp_rows` gives. Hosted, the count comes out the same:
@@ -5133,17 +5076,23 @@ fn paint_at(
             .saturating_sub(2)
             .saturating_sub(usize::from(last.is_some()))
     });
-    // Only RECENT gives up rows to the table, and only the table scrolls:
-    // the lockup, the slots and the jobs keep theirs. Only a pane too short
-    // for them alone loses any, to `clamp_rows` below. RECENT
-    // is drawn only when the whole table fits, in whatever rows it leaves.
-    // Otherwise the table takes every row, its last one the marker saying
-    // how many tasks are out of view.
-    let ticker_rows = match rows {
-        // Nothing to overflow: keep the ticker whole. See [`pane_height`].
-        None => recent.len() + 2,
-        Some(rows) => rows.saturating_sub(body_rows),
-    };
+    // Only the task panel gives up rows to the table, and only the table
+    // scrolls: the lockup, the slots and the jobs keep theirs. Only a pane
+    // too short for them alone loses any, to `clamp_rows` below. The panel
+    // is drawn only when the whole table fits and leaves rows for all of
+    // it, never cut short. Otherwise the table takes every row, its last one
+    // the marker saying how many tasks are out of view.
+    //
+    // No cursor row, no panel: a board whose cursor names no row on it has
+    // no task to describe, and an empty bracket would say nothing.
+    let panel = cursor
+        .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
+        .map(|row| task_panel(row.name(), pane))
+        .filter(|panel| match rows {
+            // Nothing to overflow: draw it whole. See [`pane_height`].
+            None => true,
+            Some(rows) => body_rows + panel.lines().count() <= rows,
+        });
     match rows {
         Some(rows) if body_rows > rows => {
             let at = cursor.and_then(|id| snapshot.rows.iter().position(|row| row.id == id));
@@ -5155,7 +5104,7 @@ fn paint_at(
         _ => frame.push_str(&table),
     }
     frame.push_str(&problems);
-    frame.push_str(&ticker(recent, pane, ticker_rows));
+    frame.push_str(panel.as_deref().unwrap_or_default());
     frame.push_str(&tail);
 
     // Inside bare `spoolway`'s dispatch tab the board draws in an untitled box
@@ -5273,8 +5222,8 @@ fn enter_hint(phase: Phase, takes_enter: bool) -> Option<(&'static str, &'static
 /// once the board has a row again. A queue file that fails to parse makes no
 /// row, so a broken file on an otherwise empty queue is not named on the
 /// board at all. The keys that act on a row go too, since there is no row to
-/// act on. RECENT goes as well, whether or not a dispatcher holds the lock:
-/// the board still remembers it, and draws it again once a row is back.
+/// act on. The task panel goes as well, since there is no row under the
+/// cursor for it to describe.
 ///
 /// The lockup is drawn on `lockup_frame`: the caller passes
 /// [`view::spool_frame`] of whether a dispatcher holds the lock, the test the
@@ -7339,540 +7288,6 @@ fn forget_dead_live_sessions(live: &HashSet<String>) {
     }
 }
 
-/// What a RECENT line reads a move against: this reading's queue, its
-/// dependency graph and the pipelines, exactly as [`build`] has them.
-struct QueueView<'a> {
-    repo: &'a Repo,
-    tasks: &'a [crate::task::Task],
-    graph: &'a Graph,
-    pipelines: &'a Pipelines,
-}
-
-/// A RECENT event for a task that just moved from `was` to `stage`, worded
-/// by [`view::sentence`] from what [`classify`] makes of the move, and named
-/// by the routine the task is a copy of when it is one.
-fn arrival_event(now: &str, id: &str, was: &str, stage: &str, queue: &QueueView) -> RecentEvent {
-    let task = queue.tasks.iter().find(|t| t.id() == id);
-    let change = match task {
-        Some(task) => classify(was, stage, task, queue),
-        // `build` only asks about an id it read out of this same queue, so
-        // this is not reached; a move with no task file to read is named
-        // plainly rather than guessed at.
-        None => Move::Left {
-            from: was.to_string(),
-            to: stage.to_string(),
-        },
-    };
-    RecentEvent::Arrival {
-        at: now.to_string(),
-        id: id.to_string(),
-        routine: task.and_then(routine_of),
-        change,
-    }
-}
-
-/// The routine `task` is a queued copy of, for [`RecentEvent::Arrival`]'s
-/// `routine`. Read through [`crate::task::Task::routine`], which is also
-/// what [`crate::task::Task::display_name`] falls back from, so a copy whose
-/// `routine:` was edited away or left blank is named by its id rather than
-/// drawn under an empty name.
-fn routine_of(task: &crate::task::Task) -> Option<String> {
-    task.routine().map(str::to_string)
-}
-
-/// What a task did to move from `was` to `stage`, read off its task file and
-/// pipeline as they stand once the move has landed.
-///
-/// The move is classified here, once, because which kind it is depends on
-/// what the task file says at the moment the board sees it; [`view::sentence`]
-/// only words the result. A cause is read only from a field that names the
-/// step the move left, so a field left over from an earlier stop never names
-/// this one's. Where the file does not say which road was taken — a field the
-/// move itself cleared, or two roads that leave the same file behind — the
-/// sentence goes without a cause rather than guess one.
-///
-/// A step's own word is `last_report`, and only while it names `was`: the one
-/// slot is overwritten by every report, so a report naming any other step is
-/// an earlier step's, and says nothing about this move. A report from an
-/// earlier visit to `was` itself passes that test too. The file keeps no
-/// arrival time to tell the two apart, so a lane that never reports on a
-/// return visit is read by what it reported on the visit before.
-fn classify(was: &str, stage: &str, task: &crate::task::Task, queue: &QueueView) -> Move {
-    use crate::pipeline::{BLOCKED, DONE, HOOK_FAILED, PAUSED, QUEUED};
-
-    let pipeline = queue.pipelines.for_task(task).ok();
-    // An outcome this binary cannot parse is no word at all, and is read as
-    // the absent report it then is.
-    let report = task
-        .front
-        .last_report
-        .as_ref()
-        .filter(|r| r.step == was)
-        .and_then(|r| r.outcome.parse::<Outcome>().ok());
-
-    if stage == PAUSED {
-        return into_paused(was, task, report);
-    }
-    if stage == HOOK_FAILED {
-        let event = task.front.hook_paused.clone();
-        // A `done` hook fails on a task that just passed its last step, and
-        // the line says which, as it would for the move to `done` itself. A
-        // reading that saw the task on `done` first still names that step:
-        // `finished_from` reads the one step whose pass reaches `done`.
-        let passed = match event.as_deref() {
-            Some(DONE) => finished_from(was, pipeline),
-            _ => None,
-        };
-        return Move::HookFailed {
-            passed,
-            event,
-            reason: task.front.hook_error.clone(),
-        };
-    }
-    // A skip clears `hook_paused`, so its own mark is all that says a hook
-    // was skipped. Read on the move out of `hook_failed` the skip made, and
-    // on the move off `queued` onto a step that follows a skip at `queued`
-    // or `started`: both moves can land between two readings, and then the
-    // board sees only the second.
-    if (was == HOOK_FAILED || was == QUEUED)
-        && let Some(event) = task.front.hook_skipped.clone()
-    {
-        return Move::HookSkipped {
-            event,
-            to: (stage != DONE).then(|| stage.to_string()),
-        };
-    }
-    let to = stage.to_string();
-    match (was, pipeline) {
-        (QUEUED, _) => Move::Started { to },
-        (PAUSED | HOOK_FAILED, _) => Move::Resumed { to },
-        (BLOCKED, _) => Move::Unblocked {
-            to,
-            by_lane: report == Some(Outcome::Pass),
-        },
-        (_, Some(pipeline)) => off_a_step(was, stage, task, pipeline, report, queue),
-        (_, None) => Move::Left {
-            from: was.to_string(),
-            to,
-        },
-    }
-}
-
-/// [`classify`] for a move into `paused`. The checks run in order, and the
-/// first that matches wins.
-fn into_paused(was: &str, task: &crate::task::Task, report: Option<Outcome>) -> Move {
-    use crate::commands::Gate;
-    use crate::pipeline::{BLOCKED, PAUSED, QUEUED};
-
-    let front = &task.front;
-    let stopped = |cause| Move::Stopped {
-        from: Some(was.to_string()),
-        cause,
-    };
-    // `was`'s report, worded as its own verb: a gate or a schedule holds
-    // whatever the step said, and a `--block` or `--fail` from `blocked`
-    // parks the task the same way.
-    let held = |cause: Option<Cause>| {
-        let (from, to) = (was.to_string(), PAUSED.to_string());
-        match report {
-            Some(Outcome::Pass) => Move::Passed { from, to, cause },
-            Some(Outcome::Fail) => Move::Failed { from, to, cause },
-            Some(Outcome::Block) => Move::Reported {
-                what: Reported::Block,
-                from,
-                to,
-                cause,
-            },
-            _ => stopped(cause),
-        }
-    };
-
-    // Nothing has started, so nothing but the dispatcher's own check before
-    // a start, and a person's park, stops a task here. A failed `queued` or
-    // `started` hook moves it to `hook_failed`, not here.
-    if was == QUEUED {
-        let cause = if let Some(branch) = &front.missing_start_branch {
-            Cause::BranchMissing(branch.clone())
-        } else {
-            Cause::Manually
-        };
-        return Move::Stopped {
-            from: None,
-            cause: Some(cause),
-        };
-    }
-
-    // A gate names the step it held in `paused_at` — except a pass from
-    // `blocked`, which names the step that pass stands in for instead.
-    if let Some(by) = front.paused_by.as_deref()
-        && (front.paused_at.as_deref() == Some(was)
-            || (was == BLOCKED && report == Some(Outcome::Pass)))
-    {
-        let cause = if by == Gate::Step.as_str() {
-            Some(Cause::Gate)
-        } else if by == Gate::Schedule.as_str() {
-            Some(Cause::Scheduled)
-        } else {
-            None
-        };
-        return held(cause);
-    }
-
-    if front.parked_from.as_deref() == Some(was) {
-        let cause = if front.parked_by_stop {
-            Cause::DispatchingStopped
-        } else if front.escalated {
-            Cause::Escalated
-        } else {
-            Cause::Manually
-        };
-        return stopped(Some(cause));
-    }
-
-    if was == BLOCKED {
-        return match report {
-            Some(Outcome::Pause) => Move::Reported {
-                what: Reported::Pause,
-                from: was.to_string(),
-                to: PAUSED.to_string(),
-                cause: None,
-            },
-            Some(Outcome::Block | Outcome::Fail) => held(None),
-            // A pass is on file and `paused_at` is set, with no gate named:
-            // `route`'s unattended lap bound parks an unblocker's pass this
-            // way. So does `Dispatcher::escalate` when the next unblocker
-            // lane hits the launch ceiling, if an earlier lane's pass is
-            // still the last report on file. The file cannot tell the two
-            // apart, so this says what the pass did and names no cause.
-            Some(Outcome::Pass) if front.paused_at.is_some() => held(None),
-            // `Dispatcher::escalate`'s road off `blocked`, which reports
-            // nothing and stamps the step to resume in `paused_at`.
-            _ if front.paused_at.is_some() => stopped(Some(Cause::Escalated)),
-            _ => stopped(None),
-        };
-    }
-
-    stopped(None)
-}
-
-/// [`classify`] for a move off `was`, a step of `pipeline` — or `done`, for a
-/// finished task held back from cleanup. The checks run in order, and the
-/// first that matches wins.
-fn off_a_step(
-    was: &str,
-    stage: &str,
-    task: &crate::task::Task,
-    pipeline: &crate::pipeline::Pipeline,
-    report: Option<Outcome>,
-    queue: &QueueView,
-) -> Move {
-    use crate::pipeline::{BLOCKED, DONE, StepKind};
-
-    let front = &task.front;
-    let (from, to) = (was.to_string(), stage.to_string());
-    let spent = |destination| loop_spent(pipeline, task, destination);
-    let into_blocked = stage == BLOCKED;
-
-    // Cleanup's own hold: the task reached `done`, and the move off it wrote
-    // `arrived_from: done`, whether or not a reading saw it there.
-    if into_blocked
-        && front.arrived_from.as_deref() == Some(DONE)
-        && let Some(step) = finished_from(was, Some(pipeline))
-    {
-        return Move::Passed {
-            from: step,
-            to,
-            cause: Some(Cause::UncommittedWork),
-        };
-    }
-    let Some(step) = pipeline.step(was) else {
-        return Move::Left { from, to };
-    };
-    // `tear_down_and_escalate`'s road into `blocked` marks the file
-    // `escalated`, which no other road onto `blocked` does. A lane stopped
-    // for going quiet leaves the same `blocked_from` and no report that a
-    // lane dead at launch does, so without the mark it would read as a
-    // launch that failed.
-    if into_blocked && front.escalated {
-        return Move::Escalated { from, to };
-    }
-    // Where each outcome lands the task, past the steps it walks past — the
-    // stage a report or a command step's exit writes. Compared raw, a move
-    // from `test` straight to `document` past a hidden `suite` matches
-    // neither route and reads as a bare `left test`.
-    let dependents = crate::dispatch::same_group_dependents(
-        queue.repo,
-        queue.pipelines,
-        queue.tasks,
-        queue.graph,
-        task,
-    );
-    let land = |outcome| {
-        step.destination(outcome)
-            .map(|destination| landed(pipeline, task, destination.to_string(), dependents))
-    };
-    let on_pass = land(Outcome::Pass);
-    let on_fail = land(Outcome::Fail);
-    let (on_pass, on_fail) = (on_pass.as_deref(), on_fail.as_deref());
-    // The dispatcher's own walk-past writes the raw `on_pass` — see
-    // `crate::dispatch::fall_through` — and a lane whose pane never came
-    // free writes the raw `on_fail` — see `Dispatcher::note_pane_busy`,
-    // reached through `handle_boot_failure` — so a move either made is read
-    // against that.
-    let raw_pass = step.destination(Outcome::Pass);
-    let raw_fail = step.destination(Outcome::Fail);
-
-    // Ahead of the report: a launch refused this visit means no lane ran,
-    // so a report naming `was` can only be an earlier visit's. The count
-    // survives the move, since arriving clears only the step arrived at, and
-    // stands below the ceiling only while a launch is still being retried.
-    if let Some(&n) = front.launch_failures.get(was)
-        && n >= crate::dispatch::MAX_LAUNCH_FAILURES
-    {
-        return Move::CouldNotLaunch {
-            from,
-            to,
-            cause: Some(Cause::Attempts(n)),
-        };
-    }
-
-    match report {
-        Some(Outcome::Pass) => {
-            return if on_pass == Some(stage) {
-                Move::Passed {
-                    from,
-                    to,
-                    cause: None,
-                }
-            } else if into_blocked && on_pass == Some(DONE) {
-                // `report`'s own hold, for an agent step that routes
-                // straight to `done`.
-                Move::Passed {
-                    from,
-                    to,
-                    cause: Some(Cause::UncommittedWork),
-                }
-            } else if into_blocked && let Some(limit) = spent(on_pass) {
-                Move::Passed {
-                    from,
-                    to,
-                    cause: Some(Cause::LoopLimit(limit)),
-                }
-            } else {
-                Move::Left { from, to }
-            };
-        }
-        Some(Outcome::Fail) => {
-            return if on_fail == Some(stage) {
-                Move::Failed {
-                    from,
-                    to,
-                    cause: None,
-                }
-            } else if into_blocked && let Some(limit) = spent(on_fail) {
-                Move::Failed {
-                    from,
-                    to,
-                    cause: Some(Cause::LoopLimit(limit)),
-                }
-            } else {
-                Move::Left { from, to }
-            };
-        }
-        Some(Outcome::Block) if into_blocked => {
-            return Move::Reported {
-                what: Reported::Block,
-                from,
-                to,
-                cause: None,
-            };
-        }
-        Some(_) => return Move::Left { from, to },
-        None => {}
-    }
-
-    // No report from `was`. The dispatcher's own walk-past first, asked of
-    // the dispatcher itself, since a step walked past follows its `on_pass`
-    // exactly as a pass does.
-    if crate::dispatch::walks_past(
-        queue.repo,
-        queue.pipelines,
-        queue.tasks,
-        queue.graph,
-        step,
-        task,
-    ) {
-        return if raw_pass == Some(stage) {
-            Move::Skipped {
-                from,
-                to,
-                cause: None,
-            }
-        } else if into_blocked && let Some(limit) = spent(raw_pass) {
-            Move::Skipped {
-                from,
-                to,
-                cause: Some(Cause::LoopLimit(limit)),
-            }
-        } else {
-            Move::Left { from, to }
-        };
-    }
-
-    // A command step never reports: its exit code routes it, and the route
-    // it took is the only record of which way that went.
-    if step.kind() == StepKind::Command {
-        if on_pass == Some(stage) {
-            return Move::Passed {
-                from,
-                to,
-                cause: None,
-            };
-        }
-        if on_fail == Some(stage) {
-            return Move::Failed {
-                from,
-                to,
-                cause: None,
-            };
-        }
-        return match (into_blocked, spent(on_pass), spent(on_fail)) {
-            (true, Some(limit), None) => Move::Passed {
-                from,
-                to,
-                cause: Some(Cause::LoopLimit(limit)),
-            },
-            (true, None, Some(limit)) => Move::Failed {
-                from,
-                to,
-                cause: Some(Cause::LoopLimit(limit)),
-            },
-            _ => Move::Left { from, to },
-        };
-    }
-
-    // An agent step that sent no report: a pass needs one, so a move down
-    // its `on_pass` is a step walked past — by the dispatcher, which writes
-    // the raw `on_pass`.
-    if raw_pass == Some(stage) {
-        return Move::Skipped {
-            from,
-            to,
-            cause: None,
-        };
-    }
-    // A walk-past into a spent loop and a lane that never got going leave
-    // the same file behind.
-    if into_blocked && spent(raw_pass).is_some() {
-        return Move::Left { from, to };
-    }
-    // Otherwise the lane never got going. Two roads lead here, and only one
-    // leaves its mark: a pane that never reached its prompt clears its own
-    // `launch_busy_since` on the way out, then takes `on_fail` as a refused
-    // launch does; a lane launched and gone without a word is escalated
-    // straight to `blocked` whatever `on_fail` says. So `blocked` names the
-    // second road only where the first would have gone somewhere else.
-    // The first writes the raw `on_fail`, unlanded, so that is the route
-    // both checks read.
-    if raw_fail == Some(stage) || into_blocked {
-        let died = into_blocked
-            && raw_fail.is_some_and(|step| step != BLOCKED)
-            && spent(raw_fail).is_none();
-        return Move::CouldNotLaunch {
-            from,
-            to,
-            cause: died.then_some(Cause::LaneDiedAtLaunch),
-        };
-    }
-    Move::Left { from, to }
-}
-
-/// `destination`, when it is a step whose `loop:` this task has already
-/// spent — the step `commands::apply_loop_budget` refused a move to. The
-/// refused move never arrived, so its count still stands where the refusal
-/// found it.
-fn loop_spent(
-    pipeline: &crate::pipeline::Pipeline,
-    task: &crate::task::Task,
-    destination: Option<&str>,
-) -> Option<String> {
-    let destination = destination?;
-    let limit = pipeline.step(destination)?.arrival_limit()?;
-    (task.rounds_at(destination) >= limit).then(|| destination.to_string())
-}
-
-/// The step whose pass took the task to `done`, for a stop that happened
-/// once it got there: `was` itself when its own `on_pass` is `done`, or, for
-/// a task a reading already saw on `done`, the one step of `pipeline` whose
-/// `on_pass` is. `None` when there is no such step, or more than one.
-fn finished_from(was: &str, pipeline: Option<&crate::pipeline::Pipeline>) -> Option<String> {
-    use crate::pipeline::DONE;
-
-    let pipeline = pipeline?;
-    if was != DONE {
-        return (pipeline.step(was)?.on_pass.as_deref() == Some(DONE)).then(|| was.to_string());
-    }
-    let mut finishers = pipeline
-        .steps
-        .iter()
-        .filter(|s| s.on_pass.as_deref() == Some(DONE));
-    match (finishers.next(), finishers.next()) {
-        (Some(step), None) => Some(step.id.clone()),
-        _ => None,
-    }
-}
-
-/// A RECENT event for a task the last reading had and this one does not, or
-/// `None` when its leaving is no news.
-///
-/// A task leaves the queue three ways: it finishes and is archived, a person
-/// takes it out with `unqueue`, or its file is deleted. Only the first earns a
-/// line, and only when the archive holds the task with stage `done` — a task
-/// archived on any other stage did not finish. `was` is the step the board
-/// last saw it on, classified against the archived file the way any other
-/// move is. One the board already saw on `done` has had its line, and would
-/// otherwise read as having passed `done` itself.
-///
-/// The archived file keeps a routine copy's `routine:`, so a finished copy
-/// is named by its routine too.
-fn finished_event(now: &str, id: &str, was: &str, queue: &QueueView) -> Option<RecentEvent> {
-    use crate::pipeline::DONE;
-
-    if was == DONE {
-        return None;
-    }
-    let archived =
-        crate::task::Task::load(&queue.repo.archive_dir().join(format!("{id}.md"))).ok()?;
-    (archived.stage() == DONE).then(|| RecentEvent::Arrival {
-        at: now.to_string(),
-        id: id.to_string(),
-        routine: routine_of(&archived),
-        change: classify(was, DONE, &archived, queue),
-    })
-}
-
-/// Pushes one event onto the ticker's memory, keeping it to [`RECENT`] long.
-///
-/// Kept oldest first; [`view::ticker`] draws it newest on top. An arrival
-/// first drops any earlier arrival on the same line already sitting in
-/// `recent` — the same task, or any copy of the same routine, see
-/// [`RecentEvent::key`]: two moves on one line inside the window are one
-/// row, not two, and the later move is the one worth its single slot. Every
-/// run of a routine is a new task id, so without the routine's own line a
-/// routine run every hour would fill the ticker with its own runs. Two live
-/// copies of one routine share the line the same way, and the later move
-/// keeps it.
-/// Dropping it before the ring-buffer trim below also means a coalesced
-/// arrival never itself evicts another task's news just because a task
-/// bounced between steps.
-fn push_recent(recent: &mut VecDeque<RecentEvent>, event: RecentEvent) {
-    recent.retain(|existing| existing.key() != event.key());
-    if recent.len() == RECENT {
-        recent.pop_front();
-    }
-    recent.push_back(event);
-}
-
 /// The header's version cell: what this dispatcher is running, and a nudge to
 /// restart it when a newer `spoolway` has been installed underneath it, or
 /// else word that a newer one has been published.
@@ -7965,7 +7380,7 @@ mod tests {
     fn totals_of(entries: &[crate::usage::Entry]) -> crate::usage::LedgerTotals {
         crate::usage::LedgerTotals::from_entries(entries)
     }
-    use crate::status::view::{GUTTER, Move, OSC8, RecentEvent, ST, ticker};
+    use crate::status::view::{GUTTER, OSC8, ST};
 
     // ---- Unqueuing a started task ----
 
@@ -9020,7 +8435,6 @@ mod tests {
             true,
             &snapshot,
             None,
-            &VecDeque::new(),
             None,
             None,
             Some(60),
@@ -9321,29 +8735,20 @@ mod tests {
             ..Snapshot::empty()
         };
         let frame = strip(&paint(
-            &repo,
-            &pipelines,
-            false,
-            true,
-            &snapshot,
-            None,
-            &VecDeque::new(),
-            None,
-            None,
+            &repo, &pipelines, false, true, &snapshot, None, None, None,
         ));
         assert!(!frame.contains("broken.md"), "{frame}");
         assert!(!frame.contains("default"), "{frame}");
         assert!(frame.contains("nothing queued"), "{frame}");
     }
 
-    /// An empty board draws no RECENT, whether a dispatcher holds the lock or
-    /// not, even with events remembered: the greeting and `nothing queued`
-    /// stand alone under the header.
+    /// An empty board draws no task panel, whether a dispatcher holds the
+    /// lock or not, even with a cursor left over from a row that has gone:
+    /// the greeting and `nothing queued` stand alone under the header.
     #[test]
-    fn an_empty_board_draws_no_recent_with_or_without_a_dispatcher() {
-        let (repo, _root_guard) = fixture("board-empty-recent");
+    fn an_empty_board_draws_no_task_panel_with_or_without_a_dispatcher() {
+        let (repo, _root_guard) = fixture("board-empty-panel");
         let pipelines = Pipelines::builtin();
-        let recent = arrivals(2);
         for (dispatching, holder, header, enter) in [
             (
                 false,
@@ -9367,16 +8772,15 @@ mod tests {
                     holder,
                     ..Snapshot::empty()
                 },
-                None,
-                &recent,
+                Some("task-0"),
                 Some("Marvin"),
                 None,
             ));
             assert!(frame.contains(header), "{frame}");
             assert!(frame.contains(enter), "{frame}");
             assert!(frame.contains("nothing queued"), "{frame}");
-            assert!(!frame.contains("RECENT"), "{frame}");
-            assert!(!frame.contains("task-"), "{frame}");
+            assert!(!frame.contains("details current selected task"), "{frame}");
+            assert!(!frame.contains("task-0"), "{frame}");
         }
     }
 
@@ -9417,7 +8821,6 @@ mod tests {
                 ..full_board()
             },
             Some("cart-empty-state"),
-            &VecDeque::new(),
             None,
             None,
             Some(60),
@@ -9434,7 +8837,6 @@ mod tests {
                     ..Snapshot::empty()
                 },
                 None,
-                &VecDeque::new(),
                 None,
                 None,
             ))
@@ -9474,7 +8876,6 @@ mod tests {
                 true,
                 snapshot,
                 None,
-                &VecDeque::new(),
                 None,
                 None,
                 Some(60),
@@ -9755,15 +9156,7 @@ mod tests {
                 .then(|| crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch));
             let draw = |snapshot: &Snapshot| {
                 strip(&paint(
-                    &repo,
-                    &pipelines,
-                    true,
-                    true,
-                    snapshot,
-                    None,
-                    &VecDeque::new(),
-                    None,
-                    None,
+                    &repo, &pipelines, true, true, snapshot, None, None, None,
                 ))
             };
             let boards: [(&str, &dyn Fn(Waiting) -> Snapshot); 3] =
@@ -9843,17 +9236,7 @@ mod tests {
             keys: Vec::new(),
         };
         let draw = |snapshot: &Snapshot, tip: Option<crate::tips::Tip<'_>>| {
-            paint(
-                &repo,
-                &pipelines,
-                true,
-                true,
-                snapshot,
-                None,
-                &VecDeque::new(),
-                None,
-                tip,
-            )
+            paint(&repo, &pipelines, true, true, snapshot, None, None, tip)
         };
         let boards: [(&str, &dyn Fn(Waiting) -> Snapshot); 3] =
             [("busy", &busy), ("short", &short), ("empty", &empty)];
@@ -9906,8 +9289,8 @@ mod tests {
     }
 
     /// With `dispatch.tips = false` the hosted dispatch tab draws the frame
-    /// it drew without any tip row — no blank row where the tip was, and
-    /// RECENT keeps its own — on the busy board and the empty one, while the
+    /// it drew without any tip row — no blank row where the tip was, and the
+    /// table keeps that row — on the busy board and the empty one, while the
     /// same board with tips on does draw one. Fails before the setting: the
     /// board dealt a tip whatever the config said.
     #[test]
@@ -9950,7 +9333,6 @@ mod tests {
                 board.takes_enter(true),
                 &snapshot,
                 board.cursor.as_deref(),
-                &board.recent,
                 name.as_deref(),
                 None,
             );
@@ -9960,9 +9342,9 @@ mod tests {
     }
 
     /// In a pane too short for the whole table, the tip's row comes out of
-    /// the rows the table shares with RECENT: the table window shows one row
-    /// fewer, the slots lines and the key line keep their places, and the
-    /// frame is no taller, so the tab strip above it stays on screen. Fails
+    /// the rows the table shares with the task panel: the table window shows
+    /// one row fewer, the slots lines and the key line keep their places, and
+    /// the frame is no taller, so the tab strip above it stays on screen. Fails
     /// before the change: no tip row was drawn, so the window kept its rows.
     #[test]
     fn the_tip_row_comes_out_of_the_tables_rows_in_a_short_pane() {
@@ -9982,7 +9364,6 @@ mod tests {
                 true,
                 &snapshot,
                 Some("cart-empty-state"),
-                &arrivals(3),
                 None,
                 tip,
             ))
@@ -9997,7 +9378,7 @@ mod tests {
             without.lines().count(),
             "{without}\n{with}"
         );
-        // The rule under the table and RECENT, drawn one row higher.
+        // The rule under the table, drawn one row higher.
         let rule = |frame: &str| {
             frame
                 .lines()
@@ -10074,7 +9455,6 @@ mod tests {
             true,
             &snapshot,
             None,
-            &VecDeque::new(),
             None,
             Some(tip),
         ));
@@ -12500,237 +11880,6 @@ mod tests {
         assert_eq!(row.next, "[r] → done");
     }
 
-    /// Keeps only [`RECENT`] of them, oldest first out — each its own task, so
-    /// this is the plain ring-buffer trim rather than the coalescing
-    /// [`two_moves_of_the_same_task_coalesce_into_one_row_on_top`]
-    /// covers.
-    #[test]
-    fn the_ticker_keeps_only_the_newest_transitions() {
-        let mut recent = VecDeque::new();
-        for i in 0..10 {
-            push_recent(
-                &mut recent,
-                RecentEvent::Arrival {
-                    at: "10:00".into(),
-                    id: format!("task-{i}"),
-                    routine: None,
-                    change: Move::Started {
-                        to: format!("line {i}"),
-                    },
-                },
-            );
-        }
-        assert_eq!(recent.len(), RECENT);
-        assert!(matches!(
-            recent.front().unwrap(),
-            RecentEvent::Arrival { change: Move::Started { to }, .. } if to == "line 4"
-        ));
-        assert!(matches!(
-            recent.back().unwrap(),
-            RecentEvent::Arrival { change: Move::Started { to }, .. } if to == "line 9"
-        ));
-    }
-
-    /// Two moves of the same task inside the window are one row, not two: the
-    /// later move replaces the earlier one, and it sits on top of the block —
-    /// the newest news, drawn first.
-    #[test]
-    fn two_moves_of_the_same_task_coalesce_into_one_row_on_top() {
-        let mut recent = VecDeque::new();
-        push_recent(
-            &mut recent,
-            RecentEvent::Arrival {
-                at: "14:20".into(),
-                id: "other-task".into(),
-                routine: None,
-                change: Move::Started {
-                    to: "review".into(),
-                },
-            },
-        );
-        push_recent(
-            &mut recent,
-            RecentEvent::Arrival {
-                at: "14:21".into(),
-                id: "gate-board".into(),
-                routine: None,
-                change: Move::Started { to: "task".into() },
-            },
-        );
-        push_recent(
-            &mut recent,
-            RecentEvent::Arrival {
-                at: "14:22".into(),
-                id: "gate-board".into(),
-                routine: None,
-                change: Move::Started {
-                    to: "checks".into(),
-                },
-            },
-        );
-
-        assert_eq!(
-            recent.len(),
-            2,
-            "the first gate-board move is replaced by the second, not kept alongside it"
-        );
-
-        let block = strip(&ticker(&recent, 120, 5));
-        let gate_lines: Vec<&str> = block.lines().filter(|l| l.contains("gate-board")).collect();
-        assert_eq!(gate_lines.len(), 1, "{block}");
-        assert!(gate_lines[0].contains("checks"), "{block}");
-
-        let other_row = block
-            .lines()
-            .position(|l| l.contains("other-task"))
-            .unwrap();
-        let gate_row = block
-            .lines()
-            .position(|l| l.contains("gate-board"))
-            .unwrap();
-        assert!(gate_row < other_row, "the later move sits on top: {block}");
-    }
-
-    /// Two live copies of one routine share its one RECENT row, and the later
-    /// move keeps it, the same as two moves of one task. A plain task whose id
-    /// is the routine's name keeps a row of its own, and so does a copy with
-    /// no routine on file.
-    #[test]
-    fn copies_of_one_routine_share_a_row_and_a_plain_task_keeps_its_own() {
-        let event = |at: &str, id: &str, routine: Option<&str>, to: &str| RecentEvent::Arrival {
-            at: at.into(),
-            id: id.into(),
-            routine: routine.map(str::to_string),
-            change: Move::Started { to: to.into() },
-        };
-        let mut recent = VecDeque::new();
-        for moved in [
-            event("10:00", "release-8", Some("release"), "fixture"),
-            event("10:01", "release", None, "implement"),
-            event("10:02", "release-9", Some("release"), "review"),
-            event("10:03", "release-7", None, "test"),
-        ] {
-            push_recent(&mut recent, moved);
-        }
-
-        let block = strip(&ticker(&recent, 120, 10));
-        let lines: Vec<&str> = block.lines().skip(2).map(str::trim).collect();
-        assert_eq!(
-            lines,
-            [
-                "10:03   release-7   started, moved to test",
-                "10:02   release     started, moved to review",
-                "10:01   release     started, moved to implement",
-            ],
-            "{block}"
-        );
-    }
-
-    /// Entering the queue is not a step change: it is already a new row on
-    /// the table, so a line in the ticker too would only repeat it. Nor is a
-    /// task file simply taken away, with nothing in the archive to say it
-    /// finished. A real step change still reaches the ticker, so this is not
-    /// just the ticker going silent altogether.
-    #[test]
-    fn a_task_entering_the_queue_or_vanishing_pushes_no_ticker_entry() {
-        let (repo, _root_guard) = fixture("queue-and-archive-silent");
-        let pipelines = Pipelines::builtin();
-        add_to(&repo, "steady", &[], Some("implement"), Some("steady"));
-
-        let mut board = Board::for_test();
-        board
-            .frame(
-                &repo,
-                &pipelines,
-                Phase::Watching {
-                    holder: None,
-                    dispatching: false,
-                },
-            )
-            .unwrap();
-        assert!(
-            board.recent.is_empty(),
-            "the board's first frame writes nothing to the ticker"
-        );
-
-        // A new task enters the queue.
-        add_to(&repo, "newcomer", &[], None, Some("newcomer"));
-        board
-            .frame(
-                &repo,
-                &pipelines,
-                Phase::Watching {
-                    holder: None,
-                    dispatching: false,
-                },
-            )
-            .unwrap();
-        assert!(
-            board.recent.is_empty(),
-            "a task entering the queue pushes no ticker entry"
-        );
-
-        // "steady" moves a step, so this is not the ticker going silent for
-        // every kind of event.
-        let mut task = repo.task("steady").unwrap();
-        task.set_stage("review", None);
-        task.save().unwrap();
-        board
-            .frame(
-                &repo,
-                &pipelines,
-                Phase::Watching {
-                    holder: None,
-                    dispatching: false,
-                },
-            )
-            .unwrap();
-        assert!(
-            !board.recent.is_empty(),
-            "a real step change still reaches the ticker"
-        );
-
-        // "newcomer"'s file is deleted: it leaves the queue with no archived
-        // copy behind it.
-        std::fs::remove_file(repo.queue_dir().join("newcomer.md")).unwrap();
-        let before = board.recent.len();
-        board
-            .frame(
-                &repo,
-                &pipelines,
-                Phase::Watching {
-                    holder: None,
-                    dispatching: false,
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            board.recent.len(),
-            before,
-            "a task file deleted with no archived copy pushes no ticker entry"
-        );
-    }
-
-    /// One reading of `board` over `repo`, for the tests below that drive a
-    /// task through its moves and read what the ticker kept.
-    fn read_once(board: &mut Board, repo: &Repo, pipelines: &Pipelines) {
-        board
-            .frame(
-                repo,
-                pipelines,
-                Phase::Watching {
-                    holder: None,
-                    dispatching: false,
-                },
-            )
-            .unwrap();
-    }
-
-    /// The ticker's lines as drawn, newest first, with no colour in them.
-    fn drawn(board: &Board) -> String {
-        strip(&ticker(&board.recent, 120, 10))
-    }
-
     /// `task`'s file moved out of the queue into the archive on `stage`, the
     /// same rename the teardown makes once a task is finished.
     fn archive_on(repo: &Repo, id: &str, stage: &str) {
@@ -12745,905 +11894,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A task that leaves the queue into the archive as `done` gets a line
-    /// naming the step the board last saw it on, even when the board never
-    /// saw it reach `done` itself.
-    #[test]
-    fn a_task_archived_as_done_reads_passed_its_last_step_moved_to_done() {
-        let (repo, _root_guard) = fixture("recent-finished");
-        let pipelines = Pipelines::builtin();
-        add(&repo, "board-tabs", &[], Some("handover"));
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        archive_on(&repo, "board-tabs", crate::pipeline::DONE);
-        read_once(&mut board, &repo, &pipelines);
-
-        let block = drawn(&board);
-        assert!(
-            block.contains("board-tabs   passed handover, moved to done"),
-            "{block}"
-        );
-    }
-
-    /// A routine copy's RECENT line names its routine, whether the move is a
-    /// live copy's or a finished copy's read back off the archive, and the
-    /// archived copy's line replaces the live one's. A copy whose `routine:`
-    /// was left blank keeps its id.
-    #[test]
-    fn a_routine_copy_reads_as_its_routine_live_and_archived() {
-        let (repo, _root_guard) = fixture("recent-routine");
-        let pipelines = Pipelines::builtin();
-        let queue_copy = |id: &str, stage: &str, routine: &str| {
-            add_to(&repo, id, &[], Some(stage), Some(id));
-            let mut task = repo.task(id).unwrap();
-            task.front.routine = Some(routine.into());
-            task.save().unwrap();
-        };
-        queue_copy("review-prs-23", "implement", "review-prs");
-        queue_copy("review-prs-24", "handover", "review-prs");
-        queue_copy("fix-2", "implement", " ");
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        for id in ["review-prs-23", "fix-2"] {
-            let mut task = repo.task(id).unwrap();
-            task.set_stage("review", None);
-            task.save().unwrap();
-        }
-        read_once(&mut board, &repo, &pipelines);
-        let block = drawn(&board);
-        assert!(block.contains("review-prs   "), "{block}");
-        assert!(block.contains("fix-2   "), "{block}");
-        assert!(!block.contains("review-prs-23"), "{block}");
-
-        archive_on(&repo, "review-prs-24", crate::pipeline::DONE);
-        read_once(&mut board, &repo, &pipelines);
-        let block = drawn(&board);
-        let lines: Vec<&str> = block.lines().filter(|l| l.contains("review-prs")).collect();
-        assert_eq!(lines.len(), 1, "{block}");
-        assert!(
-            lines[0].contains("review-prs   passed handover, moved to done"),
-            "{block}"
-        );
-    }
-
-    /// A finished task's move onto `done` is drawn once. The board that saw
-    /// it on `done` before it was archived has already said so, and the
-    /// archived copy must not add `passed done`.
-    #[test]
-    fn a_task_seen_on_done_before_archiving_keeps_its_one_line() {
-        let (repo, _root_guard) = fixture("recent-finished-seen-done");
-        let pipelines = Pipelines::builtin();
-        add(&repo, "board-tabs", &[], Some("handover"));
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        let mut task = repo.task("board-tabs").unwrap();
-        task.set_stage(crate::pipeline::DONE, None);
-        task.save().unwrap();
-        read_once(&mut board, &repo, &pipelines);
-        archive_on(&repo, "board-tabs", crate::pipeline::DONE);
-        read_once(&mut board, &repo, &pipelines);
-
-        let block = drawn(&board);
-        assert!(
-            block.contains("board-tabs   passed handover, moved to done"),
-            "{block}"
-        );
-        assert!(!block.contains("passed done"), "{block}");
-    }
-
-    /// A task taken out with `unqueue` goes back to the pending directory, not
-    /// the archive, so it did not finish and gets no line.
-    #[test]
-    fn a_task_unqueued_from_the_board_gets_no_line() {
-        let (repo, _root_guard) = fixture("recent-unqueued");
-        let pipelines = Pipelines::builtin();
-        add(&repo, "board-tabs", &[], None);
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        unqueue_task(&repo, "board-tabs").unwrap();
-        assert!(!repo.queue_dir().join("board-tabs.md").exists());
-        read_once(&mut board, &repo, &pipelines);
-
-        assert!(board.recent.is_empty(), "{}", drawn(&board));
-    }
-
-    /// The archive holding a task is not enough: one archived on any stage
-    /// but `done` did not finish, and gets no line.
-    #[test]
-    fn a_task_archived_on_another_stage_gets_no_line() {
-        let (repo, _root_guard) = fixture("recent-archived-blocked");
-        let pipelines = Pipelines::builtin();
-        add(&repo, "board-tabs", &[], Some("handover"));
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        archive_on(&repo, "board-tabs", crate::pipeline::BLOCKED);
-        read_once(&mut board, &repo, &pipelines);
-
-        assert!(board.recent.is_empty(), "{}", drawn(&board));
-    }
-
-    // ---- RECENT: the sentence each road off a step reads back as ----
-
-    /// A pipeline with one of every road a RECENT sentence tells apart: an
-    /// agent step with no `on_fail` (`implement`) and one with
-    /// (`review`), three `loop:` budgets (`review`, `fix` and `e2e`, which
-    /// only a hand move or a walk past reaches), a command step
-    /// (`test`), a background one (`suite`), a gated step (`approve`), a
-    /// `last:` step (`handover`) and a staffed `blocked`.
-    const ROADS: &str = "steps:\n  \
-        - id: implement\n    agent: pi\n    on_pass: review\n  \
-        - id: review\n    agent: pi\n    loop: 2\n    on_pass: test\n    on_fail: fix\n  \
-        - id: fix\n    agent: pi\n    loop: 1\n    on_pass: review\n  \
-        - id: test\n    run: 'true'\n    on_pass: suite\n    on_fail: fix\n  \
-        - id: suite\n    run: 'true'\n    background: true\n    on_pass: approve\n  \
-        - id: e2e\n    agent: pi\n    loop: 1\n    on_pass: approve\n  \
-        - id: approve\n    agent: pi\n    gate: true\n    on_pass: handover\n  \
-        - id: handover\n    run: 'true'\n    last: true\n    on_pass: done\n  \
-        - id: blocked\n    agent: pi\n    session: true\n";
-
-    fn roads() -> Pipelines {
-        let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert(
-            "default".into(),
-            crate::pipeline::Pipeline::parse("default", ROADS).unwrap(),
-        );
-        pipelines
-    }
-
-    /// Walk `task` onto each of `steps` in turn, banking an arrival at every
-    /// one the way any route does — the history a `loop:` budget counts.
-    fn walk(task: &mut crate::task::Task, steps: &[&str]) {
-        for step in steps {
-            task.set_stage(step, None);
-        }
-    }
-
-    /// The RECENT sentence for task `t`'s next move: `setup` writes the task
-    /// as it stands before the move, a reading sees it there, `road` moves
-    /// it, and a second reading sees where it went — the board's own two
-    /// readings, and nothing in between.
-    fn line_after(
-        name: &str,
-        stage: &str,
-        setup: impl FnOnce(&mut crate::task::Task),
-        road: impl FnOnce(&Repo, &Pipelines),
-    ) -> String {
-        let (repo, _root_guard) = fixture(name);
-        let pipelines = roads();
-        add(&repo, "t", &[], None);
-        let mut task = repo.task("t").unwrap();
-        if stage != crate::pipeline::QUEUED {
-            task.set_stage(stage, None);
-        }
-        setup(&mut task);
-        task.save().unwrap();
-
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        road(&repo, &pipelines);
-        read_once(&mut board, &repo, &pipelines);
-        let RecentEvent::Arrival { change, .. } = board.recent.back().expect("the move is seen");
-        view::sentence(change)
-    }
-
-    /// A lane on `t` reporting `outcome`: routed by `commands::route`, the
-    /// decision `spoolway report` makes, then written the way `report`
-    /// writes it — the report first, then the arrival. `report` itself is
-    /// not called, since it commits whatever worktree the lane environment
-    /// of the process running these tests names.
-    fn lane_reports(repo: &Repo, pipelines: &Pipelines, outcome: Outcome) {
-        let mut task = repo.task("t").unwrap();
-        let current = task.stage().to_string();
-        let pipeline = pipelines.for_task(&task).unwrap().clone();
-        let routed =
-            crate::commands::route(&mut task, &pipeline, &current, outcome, false, None, 0)
-                .unwrap();
-        let now = jiff::Timestamp::now();
-        let mut report = crate::task::LastReport::neutral();
-        report.step = current;
-        report.outcome = outcome.as_str().to_string();
-        report.at = now.as_second();
-        report.at_ms = now.as_millisecond();
-        report.blocked = routed.destination == crate::pipeline::BLOCKED;
-        task.front.last_report = Some(report);
-        task.set_stage(&routed.destination, routed.pause_note.as_deref());
-        task.save().unwrap();
-    }
-
-    /// `t` moved to `stage` with no report: a command step's exit, or one of
-    /// the dispatcher's own roads, which write nothing more than this.
-    fn moved(repo: &Repo, stage: &str) {
-        let mut task = repo.task("t").unwrap();
-        task.set_stage(stage, None);
-        task.save().unwrap();
-    }
-
-    fn reported(task: &mut crate::task::Task, step: &str, outcome: Outcome) {
-        task.front.last_report = Some(crate::task::LastReport {
-            step: step.into(),
-            outcome: outcome.as_str().into(),
-            at: 1,
-            ..crate::task::LastReport::neutral()
-        });
-    }
-
-    #[test]
-    fn leaving_queued_reads_started() {
-        let line = line_after(
-            "road-started",
-            "queued",
-            |_| {},
-            |repo, _| moved(repo, "implement"),
-        );
-        assert_eq!(line, "started, moved to implement");
-    }
-
-    #[test]
-    fn a_reported_pass_onto_on_pass_reads_passed() {
-        let line = line_after(
-            "road-passed",
-            "implement",
-            |_| {},
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pass),
-        );
-        assert_eq!(line, "passed implement, moved to review");
-    }
-
-    #[test]
-    fn a_reported_failure_onto_on_fail_reads_failed() {
-        let line = line_after(
-            "road-failed",
-            "review",
-            |_| {},
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Fail),
-        );
-        assert_eq!(line, "failed review, moved to fix");
-    }
-
-    /// `implement` declares no `on_fail`, so its failure lands on `blocked`.
-    #[test]
-    fn a_reported_failure_with_no_on_fail_reads_failed_into_blocked() {
-        let line = line_after(
-            "road-failed-blocked",
-            "implement",
-            |_| {},
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Fail),
-        );
-        assert_eq!(line, "failed implement, moved to blocked");
-    }
-
-    /// A command step never reports: its exit routes it, so a move down its
-    /// `on_pass` is a pass, never a skip.
-    #[test]
-    fn a_command_step_exiting_onto_on_pass_reads_passed() {
-        let line = line_after(
-            "road-command-pass",
-            "test",
-            |_| {},
-            |repo, _| moved(repo, "suite"),
-        );
-        assert_eq!(line, "passed test, moved to suite");
-    }
-
-    /// The report left standing names `implement`, two steps back; `e2e`
-    /// itself sent none since the task arrived there, so its move down its
-    /// own `on_pass` is not a pass.
-    #[test]
-    fn an_agent_step_with_no_report_since_it_arrived_reads_skipped() {
-        let line = line_after(
-            "road-skipped",
-            "e2e",
-            |task| reported(task, "implement", Outcome::Pass),
-            |repo, _| moved(repo, "approve"),
-        );
-        assert_eq!(line, "skipped e2e, moved to approve");
-    }
-
-    /// The task's own `skip:`, walked past the way `dispatch::fall_through`
-    /// does — through `apply_loop_budget`, then down `on_pass`.
-    #[test]
-    fn a_step_named_in_skip_reads_skipped() {
-        let line = line_after(
-            "road-skip-named",
-            "test",
-            |task| task.front.skip = vec!["test".into()],
-            |repo, pipelines| {
-                let mut task = repo.task("t").unwrap();
-                let pipeline = pipelines.for_task(&task).unwrap().clone();
-                let to = crate::commands::apply_loop_budget(
-                    &pipeline,
-                    &mut task,
-                    "test",
-                    "suite".into(),
-                    false,
-                    &mut Vec::new(),
-                );
-                task.set_stage(&to, None);
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "skipped test, moved to suite");
-    }
-
-    /// A `last:` step is walked past while a task in its own group still
-    /// depends on this one — `handover` is a command step, so without the
-    /// walk-past it would read as passed.
-    #[test]
-    fn a_last_step_walked_past_for_a_dependent_reads_skipped() {
-        let (repo, _root_guard) = fixture("road-skip-last");
-        let pipelines = roads();
-        add(&repo, "t", &[], Some("handover"));
-        add(&repo, "after", &["t"], None);
-        let mut board = Board::for_test();
-        read_once(&mut board, &repo, &pipelines);
-        moved(&repo, crate::pipeline::DONE);
-        read_once(&mut board, &repo, &pipelines);
-        let line = board
-            .recent
-            .iter()
-            .find_map(|RecentEvent::Arrival { id, change, .. }| {
-                (id == "t").then(|| view::sentence(change))
-            })
-            .expect("the move is seen");
-        assert_eq!(line, "skipped handover, moved to done");
-    }
-
-    #[test]
-    fn a_pass_held_by_the_steps_gate_reads_gate() {
-        let line = line_after(
-            "road-gate",
-            "approve",
-            |_| {},
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pass),
-        );
-        assert_eq!(line, "passed approve, moved to paused (gate)");
-    }
-
-    #[test]
-    fn a_pass_held_by_the_tasks_own_schedule_reads_scheduled() {
-        let line = line_after(
-            "road-scheduled",
-            "implement",
-            |task| task.front.gate_at = Some("implement".into()),
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pass),
-        );
-        assert_eq!(line, "passed implement, moved to paused (scheduled)");
-    }
-
-    /// What `Dispatcher::stop_on_hook_failure` writes over a failed
-    /// `event` hook, on the task `line_after` set up.
-    fn fail_hook(repo: &Repo, event: &str) {
-        let mut task = repo.task("t").unwrap();
-        task.front.hook_paused = Some(event.into());
-        task.front.hook_error = Some("error connecting to api.github.com".into());
-        task.set_stage(
-            crate::pipeline::HOOK_FAILED,
-            Some("error connecting to api.github.com"),
-        );
-        task.save().unwrap();
-    }
-
-    /// `done`'s hook failing on a task the board last saw on `handover` and
-    /// never saw on `done`: the line names the pass, the hook and its reason.
-    #[test]
-    fn a_failed_done_hook_reads_hook_failed() {
-        let line = line_after(
-            "road-hook-done",
-            "handover",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.set_stage(crate::pipeline::DONE, None);
-                task.save().unwrap();
-                fail_hook(repo, crate::pipeline::DONE);
-            },
-        );
-        assert_eq!(
-            line,
-            "passed handover, done hook failed: error connecting to api.github.com"
-        );
-    }
-
-    /// The same failure, seen from `done`: the step that passed is the one
-    /// step whose `on_pass` is `done`.
-    #[test]
-    fn a_failed_done_hook_seen_from_done_names_the_step_that_passed() {
-        let line = line_after(
-            "road-hook-done-seen",
-            crate::pipeline::DONE,
-            |_| {},
-            |repo, _| fail_hook(repo, crate::pipeline::DONE),
-        );
-        assert_eq!(
-            line,
-            "passed handover, done hook failed: error connecting to api.github.com"
-        );
-    }
-
-    /// A `queued` hook fails before anything has passed, so the line names
-    /// only the hook and why.
-    #[test]
-    fn a_failed_queued_hook_reads_hook_failed_before_starting() {
-        let line = line_after(
-            "road-hook-queued",
-            "queued",
-            |_| {},
-            |repo, _| fail_hook(repo, crate::pipeline::QUEUED),
-        );
-        assert_eq!(
-            line,
-            "queued hook failed: error connecting to api.github.com"
-        );
-    }
-
-    /// The board's `pause`. An Escape in the pane parks through the same
-    /// `park`, with the same `false`.
-    #[test]
-    fn a_park_from_the_board_reads_manually() {
-        let line = line_after(
-            "road-manual",
-            "implement",
-            |_| {},
-            |repo, _| {
-                park_under_lock(repo, "t", ParkedBy::Board).unwrap();
-            },
-        );
-        assert_eq!(line, "stopped on implement, moved to paused (manually)");
-    }
-
-    #[test]
-    fn a_park_from_queued_reads_manually_before_starting() {
-        let line = line_after(
-            "road-manual-queued",
-            "queued",
-            |_| {},
-            |repo, _| {
-                park_under_lock(repo, "t", ParkedBy::Board).unwrap();
-            },
-        );
-        assert_eq!(line, "stopped before starting, moved to paused (manually)");
-    }
-
-    #[test]
-    fn a_park_by_the_stop_popup_reads_dispatching_stopped() {
-        let line = line_after(
-            "road-stop",
-            "implement",
-            |_| {},
-            |repo, _| {
-                park_under_lock(repo, "t", ParkedBy::Stop).unwrap();
-            },
-        );
-        assert_eq!(
-            line,
-            "stopped on implement, moved to paused (dispatching stopped)"
-        );
-    }
-
-    /// `Dispatcher::tear_down_and_escalate`'s own park.
-    #[test]
-    fn a_lane_the_dispatcher_gave_up_on_reads_escalated() {
-        let line = line_after(
-            "road-escalated",
-            "implement",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                park(&mut task, "`implement` went quiet", true);
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "stopped on implement, moved to paused (escalated)");
-    }
-
-    /// As `Dispatcher::pause_for_missing_start_branch` writes it.
-    #[test]
-    fn a_missing_start_branch_reads_branch_missing() {
-        let line = line_after(
-            "road-branch",
-            "queued",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.front.missing_start_branch = Some("feat/x".into());
-                task.set_stage(
-                    crate::pipeline::PAUSED,
-                    Some("start branch `feat/x` does not exist"),
-                );
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(
-            line,
-            "stopped before starting, moved to paused (branch feat/x missing)"
-        );
-    }
-
-    #[test]
-    fn a_pause_reported_from_blocked_reads_reported() {
-        let line = line_after(
-            "road-blocked-pause",
-            "blocked",
-            |task| task.front.blocked_from = Some("review".into()),
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pause),
-        );
-        assert_eq!(line, "reported a pause on blocked, moved to paused");
-    }
-
-    /// `Dispatcher::escalate` on a `blocked` lane that could not be started:
-    /// no report, and the step to resume stamped in `paused_at`.
-    #[test]
-    fn a_blocked_lane_escalated_with_no_report_reads_escalated() {
-        let line = line_after(
-            "road-blocked-escalated",
-            "blocked",
-            |task| task.front.blocked_from = Some("review".into()),
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.reset_loop_counts();
-                task.front.paused_at = task.front.blocked_from.clone();
-                task.set_stage(crate::pipeline::PAUSED, Some("could not start `blocked`"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "stopped on blocked, moved to paused (escalated)");
-    }
-
-    /// An unattended unblocker's pass that spoolway's own lap bound parked:
-    /// the lane reported a pass, so the line must not read as the dispatcher
-    /// giving up on it, which `(escalated)` says. It names no cause, because
-    /// the file cannot tell this park from the escalation below.
-    #[test]
-    fn a_pass_parked_by_the_unblocker_lap_limit_reads_passed() {
-        let line = line_after(
-            "road-blocked-lap-limit",
-            "blocked",
-            |task| {
-                task.front.blocked_from = Some("test".into());
-                task.front
-                    .unblock_laps
-                    .insert("test".into(), crate::commands::UNBLOCK_LAP_LIMIT);
-            },
-            |repo, pipelines| {
-                let mut task = repo.task("t").unwrap();
-                let pipeline = pipelines.for_task(&task).unwrap().clone();
-                let routed = crate::commands::route(
-                    &mut task,
-                    &pipeline,
-                    crate::pipeline::BLOCKED,
-                    Outcome::Pass,
-                    true,
-                    None,
-                    0,
-                )
-                .unwrap();
-                assert_eq!(routed.destination, crate::pipeline::PAUSED);
-                task.front.last_report = Some(crate::task::LastReport {
-                    step: crate::pipeline::BLOCKED.into(),
-                    outcome: Outcome::Pass.as_str().into(),
-                    at: jiff::Timestamp::now().as_second(),
-                    ..crate::task::LastReport::neutral()
-                });
-                task.set_stage(&routed.destination, routed.pause_note.as_deref());
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "passed blocked, moved to paused");
-    }
-
-    /// `Dispatcher::escalate` on a `blocked` lane that could not be started,
-    /// after an earlier unblocker lane's pass: that pass is still the last
-    /// report on file and the park leaves the same fields as the lap bound's,
-    /// so the line reads as that park does, without a cause, rather than
-    /// guess `(escalated)` or any other. Pins the one case the file cannot
-    /// settle.
-    #[test]
-    fn a_blocked_lane_escalated_after_an_earlier_pass_reads_without_a_cause() {
-        let line = line_after(
-            "road-blocked-escalated-stale-pass",
-            "blocked",
-            |task| {
-                task.front.blocked_from = Some("test".into());
-                reported(task, crate::pipeline::BLOCKED, Outcome::Pass);
-            },
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.reset_loop_counts();
-                task.front.paused_at = task.front.blocked_from.clone();
-                task.set_stage(crate::pipeline::PAUSED, Some("could not start `blocked`"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "passed blocked, moved to paused");
-    }
-
-    #[test]
-    fn a_block_reported_by_a_lane_reads_reported() {
-        let line = line_after(
-            "road-block",
-            "review",
-            |_| {},
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Block),
-        );
-        assert_eq!(line, "reported a block on review, moved to blocked");
-    }
-
-    /// `fix` has `loop: 1` and has had its one arrival, so `review`'s
-    /// failure is refused by it and carried on to `blocked`.
-    #[test]
-    fn a_failure_refused_by_a_spent_loop_reads_loop_limit() {
-        let line = line_after(
-            "road-loop-fail",
-            "review",
-            |task| walk(task, &["fix", "review"]),
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Fail),
-        );
-        assert_eq!(line, "failed review, moved to blocked (loop limit on fix)");
-    }
-
-    /// `review` has `loop: 2` and has had both, so `fix`'s pass is refused.
-    #[test]
-    fn a_pass_refused_by_a_spent_loop_reads_loop_limit() {
-        let line = line_after(
-            "road-loop-pass",
-            "review",
-            |task| walk(task, &["fix", "review", "fix"]),
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pass),
-        );
-        assert_eq!(line, "passed fix, moved to blocked (loop limit on review)");
-    }
-
-    /// Three refused launches, counted by `note_launch_failure` and routed
-    /// by `handle_boot_failure`. Arriving at `blocked` clears only
-    /// `blocked`'s own count, so `implement`'s survives the move.
-    #[test]
-    fn a_launch_refused_three_times_reads_attempts() {
-        let line = line_after(
-            "road-launch",
-            "implement",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                for _ in 0..crate::dispatch::MAX_LAUNCH_FAILURES {
-                    task.bump_launch_failures("implement");
-                }
-                crate::commands::set_blocked_from(&mut task, "implement");
-                task.set_stage(crate::pipeline::BLOCKED, None);
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(
-            line,
-            "could not launch implement, moved to blocked (3 attempts)"
-        );
-    }
-
-    /// The cause is dropped here: `note_pane_busy` clears the step's
-    /// `launch_busy_since` before it routes the task down `on_fail`, so
-    /// nothing in the file says the pane never got ready. The sentence still
-    /// says the lane never launched, since `review` sent no report.
-    #[test]
-    fn a_pane_that_never_got_ready_reads_could_not_launch_without_its_cause() {
-        let line = line_after(
-            "road-pane-busy",
-            "review",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.stamp_launch_busy("review", 1);
-                task.clear_launch_busy("review");
-                task.set_stage("fix", None);
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "could not launch review, moved to fix");
-    }
-
-    /// `Dispatcher::escalate` for a lane launched and gone with no report.
-    /// `review` routes a refused launch to `fix`, so `blocked` can only be
-    /// this road. The report left standing is `implement`'s, from an
-    /// earlier stop, and is not read as `review`'s block.
-    #[test]
-    fn a_lane_dead_at_launch_reads_lane_died_and_ignores_an_older_report() {
-        let line = line_after(
-            "road-died",
-            "review",
-            |task| reported(task, "implement", Outcome::Block),
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                crate::commands::set_blocked_from(&mut task, "review");
-                task.set_stage(crate::pipeline::BLOCKED, Some("started 1 time(s)"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(
-            line,
-            "could not launch review, moved to blocked (lane died at launch)"
-        );
-    }
-
-    /// `Dispatcher::tear_down_and_escalate` in an unattended run: the file
-    /// matches a lane dead at launch except for the `escalated` mark, and
-    /// the line must say the lane was stopped, not that a launch failed.
-    #[test]
-    fn a_lane_the_dispatcher_stopped_into_blocked_reads_escalated() {
-        let line = line_after(
-            "road-stopped-into-blocked",
-            "review",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                crate::commands::set_blocked_from(&mut task, "review");
-                task.front.escalated = true;
-                task.set_stage(crate::pipeline::BLOCKED, Some("went quiet"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "stopped on review, moved to blocked (escalated)");
-    }
-
-    /// The `escalated` mark belongs to the stop that set it. After the
-    /// unblocker's pass carries the task off `blocked`, a later block on it
-    /// is an ordinary reported block and must read as one.
-    #[test]
-    fn a_block_after_an_escalation_was_cleared_reads_as_a_reported_block() {
-        let line = line_after(
-            "road-block-after-escalation",
-            "review",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                crate::commands::set_blocked_from(&mut task, "review");
-                task.front.escalated = true;
-                task.set_stage(crate::pipeline::BLOCKED, Some("went quiet"));
-                task.set_stage("review", Some("unblocked"));
-                reported(&mut task, "review", Outcome::Block);
-                task.set_stage(crate::pipeline::BLOCKED, Some("needs a person"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "reported a block on review, moved to blocked");
-    }
-
-    /// The cause is dropped here: `implement` has no `on_fail`, so a pane
-    /// that never got ready would land on `blocked` too, with the same file
-    /// behind it.
-    #[test]
-    fn a_lane_dead_at_launch_with_no_on_fail_reads_could_not_launch_without_its_cause() {
-        let line = line_after(
-            "road-died-no-fail",
-            "implement",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                crate::commands::set_blocked_from(&mut task, "implement");
-                task.set_stage(crate::pipeline::BLOCKED, Some("started 1 time(s)"));
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "could not launch implement, moved to blocked");
-    }
-
-    /// Cleanup's hold, as `Dispatcher::clean_up` writes it, on a task that
-    /// reached `done` with work it could not commit.
-    #[test]
-    fn a_pass_into_done_held_on_blocked_reads_uncommitted_work() {
-        let line = line_after(
-            "road-uncommitted",
-            "handover",
-            |_| {},
-            |repo, _| {
-                let mut task = repo.task("t").unwrap();
-                task.set_stage(crate::pipeline::DONE, None);
-                crate::commands::set_blocked_from(&mut task, "handover");
-                task.set_stage(
-                    crate::pipeline::BLOCKED,
-                    Some("uncommitted work could not be recorded before cleanup"),
-                );
-                task.save().unwrap();
-            },
-        );
-        assert_eq!(line, "passed handover, moved to blocked (uncommitted work)");
-    }
-
-    /// A lane working `blocked` passes, and the task goes one step past
-    /// where it stopped.
-    #[test]
-    fn a_pass_from_a_lane_on_blocked_reads_unblocked_by_its_lane() {
-        let line = line_after(
-            "road-unblocked-lane",
-            "blocked",
-            |task| task.front.blocked_from = Some("review".into()),
-            |repo, pipelines| lane_reports(repo, pipelines, Outcome::Pass),
-        );
-        assert_eq!(line, "unblocked by its lane, moved to test");
-    }
-
-    /// A person's resume, with no report from `blocked`.
-    #[test]
-    fn a_resume_off_blocked_reads_unblocked() {
-        let line = line_after(
-            "road-unblocked",
-            "blocked",
-            |task| task.front.blocked_from = Some("review".into()),
-            |repo, _| moved(repo, "review"),
-        );
-        assert_eq!(line, "unblocked, moved to review");
-    }
-
-    #[test]
-    fn leaving_paused_reads_resumed() {
-        let line = line_after(
-            "road-resumed",
-            "paused",
-            |_| {},
-            |repo, _| moved(repo, "implement"),
-        );
-        assert_eq!(line, "resumed, moved to implement");
-    }
-
-    /// `launch_failures` for `implement` outlives its block, since only
-    /// arriving back at `implement` clears it. `review` reaching `blocked`
-    /// later on its own lane's word must not be read as `implement`'s
-    /// refused launches, and nor must the field be read for the step that
-    /// was left.
-    #[test]
-    fn a_launch_count_left_from_an_earlier_stop_is_not_this_ones_cause() {
-        let mut stale = None;
-        let line = line_after(
-            "road-stale",
-            "review",
-            |task| {
-                task.front
-                    .launch_failures
-                    .insert("implement".into(), crate::dispatch::MAX_LAUNCH_FAILURES);
-            },
-            |repo, pipelines| {
-                lane_reports(repo, pipelines, Outcome::Block);
-                stale = repo
-                    .task("t")
-                    .unwrap()
-                    .front
-                    .launch_failures
-                    .get("implement")
-                    .copied();
-            },
-        );
-        assert_eq!(stale, Some(3), "the old count is still in the file");
-        assert_eq!(line, "reported a block on review, moved to blocked");
-    }
-
-    /// A move into `paused` that no field explains goes without a cause.
-    #[test]
-    fn a_stop_nothing_explains_reads_stopped_without_a_cause() {
-        let line = line_after(
-            "road-stopped",
-            "review",
-            |_| {},
-            |repo, _| moved(repo, crate::pipeline::PAUSED),
-        );
-        assert_eq!(line, "stopped on review, moved to paused");
-    }
-
-    /// `implement` routes to `review` on a pass and `blocked` on a failure;
-    /// `handover` is neither, so the move is named without a guess.
-    #[test]
-    fn a_move_matching_no_route_reads_left() {
-        let line = line_after(
-            "road-left",
-            "implement",
-            |task| reported(task, "implement", Outcome::Pass),
-            |repo, _| moved(repo, "handover"),
-        );
-        assert_eq!(line, "left implement, moved to handover");
-    }
-
-    // ---- board-resume: cursor, resume key, forward-looking ticker ----
+    // ---- board-resume: cursor, resume key ----
 
     /// The row ids of one drawn frame, in order — what [`shift_cursor`]
     /// walks. See [`Board::drawn`].
@@ -14746,15 +12997,7 @@ mod tests {
         snapshot.focusable.insert(id.clone());
         let keys = |cursor: Option<&str>| {
             let frame = strip(&paint(
-                &repo,
-                &pipelines,
-                true,
-                true,
-                &snapshot,
-                cursor,
-                &VecDeque::new(),
-                None,
-                None,
+                &repo, &pipelines, true, true, &snapshot, cursor, None, None,
             ));
             frame.lines().last().unwrap().trim().to_string()
         };
@@ -15489,7 +13732,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(!frame.contains(&format!("{TOP_LEFT}─")), "{frame}");
+        // A popup is a full box, so its right corner is what says one is
+        // open: the task panel under the table opens on the same `╭─` but
+        // leaves its right side open.
+        assert!(!frame.contains(TOP_RIGHT), "{frame}");
     }
 
     /// A popup taller than the frame under it — the dispatch tab's warnings
@@ -16052,17 +14298,16 @@ mod tests {
 
     /// `enter` on a `done` hook's skip panel skips it the way `spoolway
     /// resume --skip-hook` does — the task on `done`, the event recorded as
-    /// passed, `hook_skipped:` naming it — and RECENT reads `skipped done
-    /// hook, archived`.
+    /// passed, `hook_skipped:` naming it.
     #[test]
-    fn enter_on_the_skip_panel_skips_a_done_hook_and_says_so_in_recent() {
+    fn enter_on_the_skip_panel_skips_a_done_hook() {
         use crate::pipeline::DONE;
         use crate::screen::Key;
         let (repo, _root_guard) = fixture("skip-hook-panel-enter-done");
         let pipelines = Pipelines::builtin();
         hook_failed_task(&repo, "release", DONE, None);
 
-        let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k'), Key::Enter]);
+        let board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k'), Key::Enter]);
 
         assert!(matches!(board.mode, BoardMode::Browsing));
         let task = repo.task("release").unwrap();
@@ -16070,39 +14315,24 @@ mod tests {
         assert!(task.front.hook_paused.is_none());
         assert_eq!(task.front.hook_skipped.as_deref(), Some(DONE));
         assert_eq!(crate::tracking::exit_code(&repo, &task, DONE), Some(0));
-        let frame = watching_frame(&mut board, &repo, &pipelines);
-        assert!(frame.contains("skipped done hook, archived"), "{frame}");
     }
 
     /// `enter` on a `queued` hook's skip panel puts the task back on
-    /// `queued`, and once the dispatcher moves it onto its first step RECENT
-    /// reads `skipped queued hook, moved to implement` rather than an
-    /// ordinary start.
+    /// `queued`, with `hook_skipped:` naming the event it passed.
     #[test]
-    fn enter_on_the_skip_panel_skips_a_queued_hook_and_says_so_in_recent() {
+    fn enter_on_the_skip_panel_skips_a_queued_hook() {
         use crate::pipeline::QUEUED;
         use crate::screen::Key;
         let (repo, _root_guard) = fixture("skip-hook-panel-enter-queued");
         let pipelines = Pipelines::builtin();
         hook_failed_task(&repo, "retry-flag", QUEUED, None);
 
-        let mut board = board_after(&repo, &pipelines, &[Key::Down, Key::Char('k'), Key::Enter]);
+        board_after(&repo, &pipelines, &[Key::Down, Key::Char('k'), Key::Enter]);
 
         let task = repo.task("retry-flag").unwrap();
         assert_eq!(task.stage(), QUEUED);
         assert_eq!(task.front.hook_skipped.as_deref(), Some(QUEUED));
         assert_eq!(crate::tracking::exit_code(&repo, &task, QUEUED), Some(0));
-        watching_frame(&mut board, &repo, &pipelines);
-
-        let mut task = repo.task("retry-flag").unwrap();
-        task.set_stage("implement", None);
-        task.save().unwrap();
-        let frame = watching_frame(&mut board, &repo, &pipelines);
-        assert!(
-            frame.contains("skipped queued hook, moved to implement"),
-            "{frame}"
-        );
-        assert!(!frame.contains("started, moved to"), "{frame}");
     }
 
     /// A task no longer held by the hook the panel named — rerun from a
@@ -20326,58 +18556,6 @@ mod tests {
         }
     }
 
-    /// A command step's exit from `test` straight onto `document`, past a
-    /// hidden `suite`, reads as the pass it was.
-    #[test]
-    fn a_move_past_a_hidden_step_reads_passed() {
-        for rule in RULES {
-            let (repo, _root_guard, pipelines) =
-                hidden_suite(&format!("recent-past-{rule:?}"), rule, "test");
-            let mut board = Board::for_test();
-            read_once(&mut board, &repo, &pipelines);
-            moved(&repo, "document");
-            read_once(&mut board, &repo, &pipelines);
-            let line = board
-                .recent
-                .iter()
-                .find_map(|RecentEvent::Arrival { id, change, .. }| {
-                    (id == "t").then(|| view::sentence(change))
-                })
-                .expect("the move is seen");
-            assert_eq!(line, "passed test, moved to document", "{rule:?}");
-        }
-    }
-
-    /// A lane whose pane stayed busy past its timeout on `document`, whose
-    /// `on_fail` names the hidden `suite`, writes that raw `on_fail` — such a
-    /// move does not land past hidden steps — and still reads as the launch
-    /// that failed.
-    #[test]
-    fn a_failed_start_onto_a_hidden_on_fail_reads_could_not_launch() {
-        for rule in RULES {
-            let (repo, _root_guard, mut pipelines) =
-                hidden_suite(&format!("recent-launch-{rule:?}"), rule, "document");
-            let pipeline = pipelines.pipelines.get_mut("default").unwrap();
-            let document = pipeline.steps.iter_mut().find(|s| s.id == "document");
-            document.unwrap().on_fail = Some("suite".into());
-            let mut board = Board::for_test();
-            read_once(&mut board, &repo, &pipelines);
-            moved(&repo, "suite");
-            read_once(&mut board, &repo, &pipelines);
-            let line = board
-                .recent
-                .iter()
-                .find_map(|RecentEvent::Arrival { id, change, .. }| {
-                    (id == "t").then(|| view::sentence(change))
-                })
-                .expect("the move is seen");
-            assert_eq!(
-                line, "could not launch document, moved to suite",
-                "{rule:?}"
-            );
-        }
-    }
-
     /// `r` on a task held after `test` passed leaves `suite` out, puts
     /// `on pass (next)` on `document`, and `enter` lands the task there.
     #[test]
@@ -20525,7 +18703,7 @@ mod tests {
     }
 
     /// The full board painted stripped in a pane `height` rows tall, the
-    /// cursor on `cursor`, with RECENT holding lines it could draw.
+    /// cursor on `cursor`.
     fn full_frame(repo: &Repo, cursor: &str, height: usize) -> Vec<String> {
         let frame = paint_at(
             repo,
@@ -20534,7 +18712,6 @@ mod tests {
             true,
             &full_board(),
             Some(cursor),
-            &arrivals(3),
             None,
             None,
             Some(height),
@@ -20582,7 +18759,7 @@ mod tests {
     /// and a view that starts on a group's total line:
     /// the table takes every row between the column header and the rule,
     /// the marker is its last, and the footer and the key line stay on
-    /// screen while RECENT — which had lines to draw — gives way.
+    /// screen while the task panel gives way.
     #[test]
     fn a_full_board_scrolls_its_table_under_the_cursor() {
         let (repo, _root_guard) = fixture("board-full-scrolls");
@@ -20681,8 +18858,10 @@ mod tests {
                 "the slots and the jobs stay: {frame:#?}"
             );
             assert!(
-                !frame.iter().any(|l| l.contains("RECENT")),
-                "RECENT gives way to a table that does not fit: {frame:#?}"
+                !frame
+                    .iter()
+                    .any(|l| l.contains("details current selected task")),
+                "the task panel gives way to a table that does not fit: {frame:#?}"
             );
         }
     }
@@ -20810,9 +18989,10 @@ mod tests {
     }
 
     /// The whole table fits, so nothing scrolls, no marker is drawn, and
-    /// RECENT takes the rows the table leaves.
+    /// the task panel takes the rows the table leaves, between the table
+    /// and the rule.
     #[test]
-    fn a_board_that_fits_draws_no_marker_and_keeps_recent() {
+    fn a_board_that_fits_draws_no_marker_and_keeps_the_task_panel() {
         let (repo, _root_guard) = fixture("board-fits");
         let snapshot = Snapshot {
             rows: vec![row("alpha"), row("beta")],
@@ -20825,14 +19005,126 @@ mod tests {
             true,
             &snapshot,
             Some("alpha"),
-            &arrivals(3),
             None,
             None,
             Some(30),
         ));
-        assert!(frame.contains("RECENT"), "{frame}");
         assert!(frame.contains("alpha") && frame.contains("beta"), "{frame}");
         assert!(!frame.contains('↓') && !frame.contains('↑'), "{frame}");
+        assert!(!frame.contains("RECENT"), "{frame}");
+        let lines: Vec<&str> = frame.lines().collect();
+        let opening = lines
+            .iter()
+            .position(|l| *l == " ╭─ details current selected task · alpha")
+            .unwrap_or_else(|| panic!("{frame}"));
+        let rule = lines
+            .iter()
+            .position(|l| l.contains("────"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        assert_eq!(lines[opening - 1], "", "{frame}");
+        assert_eq!(lines[opening + 6], " ╰─", "{frame}");
+        assert!(opening + 6 < rule, "{frame}");
+    }
+
+    /// The label line of the task panel in a stripped `frame`, if it has one.
+    fn panel_label(frame: &str) -> Option<String> {
+        strip(frame)
+            .lines()
+            .find(|l| l.contains("details current selected task"))
+            .map(|l| l.trim().to_string())
+    }
+
+    /// The task panel names the row the `▸` cursor is on, and a `↓` that
+    /// moves the cursor moves the panel with it to the next row's task.
+    #[test]
+    fn the_task_panel_follows_the_cursor() {
+        let (repo, _root_guard) = fixture("board-panel-follows");
+        let pipelines = Pipelines::builtin();
+        let _terminal = crate::screen::test_terminal((120, 40));
+        let snapshot = Arc::new(Snapshot {
+            rows: vec![row("alpha"), row("beta")],
+            ..Snapshot::empty()
+        });
+        let mut board = Board::for_test();
+
+        let first = board.paint_from(&repo, &pipelines, false, None, true, &snapshot);
+        assert!(strip(&first).contains("▸ alpha"), "{first}");
+        assert_eq!(
+            panel_label(&first).as_deref(),
+            Some("╭─ details current selected task · alpha")
+        );
+
+        board
+            .on_key(&repo, &pipelines, crate::screen::Key::Down)
+            .unwrap();
+        let moved = board.paint_from(&repo, &pipelines, false, None, true, &snapshot);
+        assert!(strip(&moved).contains("▸ beta"), "{moved}");
+        assert_eq!(
+            panel_label(&moved).as_deref(),
+            Some("╭─ details current selected task · beta")
+        );
+    }
+
+    /// A cursor on no row of the board — none at all, or one naming a task
+    /// that has left it — has no task to describe, so no bracket is drawn.
+    #[test]
+    fn a_board_with_no_cursor_row_draws_no_task_panel() {
+        let (repo, _root_guard) = fixture("board-panel-no-cursor");
+        let snapshot = Snapshot {
+            rows: vec![row("alpha"), row("beta")],
+            ..Snapshot::empty()
+        };
+        for cursor in [None, Some("gone")] {
+            let frame = paint_at(
+                &repo,
+                &Pipelines::builtin(),
+                false,
+                true,
+                &snapshot,
+                cursor,
+                None,
+                None,
+                Some(30),
+            );
+            assert_eq!(panel_label(&frame), None, "{cursor:?}: {frame}");
+            assert!(!strip(&frame).contains("╰─"), "{cursor:?}: {frame}");
+        }
+    }
+
+    /// A table that fits but leaves fewer rows than the panel needs gets no
+    /// panel at all rather than one cut short: one row fewer than it takes,
+    /// and no bracket line is drawn.
+    #[test]
+    fn a_task_panel_with_no_room_for_all_of_it_is_left_off_whole() {
+        let (repo, _root_guard) = fixture("board-panel-no-room");
+        let snapshot = Snapshot {
+            rows: vec![row("alpha"), row("beta")],
+            ..Snapshot::empty()
+        };
+        let at = |height: usize| {
+            paint_at(
+                &repo,
+                &Pipelines::builtin(),
+                false,
+                true,
+                &snapshot,
+                Some("alpha"),
+                None,
+                None,
+                Some(height),
+            )
+        };
+        // The shortest pane that draws the panel, found by walking down
+        // from one tall enough, so the test does not hard-code the frame's
+        // fixed rows.
+        let fits = (10..40)
+            .find(|&h| panel_label(&at(h)).is_some())
+            .expect("some pane is tall enough for the panel");
+        let short = strip(&at(fits - 1));
+        assert!(!short.contains("details current selected task"), "{short}");
+        assert!(!short.contains('╭') && !short.contains("╰─"), "{short}");
+        assert!(short.contains("alpha") && short.contains("beta"), "{short}");
+        assert!(!short.contains('↓'), "the table still fits whole: {short}");
     }
 
     /// The dispatch tab scrolls the same table inside its box: the marker
@@ -20859,6 +19151,6 @@ mod tests {
         // the box has no top margin over the lockup.
         assert!(inside("↑ 6 tasks above · ↓ 18 tasks below"), "{frame:#?}");
         assert!(inside("nightly-audit"), "{frame:#?}");
-        assert!(!inside("RECENT"), "{frame:#?}");
+        assert!(!inside("details current selected task"), "{frame:#?}");
     }
 }

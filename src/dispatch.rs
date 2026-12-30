@@ -1651,26 +1651,6 @@ fn runs_a_last_step(pipelines: &Pipelines, task: &Task) -> bool {
     }
 }
 
-/// Whether the dispatcher walks `task` past `step` without starting a lane,
-/// against the open queue `tasks` and its `graph` — the same question
-/// [`Dispatcher::collect_candidates`] asks through [`fall_through`], for a
-/// reader that needs only the answer.
-pub(crate) fn walks_past(
-    repo: &Repo,
-    pipelines: &Pipelines,
-    tasks: &[Task],
-    graph: &Graph,
-    step: &Step,
-    task: &Task,
-) -> bool {
-    walk_past(
-        step,
-        task,
-        same_group_dependents(repo, pipelines, tasks, graph, task),
-    )
-    .is_some()
-}
-
 impl<'a> Dispatcher<'a> {
     pub fn new(repo: &'a Repo, pipelines: &'a Pipelines, mux: &'a dyn Mux) -> Dispatcher<'a> {
         Dispatcher {
