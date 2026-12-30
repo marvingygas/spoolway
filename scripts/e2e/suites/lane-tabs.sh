@@ -51,6 +51,7 @@ PATH="$HERDRBIN:$PATH"; export PATH
 # the test-only gates open, as the harness's own export does.
 export SPOOLWAY_TEST_BACKEND=1
 # Nothing here reminds anybody: the suite reports for each lane in its own time.
+must "the unblocker's model, which a dispatcher refuses to start without" "$SPOOLWAY" config set unattended.blocked_model fake-local
 must "the lane patience" "$SPOOLWAY" config set dispatch.lane_quiet 1h
 must "a tab to a step" "$SPOOLWAY" config set dispatch.lane_layout tabs
 says "the setting reads back" "tabs" "$SPOOLWAY" config get dispatch.lane_layout
