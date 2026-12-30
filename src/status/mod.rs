@@ -14074,8 +14074,8 @@ mod tests {
             "{folded}"
         );
 
-        // A plan on any of the group's tasks, the first included, brings
-        // back `[o] options` for the group's menu.
+        // A plan on any of the group's tasks, here neither its first nor
+        // its lead, brings back `[o] options` for the group's menu.
         let mut planned = full_board();
         planned.rows[1].state = State::Paused;
         planned.details.insert(
