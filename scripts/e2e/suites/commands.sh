@@ -1012,6 +1012,17 @@ says "prompt contract renders the restart state" \
 says "and its briefing says the worktree is not clean" \
   "its changes are" "$SPOOLWAY" prompt contract --pipeline default
 
+# One mode only: no line names a mode, and `--block` carries the unblocker
+# text whatever `unattended.enabled` says.
+silent_about "prompt contract names no mode line under section 2" \
+  "The mode is the one" "$SPOOLWAY" prompt contract --pipeline default
+silent_about "prompt contract names no mode line under section 6" \
+  "differs by mode" "$SPOOLWAY" prompt contract --pipeline default
+silent_about "prompt contract names no attended or unattended run" \
+  "Rendered for" "$SPOOLWAY" prompt contract --pipeline default
+says "prompt contract renders the unblocker --block text" \
+  "An unblocker lane picks it up next." "$SPOOLWAY" prompt contract --pipeline default
+
 # A gated step's report contract carries no "not available to you" block at
 # all: `--stage` is refused by `spoolway report` itself off every step but
 # `blocked`, and `compose::report_contract` no longer names it under refusal

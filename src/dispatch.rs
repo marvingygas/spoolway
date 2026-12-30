@@ -5078,7 +5078,7 @@ impl<'a> Dispatcher<'a> {
             return Ok(());
         }
 
-        let nudge = crate::compose::reminder_prompt(task, pipeline, step, true);
+        let nudge = crate::compose::reminder_prompt(task, pipeline, step);
         if self.mux.prompt_noting_stall(&lane.name, &nudge)? {
             report.problems.push(prompt_stalled(task.id(), &step.id));
         }
@@ -9541,8 +9541,7 @@ fn prepare_boot(
     // framing and the policy it cannot know. Written per lane rather than
     // pointed at the project's own file, so that spoolway's half of the system
     // prompt is unskippable — see [`system_prompt`].
-    let system_prompt_text =
-        crate::compose::system_prompt(repo, task, pipeline, step, &prompt, true)?;
+    let system_prompt_text = crate::compose::system_prompt(repo, task, pipeline, step, &prompt)?;
     let prompt_file = write_system_prompt(repo, &name, &system_prompt_text)?;
 
     let model = resolve_model(step);
@@ -12223,8 +12222,7 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
         let step = pipeline.step("handover").unwrap();
 
-        let composed =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, theirs, false).unwrap();
+        let composed = crate::compose::system_prompt(&repo, &task, pipeline, step, theirs).unwrap();
         assert!(composed.contains(theirs), "the prompt was not carried");
         // And nothing spoolway writes says how to use git.
         for gone in [
@@ -12247,15 +12245,8 @@ mod tests {
     fn sent(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
         format!(
             "{}\n\n{}",
-            crate::compose::system_prompt(
-                repo,
-                task,
-                pipeline,
-                step,
-                "[the project's prompt]",
-                false
-            )
-            .unwrap(),
+            crate::compose::system_prompt(repo, task, pipeline, step, "[the project's prompt]",)
+                .unwrap(),
             crate::compose::opening_prompt(task, pipeline, step),
         )
     }
@@ -21004,7 +20995,7 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
         let sent = format!(
             "{}{}",
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap(),
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap(),
             crate::compose::opening_prompt(&task, pipeline, step),
         );
         assert!(
@@ -34398,8 +34389,8 @@ mod tests {
 
         // The report contract is where the two finally differ: the gated
         // step's carries the fact, the plain one's does not.
-        let gated_contract = crate::compose::report_contract(&task, &pipeline, gated_step, false);
-        let plain_contract = crate::compose::report_contract(&task, &pipeline, plain_step, false);
+        let gated_contract = crate::compose::report_contract(&task, &pipeline, gated_step);
+        let plain_contract = crate::compose::report_contract(&task, &pipeline, plain_step);
         assert!(
             gated_contract
                 .contains("A pass is held here for a person. Your handoff is what they read,"),
@@ -34552,7 +34543,7 @@ mod tests {
             "{prompt}"
         );
 
-        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step, false);
+        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step);
         assert!(
             contract.contains("and never one past `look`."),
             "{contract}"
@@ -34583,7 +34574,7 @@ mod tests {
             |f| f.blocked_from = Some("implement".into()),
         ));
 
-        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step, false);
+        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step);
         assert!(
             contract.contains("and never one past `review`."),
             "{contract}"
@@ -34625,7 +34616,7 @@ mod tests {
             "a command step is handed back to itself by a plain pass: {prompt}"
         );
 
-        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step, false);
+        let contract = crate::compose::report_contract(&task, &pipeline, blocked_step);
         assert!(
             !contract.contains("A pass is held here for a person"),
             "{contract}"
@@ -34835,7 +34826,6 @@ mod tests {
                     pipeline,
                     pipeline.step(step).unwrap(),
                     "[prompt]",
-                    false
                 )
                 .unwrap()
                 .contains("spoolway runs one task at a time"),
@@ -35462,21 +35452,18 @@ mod tests {
         let step = pipeline.step("implement").unwrap();
         let task = reload(&add_task(&repo, "demo", "implement"));
 
-        let opening =
-            crate::compose::lane_prompt_for_state(&task, &pipeline, step, "opening", false);
+        let opening = crate::compose::lane_prompt_for_state(&task, &pipeline, step, "opening");
         assert_eq!(opening.len(), 3, "{opening:?}");
         assert_eq!(opening[..2], ["/code-review", "/spoolway-doctor"]);
         // A restart is an opening too, so it keeps the same skill messages.
-        let restart =
-            crate::compose::lane_prompt_for_state(&task, &pipeline, step, "restart", false);
+        let restart = crate::compose::lane_prompt_for_state(&task, &pipeline, step, "restart");
         assert_eq!(restart.len(), 3, "{restart:?}");
         assert_eq!(restart[..2], opening[..2]);
         for state in crate::compose::STATES
             .iter()
             .filter(|s| !["opening", "restart"].contains(s))
         {
-            let messages =
-                crate::compose::lane_prompt_for_state(&task, &pipeline, step, state, false);
+            let messages = crate::compose::lane_prompt_for_state(&task, &pipeline, step, state);
             assert_eq!(messages.len(), 1, "{state}: {messages:?}");
         }
     }
@@ -35497,7 +35484,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         assert!(
             prompt.trim_end().ends_with("spoolway report --fail"),
             "got: {prompt}"
@@ -35522,7 +35509,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         let have_at = prompt.find("WHAT YOU HAVE").expect("no WHAT YOU HAVE");
         let write_down_at = prompt
             .find("WHAT YOU WRITE DOWN")
@@ -35550,7 +35537,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         assert!(prompt.contains("Status Log"), "got: {prompt}");
         assert!(prompt.contains("Handoff"), "got: {prompt}");
         assert!(prompt.contains("Blocker"), "got: {prompt}");
@@ -35569,7 +35556,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         let column_of = |label: &str, first_value_word: &str| {
             let line = prompt
                 .lines()
@@ -35606,8 +35593,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
         let role = "[the project's prompt]";
 
-        let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, role, false).unwrap();
+        let prompt = crate::compose::system_prompt(&repo, &task, pipeline, step, role).unwrap();
         let words = prompt.replace(role, "").split_whitespace().count();
         assert!(words < 520, "got {words} words:\n{prompt}");
     }
@@ -35625,7 +35611,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "implement"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         assert!(!prompt.contains("\n\n\n"), "got: {prompt}");
     }
 
@@ -35645,7 +35631,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", crate::pipeline::BLOCKED));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         assert!(prompt.contains("--pause"), "got: {prompt}");
         assert!(
             !prompt.contains("--fail  -m"),
@@ -35664,8 +35650,7 @@ mod tests {
 
         let implement = pipeline.step("implement").unwrap();
         let elsewhere =
-            crate::compose::system_prompt(&repo, &task, pipeline, implement, "[prompt]", false)
-                .unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, implement, "[prompt]").unwrap();
         assert!(
             !elsewhere.contains("--pause"),
             "no other step offers --pause: got: {elsewhere}"
@@ -35693,7 +35678,7 @@ mod tests {
         let task = reload(&add_task(&repo, "demo", "review"));
 
         let prompt =
-            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]", false).unwrap();
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[prompt]").unwrap();
         assert!(prompt.contains("--fail  -m"), "got: {prompt}");
         assert!(
             !prompt.contains("not available to you"),
@@ -35741,15 +35726,9 @@ mod tests {
         let mut task = reload(&add_task(&repo, "demo", "implement"));
         task.front.arrived_from = Some("review".to_string());
 
-        let system_prompt = crate::compose::system_prompt(
-            &repo,
-            &task,
-            pipeline,
-            step,
-            "[the project's prompt]",
-            false,
-        )
-        .unwrap();
+        let system_prompt =
+            crate::compose::system_prompt(&repo, &task, pipeline, step, "[the project's prompt]")
+                .unwrap();
         let typed = crate::compose::carry_prompt(&task, pipeline);
 
         assert!(system_prompt.contains("Fix pass"), "{system_prompt}");

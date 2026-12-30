@@ -249,13 +249,8 @@ pub(crate) enum Warning {
 /// [`checked_findings`] without the names, for a test that reads the findings
 /// alone.
 #[cfg(test)]
-pub(crate) fn cheap_findings(
-    repo: &Repo,
-    pipelines: &Pipelines,
-    config: &Config,
-    unattended: bool,
-) -> Vec<Warning> {
-    checked_findings(repo, pipelines, config, unattended)
+pub(crate) fn cheap_findings(repo: &Repo, pipelines: &Pipelines, config: &Config) -> Vec<Warning> {
+    checked_findings(repo, pipelines, config)
         .into_iter()
         .map(|(_, warning)| warning)
         .collect()
@@ -305,7 +300,6 @@ pub(crate) fn checked_findings(
     repo: &Repo,
     pipelines: &Pipelines,
     config: &Config,
-    unattended: bool,
 ) -> Vec<(String, Warning)> {
     let mux = crate::mux::backend(repo);
     let tasks = repo.tasks().unwrap_or_default();
@@ -332,7 +326,7 @@ pub(crate) fn checked_findings(
         crate::commands::dispatch::check_index_lock(repo),
     ));
     report.record_all(agent_checks(repo, pipelines, config));
-    report.record_all(model_health_checks(pipelines, config, unattended));
+    report.record_all(model_health_checks(pipelines, config));
     report.record_all(agent_kind_checks(config));
     // `doctor_sync`'s own rows are the ones tagged `Warning::File` below —
     // marked by index range rather than by a new `Row` variant, since `Row`
@@ -341,7 +335,7 @@ pub(crate) fn checked_findings(
     let sync_start = report.rows.len();
     doctor_sync(repo, &mut report);
     let sync_end = report.rows.len();
-    report.record_all(prompt_checks(repo, pipelines, unattended));
+    report.record_all(prompt_checks(repo, pipelines));
     report.record_all(task_template_checks(repo, pipelines));
     report.record_all(jobs_checks(repo, pipelines, false));
 
@@ -665,17 +659,14 @@ pub fn doctor(
         },
     ));
     report.record_all(agent_checks(repo, pipelines, &config));
-    // The mode every run holds: the `blocked` step is judged for the mode that
-    // will staff it.
-    let unattended = true;
-    report.record_all(model_health_checks(pipelines, &config, unattended));
+    report.record_all(model_health_checks(pipelines, &config));
     report.record_all(unrouted_model_notes(pipelines, &config));
     if let Some(sentences) = stack_deprecation(&repo.checkout, pipelines) {
         report.record(Finding::Note(sentences.join(" ")));
     }
     report.record_all(agent_kind_checks(&config));
     doctor_sync(repo, &mut report);
-    report.record_all(prompt_checks(repo, pipelines, unattended));
+    report.record_all(prompt_checks(repo, pipelines));
     report.record_all(task_template_checks(repo, pipelines));
     report.record_all(jobs_checks(repo, pipelines, true));
 
@@ -939,7 +930,7 @@ fn config_owner_label(repo: &Repo) -> &'static str {
 /// by the same code.
 pub(crate) fn config_value_checks(config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
-    // An unattended run resumes a block by staffing `blocked` with a lane —
+    // A run resumes a block by staffing `blocked` with a lane —
     // every pipeline has one now, materialised by `Pipelines::assemble` from
     // `[unattended]`'s own keys, or overridden by the pipeline itself — and a
     // lane needs a model to run on. Checked here rather than left to
@@ -947,8 +938,8 @@ pub(crate) fn config_value_checks(config: &Config) -> Vec<Finding> {
     // one missing model that stops a *run* from starting at all rather than
     // just one step of it.
     findings.push(Finding::Check(
-        "an unattended run staffs `blocked`".into(),
-        match config.unattended.enabled && config.unattended.blocked_model.trim().is_empty() {
+        "a run staffs `blocked`".into(),
+        match config.unattended.blocked_model.trim().is_empty() {
             true => Err(anyhow::anyhow!("unattended.blocked_model is blank")),
             false => Ok(None),
         },
@@ -1020,8 +1011,7 @@ pub(crate) fn failures_after_set(repo: &Repo, config: &Config, key: &str) -> Vec
     // Block lives on the profile and compaction on the model, so only a
     // pipeline step pairs them and `confkv::set` cannot order them.
     // `unattended.blocked_agent` and `blocked_model` choose the pair the
-    // `blocked` step is built from, and `unattended.enabled` decides whether
-    // it is judged at all. Pipelines that do not load are `doctor`'s to
+    // `blocked` step is built from. Pipelines that do not load are `doctor`'s to
     // report, not a reason to say more here.
     let sets_compaction = key.ends_with(".session_blocked_ctx")
         || (key.starts_with("models.") && key.ends_with(".compact_ctx"))
@@ -1033,16 +1023,11 @@ pub(crate) fn failures_after_set(repo: &Repo, config: &Config, key: &str) -> Vec
                 | "unattended.blocked_prompt"
         );
     if sets_compaction && let Ok(pipelines) = Pipelines::load(&repo.checkout, config) {
-        findings.extend(step_compaction_checks(
-            &pipelines,
-            config,
-            config.unattended.enabled,
-        ));
-        // The unblocker prompt is read only once unattended can staff
-        // `blocked`, so turning it on, or renaming the prompt, is when a
-        // missing file starts to matter.
+        findings.extend(step_compaction_checks(&pipelines, config));
+        // Renaming the unblocker prompt is when a missing file starts to
+        // matter.
         if matches!(key, "unattended.enabled" | "unattended.blocked_prompt") {
-            findings.extend(prompt_checks(repo, &pipelines, config.unattended.enabled));
+            findings.extend(prompt_checks(repo, &pipelines));
         }
     }
     findings
@@ -2196,11 +2181,6 @@ fn agent_checks(repo: &Repo, pipelines: &Pipelines, config: &Config) -> Vec<Find
         // spoolway names no model of its own: every step that runs on this
         // agent has to name one, and finding that out here beats finding it
         // out from an agent that was handed an empty `--model`.
-        // `blocked` is materialised even in attended mode, where it parks for
-        // a person and launches no agent. Config checks enforce its model once
-        // unattended mode actually staffs it; do not misdirect an attended
-        // project to pipeline YAML for this config-derived blank.
-        //
         // Grouped by pipeline, and checked against that pipeline's own steps
         // directly, rather than flattened into one `{missing:?}` debug list of
         // bare step ids the way this used to read: a step id can repeat across
@@ -2216,7 +2196,6 @@ fn agent_checks(repo: &Repo, pipelines: &Pipelines, config: &Config) -> Vec<Find
                 .iter()
                 .filter(|step| step.agent.as_deref() == Some(agent))
                 .filter(|step| step.run.is_none())
-                .filter(|step| config.unattended.enabled || step.id != crate::pipeline::BLOCKED)
                 .filter(|step| !step.model.as_deref().is_some_and(|m| !m.trim().is_empty()))
                 .map(|step| step.id.as_str())
                 .collect();
@@ -2332,7 +2311,7 @@ pub(crate) fn stack_deprecation(checkout: &Path, pipelines: &Pipelines) -> Optio
 /// cannot take effect. Grouped together because all seven walk the same
 /// `pipelines`/`config.models` data, several of them by way of the same
 /// `named` map.
-fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool) -> Vec<Finding> {
+fn model_health_checks(pipelines: &Pipelines, config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     // The one unresolvable name that is a failure rather than a note: the
@@ -2531,7 +2510,7 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
         ));
     }
 
-    findings.extend(step_compaction_checks(pipelines, config, unattended));
+    findings.extend(step_compaction_checks(pipelines, config));
     findings
 }
 
@@ -2542,11 +2521,8 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
 /// included.
 ///
 /// The models are the ones agent steps name, leaving out blank models, plus
-/// `unattended.blocked_model` while unattended is on. The `blocked` step is
-/// left out while unattended is off: every loaded pipeline carries one built
-/// from `[unattended]`, but only an unattended run staffs it (see
-/// `Pipeline::blocked_is_staffed`), so without this a project that never
-/// turned the mode on was told to set a lifetime for a model nothing runs.
+/// `unattended.blocked_model`. Every loaded pipeline carries a `blocked` step
+/// built from `[unattended]`, so a model it names is judged like any other.
 /// The placeholder is skipped: it is not a model, and it has its own failure
 /// above. Each is judged through `models::resolve`, so a value from any
 /// config layer or any glob counts, and a model that resolves as `local` is
@@ -2558,15 +2534,13 @@ fn model_health_checks(pipelines: &Pipelines, config: &Config, unattended: bool)
 /// order fixed, since the popup's "hide until these change" is keyed on its
 /// text.
 fn unset_lifetime_notes(pipelines: &Pipelines, config: &Config) -> Vec<Finding> {
-    let unattended = config.unattended.enabled;
     let blocked = config.unattended.blocked_model.trim();
-    let blocked = (unattended && !blocked.is_empty()).then_some(blocked);
+    let blocked = (!blocked.is_empty()).then_some(blocked);
     let named = pipelines.pipelines.values().flat_map(|pipeline| {
         pipeline
             .steps
             .iter()
             .filter(|step| step.kind() == StepKind::Agent)
-            .filter(|step| step.id != crate::pipeline::BLOCKED || unattended)
             .filter_map(|step| step.model.as_deref())
             .filter(|model| !model.trim().is_empty())
     });
@@ -2605,20 +2579,15 @@ fn unset_lifetime_notes(pipelines: &Pipelines, config: &Config) -> Vec<Finding> 
 /// same step with: a profile's block and a model's compaction meet only in a
 /// step. Shared with `spoolway config set`, which runs it after a
 /// `compact_ctx`, a `session_blocked_ctx` or the unattended staffing of
-/// `blocked` is saved. The `blocked` step is left out while unattended is off.
-fn step_compaction_checks(
-    pipelines: &Pipelines,
-    config: &Config,
-    unattended: bool,
-) -> Vec<Finding> {
+/// `blocked` is saved.
+fn step_compaction_checks(pipelines: &Pipelines, config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (pipeline_name, pipeline) in &pipelines.pipelines {
-        for step in pipeline.steps.iter().filter(|step| {
-            step.kind() == StepKind::Agent
-                // An attended run never staffs the materialised `blocked`
-                // step, so its pairing is not a failure there.
-                && (unattended || step.id != crate::pipeline::BLOCKED)
-        }) {
+        for step in pipeline
+            .steps
+            .iter()
+            .filter(|step| step.kind() == StepKind::Agent)
+        {
             let (Some(agent), Some(model)) = (
                 step.agent.as_deref(),
                 step.model.as_deref().filter(|m| !m.trim().is_empty()),
@@ -2691,9 +2660,7 @@ fn agent_kind_checks(config: &Config) -> Vec<Finding> {
 /// a surviving finding there fails the build — doctor would only be repeating
 /// a check that already has a sharper place to fail.
 ///
-/// The materialised `blocked` step's prompt is read only when `unattended` is
-/// on: an attended run parks on `blocked` and starts no lane there.
-fn prompt_checks(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Vec<Finding> {
+fn prompt_checks(repo: &Repo, pipelines: &Pipelines) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     // One row per prompt file rather than one per step that names one:
@@ -2706,7 +2673,7 @@ fn prompt_checks(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Vec<Fi
     let mut prompts: std::collections::BTreeMap<&str, Vec<&str>> =
         std::collections::BTreeMap::new();
     for step in pipelines.pipelines.values().flat_map(|p| &p.steps) {
-        if step.kind() != StepKind::Agent || (step.id == crate::pipeline::BLOCKED && !unattended) {
+        if step.kind() != StepKind::Agent {
             continue;
         }
         let steps = prompts.entry(step.prompt_name()).or_default();
@@ -3567,7 +3534,7 @@ mod tests {
         let mut config = Config::default();
         config.housekeeping.retention_days = 0;
         config.shared.retention_days = 0;
-        let warnings = cheap_findings(&repo, &pipelines, &config, config.unattended.enabled);
+        let warnings = cheap_findings(&repo, &pipelines, &config);
         for text in [
             "housekeeping.retention_days is 0, so the problem log and every run log are kept \
              forever — set a window: spoolway config set housekeeping.retention_days 30",
@@ -3704,8 +3671,11 @@ mod tests {
         }
     }
 
+    /// A `blocked` step with no model fails its "has a model" row whatever
+    /// `unattended.enabled` says. Fails while the step is left out with the
+    /// key off.
     #[test]
-    fn an_attended_synthetic_blocked_step_needs_no_model() {
+    fn a_blocked_step_with_no_model_is_judged_whatever_unattended_enabled_says() {
         let (repo, _root_guard) =
             crate::commands::testutil::fixture("doctor-attended-blocked-no-model");
         let mut pipelines = crate::pipeline::Pipelines::builtin();
@@ -3720,18 +3690,19 @@ mod tests {
         let mut config = Config::default();
         config.unattended.blocked_model.clear();
 
-        let attended = agent_checks(&repo, &pipelines, &config);
-        assert!(attended.iter().all(|finding| match finding {
-            Finding::Check(label, result) if label.ends_with("has a model") => result.is_ok(),
-            _ => true,
-        }));
-
-        config.unattended.enabled = true;
-        let unattended = agent_checks(&repo, &pipelines, &config);
-        assert!(unattended.iter().any(|finding| match finding {
-            Finding::Check(label, result) if label.ends_with("has a model") => result.is_err(),
-            _ => false,
-        }));
+        for enabled in [false, true] {
+            config.unattended.enabled = enabled;
+            let findings = agent_checks(&repo, &pipelines, &config);
+            assert!(
+                findings.iter().any(|finding| match finding {
+                    Finding::Check(label, result) if label.ends_with("has a model") => {
+                        result.is_err()
+                    }
+                    _ => false,
+                }),
+                "enabled = {enabled}"
+            );
+        }
     }
 
     /// The failing "has a model" row names the step that is missing one,
@@ -4058,14 +4029,12 @@ mod tests {
                 profile.kind = "claude".into();
                 profile.session_blocked_ctx = 40;
             }
-            let steps: Vec<Finding> = model_health_checks(
-                &pipelines,
-                &config,
-                config.unattended.enabled,
-            )
-            .into_iter()
-            .filter(|f| matches!(f, Finding::Check(label, _) if label.starts_with("pipeline `")))
-            .collect();
+            let steps: Vec<Finding> = model_health_checks(&pipelines, &config)
+                .into_iter()
+                .filter(
+                    |f| matches!(f, Finding::Check(label, _) if label.starts_with("pipeline `")),
+                )
+                .collect();
             let failed = steps
                 .iter()
                 .filter_map(|f| match f {
@@ -4121,14 +4090,13 @@ mod tests {
             },
         );
 
-        let local_notes: Vec<String> =
-            model_health_checks(&pipelines, &config, config.unattended.enabled)
-                .iter()
-                .filter_map(|f| match f {
-                    Finding::Note(text) if text.contains("but not `local`") => Some(text.clone()),
-                    _ => None,
-                })
-                .collect();
+        let local_notes: Vec<String> = model_health_checks(&pipelines, &config)
+            .iter()
+            .filter_map(|f| match f {
+                Finding::Note(text) if text.contains("but not `local`") => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
 
         // One for Qwen; nothing for the `local` Ornith entry, the priced
         // cloud one or the Muse glob that carries only the retired flag.
@@ -4161,7 +4129,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let notes: Vec<String> = model_health_checks(&pipelines, &config, false)
+        let notes: Vec<String> = model_health_checks(&pipelines, &config)
             .iter()
             .filter_map(|f| match f {
                 Finding::Note(text) if text.contains("but not `local`") => Some(text.clone()),
@@ -4264,17 +4232,13 @@ mod tests {
              - id: finish\n    run: x\n    on_pass: done\n",
             models.len()
         ));
-        model_health_checks(
-            &single_step_pipelines(&steps),
-            config,
-            config.unattended.enabled,
-        )
-        .into_iter()
-        .filter_map(|f| match f {
-            Finding::Note(text) if text.contains(".prompt_cache_ttl is not set") => Some(text),
-            _ => None,
-        })
-        .collect()
+        model_health_checks(&single_step_pipelines(&steps), config)
+            .into_iter()
+            .filter_map(|f| match f {
+                Finding::Note(text) if text.contains(".prompt_cache_ttl is not set") => Some(text),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The gate notes about one model carry the steps that run it, or the
@@ -4301,7 +4265,7 @@ mod tests {
             let profile = config.agents.get_mut("claude").expect("claude profile");
             profile.concurrency = 0;
             profile.session_blocked_ctx = ceiling;
-            model_health_checks(&single_step_pipelines(&steps), &config, false)
+            model_health_checks(&single_step_pipelines(&steps), &config)
                 .into_iter()
                 .filter_map(|finding| match finding {
                     Finding::Named(name, text) if name != "retention" => Some((name, text)),
@@ -4375,14 +4339,12 @@ mod tests {
         );
     }
 
-    /// `unattended.blocked_model` staffs the `blocked` step only while
-    /// unattended is on, so it is judged then and not otherwise. Read off
-    /// pipelines loaded the way `doctor` loads them, which carry a `blocked`
-    /// step built from `[unattended]` whether or not the mode is on. Fails
-    /// before that step is left out: the unattended-off case names
-    /// `claude-opus-5`.
+    /// `unattended.blocked_model` is judged whatever `unattended.enabled`
+    /// says. Read off pipelines loaded the way `doctor` loads them, which
+    /// carry a `blocked` step built from `[unattended]`. Fails while the
+    /// step is left out with the key off: that case names no `claude-opus-5`.
     #[test]
-    fn the_unattended_blocked_model_is_checked_only_while_unattended_is_on() {
+    fn the_unattended_blocked_model_is_checked_whatever_unattended_enabled_says() {
         let (repo, _root_guard) = scratch_repo("blocked-model-ttl");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4413,16 +4375,17 @@ mod tests {
                 .collect()
         };
 
-        config.unattended.enabled = false;
-        assert_eq!(notes(&config), Vec::<String>::new());
-        config.unattended.enabled = true;
-        assert_eq!(
-            notes(&config),
-            [
-                "models.'claude-*'.prompt_cache_ttl is not set; set it to your provider's \
-                 cache TTL (highly recommended)"
-            ]
-        );
+        for enabled in [false, true] {
+            config.unattended.enabled = enabled;
+            assert_eq!(
+                notes(&config),
+                [
+                    "models.'claude-*'.prompt_cache_ttl is not set; set it to your provider's \
+                     cache TTL (highly recommended)"
+                ],
+                "enabled = {enabled}"
+            );
+        }
     }
 
     /// A prompt directory no step runs is noted — the `summariser/` a 0.1.0
@@ -4441,7 +4404,7 @@ mod tests {
              on_pass: finish\n  - id: finish\n    run: x\n    on_pass: done\n",
         );
 
-        let notes: Vec<String> = prompt_checks(&repo, &pipelines, true)
+        let notes: Vec<String> = prompt_checks(&repo, &pipelines)
             .iter()
             .filter_map(|f| match f {
                 Finding::Note(text) if text.contains("run by no step") => Some(text.clone()),
@@ -4494,7 +4457,7 @@ mod tests {
             "  - id: build\n    agent: pi\n    prompt: ../outside\n    model: m\n    \
              on_pass: done\n",
         );
-        let err = prompt_checks(&repo, &pipelines, true)
+        let err = prompt_checks(&repo, &pipelines)
             .into_iter()
             .find_map(|f| match f {
                 Finding::Check(label, Err(err)) if label == "prompt `../outside`" => Some(err),
@@ -4518,14 +4481,13 @@ mod tests {
              model: m\n    on_pass: done\n"
         ));
 
-        let reasons: std::collections::BTreeMap<String, String> =
-            prompt_checks(&repo, &pipelines, true)
-                .into_iter()
-                .filter_map(|f| match f {
-                    Finding::Check(label, Err(err)) => Some((label, format!("{err:#}"))),
-                    _ => None,
-                })
-                .collect();
+        let reasons: std::collections::BTreeMap<String, String> = prompt_checks(&repo, &pipelines)
+            .into_iter()
+            .filter_map(|f| match f {
+                Finding::Check(label, Err(err)) => Some((label, format!("{err:#}"))),
+                _ => None,
+            })
+            .collect();
 
         let ours = &reasons[&format!("prompt `{shipped}`")];
         assert!(ours.contains("run `spoolway init --setup repo`"), "{ours}");
@@ -4951,12 +4913,12 @@ mod tests {
     }
 
     /// The materialised `blocked` step is judged for its compaction pairing
-    /// only while unattended is on, and `config set` of the keys that choose
-    /// its agent and model reports the pairing in `doctor`'s words. Fails
-    /// before the step is left out when unattended is off, and before the
+    /// whatever `unattended.enabled` says, and `config set` of the keys that
+    /// choose its agent and model reports the pairing in `doctor`'s words.
+    /// Fails while the step is left out with the key off, and before the
     /// `unattended.*` keys re-run the check.
     #[test]
-    fn the_blocked_steps_compaction_pairing_is_judged_only_while_unattended_is_on() {
+    fn the_blocked_steps_compaction_pairing_is_judged_whatever_unattended_enabled_says() {
         let (repo, _root) = scratch_repo("blocked-compaction");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4971,49 +4933,39 @@ mod tests {
         config.unattended.blocked_model = "blk-model".into();
         config.agents.get_mut("claude").unwrap().session_blocked_ctx = 40;
 
-        config.unattended.enabled = false;
-        let pipelines = Pipelines::load_tracked(&repo.checkout, &config).unwrap();
-        assert!(
-            pipelines.pipelines["default"]
-                .step(crate::pipeline::BLOCKED)
-                .is_some()
-        );
-        assert!(step_compaction_checks(&pipelines, &config, false).is_empty());
-        let off = failures_after_set(&repo, &config, "unattended.blocked_model");
-        assert!(off.is_empty(), "{off:?}");
-
-        config.unattended.enabled = true;
-        for key in [
-            "unattended.enabled",
-            "unattended.blocked_agent",
-            "unattended.blocked_model",
-            "unattended.blocked_prompt",
-        ] {
-            let warned = failures_after_set(&repo, &config, key);
-            let pairing: Vec<&String> = warned
-                .iter()
-                .filter(|w| w.contains("pipeline `default` step `blocked`"))
-                .collect();
-            assert_eq!(pairing.len(), 1, "{key}: {warned:?}");
-            assert!(
-                pairing[0].contains("agents.claude.session_blocked_ctx = 40"),
-                "{key}: {warned:?}"
-            );
-            // The project has no unblocker prompt, which only turning
-            // unattended on makes a failure.
-            assert_eq!(
-                warned.iter().any(|w| w.contains("prompt `unblocker`")),
-                matches!(key, "unattended.enabled" | "unattended.blocked_prompt"),
-                "{key}: {warned:?}"
-            );
+        for enabled in [false, true] {
+            config.unattended.enabled = enabled;
+            for key in [
+                "unattended.enabled",
+                "unattended.blocked_agent",
+                "unattended.blocked_model",
+                "unattended.blocked_prompt",
+            ] {
+                let warned = failures_after_set(&repo, &config, key);
+                let pairing: Vec<&String> = warned
+                    .iter()
+                    .filter(|w| w.contains("pipeline `default` step `blocked`"))
+                    .collect();
+                assert_eq!(pairing.len(), 1, "enabled = {enabled}, {key}: {warned:?}");
+                assert!(
+                    pairing[0].contains("agents.claude.session_blocked_ctx = 40"),
+                    "enabled = {enabled}, {key}: {warned:?}"
+                );
+                // The project has no unblocker prompt, and only the keys
+                // that switch or name it re-run that check.
+                assert_eq!(
+                    warned.iter().any(|w| w.contains("prompt `unblocker`")),
+                    matches!(key, "unattended.enabled" | "unattended.blocked_prompt"),
+                    "enabled = {enabled}, {key}: {warned:?}"
+                );
+            }
         }
     }
 
-    /// An attended project whose pipeline has no unblocker prompt is not
-    /// failed for the `blocked` step it never staffs; turning unattended on
-    /// fails it. Fails before the step is left out of `prompt_checks`.
+    /// A project whose pipeline has no unblocker prompt is failed for the
+    /// `blocked` step. Fails while `prompt_checks` leaves that step out.
     #[test]
-    fn the_unblocker_prompt_is_read_only_while_unattended_is_on() {
+    fn the_unblocker_prompt_is_always_read() {
         let (repo, _root) = scratch_repo("blocked-prompt");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5023,13 +4975,11 @@ mod tests {
         )
         .unwrap();
         let pipelines = Pipelines::load_tracked(&repo.checkout, &Config::default()).unwrap();
-        let blocked = |unattended| {
-            prompt_checks(&repo, &pipelines, unattended)
+        assert!(
+            prompt_checks(&repo, &pipelines)
                 .iter()
                 .any(|f| matches!(f, Finding::Check(label, _) if label.contains("unblocker")))
-        };
-        assert!(!blocked(false));
-        assert!(blocked(true));
+        );
     }
 
     /// Writes `<task> · <event>.exit` holding `code` under `tracking/`, with
@@ -5655,12 +5605,7 @@ mod tests {
         let mut config = Config::default();
         config.issue_tracking.hook = "login.sh".into();
 
-        cheap_findings(
-            &repo,
-            &Pipelines::builtin(),
-            &config,
-            config.unattended.enabled,
-        );
+        cheap_findings(&repo, &Pipelines::builtin(), &config);
         assert!(!marker.exists(), "cheap_findings ran the login command");
 
         login_checks(&repo.checkout, "login.sh", true);
@@ -6948,7 +6893,7 @@ mod tests {
 
         let pipelines = Pipelines::builtin();
         let config = Config::default();
-        let warnings = cheap_findings(&repo, &pipelines, &config, config.unattended.enabled);
+        let warnings = cheap_findings(&repo, &pipelines, &config);
 
         fn text(w: &Warning) -> &str {
             match w {
@@ -7072,7 +7017,7 @@ mod tests {
         let (repo, _root_guard) = crate::commands::testutil::fixture("doctor-cheap-editor");
         let _editor = crate::editor::pin_editor("notepd.exe");
 
-        let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default(), false);
+        let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default());
         assert!(
             warnings.iter().all(|w| match w {
                 Warning::Setting(t) | Warning::File(t) | Warning::Problem(t) =>
@@ -7154,7 +7099,7 @@ mod tests {
         let mut task = repo.task("queued-one").unwrap();
         task.front.gate_at = Some("review-renamed".into());
         task.save().unwrap();
-        let warnings = cheap_findings(&repo, &pipelines, &Config::default(), false);
+        let warnings = cheap_findings(&repo, &pipelines, &Config::default());
         assert!(
             warnings.iter().any(|w| matches!(
                 w,
@@ -7174,7 +7119,7 @@ mod tests {
         // The built-in fixture runs `spoolway stack`, so `doctor` would note it.
         assert!(stack_deprecation(&repo.checkout, &pipelines).is_some());
 
-        let warnings = cheap_findings(&repo, &pipelines, &Config::default(), false);
+        let warnings = cheap_findings(&repo, &pipelines, &Config::default());
         assert!(
             warnings.iter().all(|w| match w {
                 Warning::Setting(t) | Warning::File(t) | Warning::Problem(t) =>
@@ -7206,7 +7151,7 @@ mod tests {
         )
         .unwrap();
 
-        let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default(), false);
+        let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default());
         let texts: Vec<&str> = warnings
             .iter()
             .map(|w| match w {
@@ -7245,7 +7190,7 @@ mod tests {
                 crate::repo::workspace_clone_lenient(&repo.checkout).unwrap();
             assert_eq!(broken.len(), 1, "{broken:?}");
             assert_eq!(skipped.len(), 1, "{skipped:?}");
-            let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default(), false);
+            let warnings = cheap_findings(&repo, &Pipelines::builtin(), &Config::default());
             let said = |record: &Path, why: &str| {
                 let record = crate::repo::shorten_home(record);
                 warnings.iter().any(
@@ -7279,7 +7224,7 @@ mod tests {
             .count();
         assert_eq!(doctor_notes, 1, "the doctor report must still name the row");
 
-        let warnings = cheap_findings(&repo, &pipelines, &config, config.unattended.enabled);
+        let warnings = cheap_findings(&repo, &pipelines, &config);
         let routed: Vec<&Warning> = warnings
             .iter()
             .filter(|w| match w {

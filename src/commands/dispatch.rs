@@ -289,7 +289,7 @@ fn run_dispatch(
         if !overrides_gate(repo)? {
             return Ok(0);
         }
-        if !warnings_gate(repo, pipelines, true)? {
+        if !warnings_gate(repo, pipelines)? {
             return Ok(0);
         }
     }
@@ -1116,18 +1116,16 @@ fn overrides_gate_kind(row: &OverrideRow) -> String {
 /// `pipeline_graph_checks`) already lands under `settings`, since both read
 /// the same string. That note still fires on `config.unattended.enabled`
 /// alone. The `blocked` step's unblocker prompt and compaction pairing are
-/// judged for `unattended`, which is always true here, so every run sees
-/// them.
+/// always judged, so every run sees them.
 ///
 /// `Ok(true)` to go on and start the run, `Ok(false)` only for `esc`.
 /// After [`overrides_gate`], and — like it — before `Lock::acquire`: `esc`
 /// here must still mean "nothing has happened yet", which is only true ahead
 /// of the lock.
-fn warnings_gate(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Result<bool> {
+fn warnings_gate(repo: &Repo, pipelines: &Pipelines) -> Result<bool> {
     warnings_gate_with(
         repo,
         pipelines,
-        unattended,
         crate::ask::interactive(),
         &mut crate::screen::RawStdin,
         &mut std::io::stdout(),
@@ -1149,18 +1147,13 @@ fn warnings_gate(repo: &Repo, pipelines: &Pipelines, unattended: bool) -> Result
 fn warnings_gate_with(
     repo: &Repo,
     pipelines: &Pipelines,
-    unattended: bool,
     interactive: bool,
     input: &mut impl PollableRead,
     out: &mut impl std::io::Write,
     term: Option<impl FnOnce() -> crate::platform::TermGuard>,
 ) -> Result<bool> {
-    let (settings, files, problems) = cheap_sections(
-        repo,
-        pipelines,
-        unattended,
-        crate::release::dispatcher_bin_dir(),
-    );
+    let (settings, files, problems) =
+        cheap_sections(repo, pipelines, crate::release::dispatcher_bin_dir());
 
     if settings.is_empty() && files.is_empty() && problems.is_empty() {
         return Ok(true);
@@ -1215,15 +1208,13 @@ fn warnings_gate_with(
 fn cheap_sections(
     repo: &Repo,
     pipelines: &Pipelines,
-    unattended: bool,
     bin_dir: &Result<Option<std::path::PathBuf>, String>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     use crate::commands::doctor::Warning;
 
     let (mut settings, mut files, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     let mut shown: Vec<(String, String)> = Vec::new();
-    for (check, warning) in
-        crate::commands::doctor::checked_findings(repo, pipelines, &repo.config, unattended)
+    for (check, warning) in crate::commands::doctor::checked_findings(repo, pipelines, &repo.config)
     {
         let (text, section) = match warning {
             Warning::Setting(text) => (text, &mut settings),
@@ -1386,12 +1377,8 @@ const WARNINGS_POPUP_WRAP: usize = 70;
 /// The warnings popup, or `None` when [`warnings_gate`] would not ask:
 /// nothing to say, or the same findings already hidden.
 pub(crate) fn warnings_popup(repo: &Repo, pipelines: &Pipelines) -> Option<GatePopup> {
-    let (settings, files, problems) = cheap_sections(
-        repo,
-        pipelines,
-        true,
-        &crate::release::dispatcher_bin_dir_now(),
-    );
+    let (settings, files, problems) =
+        cheap_sections(repo, pipelines, &crate::release::dispatcher_bin_dir_now());
     if settings.is_empty() && files.is_empty() && problems.is_empty() {
         return None;
     }
@@ -3580,7 +3567,6 @@ mod tests {
             &repo,
             &pipelines,
             true,
-            true,
             &mut keys(""),
             &mut out,
             Some(crate::platform::TermGuard::inert),
@@ -3598,13 +3584,13 @@ mod tests {
         let pipelines = Pipelines::builtin();
 
         let refused = Err("lanes use the `spoolway` on PATH: gone".to_string());
-        let (settings, _, _) = cheap_sections(&repo, &pipelines, false, &refused);
+        let (settings, _, _) = cheap_sections(&repo, &pipelines, &refused);
         assert!(
             settings.contains(&"lanes use the `spoolway` on PATH: gone".to_string()),
             "{settings:?}"
         );
 
-        let (settings, _, _) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (settings, _, _) = cheap_sections(&repo, &pipelines, &Ok(None));
         assert!(
             settings.iter().all(|s| !s.contains("lanes use")),
             "{settings:?}"
@@ -3629,7 +3615,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         let first = log(&repo);
         let retention: Vec<&String> = first
             .iter()
@@ -3642,11 +3628,11 @@ mod tests {
             retention[0]
         );
 
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         assert_eq!(log(&repo), first, "a finding shown again adds no line");
 
         repo.config.housekeeping.retention_days = 30;
-        cheap_sections(&repo, &pipelines, false, &Ok(None));
+        cheap_sections(&repo, &pipelines, &Ok(None));
         let after = log(&repo);
         assert_eq!(after.len(), first.len() + 1, "{after:#?}");
         let closing = after.last().unwrap();
@@ -3657,14 +3643,12 @@ mod tests {
         );
     }
 
-    /// The warnings screen judges the `blocked` step for the mode it is
-    /// handed: an unattended run names the missing unblocker prompt even with
-    /// `unattended.enabled` left off, and a mode that is not unattended does
-    /// not. Fails if the screen reads the config's setting instead of the
-    /// mode.
+    /// The warnings screen names the missing unblocker prompt whatever
+    /// `unattended.enabled` says. Fails if the screen skips the `blocked`
+    /// step while the key is off.
     #[test]
-    fn the_warnings_screen_judges_blocked_for_the_mode_the_run_settled_on() {
-        let (repo, _root_guard) = fixture("warnings-settled-mode");
+    fn the_warnings_screen_judges_blocked_whatever_unattended_enabled_says() {
+        let (mut repo, _root_guard) = fixture("warnings-settled-mode");
         let dir = Pipelines::dir_in(&repo.checkout);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3673,14 +3657,15 @@ mod tests {
         )
         .unwrap();
         let pipelines = Pipelines::load_tracked(&repo.checkout, &repo.config).unwrap();
-        assert!(!repo.config.unattended.enabled);
 
-        let named = |unattended| {
-            let (_, _, problems) = cheap_sections(&repo, &pipelines, unattended, &Ok(None));
-            problems.iter().any(|p| p.contains("unblocker"))
-        };
-        assert!(named(true));
-        assert!(!named(false));
+        for enabled in [false, true] {
+            repo.config.unattended.enabled = enabled;
+            let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
+            assert!(
+                problems.iter().any(|p| p.contains("unblocker")),
+                "enabled = {enabled}: {problems:?}"
+            );
+        }
     }
 
     /// A failing task hook lands under `problems`, and a second failure
@@ -3714,13 +3699,13 @@ mod tests {
             body.contains(&"issue tracker: first stopped because its issue could not be marked"),
             "{body:#?}"
         );
-        let (_, _, problems) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
         let first = warnings_fingerprint(&[], &[], &problems);
         popup.hide(&repo).unwrap();
         assert!(warnings_popup(&repo, &pipelines).is_none());
 
         fail("second");
-        let (_, _, problems) = cheap_sections(&repo, &pipelines, false, &Ok(None));
+        let (_, _, problems) = cheap_sections(&repo, &pipelines, &Ok(None));
         assert_ne!(warnings_fingerprint(&[], &[], &problems), first);
         assert!(
             warnings_popup(&repo, &pipelines).is_some(),
@@ -3834,7 +3819,6 @@ mod tests {
             &repo,
             &pipelines,
             false,
-            false,
             &mut input,
             &mut out,
             Some(crate::platform::TermGuard::inert),
@@ -3863,7 +3847,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3890,7 +3873,6 @@ mod tests {
             !warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3916,7 +3898,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut input,
                 &mut out,
@@ -3931,7 +3912,6 @@ mod tests {
             warnings_gate_with(
                 &repo,
                 &pipelines,
-                false,
                 true,
                 &mut no_input,
                 &mut out,
@@ -3959,7 +3939,6 @@ mod tests {
         warnings_gate_with(
             &repo,
             &pipelines,
-            false,
             true,
             &mut input,
             &mut out,

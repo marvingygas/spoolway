@@ -95,7 +95,6 @@ pub(crate) fn system_prompt(
     pipeline: &Pipeline,
     step: &Step,
     prompt: &str,
-    unattended: bool,
 ) -> Result<String> {
     // A toolbox for `blocked` alone — see [`toolbox`]. Every other step reads
     // this empty, which is also what keeps `cost`, `eval`, `doctor` and
@@ -115,7 +114,7 @@ pub(crate) fn system_prompt(
         situating = situating(pipeline, step, task, repo)?,
         prompt = prompt.trim(),
         policy = policy(repo, task, pipeline, step),
-        contract = report_contract(task, pipeline, step, unattended),
+        contract = report_contract(task, pipeline, step),
     ))
 }
 
@@ -763,21 +762,11 @@ const FAIL: Form = (
      left to finish, and why, in your message and your handoff.",
 );
 
+/// `--block`. The unblocker reads a blocker first, and a request for a person
+/// in it gets copied into a `--pause` the unblocker should have checked
+/// itself, so a stuck lane writes facts only.
 const BLOCK: Form = (
     "    spoolway report --block -m \"<what is in the way>\"",
-    "  The step cannot be finished: something unexpected is in the\n  \
-     way, or the planned solution does not work out. It needs\n  \
-     escalating: it goes up to a person, or to a stronger agent.\n  \
-     Say precisely what happened, what is in the way, and what you\n  \
-     tried. When a person has to act, name the action and end\n  \
-     with: then resume it on the board.",
-);
-
-/// `--block` in an unattended run. The unblocker reads a blocker first, and
-/// a request for a person in it gets copied into a `--pause` the unblocker
-/// should have checked itself, so a stuck lane here writes facts only.
-const BLOCK_UNATTENDED: Form = (
-    BLOCK.0,
     "  The step cannot be finished: something unexpected is in the\n  \
      way, or the planned solution does not work out. It needs\n  \
      escalating. An unblocker lane picks it up next. Say precisely\n  \
@@ -885,12 +874,6 @@ fn render_forms(forms: &[(&str, &str)]) -> String {
 /// all. A step with nothing left to withhold prints no "not available to
 /// you" block.
 ///
-/// `unattended` picks the `--block` text and nothing else: an unattended run
-/// has an unblocker lane to read a blocker next, an attended one a person.
-/// Each caller passes the mode of the run it is composing for, and
-/// `spoolway prompt contract` passes the one `config.toml` sets, so no
-/// caller keeps a copy of the text.
-///
 /// The held line and [`HELD_HANDOFF`]'s order close the whole contract when
 /// `step` would hold a report here — see [`crate::commands::gate_hold`],
 /// read against a hypothetical pass and a hypothetical fail, since no real
@@ -901,18 +884,8 @@ fn render_forms(forms: &[(&str, &str)]) -> String {
 /// held here, whatever it is*. The order follows because
 /// `commands::report` refuses a held report that carries no `--handoff`, and
 /// those handoffs are what the person reads in this pane.
-pub(crate) fn report_contract(
-    task: &Task,
-    pipeline: &Pipeline,
-    step: &Step,
-    unattended: bool,
-) -> String {
+pub(crate) fn report_contract(task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     use crate::pipeline::Outcome;
-
-    let block = match unattended {
-        true => BLOCK_UNATTENDED,
-        false => BLOCK,
-    };
 
     let blocked = step.id == crate::pipeline::BLOCKED;
     let fail_redundant =
@@ -942,9 +915,9 @@ pub(crate) fn report_contract(
         let blocked_stage: (&str, &str) = (BLOCKED_PASS_STAGE.0, stage_explanation.as_str());
         render_forms(&[BLOCKED_PASS, blocked_stage, BLOCKED_PAUSE, HANDOFF])
     } else if fail_redundant {
-        render_forms(&[PASS, block, HANDOFF])
+        render_forms(&[PASS, BLOCK, HANDOFF])
     } else {
-        render_forms(&[PASS, FAIL, block, HANDOFF])
+        render_forms(&[PASS, FAIL, BLOCK, HANDOFF])
     };
 
     // `--stage` is never withheld now — see this function's own doc for why.
@@ -1195,20 +1168,14 @@ pub(crate) fn park_prompt(task: &Task, _pipeline: &Pipeline, escalated: bool) ->
 }
 
 /// The eighth typed message: what a lane that has gone quiet is nudged with,
-/// repeating the report contract for the mode of the run sending it, which
-/// can differ from the run that launched the lane. Its own function
+/// repeating the report contract. Its own function
 /// rather than inlined at the one call site, so `spoolway prompt contract`
 /// can render it too, against the same wording a real nudge would use.
-pub(crate) fn reminder_prompt(
-    task: &Task,
-    pipeline: &Pipeline,
-    step: &Step,
-    unattended: bool,
-) -> String {
+pub(crate) fn reminder_prompt(task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     format!(
         "`{}` ended its turn without reporting.\n\n{}",
         step.id,
-        report_contract(task, pipeline, step, unattended),
+        report_contract(task, pipeline, step),
     )
 }
 
@@ -1224,7 +1191,6 @@ pub(crate) fn lane_prompt_for_state(
     pipeline: &Pipeline,
     step: &Step,
     state: &str,
-    unattended: bool,
 ) -> Vec<String> {
     match state {
         "opening" => opening_messages(task, pipeline, step, false),
@@ -1234,7 +1200,7 @@ pub(crate) fn lane_prompt_for_state(
         "carry" => vec![carry_prompt(task, pipeline)],
         "park" => vec![park_prompt(task, pipeline, false)],
         "park-escalated" => vec![park_prompt(task, pipeline, true)],
-        "reminder" => vec![reminder_prompt(task, pipeline, step, unattended)],
+        "reminder" => vec![reminder_prompt(task, pipeline, step)],
         _ => Vec::new(),
     }
 }
@@ -1243,7 +1209,7 @@ pub(crate) fn lane_prompt_for_state(
 mod tests {
     use super::*;
 
-    fn contract(step: &str, unattended: bool) -> String {
+    fn contract(step: &str) -> String {
         let yaml = "steps:\n  \
                      - id: implement\n    agent: pi\n    on_pass: done\n  \
                      - id: blocked\n    agent: pi\n    session: true\n";
@@ -1253,7 +1219,7 @@ mod tests {
             &format!("---\nid: example\nstage: {step}\n---\n"),
         )
         .unwrap();
-        report_contract(&task, &pipeline, pipeline.step(step).unwrap(), unattended)
+        report_contract(&task, &pipeline, pipeline.step(step).unwrap())
     }
 
     /// The contract of a task at `stage` on a pipeline whose `look` step
@@ -1272,7 +1238,7 @@ mod tests {
             &format!("---\nid: example\nstage: {stage}\n{front}---\n"),
         )
         .unwrap();
-        report_contract(&task, &pipeline, pipeline.step(stage).unwrap(), false)
+        report_contract(&task, &pipeline, pipeline.step(stage).unwrap())
     }
 
     /// A held lane's contract closes on the held line for what holds it,
@@ -1353,26 +1319,10 @@ mod tests {
         assert!(!paragraph.contains("craft"), "{paragraph}");
     }
 
-    /// Attended runs end `--block` with the sentence that tells a lane how to
-    /// hand a person an action; unattended runs never carry it.
+    /// A stuck lane writes facts only, for every step.
     #[test]
-    fn an_attended_block_asks_for_a_person_when_one_has_to_act() {
-        let text = contract("implement", false);
-        let expected = "    spoolway report --block -m \"<what is in the way>\"\n\n  \
-             The step cannot be finished: something unexpected is in the\n  \
-             way, or the planned solution does not work out. It needs\n  \
-             escalating: it goes up to a person, or to a stronger agent.\n  \
-             Say precisely what happened, what is in the way, and what you\n  \
-             tried. When a person has to act, name the action and end\n  \
-             with: then resume it on the board.";
-        assert!(text.contains(expected), "{text}");
-        assert!(!contract("implement", true).contains("When a person has to act"));
-    }
-
-    /// An unattended run's stuck lane writes facts only, for every step.
-    #[test]
-    fn an_unattended_block_names_the_unblocker_and_asks_for_no_person() {
-        let text = contract("implement", true);
+    fn a_block_names_the_unblocker_and_asks_for_no_person() {
+        let text = contract("implement");
         let expected = "    spoolway report --block -m \"<what is in the way>\"\n\n  \
              The step cannot be finished: something unexpected is in the\n  \
              way, or the planned solution does not work out. It needs\n  \
@@ -1383,10 +1333,10 @@ mod tests {
         assert!(!text.contains("a person"), "{text}");
     }
 
-    /// `--pass` and `--fail` read the same in both modes, and say what each
-    /// claims: pass is every requirement met, fail is another round needed.
+    /// `--pass` and `--fail` say what each claims: pass is every requirement
+    /// met, fail is another round needed.
     #[test]
-    fn pass_and_fail_say_what_each_report_claims_in_both_modes() {
+    fn pass_and_fail_say_what_each_report_claims() {
         let pass = "    spoolway report --pass  -m \"<one line on what happened>\"\n\n  \
              Every requirement is met: the task's acceptance criteria and\n  \
              what your role asks for. Nothing is left open.";
@@ -1394,11 +1344,9 @@ mod tests {
              The step is not finished, or a requirement is not met, and\n  \
              another round is needed. Say precisely what is wrong or what is\n  \
              left to finish, and why, in your message and your handoff.";
-        for unattended in [false, true] {
-            let text = contract("implement", unattended);
-            assert!(text.contains(pass), "{text}");
-            assert!(!text.contains("--fail  -m"), "{text}");
-        }
+        let text = contract("implement");
+        assert!(text.contains(pass), "{text}");
+        assert!(!text.contains("--fail  -m"), "{text}");
         let two_way = Pipeline::parse(
             "demo",
             "steps:\n  - id: implement\n    agent: pi\n    on_pass: done\n    on_fail: fix\n  \
@@ -1410,28 +1358,20 @@ mod tests {
             "---\nid: example\nstage: implement\n---\n",
         )
         .unwrap();
-        for unattended in [false, true] {
-            let step = two_way.step("implement").unwrap();
-            let text = report_contract(&task, &two_way, step, unattended);
-            assert!(text.contains(fail), "{text}");
-        }
+        let step = two_way.step("implement").unwrap();
+        let text = report_contract(&task, &two_way, step);
+        assert!(text.contains(fail), "{text}");
     }
 
-    /// `--pause` tells the unblocker to check a blocker written to a person,
-    /// in both modes, and `--pass` and `--fail` do not vary with the mode.
+    /// `--pause` tells the unblocker to check a blocker written to a person.
     #[test]
-    fn the_pause_text_is_the_same_in_both_modes_and_tells_the_unblocker_to_check() {
+    fn the_pause_text_tells_the_unblocker_to_check() {
         let expected = "routed this task, is never that cause. Clear it and pass.\n  \
              A blocker that names what a person must do is the stuck\n  \
              lane's view, not a finding. Check it yourself before you pause.\n  \
              Say plainly what they need to do, and end with: then resume it\n  \
              on the board.";
-        let attended = contract("blocked", false);
-        assert!(attended.contains(expected), "{attended}");
-        assert_eq!(attended, contract("blocked", true));
-        assert_eq!(
-            contract("implement", false).replace(BLOCK.1, ""),
-            contract("implement", true).replace(BLOCK_UNATTENDED.1, ""),
-        );
+        let text = contract("blocked");
+        assert!(text.contains(expected), "{text}");
     }
 }

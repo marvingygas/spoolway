@@ -1155,13 +1155,12 @@ fn pipeline_contract_and_prompt_contract_succeed_with_no_pipelines_defined() {
     );
 }
 
-/// `prompt contract` renders the lane's system prompt, the reminder and the
-/// report contract for the mode `unattended.enabled` sets, and says which
-/// mode that is. Runs the real binary, because the mode is read from
-/// `config.toml` in `main`'s own wiring and a unit test handed a `Repo`
-/// would pass whatever the command did with it.
+/// `prompt contract` renders the same `--block` text, and names no mode,
+/// whatever `unattended.enabled` says. Runs the real binary, because the key
+/// is read from `config.toml` in `main`'s own wiring and a unit test handed a
+/// `Repo` would pass whatever the command did with it.
 #[test]
-fn prompt_contract_renders_the_block_text_for_the_mode_config_toml_sets() {
+fn prompt_contract_renders_one_block_text_and_names_no_mode() {
     let project = Project::new("prompt-contract-mode");
     project.init("claude");
     let config_path = project.as_ref().join(".spoolway/config.toml");
@@ -1181,16 +1180,21 @@ fn prompt_contract_renders_the_block_text_for_the_mode_config_toml_sets() {
         "implement",
     ];
 
-    let attended = flat(&project.run(&args));
-    assert!(
-        attended.contains("Rendered for attended runs"),
-        "{attended}"
-    );
-    assert!(attended.contains("goes up to a person"), "{attended}");
-    assert!(
-        !attended.contains("An unblocker lane picks it up next."),
-        "{attended}"
-    );
+    let check = |text: &str| {
+        // Section 2's system prompt, section 3's reminder and section 6 each
+        // carry the text.
+        assert_eq!(
+            text.matches("An unblocker lane picks it up next.").count(),
+            3,
+            "{text}"
+        );
+        assert!(!text.contains("goes up to a person"), "{text}");
+        assert!(!text.contains("The mode is the one"), "{text}");
+        assert!(!text.contains("Rendered for attended"), "{text}");
+        assert!(!text.contains("Rendered for unattended"), "{text}");
+        assert!(!text.contains("differs by mode"), "{text}");
+    };
+    check(&flat(&project.run(&args)));
 
     // `init` writes the table with `enabled = false`, so flip that line
     // rather than append a second `[unattended]`, which would not parse.
@@ -1204,21 +1208,7 @@ fn prompt_contract_renders_the_block_text_for_the_mode_config_toml_sets() {
         "init no longer writes `unattended.enabled = false`"
     );
     std::fs::write(&config_path, flipped).unwrap();
-    let unattended = flat(&project.run(&args));
-    assert!(
-        unattended.contains("Rendered for unattended runs"),
-        "{unattended}"
-    );
-    // Section 2's system prompt, section 3's reminder and section 6 each
-    // carry the text, so the mode reaches all three.
-    assert_eq!(
-        unattended
-            .matches("An unblocker lane picks it up next.")
-            .count(),
-        3,
-        "{unattended}"
-    );
-    assert!(!unattended.contains("goes up to a person"), "{unattended}");
+    check(&flat(&project.run(&args)));
 }
 
 /// A repeat `init` with no `--provider` and a missing `pipelines/` folder
