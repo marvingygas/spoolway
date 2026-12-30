@@ -65,7 +65,7 @@ Add two more fields on a new line right after the opening `{`, with Edit. The pa
 ignores them. The next run reads them.
 
 - `"made"` (R): today's date as `"YYYY-MM-DD"`. The next report starts its findings here. Add
-  it last, as the final edit, once no `[[slot]]` is left. Until then the page is not a report.
+  it as the final edit, once no `[[slot]]` is left. Until then the page is not a report.
 - `"applied"` (R): the rows the person applied. It starts as `[]`. Each entry is `{ "row": 4,
   "change": "<the change in one plain sentence>", "date": "YYYY-MM-DD" }`. Add an entry for each
   row you apply, with Edit, when you apply it.

@@ -1,6 +1,6 @@
 ---
 name: spoolway-calibrate
-description: Read every spoolway run since the last report and write a cost report as one HTML page. It gives a verdict for every pipeline, step, model and effort level, and lists numbered findings. Then apply the rows the person picks. Use when someone wants to learn from finished work and tune how spoolway runs.
+description: Read every spoolway run since the last report and write a cost report as one HTML page. It gives a verdict for every pipeline, step, model and effort level. It lists numbered findings. Then apply the rows the person picks. Use when someone wants to learn from finished work and tune how spoolway runs.
 disable-model-invocation: true
 ---
 
@@ -27,14 +27,15 @@ with the same commands and no `--since`.
 - Archived task files are in the project home's `archive/`. The home is the folder above the
   `output.dir` that `spoolway task contract` prints. Read `## Status Log`, `## Handoff` and
   `## Blocker` in each. They say why work went back, blocked or looped.
-- The ledger keeps the figures of archived tasks that were deleted. Use it for those.
+- `spoolway eval` still has the figures of archived tasks whose files were deleted. Use its
+  figures for those tasks.
 - The problem log is `~/.spoolway/logs/<label>-<id>.log`. Failed command logs are in the folder
   beside it. If they are missing, go on without them.
 - Read the pipelines, prompts, templates, settings and skills those runs used. Read the scripts
   and tests the lanes tripped over.
 - Read the person's own work as evidence:
   - Hand fixes on a run.
-  - The tasks they wrote, against what lanes had to find out alone.
+  - The tasks they wrote. Compare them with what lanes had to find out alone.
   - Their commits to `.spoolway/`. Compare cost before and after each commit.
 - A fact that lanes found alone in two or more tasks is a template finding. Name the section or
   line the task template should ask for.
@@ -42,7 +43,7 @@ with the same commands and no `--since`.
 ## 3. Divide by complexity
 
 Divide every cost, token, turn, block and hand-fix figure by the run's `complexity`. Weight
-pass rates by it. Counts of tasks stay counts. Count the runs with no complexity. Leave them out
+pass rates by it. Do not divide a count of tasks. Count the runs with no complexity. Leave them out
 of every figure. Never write a raw total.
 
 ## 4. Give verdicts
@@ -59,7 +60,7 @@ tasks of the same complexity. A cheaper version may only have run simpler tasks.
 ## 5. Write findings
 
 Each finding has What it is, What we saw, Why it matters, What to change and Tasks. Write it
-so a reader who does not remember the last report can act on it. Every non-Keep verdict also
+so a reader who does not remember the last report can act on it. Every verdict other than keep also
 becomes a finding.
 
 - Trace each finding from the task record to its cause. Say which part is evidence and which
@@ -70,15 +71,14 @@ becomes a finding.
 - A review that sends work back is normal. It is a finding only if another file could remove
   the cause.
 - Keep prompt fixes exact and short. Name stale text and the reason to remove it.
-- Fixes too large to make here, such as a refactor, say so. The person then picks a direct
+- If a fix is too large to make here, such as a refactor, say so. The person then picks a direct
   edit or a queued task.
 
 ## 6. Write the page
 
-Read `assets/report.md` beside this skill. It says how to copy `assets/report.html` and fill
-each slot.
-It also says how to write Last changes and how to mark the data block. Never write the page
-whole.
+Read `assets/report.md` beside this skill. It says how to copy `assets/report.html` and fill each
+slot. It also says how to write Last changes and how to mark the data block. Never write the
+whole page at once.
 
 Write the page and the chat text in plain English. Use short common words and one idea per
 sentence. Use no semicolons and no jargon. Follow ISO 24495-1.
@@ -102,5 +102,9 @@ Change nothing until the person names rows. Then apply exactly those rows.
 - Never edit archived task records.
 
 Mark each applied row in the report's data block, in `"applied"`, as `report.md` says. Then
-print a table of `# | Changed | File`, the result of the checks, the line `Rows <n> are marked
-as applied in <page name>.`, and one `Undo:` line with the `git checkout` command.
+print these four things:
+
+- A table of `# | Changed | File`.
+- The result of the checks.
+- The line `Rows <n> are marked as applied in <page name>.`
+- One `Undo:` line with the `git checkout` command.
