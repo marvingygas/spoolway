@@ -254,8 +254,7 @@ pub(crate) fn open_plans(plans: &[String]) -> Option<crate::screen::Notice> {
         .filter_map(|plan| crate::browser::open_plan(plan))
         .map(|notice| notice.text)
         .collect();
-    (!refusals.is_empty())
-        .then(|| crate::screen::Notice::new("open plan", refusals.join("\n\n")))
+    (!refusals.is_empty()).then(|| crate::screen::Notice::new("open plan", refusals.join("\n\n")))
 }
 
 /// One string off a task's frontmatter, without any of

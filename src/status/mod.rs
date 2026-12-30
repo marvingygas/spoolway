@@ -820,10 +820,11 @@ impl Board {
         self.drawn = cursor_stops(&snapshot.rows, &self.collapsed);
     }
 
-    /// The task the keys that act on a task act on: the cursor's, or `None`
-    /// while the cursor is on a collapsed group's row, which draws no task of
-    /// its own — the same reading [`paint`] draws the key line and the panel
-    /// from, so `o`, `r`, `f` and `k` do nothing there, as the key line says.
+    /// The task `o` and `f` act on: the cursor's, or `None` while the cursor
+    /// is on a collapsed group's row, which draws no task of its own — the
+    /// same reading [`paint`] draws the key line from, so `f` does nothing
+    /// there, as the key line says. `o` opens the group's own menu there
+    /// instead — see [`Board::open_group_options`].
     fn selected(&self) -> Option<String> {
         let id = self.cursor.clone()?;
         let hidden = self
@@ -831,6 +832,21 @@ impl Board {
             .as_ref()
             .is_some_and(|snapshot| on_collapsed_row(&snapshot.rows, &self.collapsed, &id));
         (!hidden).then_some(id)
+    }
+
+    /// The task `r` and `k` act on: the cursor's, or on a collapsed group's
+    /// row the task that row speaks for — see [`folded_lead`] — so either key
+    /// acts on the task whose NEXT names it. Worked out over the last reading
+    /// when the key is pressed, never kept from an earlier one: that reading
+    /// is the one the row on screen was drawn from, and a lead remembered from
+    /// before it could resume or skip a task the row no longer names.
+    fn acted_on(&self) -> Option<String> {
+        let id = self.cursor.as_deref()?;
+        let lead = self
+            .current
+            .as_ref()
+            .and_then(|snapshot| folded_lead(&snapshot.rows, &self.collapsed, id));
+        Some(lead.map_or(id, |row| row.id.as_str()).to_string())
     }
 
     /// `←`: collapse the cursor's group into one row, with the cursor on it.
@@ -1008,8 +1024,11 @@ impl Board {
     /// the cursor's task's steps if its own resume key is live — see
     /// [`Board::resume_cursor`]. `k`, on a `hook_failed` row alone, opens a
     /// panel to skip the hook that stopped it — see
-    /// [`Board::begin_skip_hook`]. The run as a whole is stopped from the
-    /// dispatch tab's own `enter`, not from here. An action opens a confirm
+    /// [`Board::begin_skip_hook`]. On a collapsed group's row, `r` and `k`
+    /// act on the task that row speaks for — see [`Board::acted_on`] — and
+    /// `o` opens the group's own menu — see [`Board::open_group_options`].
+    /// The run as a whole is stopped from the dispatch tab's own `enter`,
+    /// not from here. An action opens a confirm
     /// panel first wherever what it is about to do is not free to undo —
     /// `unqueue`, `restart` and `k` open one unconditionally, since writing a
     /// task back to pending, throwing a conversation or a command's run away
@@ -1138,8 +1157,12 @@ impl Board {
     /// — see [`row_actions`]. A no-op with no cursor. A cursor on a task
     /// neither the queue nor the archive has still opens the menu, with
     /// nothing in it: `o` always answers with a popup, so a press never
-    /// seems lost.
+    /// seems lost. A collapsed group's row opens the group's menu instead —
+    /// see [`Board::open_group_options`].
     fn open_options(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
+        if self.open_group_options(repo) {
+            return Ok(());
+        }
         let Some(id) = self.selected() else {
             return Ok(());
         };
@@ -1154,8 +1177,49 @@ impl Board {
             name,
             items,
             cursor: 0,
+            group: None,
         });
         Ok(())
+    }
+
+    /// `o` on a collapsed group's row: open [`BoardMode::Options`] titled
+    /// with the group, holding `open plan` alone, while any of its tasks
+    /// names a plan — see [`group_plans`], read off the task files now. A
+    /// group whose tasks name none opens nothing, as its key line draws no
+    /// `[o] options`. Whether the cursor was on a collapsed row at all, so
+    /// [`Board::open_options`] knows to leave the key there either way.
+    fn open_group_options(&mut self, repo: &Repo) -> bool {
+        let (Some(snapshot), Some(id)) = (self.current.as_ref(), self.cursor.as_deref()) else {
+            return false;
+        };
+        let Some((group, members)) = folded_group(&snapshot.rows, &self.collapsed, id) else {
+            return false;
+        };
+        if group_plans(repo, members.iter().map(|row| row.id.as_str())).is_empty() {
+            return true;
+        }
+        self.mode = BoardMode::Options(OptionsMenu {
+            id: id.to_string(),
+            name: group.to_string(),
+            items: vec![RowAction::OpenPlan],
+            cursor: 0,
+            group: Some(group.to_string()),
+        });
+        true
+    }
+
+    /// The group menu's `open plan`: open every distinct plan `group`'s tasks
+    /// name, in the board's order — see [`group_plans`] — each read again
+    /// here rather than trusted from when the menu opened, so a group that
+    /// has lost every `plan:` since gets nothing done. The tasks are the
+    /// group's in the last reading. A page that does not open comes back as
+    /// the popup [`BoardMode::Outcome`] draws, for the reason [`open_task`]
+    /// gives — see [`crate::commands::pending::open_plans`].
+    fn open_group_plans(&self, repo: &Repo, group: &str) -> Option<crate::screen::Notice> {
+        let snapshot = self.current.as_ref()?;
+        let ids = snapshot.rows.iter().filter(|row| row.group() == group);
+        let plans = group_plans(repo, ids.map(|row| row.id.as_str()));
+        crate::commands::pending::open_plans(&plans)
     }
 
     /// `f`: bring the cursor's task's pane forward — see [`focus_step`]. A
@@ -1195,7 +1259,11 @@ impl Board {
                     }
                 }
                 Some(RowAction::OpenPlan) => {
-                    if let Some(notice) = open_plan(repo, &menu.id) {
+                    let notice = match &menu.group {
+                        Some(group) => self.open_group_plans(repo, group),
+                        None => open_plan(repo, &menu.id),
+                    };
+                    if let Some(notice) = notice {
                         self.mode = BoardMode::Outcome(notice);
                     }
                 }
@@ -1216,7 +1284,8 @@ impl Board {
 
     /// `r`: open [`BoardMode::ResumePicker`] on the highlighted row, so a
     /// person picks the step the task resumes at — preselected on the one a
-    /// bare `spoolway resume` would send it to.
+    /// bare `spoolway resume` would send it to. On a collapsed group's row
+    /// that is the task the row speaks for — see [`Board::acted_on`].
     ///
     /// A no-op wherever there is nothing to do: no cursor yet, a cursor
     /// sitting on a row the queue no longer has, or a row whose own
@@ -1233,7 +1302,7 @@ impl Board {
     /// `started` hook failed before it ever started. `--stage`
     /// names neither, so a picker there could offer only the one answer.
     fn resume_cursor(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.selected() else {
+        let Some(id) = self.acted_on() else {
             return Ok(());
         };
         let rows = match rows(repo, pipelines) {
@@ -1596,8 +1665,10 @@ impl Board {
         Ok(())
     }
 
-    /// `k`: open [`BoardMode::ConfirmSkipHook`] on the cursor's row, naming
-    /// the hook it would skip and where the task goes without it. A no-op
+    /// `k`: open [`BoardMode::ConfirmSkipHook`] on the cursor's row, or on a
+    /// collapsed group's row on the task it speaks for — see
+    /// [`Board::acted_on`] — naming the hook it would skip and where the
+    /// task goes without it. A no-op
     /// on any row but a `hook_failed` one that records which hook failed,
     /// so `k` means nothing anywhere else on the board.
     ///
@@ -1608,7 +1679,7 @@ impl Board {
     /// step read on the board's own copy in its place. When neither copy
     /// can place the task, `k` shows the refusal in a popup instead.
     fn begin_skip_hook(&mut self, repo: &Repo, pipelines: &Pipelines) -> Result<()> {
-        let Some(id) = self.selected() else {
+        let Some(id) = self.acted_on() else {
             return Ok(());
         };
         let Ok(task) = repo.task(&id) else {
@@ -2286,10 +2357,16 @@ struct OptionsMenu {
     id: String,
     /// What the title calls the task: its
     /// [`crate::task::Task::display_name`], so a routine copy reads as its
-    /// routine. Everything the menu acts on goes by `id`.
+    /// routine. Everything the menu acts on goes by `id`. A collapsed
+    /// group's menu is titled with the group instead.
     name: String,
     items: Vec<RowAction>,
     cursor: usize,
+    /// The collapsed group `o` opened this menu on, by name, whose `open
+    /// plan` opens every plan the group's tasks name rather than `id`'s
+    /// alone — see [`Board::open_group_options`]. `None` on a task row's
+    /// menu.
+    group: Option<String>,
 }
 
 /// One thing the board's options menu can do to a row, listed in this
@@ -2557,6 +2634,7 @@ pub(crate) fn asking_panels() -> Vec<(&'static str, Vec<String>)> {
                     RowAction::Restart,
                 ],
                 cursor: 0,
+                group: None,
             }),
         ),
     ]
@@ -4280,6 +4358,43 @@ fn on_collapsed_row(rows: &[Row], collapsed: &BTreeSet<String>, id: &str) -> boo
         .is_some_and(|row| row.group() != NO_GROUP && collapsed.contains(row.group()))
 }
 
+/// The collapsed group the task `id` is folded into, by name, with every
+/// one of its tasks in `rows`' own order: the rows its one row is drawn
+/// from. `None` for a task with a row of its own, or one not in `rows`.
+fn folded_group<'r>(
+    rows: &'r [Row],
+    collapsed: &BTreeSet<String>,
+    id: &str,
+) -> Option<(&'r str, Vec<&'r Row>)> {
+    if !on_collapsed_row(rows, collapsed, id) {
+        return None;
+    }
+    let group = rows.iter().find(|row| row.id == id)?.group();
+    let members = rows.iter().filter(|row| row.group() == group).collect();
+    Some((group, members))
+}
+
+/// The task a collapsed group's row speaks for, while the task `id` is folded
+/// into that row: its [`lead_task`] over `rows`, the rule and the reading
+/// the row's own cells and NEXT are drawn from. `None` while `id` has a row
+/// of its own.
+fn folded_lead<'r>(rows: &'r [Row], collapsed: &BTreeSet<String>, id: &str) -> Option<&'r Row> {
+    folded_group(rows, collapsed, id).and_then(|(_, members)| lead_task(members))
+}
+
+/// Every distinct plan the tasks `ids` name, in `ids`' order, each task file
+/// read again now from the queue or the archive — see
+/// [`crate::commands::pending::plans_of`], the rule the queue screen's group
+/// menu opens by too. A task neither holds adds nothing.
+fn group_plans<'i>(repo: &Repo, ids: impl IntoIterator<Item = &'i str>) -> Vec<String> {
+    let paths: Vec<PathBuf> = ids
+        .into_iter()
+        .filter_map(|id| repo.task(id).ok())
+        .map(|task| task.path)
+        .collect();
+    crate::commands::pending::plans_of(paths.iter().map(PathBuf::as_path))
+}
+
 /// Whether every named group among `rows` is collapsed: what `c` does next
 /// and what the key line calls it — see [`Board::toggle_all_groups`]. `None`
 /// with no named group on the board, where `c` has nothing to fold; the
@@ -5067,10 +5182,10 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// see [`Board::apply`] — and it is also the row the task panel under the
 /// table describes. `collapsed` is the board's collapsed groups, live for the
 /// same reason — see [`Board::collapsed`]. A cursor on a collapsed group's
-/// row selects no task: the key line and the panel then read as they would
-/// with no cursor at all, and the key line drops `[o] options` too, since `o`
-/// does nothing there. `takes_enter` is whether `enter` would reach the tab
-/// and start or stop dispatching — see
+/// row selects no task of its own: the panel and `[r] resume` then go by the
+/// task the row speaks for, `[f] focus` is never drawn, and `[o] options`
+/// only while the group's tasks name a plan. `takes_enter` is whether
+/// `enter` would reach the tab and start or stop dispatching — see
 /// [`Board::takes_enter`] — and the key line names it only then. `tip` is
 /// the one the board's deck has up, drawn on the box's last row inside the
 /// dispatch tab and nowhere else — see [`last_row`].
@@ -5262,15 +5377,17 @@ fn paint_at(
     let hosted = crate::screen::shell::hosted().is_some();
     let last = last_row(&snapshot.waiting, tip, hosted);
     // The key hint, last of all. Every row action but resume and focus sits
-    // behind `[o] options`, drawn whenever the board has a row and the
-    // cursor is not on a collapsed group's: the menu itself lists what that
-    // row can do. `[r] resume` is drawn only while the cursor's row is
-    // `resumable`, the same flag `r` checks before it acts, so it shows
-    // exactly where the key would do something. `[f] focus` is drawn only
-    // while the cursor's row is in [`Snapshot::focusable`], the reading's
-    // answer to the check `f` makes again before it acts. A collapsed row
-    // selects no task, so it draws none of the three, and a board with no
-    // row drops all three in `paint_empty`.
+    // behind `[o] options`, drawn whenever the board has a row: the menu
+    // itself lists what that row can do. On a collapsed group's row it is
+    // drawn only while one of the group's tasks names a plan, since the
+    // group's menu holds `open plan` alone. `[r] resume` is drawn only while
+    // the row `r` acts on is `resumable`, the same flag `r` checks before it
+    // acts, so it shows exactly where the key would do something: the
+    // cursor's own row, or on a collapsed group's row the task that row
+    // speaks for. `[f] focus` is drawn only while the cursor's row is in
+    // [`Snapshot::focusable`], the reading's answer to the check `f` makes
+    // again before it acts, and never on a collapsed group's row, where `f`
+    // does nothing. A board with no row drops all three in `paint_empty`.
     //
     // Built by `crate::screen::key_hint_lit`, `crate::screen::key_hint` with
     // the `u` pair out of the dim — see `key_hint`'s own doc comment for why
@@ -5290,11 +5407,17 @@ fn paint_at(
     // `[u] update config` sits between that and `q` while a dispatcher
     // holds the lock and a reload has something to load, drawn out of the
     // dim — see [`update_hint`].
-    let on_collapsed = cursor.is_some_and(|id| on_collapsed_row(&snapshot.rows, collapsed, id));
+    let folded = cursor.and_then(|id| folded_group(&snapshot.rows, collapsed, id));
+    let on_collapsed = folded.is_some();
     let selected = cursor.filter(|_| !on_collapsed);
-    let resumable = selected
-        .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
-        .is_some_and(|row| row.resumable);
+    // The row `r` acts on and the panel describes: the cursor's own, or on a
+    // collapsed group's row the task that row speaks for — see
+    // [`Board::acted_on`], which works it out by the same rule on the key.
+    let described = match &folded {
+        Some((_, members)) => lead_task(members.iter().copied()),
+        None => cursor.and_then(|id| snapshot.rows.iter().find(|row| row.id == id)),
+    };
+    let resumable = described.is_some_and(|row| row.resumable);
     let resume: &[(&str, &str)] = match resumable {
         true => &[("r", "resume")],
         false => &[],
@@ -5304,9 +5427,18 @@ fn paint_at(
         true => &[("f", "focus")],
         false => &[],
     };
-    let options: &[(&str, &str)] = match on_collapsed {
-        true => &[],
-        false => &[("o", "options")],
+    // A collapsed group's menu holds `open plan` alone, so its `[o]` goes
+    // with whether any of the group's tasks names a plan — the reading's
+    // answer to the check `o` makes again before it opens the menu.
+    let offers_options = match &folded {
+        Some((_, members)) => members
+            .iter()
+            .any(|row| snapshot.details.get(&row.id).is_some_and(|d| d.planned)),
+        None => true,
+    };
+    let options: &[(&str, &str)] = match offers_options {
+        true => &[("o", "options")],
+        false => &[],
     };
     let fold: &[(&str, &str)] = match groups_folded(&snapshot.rows, collapsed) {
         None => &[],
@@ -5354,11 +5486,12 @@ fn paint_at(
     // marker under it, and then it goes whole, never cut short, and the
     // table takes every row back.
     //
-    // No cursor row, no panel: a board whose cursor names no row on it, or
-    // sits on a collapsed group's, has no task to describe, and an empty
-    // bracket would say nothing.
-    let panel = selected
-        .and_then(|id| snapshot.rows.iter().find(|row| row.id == id))
+    // No cursor row, no panel: a board whose cursor names no row on it has
+    // no task to describe, and an empty bracket would say nothing. On a
+    // collapsed group's row the panel describes the task the row speaks
+    // for, and its title names that task, since the row itself names the
+    // group.
+    let panel = described
         .map(|row| task_panel(row.name(), snapshot.details.get(&row.id), pane))
         .filter(|panel| match rows {
             // Nothing to overflow: draw it whole. See [`pane_height`].
@@ -7378,6 +7511,7 @@ fn archived_pipeline_name(pipelines: &Pipelines, declared: Option<&str>) -> Stri
 struct ArchivedDetails {
     stops: view::Stops,
     complexity: Option<u32>,
+    planned: bool,
 }
 
 /// What the task panel says about each of `rows`, by task id.
@@ -7423,11 +7557,12 @@ fn task_details(
             .get(&row.pipeline)
             .or_else(|_| pipelines.get(&row.pipeline))
             .ok();
-        let (stops, complexity, step) = match live.get(row.id.as_str()) {
+        let (stops, complexity, step, planned) = match live.get(row.id.as_str()) {
             Some(task) => (
                 Some(stops(task)),
                 task.complexity(),
                 running_step(row, pipeline),
+                plan_page(task).is_some(),
             ),
             None if matches!(row.state, State::Done) => {
                 let key = (
@@ -7445,6 +7580,7 @@ fn task_details(
                     read.map(|read| read.stops),
                     read.and_then(|read| read.complexity),
                     None,
+                    read.is_some_and(|read| read.planned),
                 )
             }
             None => continue,
@@ -7457,6 +7593,7 @@ fn task_details(
                 step,
                 stops,
                 complexity,
+                planned,
             },
         );
     }
@@ -7471,6 +7608,7 @@ fn read_archived(repo: &Repo, id: &str) -> Option<ArchivedDetails> {
     Some(ArchivedDetails {
         stops: stops(&task),
         complexity: task.complexity(),
+        planned: plan_page(&task).is_some(),
     })
 }
 
@@ -12550,7 +12688,8 @@ mod tests {
             board.on_key(&repo, &pipelines, key).unwrap();
             assert_eq!(board.cursor.as_deref(), Some(lands), "{key:?}");
         }
-        // A collapsed row selects no task, so `o` opens nothing there.
+        // None of the group's tasks names a plan, so `o` opens nothing on
+        // its collapsed row.
         board.on_key(&repo, &pipelines, Key::Char('o')).unwrap();
         assert!(matches!(board.mode, BoardMode::Browsing));
 
@@ -12571,6 +12710,162 @@ mod tests {
         board.cursor = Some("loose".to_string());
         board.on_key(&repo, &pipelines, Key::Left).unwrap();
         assert!(board.collapsed.is_empty());
+    }
+
+    /// `r` on a collapsed group's row resumes the task the row names, its
+    /// paused lead: the row and the key line name it, `r` opens the picker
+    /// on it, and `enter` releases it while the task after it stays queued.
+    /// `f` does nothing there, as the key line draws no `[f] focus`.
+    #[test]
+    fn r_on_a_collapsed_row_resumes_the_lead_task_the_row_names() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("collapsed-row-resumes-lead");
+        let pipelines = Pipelines::builtin();
+        // A paused task resumes only once its dependency is done, so the
+        // chain's head is archived and the paused task follows it.
+        add_to(&repo, "checkout-auth", &[], None, Some("checkout"));
+        add_to(
+            &repo,
+            "checkout-charge",
+            &["checkout-auth"],
+            None,
+            Some("checkout"),
+        );
+        add_to(
+            &repo,
+            "checkout-receipt",
+            &["checkout-charge"],
+            None,
+            Some("checkout"),
+        );
+        archive_on(&repo, "checkout-auth", crate::pipeline::DONE);
+        let mut task = repo.task("checkout-charge").unwrap();
+        task.front.paused_at = Some("implement".into());
+        task.set_stage(crate::pipeline::PAUSED, None);
+        task.save().unwrap();
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+
+        let mut board = Board::for_test();
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.cursor = Some("checkout-receipt".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        let row = frame
+            .lines()
+            .find(|line| line.starts_with("▸▌checkout"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        assert!(row.contains("checkout-charge"), "{row}");
+        let keys = frame.lines().last().unwrap();
+        assert!(keys.contains("[r] resume"), "{keys}");
+        assert!(!keys.contains("[f] focus"), "{keys}");
+
+        board.on_key(&repo, &pipelines, Key::Char('f')).unwrap();
+        assert!(matches!(board.mode, BoardMode::Browsing));
+
+        board.on_key(&repo, &pipelines, Key::Char('r')).unwrap();
+        let BoardMode::ResumePicker(picker) = &board.mode else {
+            panic!("no picker");
+        };
+        assert_eq!(picker.id, "checkout-charge");
+        board.on_key(&repo, &pipelines, Key::Enter).unwrap();
+        assert_eq!(repo.task("checkout-charge").unwrap().stage(), "review");
+        assert_eq!(
+            repo.task("checkout-receipt").unwrap().stage(),
+            crate::pipeline::QUEUED
+        );
+    }
+
+    /// `k` and `r` on a collapsed group's row act on the task the row names,
+    /// the group's `hook_failed` task, and not on the group's first task,
+    /// whose stop the cursor is on: `k` opens the skip panel on it, and `r`
+    /// reruns its hook, leaving the first task queued.
+    #[test]
+    fn k_and_r_on_a_collapsed_row_act_on_its_lead_not_its_first_task() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("collapsed-row-skips-lead");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "release-notes", &[], None, Some("release"));
+        add_to(
+            &repo,
+            "release-tag",
+            &["release-notes"],
+            None,
+            Some("release"),
+        );
+        let mut task = repo.task("release-tag").unwrap();
+        task.front.hook_paused = Some(crate::pipeline::QUEUED.into());
+        task.front.hook_error = Some("error connecting to api.github.com".into());
+        task.set_stage(
+            crate::pipeline::HOOK_FAILED,
+            Some("error connecting to api.github.com"),
+        );
+        task.save().unwrap();
+
+        let mut board = board_after(&repo, &pipelines, &[]);
+        board.cursor = Some("release-tag".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert_eq!(board.cursor.as_deref(), Some("release-notes"));
+        board.on_key(&repo, &pipelines, Key::Char('k')).unwrap();
+        let BoardMode::ConfirmSkipHook(confirm) = &board.mode else {
+            panic!("no skip panel");
+        };
+        assert_eq!(confirm.id, "release-tag");
+        board.on_key(&repo, &pipelines, Key::Esc).unwrap();
+
+        board.on_key(&repo, &pipelines, Key::Char('r')).unwrap();
+        assert_ne!(
+            repo.task("release-tag").unwrap().stage(),
+            crate::pipeline::HOOK_FAILED
+        );
+        assert_eq!(
+            repo.task("release-notes").unwrap().stage(),
+            crate::pipeline::QUEUED
+        );
+    }
+
+    /// `o` on a collapsed group's row opens a menu titled with the group,
+    /// holding `open plan` alone, and picking it opens every distinct page
+    /// the group's tasks name, once each, in the group's own order. The
+    /// key line offers `[o] options` there.
+    #[test]
+    fn o_on_a_collapsed_row_opens_every_plan_its_tasks_name() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("collapsed-row-plans");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "cart-a", &[], None, Some("cart"));
+        add_to(&repo, "cart-b", &["cart-a"], None, Some("cart"));
+        add_to(&repo, "cart-c", &["cart-b"], None, Some("cart"));
+        add_to(&repo, "cart-d", &["cart-c"], None, Some("cart"));
+        let first = repo.root.join("first.html");
+        let second = repo.root.join("second.html");
+        for page in [&first, &second] {
+            std::fs::write(page, "<html>").unwrap();
+        }
+        set_plan(&repo, "cart-b", Some(second.to_str().unwrap()));
+        set_plan(&repo, "cart-c", Some(first.to_str().unwrap()));
+        set_plan(&repo, "cart-d", Some(second.to_str().unwrap()));
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+
+        let mut board = board_after(&repo, &pipelines, &[Key::Left]);
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        let keys = frame.lines().last().unwrap();
+        assert!(keys.contains("[o] options"), "{keys}");
+
+        board.on_key(&repo, &pipelines, Key::Char('o')).unwrap();
+        let BoardMode::Options(menu) = &board.mode else {
+            panic!("no menu");
+        };
+        assert_eq!(menu.name, "cart");
+        assert_eq!(menu.items, [RowAction::OpenPlan]);
+        board.on_key(&repo, &pipelines, Key::Enter).unwrap();
+        assert!(matches!(board.mode, BoardMode::Browsing));
+        assert_eq!(crate::browser::opened(), [second, first]);
     }
 
     /// `c` collapses every named group at once, a group `←` folded already
@@ -13576,6 +13871,7 @@ mod tests {
             name: "state-word-only".to_string(),
             items: row_actions(&repo, &pipelines, "state-word-only", &mux).unwrap(),
             cursor: 0,
+            group: None,
         };
         let rows: Vec<String> = options_panel(&menu)
             .iter()
@@ -13725,29 +14021,33 @@ mod tests {
         assert!(!keys(None).contains("[f] focus"));
     }
 
-    /// A cursor on a collapsed group's row selects no task: the key line
-    /// draws no `[r] resume`, `[f] focus` or `[o] options` there, even with
-    /// the group's first task resumable and focusable, and no task panel is
-    /// drawn under the table. With the group open, the same cursor on that
-    /// task brings all of them back.
+    /// A cursor on a collapsed group's row speaks for the group's lead task,
+    /// not its first: the key line draws `[r] resume` for a paused lead
+    /// though the first task cannot resume, and the task panel describes the
+    /// lead and names it in its title. `[f] focus` is never drawn there, even
+    /// with the first task focusable, and `[o] options` only once one of the
+    /// group's tasks names a plan. With the group open, the same cursor on the
+    /// first task draws that task's own keys and panel again.
     #[test]
-    fn a_collapsed_row_under_the_cursor_draws_no_task_keys_and_no_panel() {
+    fn a_collapsed_row_draws_its_lead_tasks_resume_and_panel_and_no_focus() {
         let (repo, _root_guard) = fixture("collapsed-row-keys");
         crate::mux::force_headless_for_test();
         let pipelines = Pipelines::builtin();
         let _terminal = crate::screen::test_terminal((100, 30));
         let mut snapshot = full_board();
-        snapshot.rows[0].resumable = true;
         let id = snapshot.rows[0].id.clone();
         snapshot.focusable.insert(id.clone());
+        snapshot.rows[1].state = State::Paused;
+        snapshot.rows[1].resumable = true;
+        let lead = snapshot.rows[1].id.clone();
         let group = snapshot.rows[0].group().to_string();
-        let frame = |collapsed: &BTreeSet<String>| {
+        let frame = |snapshot: &Snapshot, collapsed: &BTreeSet<String>| {
             strip(&paint_at(
                 &repo,
                 &pipelines,
                 true,
                 true,
-                &snapshot,
+                snapshot,
                 Some(&id),
                 collapsed,
                 None,
@@ -13755,8 +14055,9 @@ mod tests {
                 None,
             ))
         };
+        let folded_group = BTreeSet::from([group.clone()]);
 
-        let folded = frame(&BTreeSet::from([group.clone()]));
+        let folded = frame(&snapshot, &folded_group);
         assert!(
             folded
                 .lines()
@@ -13764,17 +14065,38 @@ mod tests {
             "{folded}"
         );
         let keys = folded.lines().last().unwrap();
-        for pair in ["[r] resume", "[f] focus", "[o] options"] {
+        assert!(keys.contains("[r] resume"), "the lead resumes: {keys}");
+        for pair in ["[f] focus", "[o] options"] {
             assert!(!keys.contains(pair), "{pair} on a collapsed row: {keys}");
         }
         assert!(
-            !folded.contains("details current selected task"),
+            folded.contains(&format!("details current selected task · {lead}")),
             "{folded}"
         );
 
-        let open = frame(&BTreeSet::new());
+        // A plan on any of the group's tasks, the first included, brings
+        // back `[o] options` for the group's menu.
+        let mut planned = full_board();
+        planned.rows[1].state = State::Paused;
+        planned.details.insert(
+            snapshot.rows[2].id.clone(),
+            view::TaskDetails {
+                pipeline: snapshot.rows[2].pipeline.clone(),
+                version: None,
+                step: None,
+                stops: None,
+                complexity: None,
+                planned: true,
+            },
+        );
+        let keys = frame(&planned, &folded_group);
+        let keys = keys.lines().last().unwrap();
+        assert!(keys.contains("[o] options"), "{keys}");
+
+        let open = frame(&snapshot, &BTreeSet::new());
         let keys = open.lines().last().unwrap();
-        for pair in ["[r] resume", "[f] focus", "[o] options"] {
+        assert!(!keys.contains("[r] resume"), "{keys}");
+        for pair in ["[f] focus", "[o] options"] {
             assert!(keys.contains(pair), "{pair} on a task row: {keys}");
         }
         assert!(
@@ -14759,6 +15081,7 @@ mod tests {
             name: "login".into(),
             items: vec![RowAction::Open, RowAction::Pause],
             cursor: 0,
+            group: None,
         });
         assert!(board.key_works(Key::Enter));
         for key in [Key::Up, Key::Down, Key::Esc, Key::Char('o')] {
