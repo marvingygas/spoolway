@@ -1340,7 +1340,8 @@ pub(super) fn table(
 ///
 /// Only the board reads it, to scroll a table taller than its pane — see
 /// [`table_window`]. A band is `None` for a row in the `no group` block,
-/// which draws none.
+/// which draws none, and for a task in a collapsed group, whose line is that
+/// group's one row and has no band over it.
 #[derive(Debug, Default)]
 pub(super) struct TableLayout {
     /// One entry per row of the table's `rows`, in the same order.
@@ -5433,6 +5434,178 @@ mod tests {
         // starts exactly where the cursor-free table put it.
         let restored: String = with_cursor.replace('▸', " ");
         assert_eq!(restored, without_cursor);
+    }
+
+    /// The column `needle` starts in on `line`, counted in characters, so a
+    /// `▌` or a `▹` before it counts as the one column it draws in.
+    fn column_of(line: &str, needle: &str) -> usize {
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {line}"));
+        line[..at].chars().count()
+    }
+
+    /// Two groups, `cart` with a running, a queued and an archived task and
+    /// `checkout` with one running task.
+    fn cart_and_checkout() -> Vec<Row> {
+        let task = |id: &str, group: &str, state: State, next: &str| Row {
+            group: Some(group.into()),
+            state,
+            next: next.into(),
+            ..row(id)
+        };
+        vec![
+            Row {
+                pipeline: "impl".into(),
+                stage: "document".into(),
+                ctx: Some(4),
+                out: Some(1_000),
+                ..task("cart-totals", "cart", State::Running, "→ test")
+            },
+            task(
+                "cart-discounts",
+                "cart",
+                State::Queued,
+                "waiting on: cart-totals",
+            ),
+            task("cart-empty-state", "cart", State::Done, ""),
+            task("auth-verify", "checkout", State::Running, "→ test"),
+        ]
+    }
+
+    /// A collapsed group draws one row: `▌<group>`, the bar and
+    /// `<archived>/<all>` in TASK, with its `▌` in the column an open band's
+    /// is and `▹` in the margin before it, and its lead task's own cells
+    /// under the header's columns, its name at the front of NEXT. No task
+    /// row of the group, no total line and no `after <group>` is drawn, and
+    /// `queue list`, which passes no collapsed groups, still prints every
+    /// row.
+    #[test]
+    fn a_collapsed_group_draws_one_row_in_the_tables_own_columns() {
+        let rows = cart_and_checkout();
+        let collapsed = BTreeSet::from(["cart".to_string()]);
+        let (table, layout) =
+            table_laid_out(&rows, Style::board(200), &BTreeMap::new(), None, &collapsed);
+        let table = strip(&table);
+        let lines: Vec<&str> = table.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("▌cart"))
+            .expect("the collapsed row is drawn");
+        let folded = lines[at];
+        assert!(folded.starts_with("▹▌cart  ██░░░░ 1/3 "), "{folded}");
+        let band = lines
+            .iter()
+            .find(|line| line.contains("▌checkout"))
+            .expect("the open group keeps its band");
+        assert_eq!(column_of(folded, "▌"), column_of(band, "▌"));
+        let header = lines[0];
+        assert_eq!(column_of(folded, "impl"), column_of(header, "PIPELINE"));
+        assert_eq!(column_of(folded, "document"), column_of(header, "STEP"));
+        assert_eq!(column_of(folded, "● running"), column_of(header, "STATE"));
+        assert!(folded.contains(" 4% "), "{folded}");
+        assert!(folded.ends_with("cart-totals → test"), "{folded}");
+        assert_eq!(column_of(folded, "cart-totals"), column_of(header, "NEXT"));
+        assert!(!table.contains("cart-discounts"), "{table}");
+        assert!(!table.contains("cart-empty-state"), "{table}");
+        assert_eq!(lines[at + 1], "", "no total line closes the group");
+        // Every one of the group's tasks is noted on the one row.
+        assert_eq!(layout.tasks[..3], [at, at, at]);
+        assert_eq!(layout.bands[..3], [None, None, None]);
+
+        let cursored = strip(
+            &table_laid_out(
+                &rows,
+                Style::board(200),
+                &BTreeMap::new(),
+                Some("cart-discounts"),
+                &collapsed,
+            )
+            .0,
+        );
+        assert!(
+            cursored.lines().any(|line| line.starts_with("▸▌cart")),
+            "{cursored}"
+        );
+
+        let listed = plain_table(&rows);
+        for row in &rows {
+            assert!(listed.contains(&row.id), "{listed}");
+        }
+    }
+
+    /// The lead task is a task waiting on a person, then a running one, then
+    /// the first queued one, ties going by the group's own order.
+    #[test]
+    fn the_lead_task_waits_on_a_person_then_runs_then_queues() {
+        let task = |id: &str, state: State| Row { state, ..row(id) };
+        let lead = |rows: &[Row]| lead_task(rows).map(|row| row.id.clone());
+        let everything = [
+            task("queued", State::Queued),
+            task("running", State::Running),
+            task("paused", State::Paused),
+            task("blocked", State::Blocked),
+        ];
+        assert_eq!(lead(&everything).as_deref(), Some("paused"));
+        for stop in [State::Blocked, State::HookFailed, State::Prompt] {
+            let rows = [task("running", State::Running), task("stop", stop)];
+            assert_eq!(lead(&rows).as_deref(), Some("stop"), "{}", stop.word());
+        }
+        let rows = [
+            task("queued", State::Queued),
+            task("running", State::Running),
+        ];
+        assert_eq!(lead(&rows).as_deref(), Some("running"));
+        let rows = [
+            task("done", State::Done),
+            task("first", State::Queued),
+            task("second", State::Queued),
+        ];
+        assert_eq!(lead(&rows).as_deref(), Some("first"));
+        assert_eq!(lead(&[]), None);
+    }
+
+    /// A collapsed group's TASK text wider than every task name widens TASK
+    /// to fit it, and on a narrow pane it clips the way a task name does
+    /// rather than wrapping the row.
+    #[test]
+    fn a_long_collapsed_group_widens_task_and_clips_on_a_narrow_pane() {
+        let group = "a-group-named-at-great-length";
+        let rows = vec![Row {
+            group: Some(group.into()),
+            ..row("short")
+        }];
+        let collapsed = BTreeSet::from([group.to_string()]);
+        let draw = |pane: usize| {
+            strip(
+                &table_laid_out(
+                    &rows,
+                    Style::board(pane),
+                    &BTreeMap::new(),
+                    None,
+                    &collapsed,
+                )
+                .0,
+            )
+        };
+
+        let wide = draw(200);
+        let header = wide.lines().next().unwrap();
+        let folded = wide.lines().find(|line| line.contains('▌')).unwrap();
+        let text = format!("▌{group}  ░░░░░░ 0/1");
+        assert!(folded.contains(&text), "{folded}");
+        assert!(
+            column_of(folded, &text) + text.chars().count() < column_of(header, "PIPELINE"),
+            "{wide}"
+        );
+
+        let narrow = draw(40);
+        for line in narrow.lines() {
+            assert!(line.chars().count() <= 40, "{line:?}");
+        }
+        let folded = narrow.lines().find(|line| line.contains('▌')).unwrap();
+        assert!(folded.starts_with("▹▌a-"), "{folded}");
+        assert!(folded.contains('…'), "{folded}");
     }
 
     /// `restart_confirm_panel` draws the board's restart mockup row for row,

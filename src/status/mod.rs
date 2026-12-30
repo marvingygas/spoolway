@@ -12404,6 +12404,78 @@ mod tests {
         assert_eq!(board.cursor.as_deref(), Some("login"));
     }
 
+    /// `←` folds the cursor's group into one row and moves the cursor onto
+    /// it, `↑`/`↓` then stop on that row once rather than once per hidden
+    /// task, and `→` opens it again with the cursor on the group's first
+    /// task. The group stays folded through a fresh reading, and the
+    /// unnamed block at the bottom has no row to fold into.
+    #[test]
+    fn left_collapses_the_cursors_group_into_one_stop_and_right_expands_it() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("cursor-collapses-a-group");
+        let pipelines = Pipelines::builtin();
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        add_to(&repo, "logout", &["login"], Some("implement"), Some("auth"));
+        add_to(&repo, "charge", &[], Some("implement"), Some("billing"));
+        add_to(&repo, "loose", &[], None, None);
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+
+        let mut board = Board::for_test();
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.on_key(&repo, &pipelines, Key::Down).unwrap();
+        assert_eq!(board.cursor.as_deref(), Some("logout"));
+
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert_eq!(
+            board.cursor.as_deref(),
+            Some("login"),
+            "the cursor moves onto the collapsed row, named by its first task"
+        );
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(
+            frame.lines().any(|line| line.starts_with("▸▌auth")),
+            "{frame}"
+        );
+        assert!(!frame.contains("logout"), "{frame}");
+
+        // One stop for the whole group, both ways round the board.
+        for (key, lands) in [
+            (Key::Down, "charge"),
+            (Key::Down, "loose"),
+            (Key::Down, "login"),
+            (Key::Up, "loose"),
+            (Key::Up, "charge"),
+            (Key::Up, "login"),
+        ] {
+            board.on_key(&repo, &pipelines, key).unwrap();
+            assert_eq!(board.cursor.as_deref(), Some(lands), "{key:?}");
+        }
+        // A collapsed row selects no task, so `o` opens nothing there.
+        board.on_key(&repo, &pipelines, Key::Char('o')).unwrap();
+        assert!(matches!(board.mode, BoardMode::Browsing));
+
+        // A fresh reading never expands it by itself.
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(!frame.contains("logout"), "{frame}");
+
+        board.on_key(&repo, &pipelines, Key::Right).unwrap();
+        assert_eq!(board.cursor.as_deref(), Some("login"));
+        let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(frame.contains("logout"), "{frame}");
+        assert!(
+            frame.lines().any(|line| line.starts_with(" ▌auth")),
+            "{frame}"
+        );
+
+        // The `no group` block has no band, so `←` leaves it be.
+        board.cursor = Some("loose".to_string());
+        board.on_key(&repo, &pipelines, Key::Left).unwrap();
+        assert!(board.collapsed.is_empty());
+    }
+
     /// A group finishing takes its last row off the board entirely — see
     /// `done_rows_only_appear_for_a_group_still_in_the_queue` — and a cursor
     /// still naming that row must not strand there with nothing drawn under
