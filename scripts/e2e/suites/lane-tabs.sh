@@ -329,7 +329,8 @@ else bad "the reworked task is done and archived"; fi
 # The dispatcher asks herdr for the agent list on every pass, and for the
 # workspace, pane and tab lists only when a lane starts or ends or a minute has
 # gone by. A lane whose agent disappears from the list is therefore found on the
-# next pass, which looks at everything, and the task is blocked.
+# next pass, which looks at everything. Nobody is asked, so the task is not
+# blocked: its lane is started again, on the relaunch backoff.
 must "a limit of 5 for the dying task" "$SPOOLWAY" config set dispatch.visible_lanes 5
 task_doc "$LIVE/dies.md" dies "$BODY" "group: dies" "pipeline: fourstep"
 must "a task queued to lose its lane" "$SPOOLWAY" queue add --from "$LIVE/dies.md"
@@ -348,12 +349,15 @@ DYING_PANE=$(agent_panes_of dies | head -n 1)
 # What a lane that exited looks like to herdr: the pane stands, the agent does not.
 awk -F'\t' -v p="$DYING_PANE" '$2 != p' "$HSTATE/agents" > "$HSTATE/agents.tmp" \
   && mv "$HSTATE/agents.tmp" "$HSTATE/agents"
-is_blocked() { [ "$(stage_of dies)" = blocked ]; }
-# What a person abandoning the blocked task by hand would do: its checkout and
-# branch go back through git, and the task file leaves the queue. Its lane has
-# no process to kill, since the stub's agents are registrations, so this is
-# not the headless suites' `forget`. Left in place, the task would sit blocked
-# in the queue through every section after this one.
+dying_lane_started_again() {
+  [ "$(grep -c 'started dies · first' "$E2E_DISPATCH_LOG" 2>/dev/null)" -ge 2 ] \
+    && [ "$(stage_of dies)" != blocked ]
+}
+# What a person abandoning the task by hand would do: its checkout and branch
+# go back through git, and the task file leaves the queue. Its lane has no
+# process to kill, since the stub's agents are registrations, so this is not
+# the headless suites' `forget`. Left in place, the task would be started
+# again on its backoff through every section after this one.
 forget_task() { # task
   local wt; wt=$(worktree_of "$1")
   [ -n "$wt" ] && git worktree remove --force "$wt" 2>/dev/null
@@ -361,10 +365,10 @@ forget_task() { # task
   rm -f "$SPOOLWAY_PROJECT_HOME/queue/$1.md"
   true
 }
-if [ -n "$DYING_PANE" ] && poll_until 60 is_blocked; then
-  ok "a lane whose agent vanished is found on a later pass, and its task blocked"
+if [ -n "$DYING_PANE" ] && poll_until 60 dying_lane_started_again; then
+  ok "a lane whose agent vanished is found on a later pass, and its lane started again, unblocked"
 else
-  bad "a lane whose agent vanished is found on a later pass, and its task blocked (was $DYING_PANE, stage $(stage_of dies))"
+  bad "a lane whose agent vanished is found on a later pass, and its lane started again, unblocked (was $DYING_PANE, stage $(stage_of dies))"
   sed 's/^/        /' "$HSTATE/agents"
 fi
 forget_task dies
