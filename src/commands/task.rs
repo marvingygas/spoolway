@@ -707,8 +707,9 @@ mod tests {
     }
 
     /// `complexity` is an optional key, and its sentence tells a planner it
-    /// is an estimate on a scale whose top means extremely complex. Fails
-    /// without the key: it is in neither place.
+    /// is an estimate on a scale whose top means extremely complex, and does
+    /// not call it experimental. Fails on the old sentence, which opened with
+    /// "Experimental:".
     #[test]
     fn the_contract_lists_complexity_as_an_optional_key() {
         let (repo, _root_guard) = fixture("contract-complexity");
@@ -718,6 +719,7 @@ mod tests {
         for words in ["estimate", "1 to 100", "100 being extremely complex"] {
             assert!(sentence.contains(words), "{words}: {sentence}");
         }
+        assert!(!sentence.contains("xperimental"), "{sentence}");
     }
 
     /// `task contract --from` refuses an out-of-range `complexity:` in the
