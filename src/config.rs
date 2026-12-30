@@ -905,23 +905,23 @@ pub struct UnattendedConfig {
     ///
     /// There is nobody to park a task in front of. Where a lane staffs
     /// `blocked` — the normal case, since every loaded pipeline gets one — the
-    /// task goes there and the unblocker answers it; leaving `blocked` by any road starts every step's `loop:`
-    /// count again, so a spent limit never stops the run. Only where nothing
-    /// staffs `blocked` does every road to it instead resume the lane that hit
-    /// it — on a `session: true` step the same session, the blocker in its
-    /// prompt, continued rather than replaced; on any other step a fresh
-    /// conversation with the opening prompt and the not-clean notice — which
-    /// is exactly what `spoolway resume` does by hand, minus
-    /// the person. A task never sits on `blocked` in that case, so no count is
-    /// reset and nothing this resumes hands any budget back.
+    /// task goes there and the unblocker answers it; leaving `blocked` by any
+    /// road starts every step's `loop:` count again, so a spent limit never
+    /// stops the run. Only where nothing staffs `blocked` does every road to it
+    /// instead resume the lane that hit it — on a `session: true` step the same
+    /// session, the blocker in its prompt, continued rather than replaced; on
+    /// any other step a fresh conversation with the opening prompt and the
+    /// not-clean notice — which is exactly what `spoolway resume` does by hand,
+    /// minus the person. A task never sits on `blocked` in that case, so no
+    /// count is reset and nothing this resumes hands any budget back.
     ///
-    /// Two things mean nothing in a run, because both exist only to
-    /// hand a decision to somebody who is not there: a `loop` whose exit
-    /// resolves to `blocked` — the run answers its own exit by resuming itself
-    /// straight back onto the spent step, so `apply_loop_budget` skips the
-    /// bound outright rather than spending it against a wall this resume could
-    /// only walk back into — and the launch ceiling that parks a task whose
-    /// lane keeps dying (that one backs off instead — see
+    /// Two things mean nothing in a run, because both exist only to hand a
+    /// decision to somebody who is not there: a `loop` whose exit resolves to
+    /// `blocked` — the run answers its own exit by resuming itself straight
+    /// back onto the spent step, so `apply_loop_budget` skips the bound
+    /// outright rather than spending it against a wall this resume could only
+    /// walk back into — and the launch ceiling that parks a task whose lane
+    /// keeps dying (that one backs off instead — see
     /// [`crate::dispatch::relaunch_backoff`]). What still holds is every check
     /// that catches a lane going wrong rather than a person being needed: the
     /// reminder loop, and a command step's own `timeout:`.
@@ -936,16 +936,15 @@ pub struct UnattendedConfig {
     /// parks nothing, so a pipeline that cannot converge will spend until one
     /// of the two says stop, and in an unattended run nobody is watching to
     /// say it.
-    ///
     pub enabled: bool,
 
     /// Output tokens one unattended run may spend before the dispatcher stops
     /// starting work. `0` — the default — is no ceiling at all.
     ///
-    /// Read only when `enabled` is on. An attended run has a person at a
-    /// keyboard and `ctrl-c` is their brake; this is the brake for the run that
-    /// has neither, and the failure it catches is the one autonomy creates —
-    /// two agents that will not converge, looping until morning.
+    /// Every run reads it, whatever `enabled` says. `ctrl-c` is a person's
+    /// brake; this is the brake for the run nobody is watching, and the failure
+    /// it catches is the one autonomy creates — two agents that will not
+    /// converge, looping until morning.
     ///
     /// Output alone, of the four token classes, for the reason the board's own
     /// footer counts it: it tracks work done rather than context carried. A
@@ -970,15 +969,14 @@ pub struct UnattendedConfig {
     /// about an existing config changes by this shipping off.
     ///
     /// `max_output_tokens`'s own counterpart in money rather than tokens, read
-    /// the same way and under the same two conditions: only when `enabled` is
-    /// on, and only against lines a lane actually banked. Once thought
-    /// impossible to meter honestly — `[models]` used to ship empty, so a
-    /// priced ceiling would silently never fire on an install that never
-    /// filled the table in — until `assets/model-prices.json` started
-    /// vendoring the litellm price list into the binary itself: every ledger
-    /// line already prices itself off that table when `[models]` says
-    /// nothing, so this ceiling reads figures that were already being
-    /// computed rather than asking for a new one.
+    /// the same way and under the same condition: only against lines a lane
+    /// actually banked. Once thought impossible to meter honestly — `[models]`
+    /// used to ship empty, so a priced ceiling would silently never fire on an
+    /// install that never filled the table in — until
+    /// `assets/model-prices.json` started vendoring the litellm price list into
+    /// the binary itself: every ledger line already prices itself off that
+    /// table when `[models]` says nothing, so this ceiling reads figures that
+    /// were already being computed rather than asking for a new one.
     ///
     /// A model the table has never heard of, and that `[models]` does not
     /// price either, contributes nothing to the sum — never estimated, the

@@ -82,10 +82,10 @@ echo "queueing $selected of $count task(s) from $(basename "$PLAN") (pass $WANT_
 #
 # A group is one chain, and `queue add` refuses a group with two roots. So a
 # plan whose tasks are not one line — `gates.html`'s two independent flags,
-# `escalation.html`'s pass-2 `staffed` — is split here the way a planner
-# would split it: the first root keeps the plan's name, every later root
-# starts a group of its own named `<plan>-<id>`, and a dependent joins the
-# group of the first task it names. Worked out over every task, whatever its
+# `escalation.html`'s three independent roads — is split here the way a
+# planner would split it: the first root keeps the plan's name, every later
+# root starts a group of its own named `<plan>-<id>`, and a dependent joins
+# the group of the first task it names. Worked out over every task, whatever its
 # pass, so a later pass lands in the same group it would have in one call.
 groups=$(jq -c --arg plan "$group" '
   reduce .tasks[] as $t ({};

@@ -22668,12 +22668,12 @@ mod tests {
         }
     }
 
-    /// A paused task's pane is the only account of what the session was doing,
-    /// so it is kept for as long as the pause is — and no longer. The pass that
-    /// finds the task resumed closes it, and has to do so *before* the step
-    /// is started again: a lane is named after its step and its task, so the
-    /// pane held over from the pause and the one about to replace it would be
-    /// arguing over one name.
+    /// The pane an escalation leaves behind is the only account of what the
+    /// session was doing, so it is kept for as long as the task stays on
+    /// `blocked` — and no longer. The pass that finds the block cleared closes
+    /// it, and has to do so *before* the step is started again: a lane is named
+    /// after its step and its task, so the pane held over from the block and
+    /// the one about to replace it would be arguing over one name.
     #[test]
     fn a_pane_held_for_a_person_is_closed_once_the_block_is_cleared() {
         let (mut repo, _root_guard) = fixture("block-holds-its-pane");
@@ -22703,8 +22703,8 @@ mod tests {
         assert_eq!(task.stage(), crate::pipeline::BLOCKED);
         assert_eq!(task.front.blocked_from.as_deref(), Some("implement"));
 
-        // Still paused a pass later: held once, not focused again every pass
-        // until somebody looks.
+        // Still on `blocked` a pass later: held once, not focused again every
+        // pass.
         let mux = FakeMux::new(vec![lane_in(
             &repo,
             "demo · implement",

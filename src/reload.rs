@@ -256,9 +256,9 @@ pub(crate) struct Served {
 ///
 /// Returns `None` when there were none. Otherwise it loads the pipelines from
 /// `live`'s root with the config as it now stands, checks them, and on a good
-/// load rewrites the snapshot and then replaces `pipelines` and `live.config`. The snapshot is written
-/// before the swap and before anything else runs, so no lane launches on a
-/// graph its own `report` would not route on.
+/// load rewrites the snapshot and then replaces `pipelines` and `live.config`.
+/// The snapshot is written before the swap and before anything else runs, so
+/// no lane launches on a graph its own `report` would not route on.
 ///
 /// All of it is built and checked before anything is touched. A refusal, or a
 /// snapshot that cannot be written, leaves `pipelines`, `live.config`, the lock

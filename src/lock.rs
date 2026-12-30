@@ -57,7 +57,6 @@ impl std::fmt::Display for HeldBy {
 impl std::error::Error for HeldBy {}
 
 /// Held for as long as a dispatcher is running; released on drop.
-/// Held for as long as a dispatcher is running; released on drop.
 #[derive(Debug)]
 pub struct Lock {
     path: PathBuf,

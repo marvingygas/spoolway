@@ -67,22 +67,20 @@
         "src/dispatch.rs \u2014 the headless case for a route running out of rounds",
         "scripts/e2e/plans/escalation.html \u2014 watching it happen in the panes"
       ],
-      "depends_on": [
-        "staffed"
-      ],
+      "depends_on": [],
       "pipeline": "end-to-end"
     },
     {
       "id": "quiet",
       "context": [
         "This task is a test of spoolway: the behaviour asked for below is the work.",
-        "A lane that ends its turn without calling `spoolway report` is reminded to, through the same pane, up to three times \u2014 one per pass \u2014 and the task lands on `paused`, with `parked_from` naming this step, once a reminder goes unanswered. No duration governs any of it: it is a count, the same on every project.",
+        "A lane that ends its turn without calling `spoolway report` is reminded to, through the same pane, up to three times \u2014 one per pass \u2014 and the task lands on `blocked`, with `blocked_from` naming this step, once a reminder goes unanswered. No duration governs any of it: it is a count, the same on every project.",
         "The reminder resumes your own session and repeats the report contract; answering it with anything other than `spoolway report` is still not reporting, however many tokens the reply spends."
       ],
       "goal": "Never call `spoolway report` \u2014 not on this turn, and not on any turn you are resumed into afterwards.",
       "criteria": [
-        "the lane is reminded to report at least once, and the task lands on `paused` on its own once the reminders run out",
-        "the task file's `parked_from` names `quiet`, and the lane's pane is still there to read \u2014 no `blocked` step is ever reached",
+        "the lane is reminded to report at least once, and the task lands on `blocked` on its own once the reminders run out",
+        "the task file's `blocked_from` names `quiet`, and the Status Log names the pane the lane sat in, so there is a pane to read",
         "no file in the worktree changed"
       ],
       "non_goals": [
@@ -96,9 +94,7 @@
         "src/dispatch.rs \u2014 the headless case for a lane that never reports",
         "scripts/e2e/plans/escalation.html \u2014 the pane a lane that never reports leaves behind"
       ],
-      "depends_on": [
-        "loops"
-      ],
+      "depends_on": [],
       "pipeline": "end-to-end"
     }
   ]
@@ -537,7 +533,7 @@ td code { font-family: var(--mono); font-size: 0.85em; color: var(--accent); }
   <main class="doc">
 
     <h1>Three ways a task stops, watched in the panes</h1>
-    <p class="standfirst">A block, a review that never passes and a lane that goes quiet — two roads to <code>blocked</code> and one straight to <code>paused</code>, run for real so that what the multiplexer does about each of them can be looked at rather than inferred.</p>
+    <p class="standfirst">A block, a review that never passes and a lane that goes quiet — three roads to <code>blocked</code>, run for real so that what the multiplexer does about each of them can be looked at rather than inferred.</p>
 
     <!-- WHAT THIS PLAN REACHES. Every plan under scripts/e2e/plans/ carries one,
          and it is the block a person reads before choosing which plan to queue.
@@ -551,9 +547,9 @@ td code { font-family: var(--mono); font-size: 0.85em; color: var(--accent); }
       <div class="mock">
         <div class="bar"><span>what this plan reaches</span><span class="tag">coverage</span></div>
 <pre>
-covers: the unblocker lane — `staffed` blocks, and its `blocked` lane's pane is kept; watch `spoolway resume` continue that same lane
+covers: the unblocker lane — `staffed` blocks, and a lane opens on `blocked` and reports `--pause` on its one turn
 covers: step.loop — `loops` fails review until `fix`'s own limit is spent
-covers: the reminder ceiling — `quiet` never reports, and its own pane shows a reminder landing up to three times before the task lands on `paused`
+covers: the reminder ceiling — `quiet` never reports, and its own pane shows a reminder landing up to three times before the task lands on `blocked`
 covers: agents.pi.session_reuse_ctx — `loops` resumes one conversation until a real turn crosses 5% of the window, then opens fresh
 covers: step.session — the resumed lane is told it is continuing, not briefed again; read its first line
 covers: herdr focus — the pane of a blocked lane is brought to the front
@@ -588,7 +584,7 @@ config: agents.pi.session_reuse_ctx 5
 
       <figure>
         <div class="frame">
-          <svg viewBox="0 0 800 260" role="img" aria-label="Three tasks, each ending at a different escalation road: a block and rounds exhausted both land on blocked, reminders ignored lands straight on paused">
+          <svg viewBox="0 0 800 260" role="img" aria-label="Three tasks, each ending at a different escalation road: a block, rounds exhausted and reminders ignored each land on blocked">
             <rect class="node" x="24" y="30" width="150" height="44" rx="3"/>
             <text x="99" y="50" text-anchor="middle" font-size="12.5">staffed</text>
             <text class="sub" x="99" y="66" text-anchor="middle">report --block</text>
@@ -613,8 +609,8 @@ config: agents.pi.session_reuse_ctx 5
             <text class="sub" x="351" y="134" text-anchor="middle">staffed by the unblocker</text>
 
             <rect class="node" x="266" y="166" width="170" height="46" rx="3"/>
-            <text x="351" y="186" text-anchor="middle" font-size="12.5">paused</text>
-            <text class="sub" x="351" y="202" text-anchor="middle">parked_from: quiet</text>
+            <text x="351" y="186" text-anchor="middle" font-size="12.5">blocked</text>
+            <text class="sub" x="351" y="202" text-anchor="middle">blocked_from: quiet</text>
 
             <path class="mark" d="M436 121 H520"/>
             <polygon class="tip" points="520,116 532,121 520,126"/>
@@ -625,11 +621,11 @@ config: agents.pi.session_reuse_ctx 5
             <path class="mark" d="M436 189 H520"/>
             <polygon class="tip" points="520,184 532,189 520,194"/>
             <rect class="node" x="536" y="176" width="240" height="70" rx="3"/>
-            <text x="656" y="202" text-anchor="middle" font-size="12.5">the same pane, never a new one</text>
-            <text class="sub" x="656" y="222" text-anchor="middle">no blocked step is ever reached</text>
+            <text x="656" y="202" text-anchor="middle" font-size="12.5">reminders, in the pane it left</text>
+            <text class="sub" x="656" y="222" text-anchor="middle">(1/3), (2/3), (3/3), then blocked</text>
           </svg>
         </div>
-        <figcaption>The left column is what the tasks ask for; the right is the only thing this plan is actually watching. <code>staffed</code> and <code>loops</code> both land on <code>blocked</code>; <code>quiet</code> goes straight to <code>paused</code> and never opens a <code>blocked</code> pane at all.</figcaption>
+        <figcaption>The left column is what the tasks ask for; the right is the only thing this plan is actually watching. All three land on <code>blocked</code>: <code>staffed</code> by blocking, <code>loops</code> by spending <code>fix</code>'s loop, and <code>quiet</code> by ignoring its reminders.</figcaption>
       </figure>
 
       <p>Every criterion above is checkable by reading the task file and the board. Nothing here asks whether the model wrote good code, because nothing here asks it to write any.</p>
@@ -642,7 +638,7 @@ config: agents.pi.session_reuse_ctx 5
         <h3>What you see</h3>
         <ul class="cons">
           <li><code>staffed</code> blocks within a minute of the run starting, so the pane the <code>blocked</code> lane opens is the first thing to look at rather than the last.</li>
-          <li><code>quiet</code> settles without ever calling <code>spoolway report</code>, and its own pane is where the reminder lands: the same report contract, typed back into the pane the lane already left, up to three times before the task lands on <code>paused</code> on its own — the same <code>(1/3)</code>, <code>(2/3)</code> counting, arriving in a lane that never asked anything at all. No <code>blocked</code> pane ever opens for it; the pane it already had is the one left readable.</li>
+          <li><code>quiet</code> settles without ever calling <code>spoolway report</code>, and its own pane is where the reminder lands: the same report contract, typed back into the pane the lane already left, up to three times before the task lands on <code>blocked</code> on its own — the same <code>(1/3)</code>, <code>(2/3)</code> counting, arriving in a lane that never asked anything at all. The Status Log names the pane it sat in, so there is a pane to go and read.</li>
           <li>The lane that opens on <code>blocked</code> for <code>staffed</code> is the shipped <code>unblocker</code>, reading the block in its own words and reporting <code>--pause</code> once. Watch the task land on <code>paused</code> after that one turn, rather than a person ever being fetched or a second pane opening on <code>blocked</code>.</li>
           <li>And watch that the pane does not come back. <code>--pause</code> from <code>blocked</code> moves the stage to <code>paused</code> the same way every other road moves it, so a second pane opening on <code>blocked</code> for this task is the failure, not the pattern. A single pane held open, or told it has not reported after it has, is the loop this step used to fall into.</li>
         </ul>
@@ -699,7 +695,7 @@ config: agents.pi.session_reuse_ctx 5
       <li class="task" id="t-loops" style="--layer: var(--l-harness)">
         <header>
           <h3>loops</h3>
-          <span class="waits">waits on staffed</span>
+          <span class="waits">waits on nothing</span>
         </header>
         <p>Fails review, is fixed, fails again, and runs out of rounds.</p>
         <div class="lists">
@@ -725,15 +721,15 @@ config: agents.pi.session_reuse_ctx 5
       <li class="task" id="t-quiet" style="--layer: var(--l-step)">
         <header>
           <h3>quiet</h3>
-          <span class="waits">waits on loops</span>
+          <span class="waits">waits on nothing</span>
         </header>
-        <p>Never reports, and is reminded up to three times before the task lands on <code>paused</code> on its own — no <code>blocked</code> pane ever opens for it.</p>
+        <p>Never reports, and is reminded up to three times before the task lands on <code>blocked</code> on its own.</p>
         <div class="lists">
           <div>
             <h4>Done when</h4>
             <ul>
               <li>the lane is reminded to report at least once</li>
-              <li>the task lands on <code>paused</code> with <code>parked_from</code> naming <code>quiet</code>, and its pane is still there to read</li>
+              <li>the task lands on <code>blocked</code> with <code>blocked_from</code> naming <code>quiet</code>, and the Status Log names its pane</li>
               <li>no file changed</li>
             </ul>
           </div>
