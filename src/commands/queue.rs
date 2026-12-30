@@ -1328,10 +1328,13 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
         serde_norway::from_value(serde_norway::Value::Mapping(mapping))
             .with_context(|| format!("{name}: frontmatter is not valid task YAML"))?;
 
-    // The retired quota-and-usage-limit park fields, same as `Task::parse`
-    // strips them for a file already on disk — a submitted task copied
-    // from an older task carries them just as easily.
-    for key in crate::task::RETIRED_PARK_KEYS {
+    // The retired quota-and-usage-limit park fields and the skipped-hook
+    // mark, same as `Task::parse` strips them for a file already on disk — a
+    // submitted task copied from an older task carries them just as easily.
+    for key in crate::task::RETIRED_PARK_KEYS
+        .iter()
+        .chain(crate::task::RETIRED_HOOK_KEYS)
+    {
         front.extra.remove(*key);
     }
 
@@ -1426,9 +1429,6 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     // block and `resume` straight to `done`, past every step it never ran.
     front.hook_paused = None;
     front.hook_error = None;
-    // A board-only mark of a skip in some earlier run; on a fresh task it
-    // would word the first start in RECENT as a skip.
-    front.hook_skipped = None;
     front.missing_start_branch = None;
     front.parent_work_tip = None;
     front.resume = None;
@@ -8939,13 +8939,16 @@ fn open_highlighted(repo: &Repo, groups: &[Group], state: &ScreenState) -> Mode 
 /// group none of whose tasks names a plan any more gets nothing done. Each
 /// distinct page opens once, in the order the group lists its tasks, since
 /// tasks of one group almost always share a page and a tab per task would
-/// open the same page several times over.
+/// open the same page several times over — see
+/// [`super::pending::plans_of`], the rule the board's collapsed group opens
+/// its plans by too.
 ///
 /// A page that does not open does not stop the others. A page that is gone,
 /// or a machine with no opener, comes back as one [`Mode::Outcome`] popup
 /// titled `open plan`, for the reason [`open_highlighted`] gives: each
 /// failed page's own text, in task order, a blank line between them, so a
-/// single failure reads exactly as [`crate::browser::open_plan`] words it.
+/// single failure reads exactly as [`crate::browser::open_plan`] words it —
+/// see [`super::pending::open_plans`].
 ///
 /// A plan row whose page is gone gets nothing done either: the row leaves
 /// on the next read, and the popup for a gone page tells a person to fix
@@ -8969,26 +8972,13 @@ fn open_highlighted_plan(groups: &[Group], state: &ScreenState) -> Mode {
     let Some(tasks) = highlighted_tasks(groups, state) else {
         return Mode::Browsing;
     };
-    let mut plans: Vec<String> = Vec::new();
-    for plan in tasks
-        .iter()
-        .filter_map(|task| super::pending::plan_of(&task.path))
-    {
-        if !plans.contains(&plan) {
-            plans.push(plan);
-        }
-    }
-    let refusals: Vec<String> = plans
-        .iter()
-        .filter_map(|plan| crate::browser::open_plan(plan))
-        .map(|notice| notice.text)
-        .collect();
-    if refusals.is_empty() {
-        return Mode::Browsing;
-    }
-    Mode::Outcome {
-        notice: crate::screen::Notice::new("open plan", refusals.join("\n\n")),
-        routines: None,
+    let plans = super::pending::plans_of(tasks.iter().map(|task| task.path.as_path()));
+    match super::pending::open_plans(&plans) {
+        None => Mode::Browsing,
+        Some(notice) => Mode::Outcome {
+            notice,
+            routines: None,
+        },
     }
 }
 
@@ -12251,9 +12241,18 @@ pub(crate) fn reset_for_reuse(name: &str, doc: &str) -> Result<String> {
         let Some(key_str) = key.as_str() else {
             continue;
         };
+        // A retired key has no typed field any more, so it lands in `extra`
+        // like a project's own metadata. It is dropped here all the same:
+        // this text is written to a routine file without passing through
+        // `parse_submission`, which is what strips it elsewhere.
+        let retired = crate::task::RETIRED_PARK_KEYS
+            .iter()
+            .chain(crate::task::RETIRED_HOOK_KEYS)
+            .any(|retired| *retired == key_str);
         let keep = AUTHORED_FIELDS.contains(&key_str)
             || (front.extra.contains_key(key_str)
-                && !DROPPED_PASSTHROUGH_FIELDS.contains(&key_str));
+                && !DROPPED_PASSTHROUGH_FIELDS.contains(&key_str)
+                && !retired);
         if keep {
             kept.insert(key.clone(), val.clone());
         }
@@ -33150,6 +33149,18 @@ body\n";
             assert_eq!(reset, doc);
         }
 
+        /// A task file written by an older spoolway may carry `hook_skipped:`,
+        /// and a routine saved from it must not copy the key along: the
+        /// reset text is written to the routine file as it is.
+        #[test]
+        fn a_retired_key_is_not_carried_into_the_reset() {
+            let doc = task_text("old", "hook_skipped: done\nparked_at: 5\ngroup: g\n", BODY);
+            let reset = reset_for_reuse("old.md", &doc).unwrap();
+            assert!(!reset.contains("hook_skipped"), "{reset}");
+            assert!(!reset.contains("parked_at"), "{reset}");
+            assert!(reset.contains("group: g"), "{reset}");
+        }
+
         /// `parse_submission` refuses `STAMPED_DOC` outright, over `stage:`
         /// — the exact refusal a re-used queued or archived task hits
         /// today. Resetting it first is what lets it reach `parse_submission`
@@ -33223,9 +33234,9 @@ body\n";
     }
 
     /// A hook-paused task carried back to pending loses `hook_paused:`,
-    /// `missing_start_branch:` and a skipped hook's `hook_skipped:`, and its
-    /// hook run files, so queuing it again fires the hooks over instead of
-    /// reading the old exit codes.
+    /// `missing_start_branch:`, a `hook_skipped:` left by an older spoolway,
+    /// and its hook run files, so queuing it again fires the hooks over
+    /// instead of reading the old exit codes.
     #[test]
     fn queue_unqueue_forgets_hook_state_of_the_old_run() {
         let (repo, _root_guard) = fixture("queue-unqueue-hook-state");
@@ -33233,7 +33244,9 @@ body\n";
         let mut task = queued(&repo, "login");
         task.front.hook_paused = Some("done".to_string());
         task.front.missing_start_branch = Some("gone".to_string());
-        task.front.hook_skipped = Some("queued".to_string());
+        task.front
+            .extra
+            .insert("hook_skipped".into(), "queued".into());
         task.save().unwrap();
         std::fs::create_dir_all(repo.tracking_dir()).unwrap();
         let exit = repo.tracking_dir().join("login · queued.exit");

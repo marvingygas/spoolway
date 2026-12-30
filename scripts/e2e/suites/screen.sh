@@ -935,7 +935,10 @@ has "every pipeline lists its not-set steps before any is selected" \
   "[ ] reproduce            not set" "$PIPELINE_TAB.plain"
 has "a step that leaves effort out reads not set" "[x] reproduce            not set" \
   "$PIPELINE_TAB.plain"
-lacks "a pipeline row draws no count of its selected steps" " selected " \
+# The board's task panel, drawn in the opening frames of this transcript, is
+# titled "details current selected task", so its line is left out of the search.
+works "a pipeline row draws no count of its selected steps" \
+  bash -c '! grep -v "details current selected task" "$1" | grep -qF " selected "' _ \
   "$PIPELINE_TAB.plain"
 has "the save says what it wrote" "effort on 10 steps in 2 pipelines" "$PIPELINE_TAB.plain"
 PATCHES="$SPOOLWAY_PROJECT_HOME/overrides/pipelines"

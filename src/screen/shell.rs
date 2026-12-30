@@ -458,10 +458,10 @@ fn host(
     input: &mut impl PollableRead,
     out: &mut (impl Write + Send),
 ) -> Result<()> {
-    // Built once and kept across visits, so the board's RECENT ticker and
-    // its cursor survive a trip to another tab and back — and so does the
-    // dispatcher the tab started, which keeps running while another tab is
-    // open. An inert guard: the terminal is already this screen's, taken
+    // Built once and kept across visits, so the board's cursor, and the
+    // task panel that follows it, survive a trip to another tab and back —
+    // and so does the dispatcher the tab started, which keeps running while
+    // another tab is open. An inert guard: the terminal is already this screen's, taken
     // once above.
     let mut board = crate::status::Board::hosted();
     let mut dispatch = DispatchTab::default();

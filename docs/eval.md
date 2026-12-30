@@ -181,7 +181,7 @@ Under `by task`, each row is one run. Two runs of the same task or routine stay 
 |---|---|
 | `TASK` | The routine's name when the run's ledger lines carry `routine`. Otherwise the task id. |
 | `WHEN` | The run's start in local time, as `YYYY-MM-DD HH:MM`. It is the time of the run's earliest ledger line. |
-| `COMPLEXITY` | The task's `complexity:`, the planner's experimental estimate from 1 to 100, right after `WHEN`. `-` when the run's ledger lines carry none. See [The frontmatter is spoolway's](tasks.md#the-frontmatter-is-spoolways). |
+| `COMPLEXITY` | The task's `complexity:`, the planner's estimate from 1 to 100, right after `WHEN`. `-` when the run's ledger lines carry none. See [The frontmatter is spoolway's](tasks.md#the-frontmatter-is-spoolways). |
 
 Rows read newest start first. `--json` and `--csv` carry the same label in `task`, the same time in `when` and the estimate in `complexity`, a number or blank in CSV and `null` in JSON. `--task` still matches the task id.
 

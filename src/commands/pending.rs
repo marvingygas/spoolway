@@ -227,6 +227,36 @@ pub(crate) fn plan_of(path: &Path) -> Option<String> {
     front_str(&parse_front(&doc)?, "plan")
 }
 
+/// Every distinct `plan:` the task files at `paths` name, each read by
+/// [`plan_of`], in the order `paths` lists them: what a group's `open plan`
+/// opens, on the queue screen's group menu and on the board's collapsed
+/// group alike. A group's tasks almost always share one page, and a tab per
+/// task would open the same page several times over. Empty when no file
+/// names one.
+pub(crate) fn plans_of<'p>(paths: impl IntoIterator<Item = &'p Path>) -> Vec<String> {
+    let mut plans: Vec<String> = Vec::new();
+    for plan in paths.into_iter().filter_map(plan_of) {
+        if !plans.contains(&plan) {
+            plans.push(plan);
+        }
+    }
+    plans
+}
+
+/// Opens each of `plans` through [`crate::browser::open_plan`], one failure
+/// not stopping the others. `None` when every page opened; otherwise one
+/// notice titled `open plan` holding each failed page's own text, in
+/// `plans`' order, a blank line between them, so a single failure reads
+/// exactly as [`crate::browser::open_plan`] words it.
+pub(crate) fn open_plans(plans: &[String]) -> Option<crate::screen::Notice> {
+    let refusals: Vec<String> = plans
+        .iter()
+        .filter_map(|plan| crate::browser::open_plan(plan))
+        .map(|notice| notice.text)
+        .collect();
+    (!refusals.is_empty()).then(|| crate::screen::Notice::new("open plan", refusals.join("\n\n")))
+}
+
 /// One string off a task's frontmatter, without any of
 /// `parse_submission`'s validation.
 ///

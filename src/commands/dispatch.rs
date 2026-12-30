@@ -207,6 +207,9 @@ fn run_dispatch(
     // still to do once a person fixes it, so it keeps the run going. Each
     // pass names the file — see `Dispatcher::pass`.
     let (live_tasks, live_problems) = repo.tasks_and_problems()?;
+    // Before the empty-queue return just below, which a queue emptied by hand
+    // takes: that is the case this prune is for.
+    prune_collapsed_groups(repo, &live_tasks, &live_problems);
     // A run the screen started is the exception: it waits on an empty queue
     // for whatever the queue tab sends next, and the board greets the person
     // over `nothing queued` meanwhile — the screen, not the queue, decides
@@ -1829,6 +1832,25 @@ fn close_priced_models(repo: &Repo) {
     });
 }
 
+/// Drops every group from the collapsed-groups file that has no task left in
+/// the queue: its tasks were deleted by hand, or archived while no dispatcher
+/// ran. Left in the file, the name would fold the next group to take it.
+///
+/// Skipped while a queue file fails to parse: that task's group is unknown,
+/// and dropping it would lose a person's collapsed group over a typo they are
+/// about to fix. A file that cannot be written only leaves a finished group
+/// collapsed, which is not worth refusing the start over.
+fn prune_collapsed_groups(repo: &Repo, tasks: &[Task], problems: &[crate::task::LoadProblem]) {
+    if !problems.is_empty() {
+        return;
+    }
+    let live = tasks
+        .iter()
+        .filter_map(|task| task.front.group.clone())
+        .collect();
+    let _ = crate::collapsed_groups::retain_live(repo, &live);
+}
+
 /// Closes a `git.fetch-failed` whose base no queued task will cut from. Only
 /// a later fetch of the same base closes the condition, and nothing fetches a
 /// base again once its tasks are gone: the queue emptied while the machine was
@@ -1945,6 +1967,39 @@ mod tests {
     use super::*;
     use crate::commands::testutil::fixture;
     use crate::screen::corner::TOP_LEFT;
+
+    /// The start-up prune drops a group with no task left and keeps one that
+    /// has a task, and leaves the file alone while a queue file fails to
+    /// parse, since that file's group is unknown.
+    #[test]
+    fn the_start_prune_drops_empty_groups_unless_a_queue_file_is_broken() {
+        let (repo, _root) = fixture("prune-collapsed");
+        std::fs::create_dir_all(repo.queue_dir()).unwrap();
+        std::fs::write(
+            repo.queue_dir().join("alpha.md"),
+            crate::commands::testutil::task_text(
+                "alpha",
+                "group: auth\nstage: implement\n",
+                "body\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(crate::collapsed_groups::path(&repo), "[\"auth\", \"gone\"]").unwrap();
+        let prune = || {
+            let (tasks, problems) = repo.tasks_and_problems().unwrap();
+            prune_collapsed_groups(&repo, &tasks, &problems);
+            crate::collapsed_groups::load(&repo).len()
+        };
+
+        std::fs::write(repo.queue_dir().join("broken.md"), "---\nid: [\n---\n").unwrap();
+        assert_eq!(prune(), 2, "a broken file keeps every group");
+
+        std::fs::remove_file(repo.queue_dir().join("broken.md")).unwrap();
+        assert_eq!(prune(), 1, "only the group with a task stays");
+
+        std::fs::remove_file(repo.queue_dir().join("alpha.md")).unwrap();
+        assert_eq!(prune(), 0, "a queue emptied by hand clears the file");
+    }
 
     /// The `git.fetch-failed` lines in the problem log, each as its text.
     fn fetch_lines(repo: &Repo) -> Vec<String> {

@@ -103,9 +103,6 @@ const MAX_LAUNCHES: u32 = 1;
 ///
 /// Three, the same patience [`MAX_REMINDERS`] gives a silent lane: enough to
 /// rule out a one-off blip without leaving a broken tab retried forever.
-///
-/// `pub(crate)` for the board, whose RECENT line reads a count at this
-/// ceiling as the launch failures that moved the task.
 pub(crate) const MAX_LAUNCH_FAILURES: u32 = 3;
 
 /// Whose fault a launch that could not start is, for
@@ -1624,26 +1621,6 @@ fn runs_a_last_step(pipelines: &Pipelines, task: &Task) -> bool {
             .any(|s| s.last && !task.front.skip.contains(&s.id)),
         Err(_) => true,
     }
-}
-
-/// Whether the dispatcher walks `task` past `step` without starting a lane,
-/// against the open queue `tasks` and its `graph` — the same question
-/// [`Dispatcher::collect_candidates`] asks through [`fall_through`], for a
-/// reader that needs only the answer.
-pub(crate) fn walks_past(
-    repo: &Repo,
-    pipelines: &Pipelines,
-    tasks: &[Task],
-    graph: &Graph,
-    step: &Step,
-    task: &Task,
-) -> bool {
-    walk_past(
-        step,
-        task,
-        same_group_dependents(repo, pipelines, tasks, graph, task),
-    )
-    .is_some()
 }
 
 impl<'a> Dispatcher<'a> {
@@ -3241,11 +3218,10 @@ impl<'a> Dispatcher<'a> {
             // will never end — is left exactly where it is: unblocking
             // the root revives the whole subtree, and moving it here
             // would mean unblocking each of them by hand instead. Not
-            // reported to the ticker: the row's own NEXT column already
-            // names what it is waiting on, by the same
-            // `crate::commands::dependency_note` the row reads, and a
-            // wait that is still waiting next pass, and the pass after
-            // that, is not news.
+            // reported: the row's own NEXT column already names what it is
+            // waiting on, by the same `crate::commands::dependency_note`
+            // the row reads, and a wait that is still waiting next pass,
+            // and the pass after that, is not news.
             return Ok(Routed::NextTask);
         }
         if stage == crate::pipeline::DONE {
@@ -3531,7 +3507,7 @@ impl<'a> Dispatcher<'a> {
     /// the order `start_lanes` spends its budget in.
     ///
     /// A cycle in `depends_on` is a deadlock, not a wait: none of its
-    /// members will ever be ready. Not reported to the ticker either —
+    /// members will ever be ready. Not reported either —
     /// every task in it already reads `waiting on: <the other member>` on
     /// the board, in the NEXT column, the same line `dependency_note` writes
     /// for any dependency that has not finished, and a deadlock that is
@@ -5181,10 +5157,8 @@ impl<'a> Dispatcher<'a> {
         // staffed step left to go back to, so it parks like any other.
         if pipeline.blocked_is_staffed() && step.id != crate::pipeline::BLOCKED {
             // `escalate` writes the `escalated` mark in the same save as the
-            // move to `blocked`. It is what lets the board's RECENT line say a
-            // lane was stopped rather than that a launch failed: both leave
-            // `blocked_from` and no report behind, so a read between two saves
-            // would see the move without the mark and keep the wrong line.
+            // move to `blocked`, so no read between two saves sees the move
+            // without the mark — see [`crate::task::Frontmatter::escalated`].
             return self.escalate(task, pipeline, step, reason, true);
         }
         // Otherwise straight to `paused`, the same landing
@@ -9011,8 +8985,7 @@ fn finish_launch_bookkeeping(
     // Why a `session:` step opened fresh, written down rather than only said.
     //
     // It is also handed back as the pass's own note, and that is where it used
-    // to end: a plain log line, or, under bare `spoolway`'s dispatch tab, a
-    // line in `RECENT` that scrolls away within a pass or two. So the
+    // to end: a plain log line that scrolls away within a pass or two. So the
     // question `session_reuse_ctx` exists to be asked about, *why did my
     // expensive review conversation not get reused*, had no answer available
     // afterwards at all. One line per fresh session, in the place somebody
@@ -9645,8 +9618,8 @@ fn prepare_boot(
     // can wait on `blocked` or a park for far longer than any cache lives,
     // and continuing its session then re-sends the whole conversation at
     // cache-write price. A refused session opens fresh at this step with no
-    // `note`, so nothing is added to RECENT. A blocked task's `## Blocker`
-    // carries what the old lane knew; a park leaves its Handoff and commits.
+    // `note`. A blocked task's `## Blocker` carries what the old lane knew;
+    // a park leaves its Handoff and commits.
     let resolved = crate::models::resolve(&repo.config.models, &model);
     let (price, lifetime) = (resolved.price, resolved.lifetime);
     // The one-shot flag is honoured only on a step that declares
@@ -12440,7 +12413,6 @@ mod tests {
             paused_by: None,
             hook_paused: None,
             hook_error: None,
-            hook_skipped: None,
             missing_start_branch: None,
             parent_work_tip: None,
             launched_at: None,
@@ -24566,9 +24538,8 @@ mod tests {
             report.actions
         );
 
-        // And it survives the pass. The action line is a plain log line, or a
-        // `RECENT` row under bare `spoolway`'s dispatch tab, gone within a
-        // pass or two either way — so *why an expensive conversation was not
+        // And it survives the pass. The action line is a plain log line, gone
+        // within a pass or two — so *why an expensive conversation was not
         // reused* had no answer available after the fact at all. Written to
         // the task, it is where somebody auditing one already looks.
         let log = repo
@@ -27031,10 +27002,9 @@ mod tests {
         let mux = FakeMux::new(vec![]);
         let report = run_pass(&repo, &mux);
 
-        // Not reported to the ticker: the leaf's own row already reads
-        // `waiting on: root` in the board's NEXT column, through the same
-        // `dependency_note`, and a wait that is still waiting next pass is
-        // not news.
+        // Not reported: the leaf's own row already reads `waiting on: root`
+        // in the board's NEXT column, through the same `dependency_note`,
+        // and a wait that is still waiting next pass is not news.
         assert!(mux.did("start").is_empty());
         assert!(
             report.problems.is_empty(),
@@ -27117,10 +27087,10 @@ mod tests {
         let report = run_pass(&repo, &mux);
 
         // Neither task starts — nothing in a cycle can ever be ready. Not
-        // reported to the ticker either: both rows already read
-        // `waiting on: <the other>` in the board's NEXT column, through the
-        // same `dependency_note` that writes it, and a deadlock that is
-        // still a deadlock next pass is not news.
+        // reported either: both rows already read `waiting on: <the other>`
+        // in the board's NEXT column, through the same `dependency_note`
+        // that writes it, and a deadlock that is still a deadlock next pass
+        // is not news.
         assert!(mux.did("start").is_empty());
         assert!(
             report.problems.is_empty(),
@@ -30437,6 +30407,45 @@ mod tests {
         assert_eq!(mux.did("remove_workspace"), ["remove_workspace w1"]);
         assert!(!path.exists(), "task file should have left the queue");
         assert!(repo.archive_dir().join("demo.md").exists());
+    }
+
+    /// Archiving a group's last task drops the group from the collapsed-groups
+    /// file, and archiving one of several leaves it.
+    #[test]
+    fn archiving_a_groups_last_task_drops_it_from_the_collapsed_file() {
+        let (repo, _root_guard) = fixture("cleanup-collapsed-group");
+        for (id, group) in [("one", "login"), ("two", "login"), ("other", "billing")] {
+            add_task_with(&repo, id, "done", |f| f.group = Some(group.into()));
+        }
+        add_task_with(&repo, "later", "implement", |f| {
+            f.group = Some("billing".into())
+        });
+        std::fs::write(
+            crate::collapsed_groups::path(&repo),
+            "[\"billing\", \"login\"]",
+        )
+        .unwrap();
+
+        run_pass(&repo, &FakeMux::new(vec![]));
+
+        assert!(repo.archive_dir().join("two.md").exists());
+        let kept: Vec<String> = crate::collapsed_groups::load(&repo).into_iter().collect();
+        assert_eq!(kept, ["billing"], "login finished, billing has a task left");
+    }
+
+    /// A sibling task file that fails to parse may still be in the group, so
+    /// archiving the last task that does parse keeps the group collapsed.
+    #[test]
+    fn a_broken_sibling_file_keeps_the_group_in_the_collapsed_file() {
+        let (repo, _root_guard) = fixture("cleanup-collapsed-broken-sibling");
+        add_task_with(&repo, "one", "done", |f| f.group = Some("login".into()));
+        std::fs::write(repo.queue_dir().join("typo.md"), "---\nid: [\n---\n").unwrap();
+        std::fs::write(crate::collapsed_groups::path(&repo), "[\"login\"]").unwrap();
+
+        run_pass(&repo, &FakeMux::new(vec![]));
+
+        assert!(repo.archive_dir().join("one.md").exists());
+        assert_eq!(crate::collapsed_groups::load(&repo).len(), 1);
     }
 
     /// A blocked task a person closes with `spoolway resume --stage done` is
@@ -37229,7 +37238,7 @@ exit 0"#,
         assert_eq!(
             reload(&path).front.hook_error.as_deref(),
             Some("error connecting to api.github.com"),
-            "the board's history line quotes the hook's first line"
+            "`hook_error` quotes the hook's first line"
         );
     }
 

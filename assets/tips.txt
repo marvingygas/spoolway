@@ -22,7 +22,6 @@ a held task can "resume" at any step, or skip to "done".
 quitting stops dispatching, but running lanes keep going.
 a failed issue hook can be skipped, or run again.
 the spool by the name turns while a dispatcher runs.
-"RECENT" lists the moves tasks made, newest first.
 "slots 1/∞" means that agent has no concurrency cap.
 
 [tabs]

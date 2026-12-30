@@ -593,6 +593,21 @@ impl<'a> Dispatcher<'a> {
         let remaining = self.repo.tasks().unwrap_or_default();
         self.sweep_orphaned_branches(&remaining, report);
 
+        // A finished group is not on the board any more, and a name left in
+        // the file would fold the next group to take it. Read again with the
+        // queue's problems: a sibling task file that fails to parse is absent
+        // from `remaining` yet may still be in this group, and dropping the
+        // group then would lose it over a typo. A file that cannot be written
+        // is not worth a problem line: the next dispatcher start drops every
+        // group with no task left.
+        if let Some(group) = &task.front.group
+            && let Ok((left, problems)) = self.repo.tasks_and_problems()
+            && problems.is_empty()
+            && !left.iter().any(|t| t.front.group.as_ref() == Some(group))
+        {
+            let _ = crate::collapsed_groups::forget(self.repo, group);
+        }
+
         report
             .actions
             .push(format!("{}: cleaned up and archived", task.id()));
@@ -1036,6 +1051,9 @@ impl<'a> Dispatcher<'a> {
         );
         if parked {
             crate::commands::park_repeated_hold(task, &back);
+            // The board's task panel counts this line as a pause by its
+            // shape — see `moved_to` in `crate::status` — so a change to it
+            // changes that count.
             let entry = format!(
                 "{}: parked at `{}` — {reason}\n  {advice}",
                 task.id(),

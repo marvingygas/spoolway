@@ -117,13 +117,19 @@ pub(crate) const RETIRED_PARK_KEYS: &[&str] = &[
     "parked_at",
 ];
 
+/// Frontmatter keys a skipped hook used to leave behind, which no
+/// `Frontmatter` field answers to any more. Stripped out of `extra` in
+/// [`Task::parse`] so a task file written by an older spoolway still loads
+/// and drops the key on its next save, rather than round-tripping it
+/// forever. `pub(crate)` for the same reason as [`RETIRED_PARK_KEYS`].
+pub(crate) const RETIRED_HOOK_KEYS: &[&str] = &["hook_skipped"];
+
 /// The values `complexity:` may take: the planner's estimate of how complex a
-/// task is, from 1 to 100, 100 being extremely complex. Experimental, and so
-/// carried in `extra` rather than as a typed field on [`Frontmatter`]: a
-/// typed field would stop a task file holding a quoted or fractional value
-/// from loading at all, where [`Task::complexity`] reads it as absent. A
-/// submitted task is held to this range by
-/// `commands::queue::parse_submission`.
+/// task is, from 1 to 100, 100 being extremely complex. Carried in `extra` rather
+/// than as a typed field on [`Frontmatter`]: a typed field would stop a task
+/// file holding a quoted or fractional value from loading at all, where
+/// [`Task::complexity`] reads it as absent. A submitted task is held to this
+/// range by `commands::queue::parse_submission`.
 pub(crate) const COMPLEXITY_RANGE: std::ops::RangeInclusive<u64> = 1..=100;
 
 /// `value` as a complexity, if it is a whole number within
@@ -275,8 +281,7 @@ pub struct Frontmatter {
     /// with `parked_from`, in the same places and at the same moment.
     ///
     /// Beside [`Self::blocked_from`], with no `parked_from`, it says an
-    /// unattended run stopped the lane and sent the task to `blocked`, so the
-    /// board's RECENT line can tell a stopped lane from one dead at launch.
+    /// unattended run stopped the lane and sent the task to `blocked`.
     /// That meaning is cleared by `Task::set_stage` when the task leaves
     /// `blocked`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -650,26 +655,11 @@ pub struct Frontmatter {
     /// first line of output (see `crate::tracking::failure_reason`), or the
     /// dispatcher's phrase for a run stopped at the time limit or interrupted
     /// too many times in a row. Written and cleared together with that
-    /// field. It is what the board's RECENT line says after
-    /// `<event> hook failed:`, since the board reads the front matter and
-    /// never the body, where the same reason sits in the status log.
+    /// field. It is what `spoolway queue route` says after
+    /// `hook failed at <event>:`, since it reads the front matter and never
+    /// the body, where the same reason sits in the status log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_error: Option<String>,
-
-    /// `"queued"`, `"started"` or `"done"` — the hook event `spoolway resume
-    /// --skip-hook` (or the board's `k`) last carried this task past. Read by
-    /// the board alone, so its RECENT line can say `skipped <event> hook`:
-    /// the skip clears [`Frontmatter::hook_paused`], and nothing else left
-    /// in the file tells a skip from any other way off `hook_failed`.
-    ///
-    /// It has to outlive one more move than the skip itself. A skip at
-    /// `queued` or `started` puts the task back on `queued`, and the board
-    /// may first see it on the step the dispatcher moves it to next, so the
-    /// mark is still there on that move from `queued` onto a step — see
-    /// [`Task::set_stage`], which clears it on every other move.
-    /// [`Task::set_stage_unbanked`] clears it too. Nothing routes on it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook_skipped: Option<String>,
 
     /// The start branch that was missing when the dispatcher paused this task
     /// instead of cutting its worktree — the pause's own reason, which
@@ -1126,13 +1116,13 @@ impl Task {
         let mut front: Frontmatter =
             serde_norway::from_str(yaml).context("frontmatter is not valid task YAML")?;
 
-        // The quota-and-usage-limit park's five fields have no struct home
-        // any more, so a file that still carries one lands here — in
-        // `extra`, the catch-all every other unrecognised key survives a
-        // rewrite through. These do not get that mercy: they are retired,
-        // not merely unread, so a save must drop them rather than round-trip
-        // them forever.
-        for key in RETIRED_PARK_KEYS {
+        // The quota-and-usage-limit park's five fields and the skipped-hook
+        // mark have no struct home any more, so a file that still carries one
+        // lands here — in `extra`, the catch-all every other unrecognised
+        // key survives a rewrite through. These do not get that mercy: they
+        // are retired, not merely unread, so a save must drop them rather
+        // than round-trip them forever.
+        for key in RETIRED_PARK_KEYS.iter().chain(RETIRED_HOOK_KEYS) {
             front.extra.remove(*key);
         }
 
@@ -1320,12 +1310,6 @@ impl Task {
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
-        // A skipped hook's mark is read on the move from `queued` onto a
-        // step that follows the skip, and is stale on any other: a later
-        // stop of the same task would otherwise read on the board as a skip.
-        if from != crate::pipeline::QUEUED || crate::pipeline::RESERVED.contains(&stage) {
-            self.front.hook_skipped = None;
-        }
         self.front.arrived_from = Some(from);
         self.front.attempts = 0;
         self.front.launched_at = None;
@@ -1363,10 +1347,6 @@ impl Task {
     /// Clearing a run is not counting an arrival: `rounds` stays as it was.
     pub fn set_stage_unbanked(&mut self, stage: &str, message: &str) {
         self.front.stage = stage.to_string();
-        // Every move this makes — a park, a put-back, a skip back onto
-        // `queued` — is a move away from the one a skip marked; a skip writes
-        // its own mark after this.
-        self.front.hook_skipped = None;
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
@@ -1440,11 +1420,14 @@ impl Task {
     /// the minute — the one door every status-log writer goes through, so no
     /// caller can leave a line unstamped by forgetting to.
     ///
-    /// Nothing in spoolway reads a status-log line back (`Task::section` is
-    /// `#[cfg(test)]`), so the stamp is a display choice: local time reads
-    /// the way a person on the board would say it, the way
-    /// `problem_log.rs` and `eval.rs` already do, rather than the UTC used
-    /// for machine-read ledger entries in `usage.rs`.
+    /// Local time, because a person reads these lines on the board: the way
+    /// `problem_log.rs` and `eval.rs` already stamp theirs, rather than the
+    /// UTC used for machine-read ledger entries in `usage.rs`. The stamp's
+    /// shape is read back, though, so it stays fixed: publishing finished
+    /// tasks to a shared folder dates an older copy of a task by the date at
+    /// the front of its last line (`last_dated_line` in `crate::publish`),
+    /// and the board's task panel skips the stamp as two words to find the
+    /// move after it (`moved_to` in `crate::status`).
     pub fn log_status(&mut self, text: &str) {
         let stamp = jiff::ZonedDateTime::now()
             .strftime("%Y-%m-%d %H:%M")
@@ -1655,9 +1638,13 @@ impl Task {
     /// Read a section's content, if present.
     ///
     /// spoolway writes a task's body and reads almost none of it back. The
-    /// exception is `queue route`, which shows a stopped task's `## Hook
-    /// error` output; tests also use it to assert that a writer put the right
-    /// words under the right heading.
+    /// exceptions are `queue route`, which shows a stopped task's `## Hook
+    /// error` output; the board, which reads `## Status Log` for why
+    /// teardown held a task and for how often a task was blocked or paused;
+    /// and publishing to a shared folder, which reads the date of that log's
+    /// last line — see `crate::publish`.
+    /// Tests also use it to assert that a writer put the right words under
+    /// the right heading.
     pub fn section(&self, heading: &str) -> Option<&str> {
         self.find_section(heading)
             .map(|(start, end)| self.body[start..end].trim())
@@ -2484,30 +2471,17 @@ mod tests {
         assert_eq!(task.stage(), crate::pipeline::PAUSED);
     }
 
-    /// A skipped hook's `hook_skipped:` mark lives through exactly one more
-    /// move: the dispatcher's from `queued` onto a step, which the board reads
-    /// it on. Any other move clears it — the step's own pass, a move from
-    /// `queued` onto a stage that is not a step, a park — so a later stop
-    /// never reads as a skip.
+    /// A task file written by an older spoolway still carries `hook_skipped:`
+    /// after a skipped hook. It loads without error, and the key is gone from
+    /// the file the next time it is saved.
     #[test]
-    fn a_skip_mark_outlives_only_the_move_off_queued_onto_a_step() {
-        use crate::pipeline::{BLOCKED, QUEUED};
+    fn a_hook_skipped_key_loads_and_is_dropped_on_save() {
         let raw = "---\nid: demo\nstage: queued\nhook_skipped: queued\n---\n## Goal\nx\n";
-        let marked = || Task::parse(PathBuf::from("demo.md"), raw).unwrap();
-
-        let mut task = marked();
-        task.set_stage("implement", None);
-        assert_eq!(task.front.hook_skipped.as_deref(), Some(QUEUED));
-        task.set_stage("review", None);
-        assert_eq!(task.front.hook_skipped, None);
-
-        let mut task = marked();
-        task.set_stage(BLOCKED, None);
-        assert_eq!(task.front.hook_skipped, None);
-
-        let mut task = marked();
-        task.set_stage_unbanked(crate::pipeline::PAUSED, "parked");
-        assert_eq!(task.front.hook_skipped, None);
+        let task = Task::parse(PathBuf::from("demo.md"), raw).unwrap();
+        assert_eq!(task.stage(), crate::pipeline::QUEUED);
+        assert!(!task.front.extra.contains_key("hook_skipped"));
+        let saved = task.render().unwrap();
+        assert!(!saved.contains("hook_skipped"), "{saved}");
     }
 
     /// A task file already on disk carrying `rounds:` but no `arrivals:` of

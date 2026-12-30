@@ -2,12 +2,12 @@
 //! as many days as `housekeeping.retention_days` says, and for ever when it
 //! is `0`.
 //!
-//! The board used to carry a pass's own trouble as an amber ticker line —
-//! see the removed `RecentEvent::Note` in `src/status.rs`. That line pushed
-//! whatever the queue was actually doing off the six rows a person has to
-//! read at a glance, and it did so with the same string every pass until
-//! somebody cleared it. This is where that trouble goes instead: appended
-//! here, in full, and left off the board entirely.
+//! The board used to carry a pass's own trouble as an amber line in its
+//! list of recent moves, since removed. That line pushed whatever the queue
+//! was actually doing off the six rows a person has to read at a glance,
+//! and it did so with the same string every pass until somebody cleared it.
+//! This is where that trouble goes instead: appended here, in full, and left
+//! off the board entirely.
 //!
 //! A line reads `<time>  <kind>  v=<version> <fields>  <sentence>`, built by
 //! [`Problem`]. The kind comes from the fixed list in [`Kind`], so a team can

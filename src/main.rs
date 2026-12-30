@@ -14,6 +14,7 @@ mod claim;
 mod claude_trust;
 mod cli;
 mod clock;
+mod collapsed_groups;
 mod command_step;
 mod commands;
 mod compose;

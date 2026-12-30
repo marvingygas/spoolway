@@ -7,8 +7,7 @@
 
 use super::*;
 
-/// The gap between columns of the task table, and of the RECENT ticker's own
-/// grid — see [`ticker`].
+/// The gap between columns of the task table.
 ///
 /// Three, not two: every column already sizes itself to the widest value
 /// among the rows it is drawing, so the only thing that ever made two
@@ -16,13 +15,15 @@ use super::*;
 pub(crate) const GUTTER: &str = "   ";
 
 /// The table's own left margin — the same one column the masthead, the
-/// ticker, the footer and the key line already use, so the block lines up
+/// task panel, the footer and the key line already use, so the block lines up
 /// with the rest of the frame. Every line of the table starts here: the
 /// header, a task row, a group's band and its closing total line alike.
 /// Right after it comes the two-column cursor gutter — see
 /// [`CURSOR_GUTTER_WIDTH`] — on every one of those lines but the band, which
 /// sits at the margin itself, outdented past the gutter so it reads as a
-/// heading rather than a row.
+/// heading rather than a row. A collapsed group's row draws its mark here in
+/// place of the margin — see [`COLLAPSED_MARK`] — so its `▌` lands where a
+/// band's does.
 const MARGIN: &str = " ";
 
 /// The gap that stands between TASK and STEP once PIPELINE has been dropped
@@ -56,6 +57,30 @@ const CURSOR_MARK: &str = "▸ ";
 /// otherwise occupy — the header and a group's closing total line included,
 /// since neither is ever the row the cursor sits on.
 const NO_CURSOR: &str = "  ";
+
+/// What a collapsed group's row draws in [`MARGIN`]'s column, right before
+/// its `▌`: a hollow arrow, so a folded group reads as one that opens. The
+/// `▌` stays in the column an open group's band has, and the margin is the
+/// one column left of it to carry a mark.
+const COLLAPSED_MARK: &str = "▹";
+
+/// [`COLLAPSED_MARK`], filled, while the board's cursor is on that row — the
+/// same arrow [`CURSOR_MARK`] draws on a task row.
+const COLLAPSED_CURSOR_MARK: &str = "▸";
+
+/// How many cells a collapsed group's progress bar has.
+const BAR_CELLS: usize = 6;
+
+/// A collapsed group's TASK text: `▌<group>`, a [`BAR_CELLS`]-cell bar of
+/// its archived tasks, and `<archived>/<all>`. Drawn from the cursor gutter
+/// onward — the `▌` in the column an open group's band has — rather than from
+/// TASK's own first column.
+fn collapsed_task_text(group: &str, done: usize, all: usize) -> String {
+    // Rounded down, so the bar fills only once every task is archived.
+    let filled = (done * BAR_CELLS).checked_div(all).unwrap_or(0);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(BAR_CELLS - filled));
+    format!("▌{group}  {bar} {done}/{all}")
+}
 
 /// The lockup — the spool mark and the pixel wordmark — as half-block art, one
 /// row set per frame of the mark.
@@ -234,194 +259,6 @@ impl State {
             State::Waiting => format!("{DIM}{word}{RESET}"),
             State::Held => format!("{DIM}{word}{RESET}"),
             State::Done => format!("{DIM}{word}{RESET}"),
-        }
-    }
-}
-
-/// One thing the RECENT ticker witnessed, kept as data rather than a
-/// finished line — so the width, the order and the clip are all decided in
-/// [`ticker`], against the pane and the rest of the block, and not at the
-/// moment the move was first seen.
-#[derive(Clone)]
-pub(crate) enum RecentEvent {
-    /// A task's move, classified once by `classify` in the parent module
-    /// from the task file and pipeline as they stood when the board saw it,
-    /// and worded by [`sentence`].
-    Arrival {
-        at: String,
-        id: String,
-        /// The routine the task is a queued copy of, from
-        /// [`crate::task::Task::routine`], read off the task file the move
-        /// was classified against. RECENT draws it in place of `id` — see
-        /// [`RecentEvent::name`] — and keeps one line per routine on it —
-        /// see [`RecentEvent::key`]. `None` on a task queued any other way,
-        /// and on a copy whose line was edited away or left blank.
-        routine: Option<String>,
-        change: Move,
-    },
-}
-
-impl RecentEvent {
-    /// What the RECENT line names the task by: the routine a queued copy
-    /// was made from, and the id otherwise — the same rule as
-    /// [`Row::name`]. The id's `-N` only keeps two runs' files apart, and
-    /// RECENT is read by a person, never handed back to a command.
-    pub(crate) fn name(&self) -> &str {
-        let RecentEvent::Arrival { id, routine, .. } = self;
-        routine.as_deref().unwrap_or(id)
-    }
-
-    /// Which line of RECENT this event replaces: every copy of one routine
-    /// shares a line, and any other task has one of its own. The two kinds
-    /// are kept apart so a plain task whose id happens to equal a routine's
-    /// name never folds into that routine's line.
-    pub(crate) fn key(&self) -> RecentKey<'_> {
-        match self {
-            RecentEvent::Arrival {
-                routine: Some(routine),
-                ..
-            } => RecentKey::Routine(routine),
-            RecentEvent::Arrival { id, .. } => RecentKey::Task(id),
-        }
-    }
-}
-
-/// The line of RECENT an event belongs to — see [`RecentEvent::key`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RecentKey<'a> {
-    Routine(&'a str),
-    Task(&'a str),
-}
-
-/// What a task did to move, and between which steps. Each variant is one
-/// fixed sentence — see [`sentence`], the only place any of them is worded.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Move {
-    /// The task left `queued` for its first step.
-    Started { to: String },
-    /// `from` reported a pass — or, for a command step, which reports
-    /// nothing, exited into its own `on_pass`. `to` is `done` for a task the
-    /// archive holds as finished.
-    Passed {
-        from: String,
-        to: String,
-        cause: Option<Cause>,
-    },
-    /// `from` reported a failure, or a command step exited into its own
-    /// `on_fail` — `blocked` when it declares none.
-    Failed {
-        from: String,
-        to: String,
-        cause: Option<Cause>,
-    },
-    /// `from` was walked past without running: named by the task's own
-    /// `skip:`, a `first:` or `last:` step out of place in its chain, or an
-    /// agent step that sent no report before it moved on down its `on_pass`.
-    Skipped {
-        from: String,
-        to: String,
-        cause: Option<Cause>,
-    },
-    /// `from`'s lane said so itself, with `--block` or `--pause`.
-    Reported {
-        what: Reported,
-        from: String,
-        to: String,
-        cause: Option<Cause>,
-    },
-    /// `from`'s lane never got going: refused at launch, or gone before it
-    /// reported anything.
-    CouldNotLaunch {
-        from: String,
-        to: String,
-        cause: Option<Cause>,
-    },
-    /// Any other move into `paused`. `None` is a task stopped while still on
-    /// `queued`, which has no step to name.
-    Stopped {
-        from: Option<String>,
-        cause: Option<Cause>,
-    },
-    /// `from`'s lane was stopped by the dispatcher — it ended its turn
-    /// without reporting, held a child past `dispatch.lane_child_ceiling`, or
-    /// crossed `session_blocked_ctx` — and the dispatcher sent the task to
-    /// `to`, `blocked`, for the unblocker lane. A pipeline with no `blocked`
-    /// step parks the same stop on `paused`, which is [`Move::Stopped`] with
-    /// [`Cause::Escalated`].
-    Escalated { from: String, to: String },
-    /// An issue-tracking hook failed and the task moved to `hook_failed`.
-    /// `event` is the hook that failed, from `hook_paused:`, and `reason` is
-    /// why, from `hook_error:`; either is `None` on a file that lacks it.
-    /// `passed` names the step whose pass carried the task to `done`, when
-    /// it was the `done` hook that failed and the step can be told.
-    HookFailed {
-        passed: Option<String>,
-        event: Option<String>,
-        reason: Option<String>,
-    },
-    /// The hook `event` that held the task on `hook_failed` was skipped, by
-    /// `spoolway resume --skip-hook` or the board's `k`. `to` is where it
-    /// moved — `queued` first, then the step it starts on — or `None` for a
-    /// `done` hook's skip, which archives it.
-    HookSkipped { event: String, to: Option<String> },
-    /// The task was on `paused` or `hook_failed`.
-    Resumed { to: String },
-    /// The task was on `blocked`. `by_lane` when the report that moved it
-    /// came from a lane working `blocked` itself, rather than a person's
-    /// resume.
-    Unblocked { to: String, by_lane: bool },
-    /// Nothing above explains the move. Named plainly rather than guessed at.
-    Left { from: String, to: String },
-}
-
-/// What a lane reported on its way out, for [`Move::Reported`] — the two
-/// outcomes that are neither a pass nor a fail.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Reported {
-    Block,
-    Pause,
-}
-
-/// Why a task stopped, when the route alone does not say: the part of a
-/// sentence drawn in brackets after `moved to <step>`. Each is read from a
-/// field the task file already carries — see `classify` in the parent module.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Cause {
-    /// The step's own `gate:` held its outcome.
-    Gate,
-    /// The task's own `gate_at` held the step's outcome.
-    Scheduled,
-    /// A person parked it: the board's `pause`, or an Escape in the pane.
-    Manually,
-    /// The dispatch tab's stop popup parked it.
-    DispatchingStopped,
-    /// The dispatcher gave up on the lane.
-    Escalated,
-    /// The branch the task starts from does not exist.
-    BranchMissing(String),
-    /// The step the move would have reached had spent its `loop:`.
-    LoopLimit(String),
-    /// The launch was refused this many times in a row.
-    Attempts(u32),
-    /// The lane was launched and left nothing behind.
-    LaneDiedAtLaunch,
-    /// A pass into `done` found work in the worktree it could not commit.
-    UncommittedWork,
-}
-
-impl Cause {
-    fn words(&self) -> String {
-        match self {
-            Cause::Gate => "gate".into(),
-            Cause::Scheduled => "scheduled".into(),
-            Cause::Manually => "manually".into(),
-            Cause::DispatchingStopped => "dispatching stopped".into(),
-            Cause::Escalated => "escalated".into(),
-            Cause::BranchMissing(branch) => format!("branch {branch} missing"),
-            Cause::LoopLimit(step) => format!("loop limit on {step}"),
-            Cause::Attempts(n) => format!("{n} attempts"),
-            Cause::LaneDiedAtLaunch => "lane died at launch".into(),
-            Cause::UncommittedWork => "uncommitted work".into(),
         }
     }
 }
@@ -1495,7 +1332,7 @@ pub(super) fn table(
     totals: &BTreeMap<String, GroupTotal>,
     cursor: Option<&str>,
 ) -> String {
-    table_laid_out(rows, style, totals, cursor).0
+    table_laid_out(rows, style, totals, cursor, &BTreeSet::new()).0
 }
 
 /// Where [`table`]'s lines sit: the line each task row is drawn on, and the
@@ -1503,7 +1340,8 @@ pub(super) fn table(
 ///
 /// Only the board reads it, to scroll a table taller than its pane — see
 /// [`table_window`]. A band is `None` for a row in the `no group` block,
-/// which draws none.
+/// which draws none, and for a task in a collapsed group, whose line is that
+/// group's one row and has no band over it.
 #[derive(Debug, Default)]
 pub(super) struct TableLayout {
     /// One entry per row of the table's `rows`, in the same order.
@@ -1515,11 +1353,19 @@ pub(super) struct TableLayout {
 /// [`table`], with the [`TableLayout`] of what it drew. The layout is noted
 /// in the same loop that pushes each line, so it cannot fall out of step
 /// with a band or a total line the table draws or leaves off.
+///
+/// Every group named in `collapsed` draws one row in place of its band, its
+/// task rows and its total line — see [`collapsed_task_text`] for its TASK
+/// cell. Only the board passes any: [`table`], and so `queue list`, passes
+/// none, and the `no group` block is never collapsed, having no band to fold
+/// into. Each of a collapsed group's tasks is noted in the layout on that one
+/// row, so a cursor on any of them scrolls the view to it.
 pub(super) fn table_laid_out(
     rows: &[Row],
     style: Style,
     totals: &BTreeMap<String, GroupTotal>,
     cursor: Option<&str>,
+    collapsed: &BTreeSet<String>,
 ) -> (String, TableLayout) {
     let width = |of: &dyn Fn(&Row) -> usize, header: usize| {
         rows.iter().map(of).max().unwrap_or(0).max(header)
@@ -1527,7 +1373,31 @@ pub(super) fn table_laid_out(
     let total_width =
         |of: &dyn Fn(&GroupTotal) -> usize| totals.values().map(of).max().unwrap_or(0);
 
-    let id_w_natural = width(&|r| style.task_name(r).chars().count(), 4);
+    // Every collapsed group on the table, with its archived tasks and all of
+    // them, for its TASK cell.
+    let mut folded: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for row in rows {
+        if row.group() != NO_GROUP && collapsed.contains(row.group()) {
+            let (done, all) = folded.entry(row.group()).or_default();
+            *done += usize::from(row.state == State::Done);
+            *all += 1;
+        }
+    }
+
+    // Sized to fit a collapsed group's TASK text as well as every task name,
+    // so a long group name pushes PIPELINE out rather than into it. That text
+    // starts at the cursor gutter, where the `▌` sits, so it has the gutter's
+    // width more room than a name does.
+    let id_w_natural = width(&|r| style.task_name(r).chars().count(), 4).max(
+        folded
+            .iter()
+            .map(|(group, &(done, all))| {
+                let text = collapsed_task_text(group, done, all).chars().count();
+                text.saturating_sub(CURSOR_GUTTER_WIDTH)
+            })
+            .max()
+            .unwrap_or(0),
+    );
     // "PIPELINE", 8 characters — the widest thing in the column on almost
     // every board, since a project's pipeline names are usually shorter than
     // the header naming them.
@@ -1800,7 +1670,7 @@ pub(super) fn table_laid_out(
         }
         // Compose the visible line as plain text first — this is the string a
         // width measurement or a clip would act on, the same compose-then-
-        // colour order the rest of this function keeps, and `ticker` too.
+        // colour order the rest of this function keeps.
         // The band itself is never clipped: its full
         // name shows at every pane width, see
         // `a_narrow_pane_sheds_columns_and_clips_ids_before_a_row_wraps`.
@@ -1898,25 +1768,13 @@ pub(super) fn table_laid_out(
     // Every line `out` holds ends in a newline, so the count of them is the
     // index the next line pushed will have.
     let next_line = |out: &str| out.matches('\n').count();
-    let mut layout = TableLayout::default();
-    let mut band_line: Option<usize> = None;
-    let mut group: Option<&str> = None;
-    for row in rows {
-        if group != Some(row.group()) {
-            if let Some(prev) = group {
-                close_group(&mut out, prev);
-            }
-            group = Some(row.group());
-            out.push('\n');
-            band_line = (row.group() != NO_GROUP).then(|| next_line(&out));
-            band(
-                &mut out,
-                group.unwrap(),
-                group_urls.get(group.unwrap()).copied(),
-                group_after.get(group.unwrap()).copied(),
-            );
-        }
 
+    // One task's line from PIPELINE onward, after `head` — the margin, the
+    // cursor gutter and the TASK cell, which a task row and a collapsed
+    // group's row draw differently — with `next` in NEXT. A collapsed row
+    // draws its lead task's cells through this too, so they line up with
+    // the task rows around it.
+    let task_line = |row: &Row, head: String, next: &str| -> String {
         // A cell padded to its column and, for an archived row, dimmed whole
         // — `● done` reads as history next to rows still in play.
         let cell = |text: &str, width: usize| -> String {
@@ -1926,8 +1784,6 @@ pub(super) fn table_laid_out(
                 false => padded,
             }
         };
-        let id_text = clip(style.task_name(row), id_w);
-        let id_cell = cell(&id_text, id_w);
         // Always dim, on the board and nowhere else — the same `paint` every
         // other plain-text cell uses, just never conditioned on the row's
         // own state the way `cell` dims a `Done` row whole: PIPELINE reads
@@ -1977,16 +1833,7 @@ pub(super) fn table_laid_out(
         let cost = figure(row.cost.map(|usd| crate::fmt::money(Some(usd))));
         let lane_time = figure(row.lane_time.map(human_secs));
 
-        // The cursor gutter carries the mark on the row it sits on and its
-        // own blank everywhere else — see [`CURSOR_GUTTER_WIDTH`] — so a
-        // highlighted row costs the rest of the line nothing: every column
-        // still starts in the same place it would without a cursor on the
-        // board at all.
-        let cursor_gutter = match cursor == Some(row.id.as_str()) {
-            true => CURSOR_MARK,
-            false => NO_CURSOR,
-        };
-        let mut line = format!("{lead}{cursor_gutter}{id_cell}");
+        let mut line = head;
         match show_pipeline {
             true => {
                 line.push_str(GUTTER);
@@ -2016,8 +1863,8 @@ pub(super) fn table_laid_out(
 
         if show_next {
             let next = match style.clip_to {
-                Some(pane) => clip(&row.next, pane.saturating_sub(columns)),
-                None => row.next.clone(),
+                Some(pane) => clip(next, pane.saturating_sub(columns)),
+                None => next.to_string(),
             };
             let next = match row.state {
                 State::Done => style.paint(DIM, &next),
@@ -2027,11 +1874,102 @@ pub(super) fn table_laid_out(
             line.push_str(&next);
         }
         line.push('\n');
+        line
+    };
+
+    let mut layout = TableLayout::default();
+    let mut band_line: Option<usize> = None;
+    // The line a collapsed group's one row is drawn on, while the loop is in
+    // that group.
+    let mut folded_line: Option<usize> = None;
+    let mut group: Option<&str> = None;
+    for (at, row) in rows.iter().enumerate() {
+        if group != Some(row.group()) {
+            // A collapsed group closes with nothing: its total line goes
+            // with its task rows until it is expanded.
+            if let Some(prev) = group.filter(|prev| !folded.contains_key(prev)) {
+                close_group(&mut out, prev);
+            }
+            group = Some(row.group());
+            out.push('\n');
+            match folded.get(row.group()) {
+                Some(&(done, all)) => {
+                    let members: Vec<&Row> = rows[at..]
+                        .iter()
+                        .take_while(|member| member.group() == row.group())
+                        .collect();
+                    // Never `None`: `members` holds `row` itself.
+                    let lead_row = lead_task(members.iter().copied()).unwrap_or(row);
+                    // The cursor sits on a collapsed group's row while it
+                    // holds any of the group's tasks, since none of them has
+                    // a row of its own to carry the mark.
+                    let on_cursor = members
+                        .iter()
+                        .any(|member| cursor == Some(member.id.as_str()));
+                    let mark = match on_cursor {
+                        true => COLLAPSED_CURSOR_MARK,
+                        false => COLLAPSED_MARK,
+                    };
+                    // The TASK text starts at the cursor gutter, where the
+                    // band's `▌` is, so it gets the gutter's room on top of
+                    // TASK's own, and clips the way a task name does.
+                    let room = CURSOR_GUTTER_WIDTH + id_w;
+                    let text = clip(&collapsed_task_text(row.group(), done, all), room);
+                    let head = format!(
+                        "{mark}{}",
+                        pad(&style.paint(DIM, &text), &text, room, false)
+                    );
+                    let name = style.task_name(lead_row);
+                    let next = match lead_row.next.is_empty() {
+                        true => name.to_string(),
+                        false => format!("{name} {}", lead_row.next),
+                    };
+                    band_line = None;
+                    folded_line = Some(next_line(&out));
+                    out.push_str(&task_line(lead_row, head, &next));
+                }
+                None => {
+                    folded_line = None;
+                    band_line = (row.group() != NO_GROUP).then(|| next_line(&out));
+                    band(
+                        &mut out,
+                        group.unwrap(),
+                        group_urls.get(group.unwrap()).copied(),
+                        group_after.get(group.unwrap()).copied(),
+                    );
+                }
+            }
+        }
+        if let Some(line) = folded_line {
+            layout.tasks.push(line);
+            layout.bands.push(None);
+            continue;
+        }
+
+        let id_text = clip(style.task_name(row), id_w);
+        let id_cell = pad(&id_text, &id_text, id_w, false);
+        let id_cell = match row.state == State::Done {
+            true => style.paint(DIM, &id_cell),
+            false => id_cell,
+        };
+        // The cursor gutter carries the mark on the row it sits on and its
+        // own blank everywhere else — see [`CURSOR_GUTTER_WIDTH`] — so a
+        // highlighted row costs the rest of the line nothing: every column
+        // still starts in the same place it would without a cursor on the
+        // board at all.
+        let cursor_gutter = match cursor == Some(row.id.as_str()) {
+            true => CURSOR_MARK,
+            false => NO_CURSOR,
+        };
         layout.tasks.push(next_line(&out));
         layout.bands.push(band_line);
-        out.push_str(&line);
+        out.push_str(&task_line(
+            row,
+            format!("{lead}{cursor_gutter}{id_cell}"),
+            &row.next,
+        ));
     }
-    if let Some(last) = group {
+    if let Some(last) = group.filter(|last| !folded.contains_key(last)) {
         close_group(&mut out, last);
     }
     (out, layout)
@@ -2050,9 +1988,10 @@ pub(super) fn table_laid_out(
 /// that finishes between frames never leaves a stale scroll position behind.
 ///
 /// The last of the `rows` is the marker, in the queue screen's words — see
-/// [`crate::screen::pane::marker_row`] — counting task rows only: a band, a
-/// total line or a blank row out of view is never counted. When no task is
-/// out of view the marker row is not drawn and the table takes that row back.
+/// [`crate::screen::pane::marker_row`] — counting tasks only, a collapsed
+/// group's each one: a band, a total line or a blank row out of view is
+/// never counted. When no task is out of view the marker row is not drawn
+/// and the table takes that row back.
 ///
 /// When the view starts on a task or a total line below its own group's
 /// band, the band is drawn on the view's first row in that line's place, so
@@ -2647,162 +2586,184 @@ fn clip(text: &str, room: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
-/// The ticker, cut to the rows it has been left and to the width of the pane.
+/// The words the panel's label line opens on, before the task's name.
+const PANEL_LABEL: &str = "details current selected task";
+
+/// The names of the panel's field lines, top to bottom. Padded to one
+/// column — the longest name and two spaces — so their values line up. A
+/// command step's second line reads `run` in place of `model`, which the
+/// same column holds.
+const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "complexity"];
+
+/// What the task panel says about one task, read once a reading by
+/// `task_details` in [`super`], so a frame draws it without opening a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TaskDetails {
+    /// The pipeline the task runs on, by name — what the PIPELINE column
+    /// draws.
+    pub pipeline: String,
+    /// That pipeline's `version:`, `1.0` where it sets none. `None` where the
+    /// name resolves to no pipeline loaded, so the line names it alone.
+    pub version: Option<String>,
+    /// The step a lane is running for the task. `None` whenever nothing
+    /// runs it — queued, paused, blocked with nobody on it, done — so the
+    /// model and skills lines read a dash rather than naming a step the
+    /// task has not reached.
+    pub step: Option<RunningStep>,
+    /// How often the task's own Status Log stopped it. `None` where that log
+    /// could not be read: a done row whose archived file is gone or no
+    /// longer parses.
+    pub stops: Option<Stops>,
+    /// The task's `complexity:`, out of 100.
+    pub complexity: Option<u32>,
+    /// Whether the task sets a `plan:`. The panel draws no line for it: it
+    /// is read where the cursor sits on a collapsed group's row, whose key
+    /// line offers `[o] options` only while one of the group's tasks names
+    /// a plan for the group menu's `open plan` to open.
+    pub planned: bool,
+}
+
+/// How many times a task's own Status Log moved it to `blocked`, and to
+/// `paused`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Stops {
+    pub blocked: usize,
+    pub paused: usize,
+}
+
+/// The step a lane is running for a task, off the pipelines the rows route
+/// on: the running dispatcher's copy while one runs, else the board's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RunningStep {
+    pub runs: Runs,
+    /// The step's `skills:`, in declaration order.
+    pub skills: Vec<String>,
+}
+
+/// What a running step runs: an agent on a model, or a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// An agent step's `model:` and `effort:`. A blank effort is the
+    /// explicit form of none — see [`crate::pipeline::Step::effort`] — so it
+    /// is `None` here, never `Some("")`.
+    Agent {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// A command step's `run:`, verbatim — a block scalar keeps its line
+    /// breaks, which the panel folds onto one line when it draws it.
+    Command(String),
+}
+
+/// The panel under the task table that describes the task the `▸` cursor is
+/// on, named by `name` — [`Row::name`], so it reads as the TASK column does.
 ///
-/// A frame is drawn by clearing the screen and printing over it, which holds
-/// only while the frame fits on that screen. One line too many and the
-/// terminal scrolls to make room, and what scrolls off the top is in the
-/// scrollback for good — so a board that looks right at the bottom of the pane
-/// has been stacking a fresh lockup behind itself, one per pass, for as long
-/// as it has been running.
+/// Drawn in an open bracket, a rounded corner, a rail down its left edge and
+/// a short closing corner, with the right side left open: the board's popups
+/// are full boxes — see [`boxed`] — and a panel drawn the same way would read
+/// as one of them. The bracket and the label are dim and only the name is
+/// bold, so the eye lands on which task it is.
 ///
-/// The ticker is what gives first. The lockup is fixed and the footer is one
-/// line per agent profile, and the board's task table scrolls rather than
-/// give up its cursor's row — see [`table_window`] — so the ticker is drawn
-/// only when the whole table fits, in the rows the table leaves. Its oldest
-/// arrival is the line nobody is reading.
-pub(super) fn ticker(recent: &VecDeque<RecentEvent>, pane: usize, rows: usize) -> String {
-    // Two of the rows go to the blank line and the `RECENT` heading. Anything
-    // less than three of them cannot show an arrival under that heading, and
-    // a heading over nothing is worth less than the row it would cost.
-    if recent.is_empty() || rows < 3 {
-        return String::new();
+/// The field lines read `details`. With none, every field reads a dash:
+/// only a snapshot a test builds by hand has a row with nothing read for it.
+/// Opens on a blank row, like the footer's rule, so the bracket does not
+/// sit flush on the table's last line. Drawn whole or not at all: the frame
+/// scrolls the table to keep every line of it, and leaves it off only when
+/// the rows left could no longer hold the cursor's row and the table's
+/// marker — see `paint_at` in [`super`].
+pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize) -> String {
+    let opening = format!("╭─ {PANEL_LABEL} · ");
+    // Cut to the pane, less the one leading column and the opening before
+    // it, so a long name ends in `…` rather than wrapping onto the rail.
+    let name = clip(name, pane.saturating_sub(1 + opening.chars().count()));
+    let width = PANEL_FIELDS.iter().map(|f| f.len()).max().unwrap_or(0) + 2;
+    let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{name}{RESET}\n");
+    // The same cut for a value, less the rail, its two spaces and the
+    // names' column: a long command line ends in `…` rather than wrapping.
+    let room = pane.saturating_sub(1 + 1 + 2 + width);
+    for (field, value) in panel_fields(details) {
+        let value = match value {
+            Some(value) => clip(&value, room),
+            None => format!("{DIM}{NOTHING}{RESET}"),
+        };
+        block.push_str(&format!(" {DIM}│{RESET}  {field:<width$}{value}\n"));
     }
-
-    // `recent` keeps the oldest move first; the newest is drawn on top, so
-    // the rows a short pane cannot hold come off the bottom of the block.
-    let shown = (rows - 2).min(recent.len());
-    let events: Vec<&RecentEvent> = recent.iter().rev().take(shown).collect();
-
-    // The name column sized to the rows about to be drawn, not to a fixed
-    // guess: a task name has no longest value to fix it at, and the block is
-    // redrawn whole on every move, so its lines always line up with one
-    // another even as the sentences after the names move.
-    let name_width = events
-        .iter()
-        .map(|event| event.name().chars().count())
-        .max()
-        .unwrap_or(0);
-
-    let mut block = format!("\n {DIM}RECENT{RESET}\n");
-    for event in events {
-        let RecentEvent::Arrival { at, change, .. } = event;
-        let plain = recent_line(at, event.name(), name_width, &sentence(change));
-        // Cut to the pane, less the one leading column, so a sentence too
-        // long for it ends in `…` rather than wrapping onto the next row.
-        let plain = clip(&plain, pane.saturating_sub(1));
-        block.push_str(&format!(" {DIM}{plain}{RESET}\n"));
-    }
+    block.push_str(&format!(" {DIM}╰─{RESET}\n"));
     block
 }
 
-/// One RECENT line before it is clipped and dimmed: the time, the task's
-/// [`RecentEvent::name`] padded to `name_width`, then the sentence. Apart
-/// from [`ticker`] so a test can lay out a sentence [`sentence`] does not
-/// draw yet against the same columns.
-fn recent_line(at: &str, name: &str, name_width: usize, sentence: &str) -> String {
-    format!("{at}{GUTTER}{name:<name_width$}{GUTTER}{sentence}")
+/// `command` on one line, for a field line that has one row to hold it.
+///
+/// A `run: |` block scalar is a script of several lines, and nothing refuses
+/// one. Drawn as it is, its second line would land under the rail with no
+/// `│` and push the bracket's close down a row. Its non-blank lines are
+/// joined with `; `, the shell's own separator for commands on one line.
+fn one_line(command: &str) -> String {
+    command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
-/// The sentence a RECENT line says about one move. Every word the ticker
-/// prints about a move is written here and nowhere else, so two kinds of
-/// move can never drift into two phrasings of the same thing. Each sentence
-/// names what happened on which step first and where the task went last,
-/// as `moved to <step>`, then the cause in brackets when there is one. A
-/// failed hook is the one exception: the task's STEP stays where the hook
-/// stopped it, so the sentence names the hook and why it failed instead.
-pub(crate) fn sentence(change: &Move) -> String {
-    use crate::pipeline::PAUSED;
-
-    let (said, cause) = match change {
-        Move::Started { to } => (format!("started, moved to {to}"), None),
-        Move::Passed { from, to, cause } => {
-            (format!("passed {from}, moved to {to}"), cause.as_ref())
-        }
-        Move::Failed { from, to, cause } => {
-            (format!("failed {from}, moved to {to}"), cause.as_ref())
-        }
-        Move::Skipped { from, to, cause } => {
-            (format!("skipped {from}, moved to {to}"), cause.as_ref())
-        }
-        Move::Reported {
-            what,
-            from,
-            to,
-            cause,
-        } => {
-            let what = match what {
-                Reported::Block => "block",
-                Reported::Pause => "pause",
-            };
-            (
-                format!("reported a {what} on {from}, moved to {to}"),
-                cause.as_ref(),
-            )
-        }
-        Move::CouldNotLaunch { from, to, cause } => (
-            format!("could not launch {from}, moved to {to}"),
-            cause.as_ref(),
-        ),
-        Move::Stopped {
-            from: Some(from),
-            cause,
-        } => (
-            format!("stopped on {from}, moved to {PAUSED}"),
-            cause.as_ref(),
-        ),
-        Move::Stopped { from: None, cause } => (
-            format!("stopped before starting, moved to {PAUSED}"),
-            cause.as_ref(),
-        ),
-        Move::Escalated { from, to } => (
-            format!("stopped on {from}, moved to {to}"),
-            Some(&Cause::Escalated),
-        ),
-        Move::HookFailed {
-            passed,
-            event,
-            reason,
-        } => {
-            let passed = passed
-                .as_ref()
-                .map(|step| format!("passed {step}, "))
-                .unwrap_or_default();
-            let hook = event
-                .as_ref()
-                .map(|event| format!("{event} hook failed"))
-                .unwrap_or_else(|| "hook failed".to_string());
-            let why = reason
-                .as_ref()
-                .map(|reason| format!(": {reason}"))
-                .unwrap_or_default();
-            (format!("{passed}{hook}{why}"), None)
-        }
-        Move::HookSkipped { event, to: None } => (format!("skipped {event} hook, archived"), None),
-        Move::HookSkipped {
-            event,
-            to: Some(to),
-        } => (format!("skipped {event} hook, moved to {to}"), None),
-        Move::Resumed { to } => (format!("resumed, moved to {to}"), None),
-        Move::Unblocked { to, by_lane: false } => (format!("unblocked, moved to {to}"), None),
-        Move::Unblocked { to, by_lane: true } => {
-            (format!("unblocked by its lane, moved to {to}"), None)
-        }
-        Move::Left { from, to } => (format!("left {from}, moved to {to}"), None),
+/// The panel's field lines as name and value, in [`PANEL_FIELDS`]' order.
+/// `None` is a value the panel draws as a dim dash.
+fn panel_fields(details: Option<&TaskDetails>) -> [(&'static str, Option<String>); 5] {
+    let [pipeline, model, skills, stops, complexity] = PANEL_FIELDS;
+    let Some(details) = details else {
+        return [
+            (pipeline, None),
+            (model, None),
+            (skills, None),
+            (stops, None),
+            (complexity, None),
+        ];
     };
-    match cause {
-        Some(cause) => format!("{said} ({})", cause.words()),
-        None => said,
-    }
+    let named = match &details.version {
+        Some(version) => format!("{} {version}", details.pipeline),
+        None => details.pipeline.clone(),
+    };
+    let (model, runs) = match details.step.as_ref().map(|step| &step.runs) {
+        Some(Runs::Command(command)) => ("run", Some(one_line(command))),
+        Some(Runs::Agent {
+            model: Some(m),
+            effort: Some(e),
+        }) => (model, Some(format!("{m} · effort {e}"))),
+        Some(Runs::Agent {
+            model: Some(m),
+            effort: None,
+        }) => (model, Some(m.clone())),
+        // An agent step with no `model:` loads, but its launch is refused,
+        // so nothing can be running it: the line says nothing rather than
+        // inventing a model.
+        Some(Runs::Agent { model: None, .. }) | None => (model, None),
+    };
+    let skilled = details
+        .step
+        .as_ref()
+        .filter(|step| !step.skills.is_empty())
+        .map(|step| step.skills.join(", "));
+    [
+        (pipeline, Some(named)),
+        (model, runs),
+        (skills, skilled),
+        (
+            stops,
+            details
+                .stops
+                .map(|stops| format!("blocked {}× · paused {}×", stops.blocked, stops.paused)),
+        ),
+        (complexity, details.complexity.map(|n| format!("{n} / 100"))),
+    ]
 }
 
 /// `frame` cut to the rows a pane of `height` can hold without scrolling.
 ///
-/// The backstop under [`ticker`] and [`table_window`], for the frame that
-/// does not fit even with an empty ticker and a table of no rows: a pane
-/// shorter than the lockup, the footer and the key line together. Something
-/// has to go, and it is the bottom — what the run is doing outranks what it
-/// has spent.
+/// The backstop under [`table_window`], for the frame that does not fit
+/// even with no task panel and a table of no rows: a pane shorter than the
+/// lockup, the footer and the key line together. Something has to go, and
+/// it is the bottom — what the run is doing outranks what it has spent.
 ///
 /// One row is held back because every line here ends in a newline, the last
 /// one included: a frame filling the pane exactly would park the cursor one
@@ -5429,38 +5390,10 @@ mod tests {
         assert_eq!(human_secs(3840), "1h 04m");
     }
 
-    /// The ticker is the section that gives when the pane is short, and what
-    /// it gives up is the oldest line — the newest arrival is the one
-    /// somebody leaning in to read the board is looking for.
-    #[test]
-    fn the_ticker_drops_its_oldest_lines_to_fit_the_rows_it_has() {
-        let recent = arrivals(6);
-
-        // Six rows: the blank, the heading, and four of the six arrivals.
-        let block = strip(&ticker(&recent, 120, 6));
-        assert_eq!(block.lines().filter(|l| l.contains("note")).count(), 4);
-        assert!(block.contains("note 5"), "{block}");
-        assert!(block.contains("note 2"), "{block}");
-        assert!(!block.contains("note 1"), "{block}");
-
-        // Given more rows than it has arrivals, it stops at the arrivals.
-        let block = strip(&ticker(&recent, 120, 40));
-        assert_eq!(block.lines().filter(|l| l.contains("note")).count(), 6);
-    }
-
-    /// A heading with nothing under it is worth less than the row it costs,
-    /// and the row goes to the board above instead.
-    #[test]
-    fn a_pane_with_no_room_for_an_arrival_gets_no_ticker_at_all() {
-        assert_eq!(ticker(&arrivals(3), 120, 2), "");
-        assert_eq!(ticker(&arrivals(3), 120, 0), "");
-        assert_eq!(ticker(&VecDeque::new(), 120, 20), "");
-    }
-
-    /// The backstop: even an empty ticker cannot save a frame from a pane
-    /// shorter than the board itself, and a frame that overflows scrolls the
-    /// top of itself into the scrollback for good. The bottom is what goes,
-    /// and a row is held back for the cursor.
+    /// The backstop: leaving off the task panel cannot save a frame from a
+    /// pane shorter than the board itself, and a frame that overflows
+    /// scrolls the top of itself into the scrollback for good. The bottom is
+    /// what goes, and a row is held back for the cursor.
     #[test]
     fn a_frame_taller_than_the_pane_is_cut_at_the_bottom() {
         let frame: String = (0..30).map(|i| format!("line {i}\n")).collect();
@@ -5507,6 +5440,190 @@ mod tests {
         // starts exactly where the cursor-free table put it.
         let restored: String = with_cursor.replace('▸', " ");
         assert_eq!(restored, without_cursor);
+    }
+
+    /// The column `needle` starts in on `line`, counted in characters, so a
+    /// `▌` or a `▹` before it counts as the one column it draws in.
+    fn column_of(line: &str, needle: &str) -> usize {
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {line}"));
+        line[..at].chars().count()
+    }
+
+    /// Two groups, `cart` with a running, a queued and an archived task and
+    /// `checkout` with one running task.
+    fn cart_and_checkout() -> Vec<Row> {
+        let task = |id: &str, group: &str, state: State, next: &str| Row {
+            group: Some(group.into()),
+            state,
+            next: next.into(),
+            ..row(id)
+        };
+        vec![
+            Row {
+                pipeline: "impl".into(),
+                stage: "document".into(),
+                ctx: Some(4),
+                out: Some(1_000),
+                ..task("cart-totals", "cart", State::Running, "→ test")
+            },
+            task(
+                "cart-discounts",
+                "cart",
+                State::Queued,
+                "waiting on: cart-totals",
+            ),
+            task("cart-empty-state", "cart", State::Done, ""),
+            task("auth-verify", "checkout", State::Running, "→ test"),
+        ]
+    }
+
+    /// A collapsed group draws one row: `▌<group>`, the bar and
+    /// `<archived>/<all>` in TASK, with its `▌` in the column an open band's
+    /// is and `▹` in the margin before it, and its lead task's own cells
+    /// under the header's columns, its name at the front of NEXT. No task
+    /// row of the group, no total line and no `after <group>` is drawn, and
+    /// `queue list`, which passes no collapsed groups, still prints every
+    /// row.
+    #[test]
+    fn a_collapsed_group_draws_one_row_in_the_tables_own_columns() {
+        let rows = cart_and_checkout();
+        let collapsed = BTreeSet::from(["cart".to_string()]);
+        let (table, layout) =
+            table_laid_out(&rows, Style::board(200), &BTreeMap::new(), None, &collapsed);
+        let table = strip(&table);
+        let lines: Vec<&str> = table.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains("▌cart"))
+            .expect("the collapsed row is drawn");
+        let folded = lines[at];
+        assert!(folded.starts_with("▹▌cart  ██░░░░ 1/3 "), "{folded}");
+        let band = lines
+            .iter()
+            .find(|line| line.contains("▌checkout"))
+            .expect("the open group keeps its band");
+        assert_eq!(column_of(folded, "▌"), column_of(band, "▌"));
+        let header = lines[0];
+        assert_eq!(column_of(folded, "impl"), column_of(header, "PIPELINE"));
+        assert_eq!(column_of(folded, "document"), column_of(header, "STEP"));
+        assert_eq!(column_of(folded, "● running"), column_of(header, "STATE"));
+        assert!(folded.contains(" 4% "), "{folded}");
+        assert!(folded.ends_with("cart-totals → test"), "{folded}");
+        assert_eq!(column_of(folded, "cart-totals"), column_of(header, "NEXT"));
+        assert!(!table.contains("cart-discounts"), "{table}");
+        assert!(!table.contains("cart-empty-state"), "{table}");
+        assert_eq!(lines[at + 1], "", "no total line closes the group");
+        // Every one of the group's tasks is noted on the one row.
+        assert_eq!(layout.tasks[..3], [at, at, at]);
+        assert_eq!(layout.bands[..3], [None, None, None]);
+
+        let cursored = strip(
+            &table_laid_out(
+                &rows,
+                Style::board(200),
+                &BTreeMap::new(),
+                Some("cart-discounts"),
+                &collapsed,
+            )
+            .0,
+        );
+        assert!(
+            cursored.lines().any(|line| line.starts_with("▸▌cart")),
+            "{cursored}"
+        );
+
+        let listed = plain_table(&rows);
+        for row in &rows {
+            assert!(listed.contains(&row.id), "{listed}");
+        }
+    }
+
+    /// The lead task is a task waiting on a person, then a running one, then
+    /// the first queued one, ties going by the group's own order. A silent
+    /// or starting lane ranks as running, and any other live task still
+    /// leads before an archived one.
+    #[test]
+    fn the_lead_task_waits_on_a_person_then_runs_then_queues() {
+        let task = |id: &str, state: State| Row { state, ..row(id) };
+        let lead = |rows: &[Row]| lead_task(rows).map(|row| row.id.clone());
+        let everything = [
+            task("queued", State::Queued),
+            task("running", State::Running),
+            task("paused", State::Paused),
+            task("blocked", State::Blocked),
+        ];
+        assert_eq!(lead(&everything).as_deref(), Some("paused"));
+        for stop in [State::Blocked, State::HookFailed, State::Prompt] {
+            let rows = [task("running", State::Running), task("stop", stop)];
+            assert_eq!(lead(&rows).as_deref(), Some("stop"), "{}", stop.word());
+        }
+        let rows = [
+            task("queued", State::Queued),
+            task("running", State::Running),
+        ];
+        assert_eq!(lead(&rows).as_deref(), Some("running"));
+        // A silent or starting lane is up too, so it ranks with a running one.
+        for up in [State::Silent, State::Starting] {
+            let rows = [task("queued", State::Queued), task("up", up)];
+            assert_eq!(lead(&rows).as_deref(), Some("up"), "{}", up.word());
+        }
+        // Any live task leads before an archived one, whatever the order.
+        for live in [State::Waiting, State::Held, State::Finished, State::Unknown] {
+            let rows = [task("done", State::Done), task("live", live)];
+            assert_eq!(lead(&rows).as_deref(), Some("live"), "{}", live.word());
+        }
+        let rows = [
+            task("done", State::Done),
+            task("first", State::Queued),
+            task("second", State::Queued),
+        ];
+        assert_eq!(lead(&rows).as_deref(), Some("first"));
+        assert_eq!(lead(&[]), None);
+    }
+
+    /// A collapsed group's TASK text wider than every task name widens TASK
+    /// to fit it, and on a narrow pane it clips the way a task name does
+    /// rather than wrapping the row.
+    #[test]
+    fn a_long_collapsed_group_widens_task_and_clips_on_a_narrow_pane() {
+        let group = "a-group-named-at-great-length";
+        let rows = vec![Row {
+            group: Some(group.into()),
+            ..row("short")
+        }];
+        let collapsed = BTreeSet::from([group.to_string()]);
+        let draw = |pane: usize| {
+            strip(
+                &table_laid_out(
+                    &rows,
+                    Style::board(pane),
+                    &BTreeMap::new(),
+                    None,
+                    &collapsed,
+                )
+                .0,
+            )
+        };
+
+        let wide = draw(200);
+        let header = wide.lines().next().unwrap();
+        let folded = wide.lines().find(|line| line.contains('▌')).unwrap();
+        let text = format!("▌{group}  ░░░░░░ 0/1");
+        assert!(folded.contains(&text), "{folded}");
+        assert!(
+            column_of(folded, &text) + text.chars().count() < column_of(header, "PIPELINE"),
+            "{wide}"
+        );
+
+        let narrow = draw(40);
+        for line in narrow.lines() {
+            assert!(line.chars().count() <= 40, "{line:?}");
+        }
+        let folded = narrow.lines().find(|line| line.contains('▌')).unwrap();
+        assert!(folded.starts_with("▹▌a-"), "{folded}");
+        assert!(folded.contains('…'), "{folded}");
     }
 
     /// `restart_confirm_panel` draws the board's restart mockup row for row,
@@ -5996,250 +6113,205 @@ mod tests {
         );
     }
 
-    /// A finished task's line — built by `finished_event` from the archive,
-    /// not by `arrival_event`, since the queue no longer holds the task.
+    /// The panel opens on a blank row and a dim label naming the task in
+    /// bold, runs a dim rail down the left of every field line, and closes
+    /// on a dim corner with the right side left open.
     #[test]
-    fn a_finished_task_reads_passed_its_last_step_moved_to_done() {
+    fn the_task_panel_is_a_dim_open_bracket_around_a_bold_name() {
+        let drawn = task_panel("cart-totals", None, 140);
+        let lines: Vec<&str> = drawn.lines().collect();
+        assert_eq!(lines.len(), 8, "{drawn}");
+        assert_eq!(lines[0], "");
         assert_eq!(
-            sentence(&Move::Passed {
-                from: "handover".into(),
-                to: crate::pipeline::DONE.into(),
-                cause: None,
+            lines[1],
+            format!(" {DIM}╭─ details current selected task · {RESET}{BOLD}cart-totals{RESET}")
+        );
+        for line in &lines[2..7] {
+            assert!(line.starts_with(&format!(" {DIM}│{RESET}  ")), "{line:?}");
+        }
+        assert_eq!(lines[7], format!(" {DIM}╰─{RESET}"));
+        assert_eq!(
+            strip(&drawn),
+            "\n ╭─ details current selected task · cart-totals\n \
+             │  pipeline    —\n \
+             │  model       —\n \
+             │  skills      —\n \
+             │  stops       —\n \
+             │  complexity  —\n \
+             ╰─\n"
+        );
+    }
+
+    /// The details of a running review step: the pipeline and its version,
+    /// the model and its effort, no skills, both stops and a complexity.
+    fn reviewing() -> TaskDetails {
+        TaskDetails {
+            pipeline: "impl_ui".into(),
+            version: Some("1.3".into()),
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("claude-opus-5-5".into()),
+                    effort: Some("high".into()),
+                },
+                skills: Vec::new(),
             }),
-            "passed handover, moved to done"
-        );
+            stops: Some(Stops {
+                blocked: 1,
+                paused: 1,
+            }),
+            complexity: Some(38),
+            planned: false,
+        }
     }
 
-    /// The table under "Recent moves" in `docs/dispatcher.md` lists the
-    /// sentences `sentence` writes. Each row's sentence, with `<step>` left as
-    /// it is written there, must be one `sentence` produces from
-    /// some move, so a reworded sentence or a stale row fails here.
-    #[test]
-    fn every_sentence_in_the_dispatcher_doc_is_one_sentence_writes() {
-        let doc = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/dispatcher.md"),
-        )
-        .unwrap();
-        let section = doc
-            .split("### Recent moves")
-            .nth(1)
-            .and_then(|rest| rest.split("\n### ").next())
-            .expect("docs/dispatcher.md has a `### Recent moves` section");
-        let documented: Vec<&str> = section
+    /// The panel's field lines alone, colour taken out.
+    fn fields(details: &TaskDetails, pane: usize) -> Vec<String> {
+        strip(&task_panel("eval-keep-rows", Some(details), pane))
             .lines()
-            .filter(|line| line.starts_with("| `"))
-            .map(|line| line[3..].split('`').next().unwrap())
-            .collect();
-        // Without this, a changed row marker or section heading would leave
-        // `documented` empty and the loop below would pass having checked
-        // nothing. It does not check the table is complete.
-        assert!(
-            !documented.is_empty(),
-            "found no Recent moves table rows to check"
-        );
-
-        let causes = [
-            None,
-            Some(Cause::Gate),
-            Some(Cause::Scheduled),
-            Some(Cause::Manually),
-            Some(Cause::DispatchingStopped),
-            Some(Cause::Escalated),
-            Some(Cause::BranchMissing("<name>".into())),
-            Some(Cause::LoopLimit("<step>".into())),
-            Some(Cause::Attempts(3)),
-            Some(Cause::LaneDiedAtLaunch),
-            Some(Cause::UncommittedWork),
-        ];
-        let mut written = std::collections::BTreeSet::new();
-        for from in ["<step>", "blocked"] {
-            for to in ["<step>", "paused", "blocked", "done"] {
-                let (f, t) = (from.to_string(), to.to_string());
-                for cause in &causes {
-                    for change in [
-                        Move::Passed {
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::Failed {
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::Skipped {
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::Reported {
-                            what: Reported::Block,
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::Reported {
-                            what: Reported::Pause,
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::CouldNotLaunch {
-                            from: f.clone(),
-                            to: t.clone(),
-                            cause: cause.clone(),
-                        },
-                        Move::Stopped {
-                            from: Some(f.clone()),
-                            cause: cause.clone(),
-                        },
-                        Move::Stopped {
-                            from: None,
-                            cause: cause.clone(),
-                        },
-                    ] {
-                        written.insert(sentence(&change));
-                    }
-                }
-                written.insert(sentence(&Move::Escalated {
-                    from: f.clone(),
-                    to: t.clone(),
-                }));
-                written.insert(sentence(&Move::Left { from: f, to: t }));
-            }
-        }
-        for to in ["<step>", "done", "queued"] {
-            let t = to.to_string();
-            written.insert(sentence(&Move::Started { to: t.clone() }));
-            written.insert(sentence(&Move::Resumed { to: t.clone() }));
-            written.insert(sentence(&Move::Unblocked {
-                to: t.clone(),
-                by_lane: false,
-            }));
-            written.insert(sentence(&Move::Unblocked {
-                to: t,
-                by_lane: true,
-            }));
-        }
-        for passed in [Some("<step>".to_string()), None] {
-            for event in ["<event>", "queued", "started", "done"] {
-                written.insert(sentence(&Move::HookFailed {
-                    passed: passed.clone(),
-                    event: Some(event.to_string()),
-                    reason: Some("<reason>".to_string()),
-                }));
-            }
-        }
-        for event in ["<event>", "queued", "started", "done"] {
-            for to in [None, Some("<step>".to_string())] {
-                written.insert(sentence(&Move::HookSkipped {
-                    event: event.to_string(),
-                    to,
-                }));
-            }
-        }
-
-        for row in documented {
-            assert!(
-                written.contains(row),
-                "docs/dispatcher.md lists `{row}`, which `sentence` never writes"
-            );
-        }
+            .skip(2)
+            .take(5)
+            .map(str::to_string)
+            .collect()
     }
 
-    /// A line is the time, the id and the sentence, and nothing else: no
-    /// verdict glyph, no position fraction, and no colour but the dim the
-    /// whole line is drawn in.
+    /// A running agent step names its pipeline and version, its model and
+    /// effort, its skills or a dash, the task's stops and its complexity.
     #[test]
-    fn a_recent_line_is_time_id_and_sentence_all_dim() {
-        let recent = VecDeque::from([RecentEvent::Arrival {
-            at: "09:41".into(),
-            id: "board-tabs".into(),
-            routine: None,
-            change: Move::Passed {
-                from: "review-spec".into(),
-                to: "review-code".into(),
-                cause: None,
-            },
-        }]);
-        let raw = ticker(&recent, 120, 5);
+    fn a_running_step_fills_every_field_line() {
         assert_eq!(
-            raw,
-            format!(
-                "\n {DIM}RECENT{RESET}\n {DIM}09:41   board-tabs   passed review-spec, moved to review-code{RESET}\n"
-            )
+            fields(&reviewing(), 140),
+            [
+                " │  pipeline    impl_ui 1.3",
+                " │  model       claude-opus-5-5 · effort high",
+                " │  skills      —",
+                " │  stops       blocked 1× · paused 1×",
+                " │  complexity  38 / 100",
+            ]
         );
-    }
-
-    /// The newest move is drawn on top and the times read downward from it.
-    /// Ids are padded to the longest one on screen, so every sentence
-    /// starts in the same column.
-    #[test]
-    fn the_newest_line_is_on_top_and_ids_pad_to_the_longest() {
-        let recent = VecDeque::from([
-            RecentEvent::Arrival {
-                at: "09:02".into(),
-                id: "auth-retry".into(),
-                routine: None,
-                change: Move::Started {
-                    to: "implement".into(),
-                },
-            },
-            RecentEvent::Arrival {
-                at: "10:05".into(),
-                id: "lane-boot".into(),
-                routine: None,
-                change: Move::Failed {
-                    from: "review-code".into(),
-                    to: "fix-code-review".into(),
-                    cause: None,
-                },
-            },
-        ]);
-        let block = strip(&ticker(&recent, 120, 5));
+        let skilled = TaskDetails {
+            step: Some(RunningStep {
+                skills: vec!["code-review".into(), "spoolway-doctor".into()],
+                ..reviewing().step.unwrap()
+            }),
+            ..reviewing()
+        };
         assert_eq!(
-            block,
-            "\n RECENT\n \
-             10:05   lane-boot    failed review-code, moved to fix-code-review\n \
-             09:02   auth-retry   started, moved to implement\n"
+            fields(&skilled, 140)[2],
+            " │  skills      code-review, spoolway-doctor"
         );
     }
 
-    /// The longest sentence the full catalogue of moves can say, with a
-    /// 12-character id, still fits a 100-column pane, leading column and
-    /// all.
+    /// A step that sets no effort reads its model alone, with no dangling
+    /// `· effort`.
     #[test]
-    fn the_longest_sentence_with_a_twelve_character_id_fits_100_columns() {
-        let longest = "failed review-code, moved to blocked (loop limit on fix-code-review)";
-        let line = format!(" {}", recent_line("14:26", "twelve-chars", 12, longest));
+    fn a_step_with_no_effort_reads_its_model_alone() {
+        let details = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("claude-haiku-5-5".into()),
+                    effort: None,
+                },
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        assert_eq!(fields(&details, 140)[1], " │  model       claude-haiku-5-5");
+    }
+
+    /// A command step's second line is `run` and its command, in place of
+    /// `model`, and a command too long for the pane ends in `…`.
+    #[test]
+    fn a_command_step_reads_run_and_its_command() {
+        let gate = |command: &str| TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command(command.into()),
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        assert_eq!(
+            fields(&gate("scripts/gate.sh"), 140)[1],
+            " │  run         scripts/gate.sh"
+        );
+        let long = fields(
+            &gate("cargo test --locked --all-targets -- --nocapture"),
+            40,
+        );
+        assert!(long[1].ends_with('…'), "{long:?}");
+        assert_eq!(long[1].chars().count(), 40, "{long:?}");
+    }
+
+    /// A `run: |` script of several lines is drawn on the one field line, its
+    /// lines joined, so the rail and the bracket's close stay where they are.
+    #[test]
+    fn a_multi_line_command_keeps_to_its_field_line() {
+        let details = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command("set -e\n\ncargo build\n  scripts/gate.sh\n".into()),
+                skills: Vec::new(),
+            }),
+            ..reviewing()
+        };
+        let drawn = strip(&task_panel("cart-totals", Some(&details), 140));
+        assert_eq!(drawn.lines().count(), 8, "{drawn}");
+        assert_eq!(
+            fields(&details, 140)[1],
+            " │  run         set -e; cargo build; scripts/gate.sh"
+        );
+    }
+
+    /// With no lane running, model and skills read a dash and the task's own
+    /// pipeline, stops and complexity still show; a task with no complexity
+    /// reads a dash for it.
+    #[test]
+    fn a_task_with_no_lane_reads_a_dash_for_model_and_skills() {
+        let details = TaskDetails {
+            step: None,
+            stops: Some(Stops {
+                blocked: 0,
+                paused: 1,
+            }),
+            complexity: None,
+            ..reviewing()
+        };
+        let drawn = task_panel("checkout-charge", Some(&details), 140);
         assert!(
-            line.chars().count() <= 100,
-            "{} columns: {line}",
-            line.chars().count()
+            drawn.contains(&format!("model       {DIM}{NOTHING}{RESET}")),
+            "{drawn:?}"
+        );
+        assert_eq!(
+            fields(&details, 140),
+            [
+                " │  pipeline    impl_ui 1.3",
+                " │  model       —",
+                " │  skills      —",
+                " │  stops       blocked 0× · paused 1×",
+                " │  complexity  —",
+            ]
         );
     }
 
-    /// The ticker clips a line too long for the pane — cut to the room the
-    /// frame has left, ending in `…` — rather than letting it wrap.
+    /// A pipeline the board could not resolve is named alone, with no
+    /// version it could not read.
     #[test]
-    fn a_recent_line_too_long_for_the_pane_ends_in_an_ellipsis() {
-        let recent = VecDeque::from([RecentEvent::Arrival {
-            at: "14:22".into(),
-            id: "gate-board".into(),
-            routine: None,
-            change: Move::Passed {
-                from: "implement".into(),
-                to: "review".into(),
-                cause: None,
-            },
-        }]);
-        let drawn = strip(&ticker(&recent, 30, 5));
-        let line = drawn
-            .lines()
-            .find(|l| l.contains("gate-board"))
-            .expect("the line is drawn");
-        assert!(line.trim_end().ends_with('…'), "{line}");
-        assert!(line.chars().count() <= 30, "{line}");
+    fn an_unresolved_pipeline_is_named_without_a_version() {
+        let details = TaskDetails {
+            pipeline: "gone".into(),
+            version: None,
+            step: None,
+            ..reviewing()
+        };
+        assert_eq!(fields(&details, 140)[0], " │  pipeline    gone");
+    }
+
+    /// A name too long for the pane is cut to it, ending in `…`, so the
+    /// label line never wraps onto the rail under it.
+    #[test]
+    fn a_task_name_too_long_for_the_pane_ends_in_an_ellipsis() {
+        let drawn = strip(&task_panel("a-very-long-task-name-indeed", None, 50));
+        let label = drawn.lines().nth(1).expect("the label line is drawn");
+        assert!(label.ends_with('…'), "{label}");
+        assert_eq!(label.chars().count(), 50, "{label}");
     }
 
     /// A table that overflows its rows by a blank row alone has no task out
@@ -6254,6 +6326,7 @@ mod tests {
             Style::board(120),
             &BTreeMap::new(),
             Some("alpha"),
+            &BTreeSet::new(),
         );
         assert_eq!(table.lines().count(), 5, "{table}");
         let shown: Vec<String> = table_window(&table, &layout, Some(0), 3, 120)

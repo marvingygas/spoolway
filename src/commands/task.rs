@@ -55,11 +55,12 @@ const OPTIONAL_KEYS: &[&str] = &[
 /// any of them exist.
 ///
 /// Most of these are overwritten by one of the `front.<field> = ...`
-/// assignments in `parse_submission` — everything but the five quota-park
-/// keys at the end, which have no `Frontmatter` field left to assign: a
-/// task still carrying one of those five is a task file that predates
-/// their retirement, and `RETIRED_PARK_KEYS` (`src/task.rs`) strips it out
-/// of `extra` instead, the same way `Task::parse` drops one already queued.
+/// assignments in `parse_submission` — everything but `hook_skipped` and the
+/// five quota-park keys at the end, which have no `Frontmatter` field left
+/// to assign: a task still carrying one of those six is a task file that
+/// predates their retirement, and `RETIRED_HOOK_KEYS` and
+/// `RETIRED_PARK_KEYS` (`src/task.rs`) strip it out of `extra` instead, the
+/// same way `Task::parse` drops one already queued.
 const IGNORED_KEYS: &[&str] = &[
     "borrowed",
     "last_report",
@@ -81,7 +82,6 @@ const IGNORED_KEYS: &[&str] = &[
     "paused_by",
     "hook_paused",
     "hook_error",
-    "hook_skipped",
     "missing_start_branch",
     "parent_work_tip",
     "launched_at",
@@ -100,6 +100,7 @@ const IGNORED_KEYS: &[&str] = &[
     "parked_until",
     "parked_window",
     "parked_at",
+    "hook_skipped",
 ];
 
 /// What a task does with a key none of the four groups above name.
@@ -257,7 +258,7 @@ const FIELD_SENTENCES: &[(&str, &str)] = &[
     ),
     (
         "complexity",
-        "Experimental: the planner's estimate of how complex this task is, a \
+        "The planner's estimate of how complex this task is, a \
          whole number from 1 to 100, 100 being extremely complex. There is no \
          rubric — weigh the task against the others cut beside it. Copied onto \
          every ledger row the task banks, so `spoolway eval --by task` shows it \
@@ -706,22 +707,19 @@ mod tests {
     }
 
     /// `complexity` is an optional key, and its sentence tells a planner it
-    /// is an experimental estimate on a scale whose top means extremely
-    /// complex. Fails without the key: it is in neither place.
+    /// is an estimate on a scale whose top means extremely complex, and does
+    /// not call it experimental. Fails on the old sentence, which opened with
+    /// "Experimental:".
     #[test]
-    fn the_contract_lists_complexity_as_an_experimental_optional_key() {
+    fn the_contract_lists_complexity_as_an_optional_key() {
         let (repo, _root_guard) = fixture("contract-complexity");
         let contract = build_contract(&repo, &Pipelines::builtin(), &repo.root);
         assert!(contract.keys.optional.contains(&"complexity"));
         let sentence = contract.fields["complexity"];
-        for words in [
-            "Experimental",
-            "estimate",
-            "1 to 100",
-            "100 being extremely complex",
-        ] {
+        for words in ["estimate", "1 to 100", "100 being extremely complex"] {
             assert!(sentence.contains(words), "{words}: {sentence}");
         }
+        assert!(!sentence.contains("xperimental"), "{sentence}");
     }
 
     /// `task contract --from` refuses an out-of-range `complexity:` in the

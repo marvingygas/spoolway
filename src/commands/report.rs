@@ -2929,9 +2929,6 @@ pub(crate) fn skip_hook_quietly(
         SkipThen::Archive { .. } => task.set_stage(crate::pipeline::DONE, Some(&line)),
         SkipThen::Start { .. } => task.set_stage_unbanked(crate::pipeline::QUEUED, &line),
     }
-    // Written after the move, which clears any earlier mark. The board's
-    // RECENT line reads it to say `skipped <event> hook`; nothing routes on it.
-    task.front.hook_skipped = Some(event.clone());
     if !crate::dispatch::persist_task(repo, &mut task, &mut seen)? {
         // A change landed between the check above and this write. The task
         // is not on the stage the record was made for, so take it back:
