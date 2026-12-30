@@ -228,9 +228,10 @@ has "and proceeds without anybody there to answer" \
 gate_run
 has "dispatch prints the warnings screen's own heading with no tty to ask" \
   "before this run starts" "$GATE_LOG"
-has "and doctor's own unattended note the mockup draws" \
-  "unattended has no ceiling: set unattended.max_output_tokens or unattended.max_cost_usd" \
-  "$GATE_LOG"
+has "and doctor's own no-ceiling note" \
+  "unattended has no ceiling: set unattended.max_output_tokens or" "$GATE_LOG"
+has "wrapped onto a second line at the screen's width" \
+  "  unattended.max_cost_usd" "$GATE_LOG"
 has "and proceeds without anybody there to answer, same as the overrides gate beside it" \
   "$PAST_THE_GATES" "$GATE_LOG"
 
