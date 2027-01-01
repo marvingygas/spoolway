@@ -584,10 +584,10 @@ The fields sit in two columns, so the panel takes five lines and leaves the rest
 `stops` and `complexity` sit in the right column, beside `pipeline` and `model`. A value too long
 for its column ends in `…`.
 
-Both columns need 77 columns for the board. `spoolway dispatch` gets the whole pane, so it needs a
-pane 77 columns wide. The dispatch tab of bare `spoolway` draws the board in a box with a margin on
-each side, which take four columns, so it needs a pane 81 columns wide. On a narrower pane the
-panel draws one field to a line, in seven lines:
+The two columns need a board 77 columns wide. `spoolway dispatch` gives the board the whole pane,
+so it needs a pane 77 columns wide. The dispatch tab of bare `spoolway` draws the board in a box
+with a margin on each side, which take four columns, so it needs a pane 81 columns wide. On a
+narrower pane the panel draws one field to a line, in seven lines:
 
 ```
  ╭─ details current selected task · cart-totals
