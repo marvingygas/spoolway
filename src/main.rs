@@ -337,11 +337,10 @@ fn run() -> Result<()> {
             // A lane that changed into the main checkout is not in its
             // worktree, so the folder check inside the command lets it
             // through. The environment still says it is a lane.
-            commands::refuse_from_lane(
-                &repo,
+            repo.refuse_tracked_lane_env(
                 &commands::CONFIG_SET,
                 std::env::var(commands::TASK_ENV).is_ok(),
-                None,
+                "config",
             )?;
             commands::config_set(&repo, key, value)
         }
@@ -374,11 +373,10 @@ fn run() -> Result<()> {
             let repo = Repo::discover(&cwd)?;
             // Same as `config set`: the person's private layer is written
             // from wherever the lane stands.
-            commands::refuse_from_lane(
-                &repo,
+            repo.refuse_lane_env(
                 &commands::CONFIG_OVERRIDE,
                 std::env::var(commands::TASK_ENV).is_ok(),
-                None,
+                "the overrides layer",
             )?;
             commands::config_override_set(&repo, set)
         }
@@ -725,11 +723,10 @@ fn run() -> Result<()> {
                 Command::Override(OverrideCommand::Drop(args)) => {
                     // Same as `config set`: a lane in the main checkout
                     // passes the folder check inside the command.
-                    commands::refuse_from_lane(
-                        &repo,
+                    repo.refuse_lane_env(
                         &commands::OVERRIDE_DROP,
                         std::env::var(commands::TASK_ENV).is_ok(),
-                        None,
+                        "the overrides layer",
                     )?;
                     commands::override_drop(&repo, args.target.as_deref(), args.key.as_deref())
                 }

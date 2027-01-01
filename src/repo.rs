@@ -1834,12 +1834,7 @@ impl Repo {
         if self.in_lane_worktree() {
             // No `-C` line here: a lane that read one might run it and write
             // the main checkout's setup while its task is still running.
-            bail!(
-                "the dispatcher reads the project's {reads}, not this worktree's.\n  \
-                 a lane does not change the project's setup. write the\n  \
-                 setting you wanted into your report, and a person\n  \
-                 will make the change."
-            );
+            bail!("{}", tracked_lane_refusal(reads));
         }
         // While the main checkout's setup is a `source` folder, a command run
         // in the main checkout may be refused (`pipeline promote` is). The
@@ -1969,7 +1964,24 @@ impl Repo {
         command: &crate::commands::LaneRefusal,
         owner: &str,
     ) -> Result<()> {
-        if self.in_lane_worktree() {
+        self.refuse_lane_env(command, self.in_lane_worktree(), owner)
+    }
+
+    /// [`Repo::refuse_in_lane`] for a caller that knows the command runs in
+    /// a lane from its environment, whatever folder it stands in.
+    ///
+    /// `in_lane` is read from `SPOOLWAY_TASK` once at the CLI boundary, as
+    /// [`crate::commands::refuse_from_lane`]'s callers do. A lane that
+    /// changed into the main checkout is outside every worktree, so the folder
+    /// check alone lets it write the person's layer. The refusal reads as it
+    /// does in the worktree, so the lane is told the same thing anywhere.
+    pub fn refuse_lane_env(
+        &self,
+        command: &crate::commands::LaneRefusal,
+        in_lane: bool,
+        owner: &str,
+    ) -> Result<()> {
+        if in_lane {
             crate::commands::note_lane_refused(
                 self,
                 &command.spoken(),
@@ -1983,6 +1995,30 @@ impl Repo {
                  change you wanted into your report, and a person\n  \
                  will make the change."
             );
+        }
+        Ok(())
+    }
+
+    /// [`Repo::tracked_write_root`]'s refusal for a lane, for a caller that
+    /// knows the command runs in one from its environment and not from its
+    /// folder. `reads` is what the dispatcher reads, as there. The refusal
+    /// is written to the problem log under `command`'s name, which the
+    /// folder-based one is not.
+    pub fn refuse_tracked_lane_env(
+        &self,
+        command: &crate::commands::LaneRefusal,
+        in_lane: bool,
+        reads: &str,
+    ) -> Result<()> {
+        if in_lane {
+            crate::commands::note_lane_refused(
+                self,
+                &command.spoken(),
+                &format!("the dispatcher reads the project's {reads}, not this worktree's"),
+                None,
+                None,
+            );
+            bail!("{}", tracked_lane_refusal(reads));
         }
         Ok(())
     }
@@ -5386,6 +5422,18 @@ pub(crate) fn refuse_init_in_lane(start: &Path, project: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What a lane is told when it asks to write the tracked setup. It has no
+/// `-C` line: a lane that read one might run it and write the main checkout's
+/// setup while its task is still running.
+fn tracked_lane_refusal(reads: &str) -> String {
+    format!(
+        "the dispatcher reads the project's {reads}, not this worktree's.\n  \
+         a lane does not change the project's setup. write the\n  \
+         setting you wanted into your report, and a person\n  \
+         will make the change."
+    )
 }
 
 /// Whether `start` sits under the worktree folder of the project home `home`.

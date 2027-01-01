@@ -517,13 +517,13 @@ cp "$TRACKED_CONFIG" "$LIVE/config.beforelane"
 cp "$CONFIG_LAYER" "$LIVE/layer.beforelane"
 lane_refused_before=$(grep -c "lane.refused-command" "$LANE_LOG" 2>/dev/null || true)
 refuses "a lane in the main checkout cannot override a config key" \
-  "lane" \
+  "into your report" \
   env SPOOLWAY_TASK=gate "$SPOOLWAY" config override --set dispatch.visible_lanes=9
 refuses "a lane in the main checkout cannot set a config key" \
-  "lane" \
+  "into your report" \
   env SPOOLWAY_TASK=gate "$SPOOLWAY" config set unattended.max_cost_usd 99
 refuses "a lane in the main checkout cannot drop a key from the person's layer" \
-  "lane" \
+  "into your report" \
   env SPOOLWAY_TASK=gate "$SPOOLWAY" override drop config.toml dispatch.lane_quiet
 works "the tracked config is untouched by the lane" \
   cmp "$TRACKED_CONFIG" "$LIVE/config.beforelane"
