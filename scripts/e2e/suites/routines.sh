@@ -182,8 +182,8 @@ task_doc "$SPOOLWAY_PROJECT_HOME/archive/archived-reuse.md" archived-reuse "$BOD
   "stage: done" \
   "run: r00000000000000ar" \
   "branch: task/archived-reuse" \
-  "base: master" \
-  "starts_from: master" \
+  "base: main" \
+  "starts_from: main" \
   "base_commit: 0000000000000000000000000000000000000000" \
   "worktree_path: /nonexistent/archived-reuse" \
   "workspace_id: wZZ" \
@@ -200,7 +200,7 @@ works "a task an earlier run already stamped still saves as a routine" \
 has "the author's own group survives the reset" "group: archived-reuse" \
   .spoolway/routines/archived-reuse/archived-reuse.md
 has "the group's planned base survives, not the checkout's branch" \
-  "base: master" .spoolway/routines/archived-reuse/archived-reuse.md
+  "base: main" .spoolway/routines/archived-reuse/archived-reuse.md
 lacks "stage: is dropped, not copied verbatim" "stage:" \
   .spoolway/routines/archived-reuse/archived-reuse.md
 lacks "so is the run id the earlier run minted" "run:" \

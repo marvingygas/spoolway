@@ -12172,7 +12172,8 @@ const AUTHORED_FIELDS: &[&str] = &[
     "gate_at",
     // The branch the group was planned on, and the group's own labels and
     // description: dropping them sent a routine or trial arm to whatever
-    // branch the checkout had out, and made an issue hook refuse the routine.
+    // branch the checkout had out and, with an issue hook configured, made
+    // queuing the routine refuse it for having no `group_description:`.
     "base",
     "labels",
     "group_description",
@@ -12467,6 +12468,9 @@ fn begin_trial(
         Err(err) => return outcome("trial refused", format!("{err:#}")),
     };
 
+    // Shared across the arms, so a base several arms name is looked up once.
+    let mut reads = LocalReads::default();
+    let mut asks = OriginAsks::default();
     let mut minted: std::collections::BTreeSet<String> = Default::default();
     let mut claimed: std::collections::BTreeSet<String> = Default::default();
     let mut arms = Vec::with_capacity(group.tasks.len() * ticked.len());
@@ -12527,6 +12531,25 @@ fn begin_trial(
                     return outcome("trial refused", format!("{err:#}"));
                 }
             };
+            // The base the arm ended up with — the source's own `base:`, or
+            // the checkout's branch where it set none — has to exist, as
+            // `queue add` requires. A source archived after its plan branch
+            // was merged and deleted would otherwise write an arm the
+            // dispatcher refuses to start with, which stalls the whole queue.
+            let resolved = arm
+                .front
+                .base
+                .as_deref()
+                .expect("build_trial_arm always resolves a base");
+            if let Err(err) = check_task_base_with(
+                repo,
+                &task.path.display().to_string(),
+                resolved,
+                &mut reads,
+                &mut asks,
+            ) {
+                return outcome("trial refused", format!("{err:#}"));
+            }
             // The skeleton check `queue add` runs. The task was written from
             // its own pipeline's skeleton, which is not the ticked one's, so
             // both are read: a trial of a pending row would otherwise queue an
@@ -24971,7 +24994,7 @@ mod tests {
             .skip
             .insert("default".to_string(), ["implement".to_string()].into());
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         assert!(matches!(mode, Mode::Browsing), "{mode:?}");
 
         assert_eq!(
@@ -25008,13 +25031,46 @@ mod tests {
             .skip
             .insert("default".to_string(), ["implement".to_string()].into());
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         let Mode::Outcome { .. } = &mode else {
             panic!("expected a refusal: {mode:?}");
         };
         let said = format!("{mode:?}");
         assert!(said.contains("the trial skips `implement`"), "{said}");
         assert!(said.contains("untick `implement`"), "{said}");
+        assert_eq!(
+            repo.queue_dir().read_dir().unwrap().count(),
+            0,
+            "a refused trial must write no arm"
+        );
+    }
+
+    /// An arm keeps its source's `base:`, so a source whose planned branch no
+    /// longer exists anywhere is refused up front, naming the source file,
+    /// rather than queuing an arm every dispatcher start would then refuse.
+    /// Fails without `begin_trial`'s base check: the arm is written.
+    #[test]
+    fn a_trial_of_a_source_whose_base_exists_nowhere_writes_nothing() {
+        let (repo, _root_guard) = fixture("screen-trial-dead-base");
+        write_pending(
+            &repo,
+            "solo",
+            &task_text("solo", "group: audits\nbase: plan/deleted\n", BODY),
+        );
+        let groups = listed(&repo);
+        let pipelines = Pipelines::builtin();
+
+        let mut trial = TrialState::new(&pipelines, &groups[0]);
+        trial.ticked.insert("bugfix".to_string());
+        trial.stage = TrialStage::ChooseSkips;
+
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
+        let Mode::Outcome { .. } = &mode else {
+            panic!("expected a refusal: {mode:?}");
+        };
+        let said = format!("{mode:?}");
+        assert!(said.contains("solo.md"), "names the source file: {said}");
+        assert!(said.contains("plan/deleted"), "names the base: {said}");
         assert_eq!(
             repo.queue_dir().read_dir().unwrap().count(),
             0,
@@ -25042,7 +25098,7 @@ mod tests {
         trial.ticked.insert("bugfix".to_string());
         trial.stage = TrialStage::ChooseSkips;
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         assert!(matches!(mode, Mode::Outcome { .. }), "{mode:?}");
         assert_eq!(
             repo.queue_dir().read_dir().unwrap().count(),
