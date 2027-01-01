@@ -171,9 +171,8 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
 ```
 
 - Every cycle needs a `loop:` on one of its steps, or the pipeline is refused. A cycle whose
-  every route is an `on_pass:` is refused too, whatever `loop:` it carries. A limit is meant to
-  be spent by fails, so such a cycle has no fail to spend it. Make one route along it an
-  `on_fail:`.
+  every route is an `on_pass:` is refused too, whatever `loop:` it carries. The refusal names
+  the steps of the cycle. Make one route along it an `on_fail:`.
 - A spent loop parks the task on `blocked`. The arrival count is written to `## Status Log`.
 - Every way a task reaches a step counts as an arrival: a lane's report, a command's exit code,
   a walk-past by `skip:`, `first:` or `last:`, a lane that cannot start or whose pane stays
@@ -218,8 +217,6 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
   step a bare `loop:` of its own.
 - `on_loop_max:` is refused, naming the pipeline, the step and the key. A spent loop budget
   always parks on `blocked`, so the key chooses nothing; delete it.
-- Every cycle needs some step along it carrying a `loop:`. `spoolway pipeline check` refuses
-  the file otherwise.
 
 ### Proving the loops
 
