@@ -489,20 +489,18 @@ The greeting follows the local hour and ends in a full stop.
 
 The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board draws its first frame without the name and adds it within about a second. It reads the name once, when it opens.
 
-While a dispatcher holds the lock and at least one job is enabled, the job ledger follows `nothing queued`, after one blank row. It uses the busy board's own words and order, and is centred as one block. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running lists no jobs. When a job fires and queues its routine, the board switches back to the busy layout by itself.
+While a dispatcher holds the lock and at least one job will fire, the busy board's [jobs row](#footer) follows `nothing queued`, after one blank row, centred. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running draws no jobs row. When a job fires and queues its routine, the board switches back to the busy layout by itself.
 
 ```
 Good evening, Marvin.
 nothing queued
 
-jobs   2 active
-       ○ nightly-audit   Sun 11 Oct 03:00   (in 5h 12m)
-       ○ weekly-deps     Mon 12 Oct 09:00   (in 1d 11h)
+jobs   next nightly-audit in 5h 12m · 1 more active
 ```
 
-An empty board draws none of the following, and each returns once a task is on the board: the rule, the slots lines and the parse warning. The keys that act on a row are left off the key line. The [`config changed` line](#the-config-changed-line) still shows while a reload has something to load, and [the tip row](#the-tip-row) shows otherwise while `dispatch.tips` is on. The wordmark turns while a dispatcher is running, and holds still otherwise.
+An empty board draws none of the following, and each returns once a task is on the board: the rule, the slots row and the parse warning. The keys that act on a row are left off the key line. The [`config changed` line](#the-config-changed-line) still shows while a reload has something to load, and [the tip row](#the-tip-row) shows otherwise while `dispatch.tips` is on. The wordmark turns while a dispatcher is running, and holds still otherwise.
 
-An empty board draws no task panel, whether a dispatcher is running or not, because no task is under the cursor. The wordmark, the two lines and the job ledger are centred together. A pane too short for all of them drops the whole job ledger first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the job ledger stays gone.
+An empty board draws no task panel, whether a dispatcher is running or not, because no task is under the cursor. The wordmark, the two lines and the jobs row are centred together. A pane too short for all of them drops the jobs row first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the jobs row stays gone.
 
 ### Columns
 
@@ -1146,26 +1144,27 @@ When anything the panel drew has changed since it opened, `enter` redraws the pa
 
 ### Footer
 
-A board with at least one task ends with a footer. One line per agent profile: `<profile>   slots <live>/<cap>`. A model with its own `slots` gets
-its own figure appended after the profile's, model name then `<live>/<cap>`, so a profile
-running a pooled model reads `pi   slots 2/3   Ornith-1.5-35B-A3B   1/2`.
+A board with at least one task ends with a footer of two rows under the rule: a slots row and a jobs row.
 
-Under `dispatch.priority = "reserve"`, a cap that has a held slot ends its figure with `· <n> held`. A model's own figure carries its own count, and the profile's figure does not count it:
+The slots row gives every agent profile its figure, `<profile> <live>/<cap>`, with ` · ` between profiles. A model with its own `slots` gets its own figure after its profile's, model name then `<live>/<cap>`. A profile with no cap reads `∞` as its cap. A profile running a pooled model reads `pi 2/3 Ornith-1.5-35B-A3B 1/2`.
 
-```
-claude   slots 0/1 · 1 held
-pi   slots 1/∞   small-local   0/1 · 1 held
-```
-
-The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
-
-The job ledger lists every enabled job with its next firing:
+Under `dispatch.priority = "reserve"`, a cap that has a held slot ends its figure with `(<n> held)`. A model's own figure carries its own count, and the profile's figure does not count it:
 
 ```
-jobs    2 active
-        ○ nightly-audit       Sat 12 Sep 03:00   (in 6h 48m)
-        ○ release-readiness   Mon 14 Sep 08:00   (in 2d 12h)
+slots  claude 0/1 (1 held) · pi 1/∞ small-local 0/1 (1 held)
 ```
+
+The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no figure shows `held`.
+
+The jobs row names the enabled job that fires next and its countdown, then how many other enabled jobs will fire:
+
+```
+jobs   next nightly-audit in 6h 48m · 1 more active
+```
+
+With no other job to fire, the row ends after the countdown. A job whose schedule never comes round is left off the row and not counted; `spoolway doctor` names it. With no job to fire, the board draws no jobs row.
+
+On a pane too narrow for a row, the row is cut with `…` one column short of the pane's right edge, as the header is, so it never wraps.
 
 `spoolway queue list` prints the same table from another terminal, and `spoolway lane <lane>`
 shows what one lane is doing.
@@ -1199,8 +1198,7 @@ grey teal, 256-colour 109, a colour no task state uses. The label and its `·` a
 board's dim grey.
 
 ```
-jobs     2 active
-         ○ nightly-audit   Tue 20 Oct 03:00   (in 5h 22m)
+jobs   next nightly-audit in 5h 22m
 
 tip: queue · "edit pipeline" moves a pending task to another pipeline.
 ```
