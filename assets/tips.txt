@@ -22,7 +22,7 @@ a held task can "resume" at any step, or skip to "done".
 quitting stops dispatching, but running lanes keep going.
 a failed issue hook can be skipped, or run again.
 the spool by the name turns while a dispatcher runs.
-"slots 1/∞" means that agent has no concurrency cap.
+a "1/∞" on the slots row means no concurrency cap.
 
 [tabs]
 dispatching keeps running while you look at other tabs.
