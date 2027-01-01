@@ -1030,11 +1030,12 @@ error that says what to run. Each git call is stopped after 60 seconds and never
 password. Any `user:password@` in the remote's URL is dropped from what is printed.
 
 A running dispatcher publishes on a timer. It publishes once when it starts, then once every
-`publish_every`, and never when sharing is off. It also publishes once more as it stops, when
-the ledger or the finished tasks changed since the last publish started. A publish that fails is
-not tried again until the next interval. Each publish, from the timer, from `spoolway publish` or from `[p]` on the eval tab,
-updates a small record in the project home, `shared-publish.json`. It holds the time of the last good publish, and the time,
-cause and fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
+`publish_every`, and never when sharing is off. It also publishes once more as it stops, when the
+ledger or the finished tasks changed since the last publish started. A publish that fails is not
+tried again until the next interval, except by that last publish on a stop. Each publish, from the
+timer, from `spoolway publish` or from `[p]` on the eval tab, updates a small record in the project
+home, `shared-publish.json`. It holds the time of the last good publish, and the time, cause and
+fix of the last failure. A good publish clears the failure. `spoolway doctor` prints a
 note while the last publish failed, with the cause, the last good publish and what to do. A record
 that cannot be read is named in a note too, and the next publish replaces it. Doctor also prints a
 note for a project with no `origin` while sharing is on, because that project cannot be named and

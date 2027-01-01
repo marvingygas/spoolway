@@ -903,7 +903,8 @@ impl PassMemory {
 ///
 /// A try counts from when it starts, and a failed one is not tried again
 /// early, so a folder that stays unreachable is asked once per interval and
-/// not once per pass.
+/// not once per pass. A stop is the one exception, see
+/// [`PublishTimer::finish`].
 ///
 /// A stop starts one last publish through [`PublishTimer::finish`], so the
 /// share holds what the run finished and not only what it had when it began.
@@ -929,13 +930,15 @@ pub struct PublishTimer {
     /// the stop is over, whether it waited in [`PublishTimer::finish`] or in
     /// dropping the timer. `None` until [`PublishTimer::finish`] runs.
     stop_deadline: Option<Instant>,
-    /// How long dropping the timer waits for a running publish.
+    /// How long a stop waits in all for a running publish, in
+    /// [`PublishTimer::finish`] and in dropping the timer together.
     exit_wait: Duration,
 }
 
 /// What a publish would carry out of a project: the ledger's size, and the
 /// number and newest write time of the archived task files. Two equal stamps
-/// mean the same publish would write the same share.
+/// mean nothing was banked or archived in between, which is all a stop
+/// publishes for. The problem log is left out on purpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkStamp {
     ledger_len: u64,
@@ -984,10 +987,7 @@ impl Drop for PublishTimer {
         if let Some(running) = &self.running {
             // A stop that already waited in `finish` has only what is left of
             // its one wait, so a hung share holds it for `exit_wait` in all.
-            let left = self.stop_deadline.map_or(self.exit_wait, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            running.wait(left);
+            running.wait(self.exit_wait_left(Instant::now()));
         }
     }
 }
@@ -995,6 +995,15 @@ impl Drop for PublishTimer {
 impl PublishTimer {
     /// How long the dispatcher waits at its exit for a publish still running.
     const EXIT_WAIT: Duration = crate::publish::EXIT_WAIT;
+
+    /// What is left at `now` of the wait a stop may spend on a publish: all of
+    /// it before [`PublishTimer::finish`] has run, and the rest of its one
+    /// deadline after.
+    fn exit_wait_left(&self, now: Instant) -> Duration {
+        self.stop_deadline.map_or(self.exit_wait, |deadline| {
+            deadline.saturating_duration_since(now)
+        })
+    }
 
     /// Start `publish` on its own thread when one is due, and say whether it
     /// did. The first try comes with the first tick, so a freshly started
@@ -1026,7 +1035,18 @@ impl PublishTimer {
             return false;
         }
         self.tried_at = Some(now);
-        self.published = Some(WorkStamp::of(repo));
+        self.start(repo, WorkStamp::of(repo), publish)
+    }
+
+    /// Run `publish` on a thread of its own and note `stamp` as what it
+    /// carries. `false` when the system gave no thread, and nothing ran.
+    fn start(
+        &mut self,
+        repo: &Repo,
+        stamp: WorkStamp,
+        publish: impl FnOnce(Repo) + Send + 'static,
+    ) -> bool {
+        self.published = Some(stamp);
         let repo = repo.clone();
         match crate::publish::spawn(move || publish(repo)) {
             Ok(running) => {
@@ -1049,8 +1069,9 @@ impl PublishTimer {
     /// It publishes only when sharing is on and the ledger or the archive
     /// changed since the last try started, so a run that banked nothing adds
     /// no commit to a clone. A publish still running is waited for first, for
-    /// up to the exit wait, because it may have read the share before the
-    /// last work landed; one that is still stuck after that is left alone
+    /// up to the exit wait, because it may have read the ledger and the
+    /// archive before the last work landed, and a second publish would only
+    /// wait on its lock; one that is still stuck after that is left alone
     /// rather than joined by a second. The new publish is then waited for by
     /// dropping the timer, which waits only for what is left of the same
     /// deadline, so a hung share holds the stop for the exit wait in all and
@@ -1066,21 +1087,11 @@ impl PublishTimer {
         {
             return false;
         }
-        if self.published.as_ref() == Some(&WorkStamp::of(repo)) {
+        let stamp = WorkStamp::of(repo);
+        if self.published.as_ref() == Some(&stamp) {
             return false;
         }
-        self.published = Some(WorkStamp::of(repo));
-        let repo = repo.clone();
-        match crate::publish::spawn(move || publish(repo)) {
-            Ok(running) => {
-                self.running = Some(running);
-                true
-            }
-            Err(_) => {
-                self.running = None;
-                false
-            }
-        }
+        self.start(repo, stamp, publish)
     }
 }
 
@@ -38330,28 +38341,23 @@ exit 0"#,
         );
     }
 
-    /// A stop over a publish that never ends waits the exit wait once, not
-    /// once in `finish` and again in the drop.
+    /// A stop over a publish that never ends spends the exit wait once: after
+    /// `finish` has waited it out, dropping the timer has none left.
     ///
-    /// Fails before the shared deadline: `finish` and the drop each waited
-    /// the whole exit wait, so the stop took twice as long.
+    /// Fails before the shared deadline: the drop was left the whole exit
+    /// wait again, so the stop took twice as long.
     #[test]
     fn a_stop_over_a_hung_publish_waits_the_exit_wait_once() {
         let (repo, _guard) = sharing_project("timer-stop-hung", Duration::from_secs(60));
         let mut timer = PublishTimer::default();
-        timer.exit_wait = Duration::from_millis(400);
+        timer.exit_wait = Duration::from_millis(50);
         let (release, held) = std::sync::mpsc::channel::<()>();
         assert!(timer.tick(&repo, Instant::now(), move |_| {
             let _ = held.recv();
         }));
-        let started = Instant::now();
+        assert_eq!(timer.exit_wait_left(Instant::now()), timer.exit_wait);
         assert!(!timer.finish(&repo, |_| {}));
-        drop(timer);
-        assert!(
-            started.elapsed() < Duration::from_millis(700),
-            "the stop waited twice: {:?}",
-            started.elapsed()
-        );
+        assert_eq!(timer.exit_wait_left(Instant::now()), Duration::ZERO);
         drop(release);
     }
 

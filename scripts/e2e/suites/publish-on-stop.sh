@@ -51,7 +51,8 @@ start_dispatch() {
   DISPATCH_PID=$!
 }
 
-# Waits for the dispatcher to leave, and says its exit status.
+# Waits for the dispatcher to leave; fails only when it is still running
+# after the limit.
 dispatch_gone() {
   poll_while "${1:-60}" kill -0 "$DISPATCH_PID" || return 1
   wait "$DISPATCH_PID" 2>/dev/null

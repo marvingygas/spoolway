@@ -404,8 +404,8 @@ fn run_dispatch(
     // What the multiplexer was last asked, carried across the dispatchers
     // built one per pass — see `crate::dispatch::PassMemory`.
     let mut pass_memory = crate::dispatch::PassMemory::default();
-    // Publishes this host's CSV and finished task files for the team every `[shared] publish_every`;
-    // see `crate::dispatch::PublishTimer`. A failure is written to the
+    // Publishes this host's CSV and finished task files for the team every
+    // `[shared] publish_every` and once more as the run stops; see `crate::dispatch::PublishTimer`. A failure is written to the
     // publish record for `spoolway doctor` and never stops the run.
     let mut publish_timer = crate::dispatch::PublishTimer::default();
     // The start sweep trimmed the problem log once for this process; a run
@@ -1889,10 +1889,10 @@ fn close_unfetched_bases(repo: &Repo) {
 
 /// Settle the books on what the run was holding.
 ///
-/// Both ways a dispatcher ends come through here — the queue emptying, and a
-/// person asking it to stop — because they leave the same things behind and
-/// differ only in how much of it there is. Nothing is torn down either way:
-/// see [`crate::dispatch::Dispatcher::sweep_on_stop`].
+/// Every way a dispatcher ends on purpose comes through here — the queue
+/// emptying, a person asking it to stop, and a spend ceiling — because they
+/// leave the same things behind and differ only in how much of it there is.
+/// Nothing is torn down in any of them: see [`crate::dispatch::Dispatcher::sweep_on_stop`].
 ///
 /// A settle that fails is reported and not raised: the run is over either
 /// way, and an unbanked lane is something to catch up by hand, not a reason
