@@ -764,7 +764,9 @@ if [ -e .spoolway/prompts/unblocker/PROMPT.md ]; then bad "a declined setup star
 else ok "a declined setup starts without the unblocker prompt"; fi
 says "a repeat setup reports the restored prompt" "wrote" "$SPOOLWAY" init --setup repo --yes </dev/null
 has "the repeat setup wrote the unblocker prompt" "" .spoolway/prompts/unblocker/PROMPT.md
-if [ -z "$(ls -A .spoolway/pipelines)" ]; then ok "the repeat setup installs no example pipeline"
+must "a second repeat setup runs" "$SPOOLWAY" init --setup repo --yes </dev/null
+must "a third repeat setup runs" "$SPOOLWAY" init --setup repo --yes </dev/null
+if [ -z "$(ls -A .spoolway/pipelines)" ]; then ok "the repeat setups install no example pipeline"
 else bad "the repeat setup installs no example pipeline"; ls .spoolway/pipelines | sed 's/^/        /'; fi
 cd "$LIVE" || exit 2
 

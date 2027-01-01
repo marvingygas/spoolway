@@ -274,11 +274,19 @@ impl Answers {
                 &crate::config::setup_dir_in(root),
                 crate::config::PROMPTS_DIR,
             );
+            // The prompt the `blocked` step names is no evidence: a repeat
+            // run that declined the examples writes it on its own (see
+            // [`Answers::blocked_prompt_only`]), and counting it would make
+            // the next repeat run read that project as one that took them.
+            let restored = Config::load(root)
+                .map(|config| config.unattended.blocked_prompt)
+                .unwrap_or_else(|_| Config::default().unattended.blocked_prompt);
             return Ok(crate::pipeline::BUILTIN_PIPELINES
                 .iter()
                 .any(|(name, _)| Pipelines::file_in(root, name).exists())
                 || assets::PROMPTS
                     .iter()
+                    .filter(|prompt| prompt.name != restored)
                     .any(|prompt| prompts.join(prompt.name).exists()));
         }
         let menu = [("yes", ""), ("no", "")];
@@ -3114,6 +3122,10 @@ mod tests {
         assert!(!prompt.exists(), "a declined setup starts without it");
 
         run_init(&root, &confirmed()).expect("repeat init");
+        // The restored prompt must not read as proof of the examples on the
+        // runs after it.
+        run_init(&root, &confirmed()).expect("second repeat init");
+        run_init(&root, &confirmed()).expect("third repeat init");
 
         assert!(
             prompt.is_file(),
