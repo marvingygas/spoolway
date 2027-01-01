@@ -7,11 +7,32 @@ use serde::Serialize;
 
 use super::*;
 
+/// Tells a lane that the file a read command is about to show is not the one
+/// the dispatcher runs on.
+///
+/// The dispatcher loads the main checkout's `config.toml` once. A lane that
+/// edits its own worktree's copy and then reads it back here sees its edit
+/// pass, commits it, and finds the task refused again, with an unreviewed
+/// config change riding in its pull request. The line goes to standard
+/// error, so the value `config get` prints, and the JSON `config list` and
+/// `doctor` print, stay exactly what a script parsing them expects.
+/// Nothing is printed outside a lane's worktree.
+pub(crate) fn lane_config_note(repo: &Repo) {
+    if repo.in_lane_worktree() {
+        eprintln!(
+            "note: the dispatcher reads the project's config, not this worktree's. \
+             a change to this worktree's config.toml does not reach it; put the \
+             setting you wanted in your report, and a person will make the change."
+        );
+    }
+}
+
 /// Reads the checkout's own file — see [`config_get`] for why.
 pub fn config_show(repo: &Repo) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(false)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     print!("{}", toml::to_string_pretty(&config)?);
     Ok(())
@@ -34,6 +55,7 @@ pub fn config_list(repo: &Repo, json: bool) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(json)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     let entries = crate::confkv::all_settings(&config)?;
 
@@ -65,11 +87,14 @@ fn render_config_list(entries: &[crate::confkv::Entry]) -> String {
 /// worktree is asking about the file beside it, and `repo.config` (loaded
 /// from `Repo::setup_source` once, in `Repo::discover`) would answer for a file that is not
 /// the one in front of the command. In the main checkout the two are the same
-/// directory, so this changes nothing there.
+/// directory, so this changes nothing there. In a lane's worktree the value
+/// is the worktree's, so [`lane_config_note`] says on standard error that the
+/// dispatcher does not run on it.
 pub fn config_get(repo: &Repo, key: &str) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(false)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     println!("{}", crate::confkv::get(&config, key)?);
     Ok(())
