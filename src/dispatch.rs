@@ -311,6 +311,11 @@ pub(crate) struct RunFrame {
     branch: Option<String>,
     base: Option<String>,
     borrowed: bool,
+    workspace_id: Option<String>,
+    pane_id: Option<String>,
+    tab_id: Option<String>,
+    spare_pane: Option<String>,
+    launched_at: Option<i64>,
 }
 
 impl RunFrame {
@@ -326,6 +331,11 @@ impl RunFrame {
             branch: front.branch.clone(),
             base: front.base.clone(),
             borrowed: front.borrowed,
+            workspace_id: front.workspace_id.clone(),
+            pane_id: front.pane_id.clone(),
+            tab_id: front.tab_id.clone(),
+            spare_pane: front.spare_pane.clone(),
+            launched_at: front.launched_at,
         })
     }
 
@@ -338,6 +348,11 @@ impl RunFrame {
         front.branch = self.branch.clone();
         front.base = self.base.clone();
         front.borrowed = self.borrowed;
+        front.workspace_id = self.workspace_id.clone();
+        front.pane_id = self.pane_id.clone();
+        front.tab_id = self.tab_id.clone();
+        front.spare_pane = self.spare_pane.clone();
+        front.launched_at = self.launched_at;
     }
 }
 
@@ -1880,14 +1895,6 @@ impl<'a> Dispatcher<'a> {
             }
         }
 
-        // Every task's own stage, before this pass moves anything — compared
-        // against the same tasks' stages once the pass is done, to answer
-        // `Report::moved` below. `tasks` keeps its length and order for the
-        // rest of this pass — nothing here removes, inserts or reorders it —
-        // so a plain zip against the post-pass slice lines each task back up
-        // with its own before, with no id map needed.
-        let stage_before: Vec<String> = tasks.iter().map(|t| t.stage().to_string()).collect();
-
         // What each task's file fingerprints as right now, so a `persist`
         // later this pass can tell any mid-pass write — a `spoolway report`,
         // a board keypress — from the pass's own stale copy. See
@@ -1896,6 +1903,19 @@ impl<'a> Dispatcher<'a> {
             .iter()
             .map(|task| (task.id().to_string(), file_fingerprint(task)))
             .collect();
+        // Before `mine` and `owned` are built from the tasks, and before any
+        // stage is read: a stale save would otherwise read as the task having
+        // gone back to `queued`, and hide its lane from `owned`.
+        self.repair_stale_saves(&all_lanes, &step_ids, &mut tasks);
+
+        // Every task's own stage, before this pass moves anything — compared
+        // against the same tasks' stages once the pass is done, to answer
+        // `Report::moved` below. `tasks` keeps its length and order for the
+        // rest of this pass — nothing here removes, inserts or reorders it —
+        // so a plain zip against the post-pass slice lines each task back up
+        // with its own before, with no id map needed.
+        let stage_before: Vec<String> = tasks.iter().map(|t| t.stage().to_string()).collect();
+
         // A queue file that will not parse no longer fails the pass — it is
         // skipped and named here, so a person sees which file to fix rather
         // than a board that has silently stopped moving. See
@@ -1932,10 +1952,6 @@ impl<'a> Dispatcher<'a> {
                     .map(|(step, task)| (step.to_string(), task.id().to_string(), lane))
             })
             .collect();
-
-        // Before any lane is judged by its task's stage: a stale save would
-        // otherwise read as the task having gone back to `queued`.
-        self.repair_stale_saves(&owned, &mut tasks);
 
         // Every owned lane's own busy clock, ticked once before anything
         // this pass might bank reads it — see `accrue_busy_time`.
@@ -3771,12 +3787,25 @@ impl<'a> Dispatcher<'a> {
     /// the step and the run's keys come back from the lane's record, and the
     /// person's text is kept as saved. Any other task is not touched, except
     /// that a running lane's record keeps the run's keys current.
-    fn repair_stale_saves(&mut self, owned: &[(String, String, &Lane)], tasks: &mut [Task]) {
-        for (step_id, task_id, lane) in owned {
+    ///
+    /// Runs before `owned` is built, and reads every listed lane rather than
+    /// the owned ones: a lane is owned by the worktree its task records, and
+    /// the stale file records none, so the lane would be dropped before this
+    /// could see it.
+    fn repair_stale_saves(&mut self, lanes: &[Lane], step_ids: &[&str], tasks: &mut [Task]) {
+        let found: Vec<(String, String, String)> = lanes
+            .iter()
+            .filter_map(|lane| {
+                parse_lane(&lane.name, step_ids, tasks).map(|(step, task)| {
+                    (lane.name.clone(), step.to_string(), task.id().to_string())
+                })
+            })
+            .collect();
+        for (lane_name, step_id, task_id) in found {
             let Some(task) = tasks.iter_mut().find(|t| t.id() == task_id) else {
                 continue;
             };
-            let Some(record) = self.lanes.get_mut(&lane.name).filter(|r| !r.kept) else {
+            let Some(record) = self.lanes.get_mut(&lane_name).filter(|r| !r.kept) else {
                 continue;
             };
             if task.stage() != crate::pipeline::QUEUED {
@@ -37738,8 +37767,12 @@ exit 0"#,
         task.front.base = None;
         task.save().unwrap();
 
-        let mux =
-            FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Working)]).detached();
+        let mux = FakeMux::new(vec![lane_at(
+            &worktree,
+            "demo · implement",
+            LaneStatus::Working,
+        )])
+        .detached();
         with_home(&home, || {
             run_pass(&repo, &mux);
         });

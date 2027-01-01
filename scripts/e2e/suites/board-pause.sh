@@ -1416,6 +1416,33 @@ fi
 #
 # The config changes under a stopped board, so the dispatcher the next one
 # starts reads it.
+# A person's editor saves back a copy of a task taken before it started: the
+# body it opened with, `stage: queued`, and none of the run's own keys. The
+# dispatcher must keep the running lane, the step and the run, not start the
+# step a second time on a worktree it then takes for a borrowed one.
+_front_of() { sed -n "s/^$2: *//p" "$SPOOLWAY_PROJECT_HOME/queue/$1.md" | head -1; }
+queue_hang stale-save
+stage_reaches "a task with a hanging lane starts" stale-save implement 30
+STALE_FILE="$SPOOLWAY_PROJECT_HOME/queue/stale-save.md"
+STALE_RUN=$(_front_of stale-save run)
+if [ -n "$STALE_RUN" ]; then ok "the started task has a run"
+else bad "the started task has a run"; fi
+sed -e 's/^stage: .*/stage: queued/' \
+  -e '/^\(run\|base_commit\|worktree_path\|branch\|base\|borrowed\|workspace_id\|pane_id\|tab_id\|launched_at\):/d' \
+  "$STALE_FILE" > "$LIVE/stale-save.stale.md"
+cp "$LIVE/stale-save.stale.md" "$STALE_FILE"
+# Long enough for several passes: a restart shows within one.
+sleep 8
+if [ "$(stage_of stale-save)" = implement ]; then
+  ok "a stale save back to queued leaves the task on its step"
+else bad "a stale save back to queued leaves the task on its step (at \`$(stage_of stale-save)\`)"; fi
+if [ "$(_front_of stale-save run)" = "$STALE_RUN" ]; then
+  ok "and keeps the run it had"
+else bad "and keeps the run it had (now \`$(_front_of stale-save run)\`)"; fi
+if [ "$(_front_of stale-save borrowed)" != true ]; then
+  ok "and does not take spoolway's own worktree for a borrowed one"
+else bad "and does not take spoolway's own worktree for a borrowed one"; fi
+
 board_stop
 mkdir -p .spoolway/hooks
 # Logs each `done` run by task file, so the skip is proven to start no
