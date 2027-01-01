@@ -42,7 +42,7 @@ pub use view::{banner, plain_table};
 // the same bold the wordmark is drawn in — see `screen::shell::strip_lines`.
 use view::{
     AMBER, Style, board_header, board_masthead, boxed, clamp_rows, config_notice, first_name,
-    footer, greeting, greeting_screen, group_totals, jobs_ledger, pane_height, pane_width,
+    footer, greeting, greeting_screen, group_totals, jobs_row, pane_height, pane_width,
     pause_answers, pause_confirm_panel, restart_confirm_panel, resume_picker_panel,
     skip_hook_confirm_panel, spool_frame, table_laid_out, table_window, task_panel, tint_available,
     tip_row, unqueue_confirm_panel,
@@ -4840,7 +4840,7 @@ fn build(
         .map(|(cap, groups)| (cap, groups.len()))
         .collect();
 
-    // The job ledger's own rows — every enabled job, ordered by next firing
+    // What the jobs row reads — every enabled job, ordered by next firing
     // — memoised, so a reading over an unchanged calendar does not re-scan
     // it for every enabled job.
     let active_jobs = crate::jobs::active_jobs_cached(repo, &mut memory.jobs_next);
@@ -5390,6 +5390,7 @@ fn paint_at(
         &agent_model,
         &snapshot.held,
         &snapshot.active_jobs,
+        pane,
     ) {
         tail.push_str(&format!(" {line}\n"));
     }
@@ -5643,8 +5644,8 @@ fn enter_hint(phase: Phase, takes_enter: bool) -> Option<(&'static str, &'static
 /// the pane, and a key line of `enter` while `takes_enter` holds, `u` by the
 /// same rule the busy board keeps — see [`update_hint`], fed `waiting` —
 /// and, inside the dispatch tab, `q`.
-/// Under the greeting, `jobs` is drawn as the busy board's own job ledger —
-/// see [`view::jobs_ledger`]. The caller passes none when no dispatcher holds
+/// Under the greeting, `jobs` is drawn as the busy board's own jobs row —
+/// see [`view::jobs_row`]. The caller passes none when no dispatcher holds
 /// the lock, and none is what a project with no enabled job has anyway.
 ///
 /// The busy board's last row is drawn by the same rule, under a blank row:
@@ -5655,7 +5656,7 @@ fn enter_hint(phase: Phase, takes_enter: bool) -> Option<(&'static str, &'static
 /// no taller with it.
 ///
 /// Everything else the busy board draws is left off, so an idle board reads
-/// as idle at a glance: the rule, the slots lines and the parse warning.
+/// as idle at a glance: the rule, the slots row and the parse warning.
 /// Each comes back
 /// once the board has a row again. A queue file that fails to parse makes no
 /// row, so a broken file on an otherwise empty queue is not named on the
@@ -5717,14 +5718,13 @@ fn paint_empty(
         false => height.saturating_sub(4 + last_rows),
     });
     let hour = jiff::ZonedDateTime::now().hour() as u32;
-    // No profile names to line "jobs" up with here, so the ledger takes
-    // only the column its own label needs.
-    let ledger = jobs_ledger(jobs, 0);
+    // One column clear of either edge, as the greeting's own lines are.
+    let jobs = jobs_row(jobs, pane.saturating_sub(2));
     frame.push_str(&greeting_screen(
         &greeting(hour, name),
         pane,
         region,
-        &ledger,
+        jobs.as_deref(),
         lockup_frame,
     ));
     if let Some(last) = &last {
@@ -5790,7 +5790,7 @@ fn git_first_name(repo: &Repo) -> Option<String> {
 ///
 /// `agent_model`, on its own, is wider than the counts: after the live walk
 /// above it is widened again over every task's whole pipeline, so a profile
-/// whose model carries its own `slots` gets a footer line as soon as some
+/// whose model carries its own `slots` gets a footer figure as soon as some
 /// task's pipeline names it, not only once a lane is actually open on it.
 /// `agents`, `models` and `caps` stay live-only — the footer's `used` and
 /// `model_used`, and the board's reading of a slot hold, must keep agreeing
@@ -5857,11 +5857,11 @@ fn slots_used<'a>(
     // whose model carries its own `slots` is then a pool the footer can show
     // as soon as some task's pipeline routes onto it, rather than only once a
     // lane is actually open — see the footer section of `docs/dispatcher.md`
-    // for what a slots line means. A model a live lane above already named is
+    // for what a slots figure means. A model a live lane above already named is
     // skipped rather than pushed again — the live lane is the truth about
     // what is actually running, already first in the list, and a step that
     // has since moved the model on must not un-count it or duplicate its
-    // line.
+    // figure.
     for task in tasks {
         let Ok(pipeline) = pipelines.for_task(task) else {
             continue;
@@ -5948,7 +5948,7 @@ fn held_note(
     let cap = match &kept_out.cap {
         crate::dispatch::Cap::Profile(name) => name.as_str(),
         // The step's own spelling is in `agent_model` whenever the pool has
-        // a footer line, since that map is widened over every task's
+        // a footer figure, since that map is widened over every task's
         // pipeline; it stands in only if the map somehow lacks it.
         crate::dispatch::Cap::Model(key) => step
             .agent
@@ -9079,7 +9079,7 @@ mod tests {
         assert!(
             frame
                 .lines()
-                .any(|l| l.trim_end().ends_with("slots 0/1 · 1 held")),
+                .any(|l| l.contains("slots") && l.contains("pi 0/1 (1 held)")),
             "{frame}"
         );
     }
@@ -9128,7 +9128,7 @@ mod tests {
         assert!(
             frame
                 .lines()
-                .any(|l| l.trim_end().ends_with("qwen3   0/1 · 1 held")),
+                .any(|l| l.contains("slots") && l.contains("qwen3 0/1 (1 held)")),
             "{frame}"
         );
         assert!(!frame.contains("local/qwen3"), "{frame}");
@@ -9304,7 +9304,7 @@ mod tests {
     }
 
     /// An empty board with no dispatcher is the greeting and nothing else: no
-    /// rule, no slots lines, no jobs ledger even with a job enabled and no
+    /// rule, no slots row, no jobs row even with a job enabled and no
     /// parse warning — and only `enter` on the key line.
     #[test]
     fn an_empty_board_draws_only_its_greeting() {
@@ -9416,30 +9416,24 @@ mod tests {
         }
     }
 
-    /// The jobs ledger an empty board draws, its lines with their spacing
-    /// collapsed: the busy board pads `jobs` to its profile names, which an
-    /// empty board has none of, so only the words and their order compare.
-    fn ledger_words(frame: &str) -> Vec<String> {
-        let lines: Vec<&str> = frame.lines().collect();
-        let start = lines
-            .iter()
-            .position(|line| line.trim_start().starts_with("jobs "))
-            .unwrap_or_else(|| panic!("no jobs ledger in {frame}"));
-        lines[start..]
-            .iter()
-            .take_while(|line| {
-                let line = line.trim_start();
-                line.starts_with("jobs ") || line.starts_with('○')
-            })
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect()
+    /// The jobs row a frame draws, its spacing collapsed: the empty board
+    /// centres it and the busy board indents it one column, so only the
+    /// words and their order compare.
+    fn jobs_words(frame: &str) -> String {
+        frame
+            .lines()
+            .find(|line| line.trim_start().starts_with("jobs "))
+            .unwrap_or_else(|| panic!("no jobs row in {frame}"))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// An empty board under a dispatcher holding the lock draws the jobs
-    /// ledger under `nothing queued`, in the busy board's own words and
-    /// order for the same jobs — and none at all once nothing holds the lock.
+    /// row under `nothing queued`, in the busy board's own words for the
+    /// same jobs — and none at all once nothing holds the lock.
     #[test]
-    fn an_idle_dispatcher_draws_the_busy_boards_ledger() {
+    fn an_idle_dispatcher_draws_the_busy_boards_jobs_row() {
         let (repo, _root_guard) = fixture("board-empty-ledger");
         let pipelines = Pipelines::builtin();
         let jobs = full_board().active_jobs;
@@ -9477,10 +9471,12 @@ mod tests {
         };
 
         let idle = empty(Some(4242));
-        let ledger = ledger_words(&idle);
-        assert_eq!(ledger.len(), 3, "{idle}");
-        assert_eq!(ledger[0], "jobs 2 active", "{idle}");
-        assert_eq!(ledger, ledger_words(&busy), "{idle}\n{busy}");
+        let row = jobs_words(&idle);
+        assert_eq!(
+            row, "jobs next nightly-audit in 6h · 1 more active",
+            "{idle}"
+        );
+        assert_eq!(row, jobs_words(&busy), "{idle}\n{busy}");
         let rows: Vec<&str> = idle.lines().map(str::trim).collect();
         let queued = rows
             .iter()
@@ -9488,6 +9484,8 @@ mod tests {
             .unwrap();
         assert_eq!(rows[queued + 1], "", "{idle}");
         assert!(rows[queued + 2].starts_with("jobs "), "{idle}");
+        // One row: nothing of the jobs runs on under it.
+        assert!(!rows[queued + 3].contains("weekly-deps"), "{idle}");
 
         let stopped = empty(None);
         assert!(stopped.contains("nothing queued"), "{stopped}");
@@ -9495,7 +9493,7 @@ mod tests {
         assert!(!stopped.contains("nightly-audit"), "{stopped}");
     }
 
-    /// A board that drew the greeting with its ledger switches to the busy
+    /// A board that drew the greeting with its jobs row switches to the busy
     /// layout — table, footer and all — once its reading has rows: a job
     /// firing queues its routine, and nothing else has to notice.
     #[test]
@@ -9522,7 +9520,7 @@ mod tests {
             ..Snapshot::empty()
         });
         assert!(idle.contains("nothing queued"), "{idle}");
-        assert!(idle.contains("2 active"), "{idle}");
+        assert!(idle.contains("1 more active"), "{idle}");
         assert!(!idle.contains("TASK"), "{idle}");
 
         let busy = draw(&Snapshot {
@@ -9533,7 +9531,7 @@ mod tests {
         assert!(busy.contains("TASK"), "{busy}");
         assert!(busy.contains("cart-empty-state"), "{busy}");
         assert!(busy.contains("slots"), "{busy}");
-        assert!(busy.contains("2 active"), "{busy}");
+        assert!(busy.contains("1 more active"), "{busy}");
     }
 
     /// The greeting's name is read off git once per board and kept: a name
@@ -10001,9 +9999,10 @@ mod tests {
 
     /// In a pane too short for the whole table, the tip's row comes out of
     /// the rows the table shares with the task panel: the table window shows
-    /// one row fewer, the slots lines and the key line keep their places, and
-    /// the frame is no taller, so the tab strip above it stays on screen. Fails
-    /// before the change: no tip row was drawn, so the window kept its rows.
+    /// one row fewer, the slots and jobs rows and the key line keep their
+    /// places, and the frame is no taller, so the tab strip above it stays on
+    /// screen. Fails before the change: no tip row was drawn, so the window
+    /// kept its rows.
     #[test]
     fn the_tip_row_comes_out_of_the_tables_rows_in_a_short_pane() {
         let (repo, _root_guard) = fixture("board-tip-short-pane");
@@ -20013,7 +20012,7 @@ mod tests {
                 &collapsed,
                 None,
                 None,
-                Some(36),
+                Some(32),
             );
             let lines: Vec<String> = strip(&frame).lines().map(str::to_string).collect();
             // A collapsed row reads as its mark and group, which
@@ -20067,23 +20066,23 @@ mod tests {
         );
     }
 
-    /// Six frames of the full board, on 36-row panes with the cursor at the
+    /// Six frames of the full board, on 32-row panes with the cursor at the
     /// top, the middle and the end and on a view that starts on a group's
-    /// total line, and on a 28-row pane and a 22-row one: the table
+    /// total line, and on a 24-row pane and an 18-row one: the table
     /// takes every row between the column header and the task panel, the
     /// marker is its last, and the footer and the key line stay on screen.
     /// The panel keeps its rows while the table can still show the cursor's
-    /// row and the marker beside it, and goes whole on the 22-row pane,
+    /// row and the marker beside it, and goes whole on the 18-row pane,
     /// where the table takes its rows back. Fails before the change: the
-    /// panel gave way to every table that did not fit whole, so the 36-row
-    /// and 28-row panes drew none.
+    /// panel gave way to every table that did not fit whole, so the 32-row
+    /// and 24-row panes drew none.
     #[test]
     fn a_full_board_scrolls_its_table_under_the_cursor() {
         let (repo, _root_guard) = fixture("board-full-scrolls");
         let cases: [(&str, usize, &[&str], bool); 6] = [
             (
                 "cart-empty-state",
-                36,
+                32,
                 &[
                     "",
                     "▌cart",
@@ -20101,7 +20100,7 @@ mod tests {
             ),
             (
                 "search-ranking",
-                36,
+                32,
                 &[
                     "▌billing",
                     "  invoice-email",
@@ -20119,7 +20118,7 @@ mod tests {
             ),
             (
                 "infra-backup",
-                36,
+                32,
                 &[
                     "▌reports",
                     "  report-csv",
@@ -20139,7 +20138,7 @@ mod tests {
             // and the marker.
             (
                 "cart-empty-state",
-                28,
+                24,
                 &["▌cart", "▸ cart-empty-state", "↓ 30 tasks below"],
                 true,
             ),
@@ -20147,7 +20146,7 @@ mod tests {
             // so the panel goes and the table keeps all three.
             (
                 "cart-empty-state",
-                22,
+                18,
                 &["▌cart", "▸ cart-empty-state", "↓ 30 tasks below"],
                 false,
             ),
@@ -20155,7 +20154,7 @@ mod tests {
             // the band is pinned in the total line's place.
             (
                 "invoice-pdf",
-                36,
+                32,
                 &[
                     "▌cart",
                     "",
@@ -20278,14 +20277,14 @@ mod tests {
     /// takes its six rows back, and one row taller it is drawn whole over
     /// a table of those two rows. Neither frame is taller than the pane, so
     /// the terminal never scrolls. Fails before the change: neither pane
-    /// drew a panel, and the 27-row one gave the table eight rows.
+    /// drew a panel, and the 23-row one gave the table eight rows.
     #[test]
     fn the_task_panel_goes_whole_where_the_cursor_and_marker_no_longer_fit() {
         let (repo, _root_guard) = fixture("board-full-panel-edge");
-        // Eighteen fixed rows, the one `clamp_rows` holds back, and the
-        // two-column panel's six leave two rows for the table at 27.
-        let kept = full_frame(&repo, "search-ranking", 27);
-        assert_eq!(kept.len(), 26, "{kept:#?}");
+        // Fourteen fixed rows, the one `clamp_rows` holds back, and the
+        // two-column panel's six leave two rows for the table at 23.
+        let kept = full_frame(&repo, "search-ranking", 23);
+        assert_eq!(kept.len(), 22, "{kept:#?}");
         assert_eq!(
             table_rows(&kept)
                 .iter()
@@ -20300,8 +20299,8 @@ mod tests {
             .unwrap_or_else(|| panic!("{kept:#?}"));
         assert_eq!(kept[opening + 4], " ╰─", "{kept:#?}");
 
-        let dropped = full_frame(&repo, "search-ranking", 26);
-        assert_eq!(dropped.len(), 25, "{dropped:#?}");
+        let dropped = full_frame(&repo, "search-ranking", 22);
+        assert_eq!(dropped.len(), 21, "{dropped:#?}");
         assert!(
             !dropped
                 .iter()
@@ -20366,8 +20365,8 @@ mod tests {
     #[test]
     fn a_pane_shorter_than_the_fixed_parts_gives_the_table_nothing() {
         let (repo, _root_guard) = fixture("board-full-short");
-        // Eighteen fixed rows and the one `clamp_rows` holds back.
-        for height in [19, 12, 3] {
+        // Fourteen fixed rows and the one `clamp_rows` holds back.
+        for height in [15, 12, 3] {
             let frame = full_frame(&repo, "cart-empty-state", height);
             assert!(
                 frame.len() < height,
@@ -20379,7 +20378,7 @@ mod tests {
                 "no table row at {height} rows: {frame:#?}"
             );
         }
-        let frame = full_frame(&repo, "cart-empty-state", 19);
+        let frame = full_frame(&repo, "cart-empty-state", 15);
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
     }
 
@@ -20732,9 +20731,9 @@ mod tests {
     fn the_dispatch_tab_scrolls_a_full_board_inside_its_box() {
         let (repo, _root_guard) = fixture("board-full-hosted");
         let _hosting = crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch);
-        // What `pane_height` leaves inside the box of a 33-row terminal: the
+        // What `pane_height` leaves inside the box of a 29-row terminal: the
         // strip's three rows and the box's two borders come off first.
-        let height = 28;
+        let height = 24;
         let frame = full_frame(&repo, "search-ranking", height);
         assert_eq!(frame.len(), height + 1, "{frame:#?}");
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
@@ -20745,7 +20744,7 @@ mod tests {
         let inside = |text: &str| frame.iter().any(|l| l.starts_with('│') && l.contains(text));
         assert!(inside("▸ search-ranking"), "{frame:#?}");
         assert!(inside("▌search"), "{frame:#?}");
-        // One row more than the 28-row pane `spoolway dispatch` draws in:
+        // One row more than the 24-row pane `spoolway dispatch` draws in:
         // the box has no top margin over the lockup.
         assert!(inside("↑ 11 tasks above · ↓ 18 tasks below"), "{frame:#?}");
         assert!(inside("nightly-audit"), "{frame:#?}");
