@@ -5248,11 +5248,11 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// task the row speaks for, `[f] focus` is never drawn, and `[o] group
 /// options` only while the group's tasks name a plan. `details` is whether
 /// the task panel, the slots row and the jobs row are drawn, live for the
-/// same reason as `collapsed` — see [`Board::hide_details`]. `takes_enter` is whether
-/// `enter` would reach the tab and start or stop dispatching — see
-/// [`Board::takes_enter`] — and the key line names it only then. `tip` is
-/// the one the board's deck has up, drawn on the box's last row inside the
-/// dispatch tab and nowhere else — see [`last_row`].
+/// same reason as `collapsed` — see [`Board::hide_details`]. `takes_enter`
+/// is whether `enter` would reach the tab and start or stop dispatching —
+/// see [`Board::takes_enter`] — and the key line names it only then. `tip`
+/// is the one the board's deck has up, drawn on the box's last row inside
+/// the dispatch tab and nowhere else — see [`last_row`].
 #[allow(clippy::too_many_arguments)]
 fn paint(
     repo: &Repo,
@@ -5458,10 +5458,11 @@ fn paint_at(
     // `[r] resume` is drawn only while the row `r` acts on is `resumable`,
     // the same flag `r` checks before it acts, so it shows exactly where the
     // key would do something: the cursor's own row, or on a collapsed
-    // group's row the task that row speaks for. `[f] focus` is drawn only while the cursor's row is in
-    // [`Snapshot::focusable`], the reading's answer to the check `f` makes
-    // again before it acts, and never on a collapsed group's row, where `f`
-    // does nothing. A board with no row drops all three in `paint_empty`.
+    // group's row the task that row speaks for. `[f] focus` is drawn only
+    // while the cursor's row is in [`Snapshot::focusable`], the reading's
+    // answer to the check `f` makes again before it acts, and never on a
+    // collapsed group's row, where `f` does nothing. A board with no row
+    // drops all three in `paint_empty`.
     //
     // Built by `crate::screen::key_hint_lit`, `crate::screen::key_hint` with
     // the `u` pair out of the dim — see `key_hint`'s own doc comment for why

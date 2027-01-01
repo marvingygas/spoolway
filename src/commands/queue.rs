@@ -11218,6 +11218,9 @@ fn screen_footer(groups: &[Group], panes: &Panes, state: &ScreenState) -> String
                 .get(state.group_cursor)
                 .is_some_and(|group| selectable(group)),
             queue: !state.selected.is_empty(),
+            // The label follows the focused pane, so a plan row in the
+            // groups pane reads `group options` like the groups around it:
+            // the pair names the pane's kind of row, not each menu's items.
             options: pending_options(groups, state).map(|_| match state.focus {
                 Focus::Groups => "group options",
                 Focus::Tasks => "task options",
@@ -18572,21 +18575,25 @@ mod tests {
     /// selected, `enter` is left out of it, the tasks pane reads `[o] task
     /// options`, and `esc` back to the groups pane `[o] group options`.
     #[test]
-    fn hosted_the_key_line_is_the_same_in_both_panes() {
+    fn hosted_the_key_line_differs_between_the_panes_only_in_the_o_pair() {
         use crate::screen::shell::{Hosting, Tab};
         let (repo, _root_guard) = fixture("screen-hosted-footer-focus");
         write_pending(&repo, "wire", &task_text("wire", "group: a\n", BODY));
         let _hosting = Hosting::open(Tab::Queue);
-        let keys = "[space] select   [enter] queue   [o] group options   [f] search   \
-                    [h] show done tasks   [q] quit";
-
         // `key_hint` opens every key line on one column of indent.
         let mut state = ScreenState::new();
-        let line = crate::status::strip_ansi(&footer(&state, EVERY_KEY));
-        assert_eq!(line, format!(" {keys}"));
-        state.focus = Focus::Tasks;
-        let line = crate::status::strip_ansi(&footer(&state, EVERY_KEY));
-        assert_eq!(line, format!(" {keys}"));
+        for (focus, row) in [(Focus::Groups, "group"), (Focus::Tasks, "task")] {
+            state.focus = focus;
+            let line = crate::status::strip_ansi(&footer(&state, every_key_over(focus)));
+            assert_eq!(
+                line,
+                format!(
+                    " [space] select   [enter] queue   [o] {row} options   [f] search   \
+                     [h] show done tasks   [q] quit"
+                ),
+                "{focus:?}"
+            );
+        }
 
         // `esc` over the tasks pane hands focus back to the groups pane.
         for (input, row) in [("\x1b[C", "task"), ("\x1b[C\x1b", "group")] {
@@ -18603,12 +18610,25 @@ mod tests {
 
     /// Every row key acting at once, for a test of the key line's order
     /// rather than of when each key is named. `o` carries the groups pane's
-    /// label, the pane a fresh screen focuses.
+    /// label, the pane a fresh screen focuses; a test over the tasks pane
+    /// swaps in that pane's label — see [`every_key_over`].
     const EVERY_KEY: Live = Live {
         select: true,
         queue: true,
         options: Some("group options"),
     };
+
+    /// [`EVERY_KEY`] with the `o` label [`screen_footer`] gives `focus`.
+    fn every_key_over(focus: Focus) -> Live {
+        let label = match focus {
+            Focus::Groups => "group options",
+            Focus::Tasks => "task options",
+        };
+        Live {
+            options: Some(label),
+            ..EVERY_KEY
+        }
+    }
 
     /// The queue tab's key line, unhosted, for `groups` and `state` over a
     /// project with no routines.
@@ -18686,16 +18706,17 @@ mod tests {
         );
     }
 
-    /// The key line keeps one order whichever pane has focus: `o` options,
-    /// then `f` search, then `h`, and only `h`'s label changes with what the
-    /// list shows. Unhosted, so the line ends at `[h]`.
+    /// The key line keeps one order whichever pane has focus: `o`, then `f`
+    /// search, then `h`. Only the `o` pair's label changes with the pane,
+    /// and only `h`'s with what the list shows. Unhosted, so the line ends
+    /// at `[h]`.
     #[test]
     fn the_key_line_keeps_one_order_in_both_panes() {
         let line = |focus, hide_scope| {
             let mut state = ScreenState::new();
             state.focus = focus;
             state.hide_scope = hide_scope;
-            crate::status::strip_ansi(&footer(&state, EVERY_KEY))
+            crate::status::strip_ansi(&footer(&state, every_key_over(focus)))
         };
 
         let groups = line(Focus::Groups, HideScope::Pending);
@@ -18704,12 +18725,15 @@ mod tests {
             groups,
             " [space] select   [enter] queue   [o] group options   [f] search   [h] show done tasks"
         );
-        assert_eq!(groups, tasks);
+        assert_eq!(
+            tasks,
+            " [space] select   [enter] queue   [o] task options   [f] search   [h] show done tasks"
+        );
 
         let shown = line(Focus::Tasks, HideScope::PlusDone);
         assert_eq!(
             shown,
-            " [space] select   [enter] queue   [o] group options   [f] search   [h] hide done tasks"
+            " [space] select   [enter] queue   [o] task options   [f] search   [h] hide done tasks"
         );
     }
 
@@ -23569,13 +23593,19 @@ mod tests {
     }
 
     /// `o` on a plan row opens a menu titled with the plan's name, listing
-    /// open plan then delete, the cursor on open plan.
+    /// open plan then delete, the cursor on open plan. The key line names it
+    /// `[o] group options`, as it does every row of the groups pane.
     #[test]
     fn a_plan_rows_menu_offers_open_plan_then_delete() {
         let (repo, _root_guard) = fixture("screen-plan-menu");
         plan_page(&repo, "2026-10-21-search.html");
         let groups = rows(&repo);
         let mut state = ScreenState::new();
+        assert!(
+            queue_line(&repo, &groups, &state).contains("[o] group options"),
+            "{}",
+            queue_line(&repo, &groups, &state)
+        );
 
         let menu = pending_options(&groups, &state).unwrap();
         assert_eq!(menu.items, [RowOption::OpenPlan, RowOption::Delete]);
