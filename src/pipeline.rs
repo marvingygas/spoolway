@@ -2041,10 +2041,10 @@ impl Pipeline {
         }
         let step = self.step(id)?;
         path.push(&step.id);
-        if let Some(next) = step.on_pass.as_deref() {
-            if let Some(cycle) = self.find_pass_cycle(next, done, path) {
-                return Some(cycle);
-            }
+        if let Some(next) = step.on_pass.as_deref()
+            && let Some(cycle) = self.find_pass_cycle(next, done, path)
+        {
+            return Some(cycle);
         }
         path.pop();
         done.insert(&step.id);
