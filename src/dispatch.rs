@@ -303,6 +303,12 @@ pub struct Report {
 /// That copy says `stage: queued` and carries none of these keys, and the task
 /// file is the only other place they live. Written beside the lane, they
 /// survive it.
+///
+/// Holds everything the cut and the start write onto the task, so the restored
+/// file reads as if the save never happened: `starts_from` and its given
+/// value, which the cut stamps with the branch it cut from and a dependent's
+/// pull request is aimed by; and the counters `steps`, `arrivals`,
+/// `arrived_from` and `attempts`, which the step's round cap reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RunFrame {
     run: Option<String>,
@@ -316,6 +322,12 @@ pub(crate) struct RunFrame {
     tab_id: Option<String>,
     spare_pane: Option<String>,
     launched_at: Option<i64>,
+    starts_from: Option<String>,
+    starts_from_given: Option<String>,
+    steps: BTreeMap<String, u32>,
+    arrivals: BTreeMap<String, u32>,
+    arrived_from: Option<String>,
+    attempts: u32,
 }
 
 impl RunFrame {
@@ -336,6 +348,12 @@ impl RunFrame {
             tab_id: front.tab_id.clone(),
             spare_pane: front.spare_pane.clone(),
             launched_at: front.launched_at,
+            starts_from: front.starts_from.clone(),
+            starts_from_given: front.starts_from_given.clone(),
+            steps: front.steps.clone(),
+            arrivals: front.arrivals.clone(),
+            arrived_from: front.arrived_from.clone(),
+            attempts: front.attempts,
         })
     }
 
@@ -353,6 +371,12 @@ impl RunFrame {
         front.tab_id = self.tab_id.clone();
         front.spare_pane = self.spare_pane.clone();
         front.launched_at = self.launched_at;
+        front.starts_from = self.starts_from.clone();
+        front.starts_from_given = self.starts_from_given.clone();
+        front.steps = self.steps.clone();
+        front.arrivals = self.arrivals.clone();
+        front.arrived_from = self.arrived_from.clone();
+        front.attempts = self.attempts;
     }
 }
 
@@ -1906,7 +1930,7 @@ impl<'a> Dispatcher<'a> {
         // Before `mine` and `owned` are built from the tasks, and before any
         // stage is read: a stale save would otherwise read as the task having
         // gone back to `queued`, and hide its lane from `owned`.
-        self.repair_stale_saves(&all_lanes, &step_ids, &mut tasks);
+        self.repair_stale_saves(&all_lanes, &step_ids, &mut tasks)?;
 
         // Every task's own stage, before this pass moves anything — compared
         // against the same tasks' stages once the pass is done, to answer
@@ -3792,7 +3816,21 @@ impl<'a> Dispatcher<'a> {
     /// the owned ones: a lane is owned by the worktree its task records, and
     /// the stale file records none, so the lane would be dropped before this
     /// could see it.
-    fn repair_stale_saves(&mut self, lanes: &[Lane], step_ids: &[&str], tasks: &mut [Task]) {
+    ///
+    /// Only a task with a running lane is put right. The frame lives on the
+    /// lane's record, so a stale save while a command step runs, or in the
+    /// wait between two steps on a backend that frees a lane at once, is not
+    /// seen here and the task restarts as it would have before.
+    ///
+    /// A write that a mid-pass save beat is kept in memory all the same: this
+    /// pass must not see the stale copy, and the next reads the file again.
+    /// A write that fails fails the pass, like every other save in it.
+    fn repair_stale_saves(
+        &mut self,
+        lanes: &[Lane],
+        step_ids: &[&str],
+        tasks: &mut [Task],
+    ) -> Result<()> {
         let found: Vec<(String, String, String)> = lanes
             .iter()
             .filter_map(|lane| {
@@ -3805,7 +3843,13 @@ impl<'a> Dispatcher<'a> {
             let Some(task) = tasks.iter_mut().find(|t| t.id() == task_id) else {
                 continue;
             };
-            let Some(record) = self.lanes.get_mut(&lane_name).filter(|r| !r.kept) else {
+            // `is_of`: copies of one routine share a lane name, and an earlier
+            // copy's record must not lend its run to the next.
+            let Some(record) = self
+                .lanes
+                .get_mut(&lane_name)
+                .filter(|r| !r.kept && r.is_of(&lane_name, &task_id))
+            else {
                 continue;
             };
             if task.stage() != crate::pipeline::QUEUED {
@@ -3817,18 +3861,14 @@ impl<'a> Dispatcher<'a> {
             let Some(frame) = record.frame.clone() else {
                 continue;
             };
-            let before = task.clone();
             task.front.stage = step_id.clone();
             frame.restore(task);
             task.log_status(&format!(
                 "`{step_id}`: the file was saved from a copy taken before the task started, with its step and run records gone; they were put back"
             ));
-            // Written over mid-pass, or unwritable: the next pass looks again
-            // from the file as it then stands.
-            if !matches!(self.persist(task), Ok(true)) {
-                *task = before;
-            }
+            self.persist(task)?;
         }
+        Ok(())
     }
 
     /// End the lanes whose work is done, and leave their panes open.
@@ -37736,6 +37776,8 @@ exit 0"#,
             f.base = Some("work".into());
             f.worktree_path = Some(worktree.clone());
             f.run = Some("rb-stale-save".into());
+            f.starts_from = Some("work".into());
+            f.arrivals.insert("implement".into(), 1);
             f.base_commit = Some(repo.git(&["rev-parse", "work"]).unwrap().trim().to_string());
         });
         let started_at = now_secs() - 120;
@@ -37792,6 +37834,16 @@ exit 0"#,
             after.front.worktree_path.as_deref(),
             Some(worktree.as_path())
         );
+        assert_eq!(
+            after.front.starts_from.as_deref(),
+            Some("work"),
+            "the branch the cut started from is stamped again"
+        );
+        assert_eq!(
+            after.front.arrivals.get("implement"),
+            Some(&1),
+            "the step's arrival is counted again"
+        );
         assert!(
             after.body.contains("put back"),
             "the repair is written in the Status Log: {}",
@@ -37806,6 +37858,45 @@ exit 0"#,
             mux.did("create_workspace").is_empty(),
             "the step is not started a second time: {:?}",
             mux.calls()
+        );
+    }
+
+    /// Copies of one routine share a lane name, so a lane record saved for an
+    /// earlier copy carries that copy's run. A queued copy the record is not
+    /// of is left queued, and is never given the earlier copy's run.
+    #[test]
+    fn a_lane_record_of_another_task_does_not_repair_a_queued_one() {
+        let (mut repo, _root_guard) = fixture("stale-save-other-record");
+        priced(&mut repo, "priced-model");
+        let worktree = cut_own_worktree(&repo, "demo");
+        let path = add_task_with(&repo, "demo", "queued", |_| {});
+        let mut earlier = reload(&path);
+        earlier.front.run = Some("rb-earlier-copy".into());
+        earlier.front.worktree_path = Some(worktree.clone());
+        let mut records = HashMap::new();
+        records.insert(
+            "demo · implement".to_string(),
+            LaneRecord {
+                task: "demo-earlier".into(),
+                frame: Some(RunFrame::of(&earlier).unwrap()),
+                ..LaneRecord::adopted(now_secs() - 60)
+            },
+        );
+        save_lane_records(&repo, &records).unwrap();
+
+        let mux = FakeMux::new(vec![lane_at(
+            &worktree,
+            "demo · implement",
+            LaneStatus::Working,
+        )])
+        .detached();
+        run_pass(&repo, &mux);
+
+        let after = reload(&path);
+        assert_ne!(
+            after.front.run.as_deref(),
+            Some("rb-earlier-copy"),
+            "the earlier copy's run is not lent to this one"
         );
     }
 
