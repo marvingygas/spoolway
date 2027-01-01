@@ -171,6 +171,14 @@ It prints seven sections:
 | `SPOOLWAY_WORKTREE` | The lane's worktree, already the working directory |
 | `SPOOLWAY_SCRATCH` | Writable space outside the worktree, one per task, removed when the task is archived or unqueued. Branches that existed when the space was first made are never deleted. Branches a lane made in it are deleted. |
 
+The `resume`, `resume-unattended` and `carry` states are the messages a lane gets when its session continues:
+
+| State | What the lane is told |
+|---|---|
+| `resume` | A person cleared its block. The last `## Status Log` entry is the person's note. |
+| `resume-unattended` | An unblocker lane has run. The last `## Status Log` entry is the unblocker's work. |
+| `carry` | The next visit of a `session: true` step. Nobody moved the task in between. A `blocked` step that a person resumed the task in between is told so. |
+
 ## The sample workflow's cast
 
 Six prompts ship. None of them is named in the binary.

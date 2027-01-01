@@ -82,6 +82,7 @@ as JSON.
 | `parent_work_tip` | the dispatcher | The tip of the first dependency's branch, recorded the first time the dispatcher finds it inside the task's work. A matching record ends the check in [A task cut without its parent's commits](dispatcher.md#a-task-cut-without-its-parents-commits). Never set it by hand. `spoolway queue add` clears it. |
 | `hook_paused` | the dispatcher | `queued`, `started` or `done`: which one's issue-tracking hook failed and stopped the task on `hook_failed`. `spoolway resume` reads and clears it, forgetting that hook run so it fires again. `spoolway resume --skip-hook` clears it and records the event as passed. A task file on `paused` with this key set is read as `hook_failed`. |
 | `hook_error` | the dispatcher | The reason the hook failed. It is the hook's first line of output, such as `error connecting to api.github.com`, or `no output, exit <code>`, `the hook ran longer than 10m and was stopped` or `the hook was interrupted 3 times in a row`. `spoolway queue route` prints it. `spoolway resume`, with or without `--skip-hook`, clears it. |
+| `person_resumed` | the dispatcher | `true` after a person's `spoolway resume` moves a task off `blocked` or off an unblocker's pause. It tells the resumed lane that a person cleared its block, and a later `blocked` lane that a person resumed the task in between. An unblocker's pass, the launch of the `blocked` step and `spoolway queue add` clear it. |
 | `parked_by_stop` | the dispatcher | Set when the dispatch tab's stop popup's `interrupt them now` answer is what parked this task. The next start resumes it on its own and clears the flag; `spoolway resume` and `r` clear it too. |
 | `skip`, `trial`, `trial_group` | the queue screen's `trial` menu item | Steps to pass without a lane, the trial this task is an arm of, and the source group a person tried. See [Trials](planning.md#trials). |
 | `borrowed` | the dispatcher | The checkout already existed and is not removed at cleanup. |
@@ -393,6 +394,11 @@ already holds earlier work. The same rules apply to a task that comes back from 
 gate. Pick another step and `enter` starts a fresh session at that step. A task that leaves
 `blocked` by any road starts every
 step's [`loop:`](pipelines.md#loops) count again from zero.
+
+A lane that continues its session after a resume is told who moved the task. After a person's
+resume, with or without `-m`, it reads that a person has cleared the block and that the last
+`## Status Log` entry is the person's note. After an unblocker's pass, it reads that an unblocker
+lane has run and that the last entry is the unblocker's work.
 
 To throw the step's conversation away and brief the step from scratch, run
 [`spoolway restart <task>`](cli-reference.md#spoolway-restart-task).
