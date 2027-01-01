@@ -296,6 +296,51 @@ pub struct Report {
     pub moved: bool,
 }
 
+/// The frontmatter a started task's run owns, copied onto the lane's record so
+/// a stale copy of the task file can be put right from it.
+///
+/// A person's editor can save back a copy of the task taken before it started.
+/// That copy says `stage: queued` and carries none of these keys, and the task
+/// file is the only other place they live. Written beside the lane, they
+/// survive it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RunFrame {
+    run: Option<String>,
+    base_commit: Option<String>,
+    worktree_path: Option<PathBuf>,
+    branch: Option<String>,
+    base: Option<String>,
+    borrowed: bool,
+}
+
+impl RunFrame {
+    /// The keys `task` holds now, or `None` for a task with no run yet: a
+    /// frame without a run would restore nothing worth having.
+    fn of(task: &Task) -> Option<RunFrame> {
+        let front = &task.front;
+        front.run.as_ref()?;
+        Some(RunFrame {
+            run: front.run.clone(),
+            base_commit: front.base_commit.clone(),
+            worktree_path: front.worktree_path.clone(),
+            branch: front.branch.clone(),
+            base: front.base.clone(),
+            borrowed: front.borrowed,
+        })
+    }
+
+    /// Writes the frame's keys onto `task`.
+    fn restore(&self, task: &mut Task) {
+        let front = &mut task.front;
+        front.run = self.run.clone();
+        front.base_commit = self.base_commit.clone();
+        front.worktree_path = self.worktree_path.clone();
+        front.branch = self.branch.clone();
+        front.base = self.base.clone();
+        front.borrowed = self.borrowed;
+    }
+}
+
 /// Per-lane bookkeeping the multiplexer does not keep for us: when a lane
 /// started, when its output last changed, and how much of its time was
 /// actually spent working. `last_progress` is what the reminder loop reads;
@@ -535,6 +580,11 @@ pub(crate) struct LaneRecord {
     /// question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     untrusted: Option<PathBuf>,
+    /// The run's own frontmatter as this lane last saw it on the task, kept
+    /// for [`Dispatcher::repair_stale_saves`]. `None` for a lane adopted, or
+    /// started by an older spoolway, until a pass finds its task with a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<RunFrame>,
 }
 
 impl LaneRecord {
@@ -653,6 +703,7 @@ impl LaneRecord {
             verdict: None,
             task: String::new(),
             untrusted: None,
+            frame: None,
         }
     }
 
@@ -1881,6 +1932,10 @@ impl<'a> Dispatcher<'a> {
                     .map(|(step, task)| (step.to_string(), task.id().to_string(), lane))
             })
             .collect();
+
+        // Before any lane is judged by its task's stage: a stale save would
+        // otherwise read as the task having gone back to `queued`.
+        self.repair_stale_saves(&owned, &mut tasks);
 
         // Every owned lane's own busy clock, ticked once before anything
         // this pass might bank reads it — see `accrue_busy_time`.
@@ -3704,6 +3759,47 @@ impl<'a> Dispatcher<'a> {
     /// [`LaneRecord::kept`].
     fn is_kept(&self, lane: &str) -> bool {
         self.lanes.get(lane).is_some_and(|record| record.kept)
+    }
+
+    /// Puts right a task file that a stale save sent back to `queued` under a
+    /// lane that is still running it.
+    ///
+    /// The save writes the copy an editor opened before the task started, so
+    /// the file loses its run, its worktree and its step. Left alone, the
+    /// pass frees the running lane, starts the step again, and takes the
+    /// worktree it cut for a borrowed one that cleanup never removes. Here
+    /// the step and the run's keys come back from the lane's record, and the
+    /// person's text is kept as saved. Any other task is not touched, except
+    /// that a running lane's record keeps the run's keys current.
+    fn repair_stale_saves(&mut self, owned: &[(String, String, &Lane)], tasks: &mut [Task]) {
+        for (step_id, task_id, lane) in owned {
+            let Some(task) = tasks.iter_mut().find(|t| t.id() == task_id) else {
+                continue;
+            };
+            let Some(record) = self.lanes.get_mut(&lane.name).filter(|r| !r.kept) else {
+                continue;
+            };
+            if task.stage() != crate::pipeline::QUEUED {
+                if task.stage() == step_id {
+                    record.frame = RunFrame::of(task).or_else(|| record.frame.take());
+                }
+                continue;
+            }
+            let Some(frame) = record.frame.clone() else {
+                continue;
+            };
+            let before = task.clone();
+            task.front.stage = step_id.clone();
+            frame.restore(task);
+            task.log_status(&format!(
+                "`{step_id}`: the file was saved from a copy taken before the task started, with its step and run records gone; they were put back"
+            ));
+            // Written over mid-pass, or unwritable: the next pass looks again
+            // from the file as it then stands.
+            if !matches!(self.persist(task), Ok(true)) {
+                *task = before;
+            }
+        }
     }
 
     /// End the lanes whose work is done, and leave their panes open.
@@ -6024,6 +6120,7 @@ impl<'a> Dispatcher<'a> {
                             verdict: None,
                             task: task.id().to_string(),
                             untrusted: pending[i].boot.untrusted.clone(),
+                            frame: RunFrame::of(task),
                         },
                     );
                     // Written now, not left for the end of the pass: the unsent
@@ -37623,6 +37720,7 @@ exit 0"#,
                 kind: local_kind(&repo),
                 agent: "pi".into(),
                 model: "priced-model".into(),
+                frame: RunFrame::of(&reload(&path)),
                 ..LaneRecord::adopted(started_at)
             },
         );
@@ -37660,6 +37758,11 @@ exit 0"#,
         assert_eq!(
             after.front.worktree_path.as_deref(),
             Some(worktree.as_path())
+        );
+        assert!(
+            after.body.contains("put back"),
+            "the repair is written in the Status Log: {}",
+            after.body
         );
         assert!(
             mux.did("stop demo").is_empty(),
