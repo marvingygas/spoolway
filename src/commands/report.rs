@@ -12811,6 +12811,7 @@ mod tests {
         assert_eq!(task.stage(), "after");
         assert_eq!(task.rounds_at("mid"), 2, "{:?}", task.front.arrivals);
         assert!(!task.body.contains("may not send this"), "{}", task.body);
+        assert!(!task.body.contains("carrying on to"), "{}", task.body);
     }
 
     /// A resume that walks past a step with its `loop:` spent writes no

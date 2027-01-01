@@ -14513,6 +14513,7 @@ mod tests {
         assert!(task.rounds_at("a") > 2, "{:?}", task.front.arrivals);
         let log = std::fs::read_to_string(&path).unwrap();
         assert!(!log.contains("may not send this"), "{log}");
+        assert!(!log.contains("carrying on to"), "{log}");
     }
 
     /// A cycle whose only `loop:` sits on a step the task walks past still
