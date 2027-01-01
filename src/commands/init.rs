@@ -3054,6 +3054,41 @@ mod tests {
         assert_eq!(std::fs::read_dir(&pipelines).unwrap().count(), 0);
     }
 
+    /// A project set up without the examples still has the `unblocker`
+    /// prompt every pipeline's `blocked` step names after `init --setup repo`
+    /// is run again, which is the command `doctor` names for a missing
+    /// shipped prompt. The repeat run installs no example pipeline.
+    #[test]
+    fn a_repeat_init_gives_a_project_without_the_examples_its_unblocker_prompt() {
+        let root = scaffold(
+            "examples-declined-unblocker",
+            &InitArgs {
+                no_examples: true,
+                ..confirmed()
+            },
+        );
+        let prompt = crate::config::under_setup(
+            &crate::config::setup_dir_in(&root),
+            crate::config::PROMPTS_DIR,
+        )
+        .join("unblocker")
+        .join(assets::PROMPT_FILE);
+        assert!(!prompt.exists(), "a declined setup starts without it");
+
+        run_init(&root, &confirmed()).expect("repeat init");
+
+        assert!(
+            prompt.is_file(),
+            "a repeat init must write the blocked step's prompt at {}",
+            prompt.display()
+        );
+        assert_eq!(
+            std::fs::read_dir(Pipelines::dir_in(&root)).unwrap().count(),
+            0,
+            "a repeat init must not install the example pipelines"
+        );
+    }
+
     /// The rule a prompt or a task skeleton already follows, proven for a
     /// hook script too: once `init` has written one, `spoolway sync` must
     /// leave it exactly as it is, whatever a project has done to it since.
