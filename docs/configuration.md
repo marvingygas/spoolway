@@ -474,7 +474,11 @@ of a pipeline or config patch. A file left with no key is removed from the layer
 A dispatcher lane does not write the layer. In a task's worktree, these commands exit 1 and
 write nothing. This holds in repo mode and in home mode, where a lane's worktree sits under the
 dispatcher folder's `worktrees/`. `spoolway config set` refuses there too.
-Run from your own checkout, the same commands work.
+Three of them refuse a lane wherever it runs them, the main checkout included: `spoolway config set`,
+`spoolway config override --set` and `spoolway override drop`. A lane is told apart by its
+`SPOOLWAY_TASK` variable, which the dispatcher sets on every lane. Each refusal is logged as
+`lane.refused-command`.
+Run from your own checkout, without that variable, the same commands work.
 
 | Command | What it would write |
 |---|---|

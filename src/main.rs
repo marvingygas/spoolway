@@ -333,7 +333,17 @@ fn run() -> Result<()> {
             commands::config_get(&Repo::discover(&cwd)?, key)
         }
         Command::Config(ConfigCommand::Set { key, value }) => {
-            commands::config_set(&Repo::discover(&cwd)?, key, value)
+            let repo = Repo::discover(&cwd)?;
+            // A lane that changed into the main checkout is not in its
+            // worktree, so the folder check inside the command lets it
+            // through. The environment still says it is a lane.
+            commands::refuse_from_lane(
+                &repo,
+                &commands::CONFIG_SET,
+                std::env::var(commands::TASK_ENV).is_ok(),
+                None,
+            )?;
+            commands::config_set(&repo, key, value)
         }
         // Before a project is discovered: the refusal for a source that is
         // gone or holds no `.spoolway/` names this command as the way out,
@@ -361,7 +371,16 @@ fn run() -> Result<()> {
         // check it against.
         Command::Config(ConfigCommand::Override { set: Some(set) }) => {
             commands::refuse_json("config override", cli.json)?;
-            commands::config_override_set(&Repo::discover(&cwd)?, set)
+            let repo = Repo::discover(&cwd)?;
+            // Same as `config set`: the person's private layer is written
+            // from wherever the lane stands.
+            commands::refuse_from_lane(
+                &repo,
+                &commands::CONFIG_OVERRIDE,
+                std::env::var(commands::TASK_ENV).is_ok(),
+                None,
+            )?;
+            commands::config_override_set(&repo, set)
         }
         command => {
             // `sync` and `override drop` are the commands below that have to
@@ -704,6 +723,14 @@ fn run() -> Result<()> {
                     commands::override_promote(&repo, &args.target)
                 }
                 Command::Override(OverrideCommand::Drop(args)) => {
+                    // Same as `config set`: a lane in the main checkout
+                    // passes the folder check inside the command.
+                    commands::refuse_from_lane(
+                        &repo,
+                        &commands::OVERRIDE_DROP,
+                        std::env::var(commands::TASK_ENV).is_ok(),
+                        None,
+                    )?;
                     commands::override_drop(&repo, args.target.as_deref(), args.key.as_deref())
                 }
 

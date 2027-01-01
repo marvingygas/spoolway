@@ -167,7 +167,7 @@ pub use lanes::*;
 pub use r#override::*;
 pub use pipeline::*;
 pub use queue::*;
-pub use refusal::{LANE_REFUSALS, LaneRefusal};
+pub use refusal::{CONFIG_OVERRIDE, CONFIG_SET, LANE_REFUSALS, LaneRefusal, OVERRIDE_DROP};
 pub use report::*;
 pub use stack::*;
 pub use task::*;
