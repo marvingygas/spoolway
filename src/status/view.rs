@@ -2589,11 +2589,55 @@ fn clip(text: &str, room: usize) -> String {
 /// The words the panel's label line opens on, before the task's name.
 const PANEL_LABEL: &str = "details current selected task";
 
-/// The names of the panel's field lines, top to bottom. Padded to one
-/// column — the longest name and two spaces — so their values line up. A
-/// command step's second line reads `run` in place of `model`, which the
-/// same column holds.
+/// The names of the panel's field lines, top to bottom. In one column each
+/// takes a line, padded to the longest name and two spaces so their values
+/// line up. In two, the first three keep the left column and the last two
+/// move to a right column beside the first two, each column's names padded
+/// the same way on their own. A command step's second line reads `run` in
+/// place of `model`, which the same column holds.
 const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "complexity"];
+
+/// The columns ahead of a field line's name: the one leading column, the
+/// rail and its two spaces.
+const PANEL_RAIL: usize = 4;
+
+/// The spaces between the left column's longest value and the right
+/// column's names, in two columns.
+const PANEL_GAP: usize = 3;
+
+/// The room each column's values are given at least in two columns. The
+/// longest value the right column draws is the stops line: `blocked 1× ·
+/// paused 0×` is 22 characters, and two-digit counts make it 24.
+const PANEL_VALUE_ROOM: usize = 24;
+
+/// The narrowest pane the panel sets its fields in two columns on: the
+/// rail, both columns' names, the gap, and [`PANEL_VALUE_ROOM`] for each
+/// column's values. Narrower, the panel draws one field to a line.
+///
+/// Decided by the pane alone, never by the values: a panel whose layout
+/// followed its values would change height as the cursor moved onto a task
+/// with a long command, and the table above it would jump. A value too long
+/// for its column ends in `…` instead.
+const PANEL_TWO_COLUMNS: usize = PANEL_RAIL
+    + names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]])
+    + PANEL_VALUE_ROOM
+    + PANEL_GAP
+    + names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]])
+    + PANEL_VALUE_ROOM;
+
+/// The column a set of the panel's names is padded to: the longest and two
+/// spaces.
+const fn names_width(names: &[&str]) -> usize {
+    let mut widest = 0;
+    let mut at = 0;
+    while at < names.len() {
+        if names[at].len() > widest {
+            widest = names[at].len();
+        }
+        at += 1;
+    }
+    widest + 2
+}
 
 /// What the task panel says about one task, read once a reading by
 /// `task_details` in [`super`], so a frame draws it without opening a file.
@@ -2666,6 +2710,10 @@ pub(super) enum Runs {
 ///
 /// The field lines read `details`. With none, every field reads a dash:
 /// only a snapshot a test builds by hand has a row with nothing read for it.
+/// On a pane of [`PANEL_TWO_COLUMNS`] or wider the fields sit in two columns
+/// on three lines, so the bracket is five lines; narrower, one field to a
+/// line, so seven.
+///
 /// Opens on a blank row, like the footer's rule, so the bracket does not
 /// sit flush on the table's last line. Drawn whole or not at all: the frame
 /// scrolls the table to keep every line of it, and leaves it off only when
@@ -2676,20 +2724,81 @@ pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize)
     // Cut to the pane, less the one leading column and the opening before
     // it, so a long name ends in `…` rather than wrapping onto the rail.
     let name = clip(name, pane.saturating_sub(1 + opening.chars().count()));
-    let width = PANEL_FIELDS.iter().map(|f| f.len()).max().unwrap_or(0) + 2;
     let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{name}{RESET}\n");
-    // The same cut for a value, less the rail, its two spaces and the
-    // names' column: a long command line ends in `…` rather than wrapping.
-    let room = pane.saturating_sub(1 + 1 + 2 + width);
-    for (field, value) in panel_fields(details) {
-        let value = match value {
-            Some(value) => clip(&value, room),
-            None => format!("{DIM}{NOTHING}{RESET}"),
-        };
-        block.push_str(&format!(" {DIM}│{RESET}  {field:<width$}{value}\n"));
+    let fields = panel_fields(details);
+    let lines = match pane >= PANEL_TWO_COLUMNS {
+        true => panel_two_columns(fields, pane),
+        false => panel_one_column(fields, pane),
+    };
+    for line in lines {
+        block.push_str(&format!(" {DIM}│{RESET}  {line}\n"));
     }
     block.push_str(&format!(" {DIM}╰─{RESET}\n"));
     block
+}
+
+/// The panel's field lines one to a line, after the rail.
+fn panel_one_column(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<String> {
+    let width = names_width(&PANEL_FIELDS);
+    // Cut to the pane, less the rail and the names' column, so a long
+    // command line ends in `…` rather than wrapping.
+    let room = pane.saturating_sub(PANEL_RAIL + width);
+    fields
+        .into_iter()
+        .map(|(field, value)| {
+            let (value, _) = panel_value(value.as_deref(), room);
+            format!("{field:<width$}{value}")
+        })
+        .collect()
+}
+
+/// The panel's field lines in two columns, after the rail: `stops` and
+/// `complexity` to the right of `pipeline` and the model, and `skills`
+/// alone under them.
+///
+/// The left column is as wide as the longer of the two values beside the
+/// right column, so the right column's names sit [`PANEL_GAP`] spaces past
+/// it, but never so wide that the right column keeps less than
+/// [`PANEL_VALUE_ROOM`]: a long command is cut to the left column instead.
+/// `skills` has nothing to its right, so its value runs to the pane.
+fn panel_two_columns(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<String> {
+    let [pipeline, model, skills, stops, complexity] = fields;
+    let left = names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]]);
+    let right = names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]]);
+    let widest = [&pipeline, &model]
+        .iter()
+        .map(|(_, value)| value.as_deref().unwrap_or(NOTHING).chars().count())
+        .max()
+        .unwrap_or(0);
+    let column =
+        widest.min(pane.saturating_sub(PANEL_RAIL + left + PANEL_GAP + right + PANEL_VALUE_ROOM));
+    let room = pane.saturating_sub(PANEL_RAIL + left + column + PANEL_GAP + right);
+    let gap = " ".repeat(PANEL_GAP);
+    let mut lines: Vec<String> = [(pipeline, stops), (model, complexity)]
+        .into_iter()
+        .map(|((name, value), (beside, further))| {
+            let (painted, plain) = panel_value(value.as_deref(), column);
+            let value = pad(&painted, &plain, column, false);
+            let (further, _) = panel_value(further.as_deref(), room);
+            format!("{name:<left$}{value}{gap}{beside:<right$}{further}")
+        })
+        .collect();
+    let (name, value) = skills;
+    let (value, _) = panel_value(value.as_deref(), pane.saturating_sub(PANEL_RAIL + left));
+    lines.push(format!("{name:<left$}{value}"));
+    lines
+}
+
+/// A field's value cut to `room`, painted and plain. A value the panel has
+/// none for is a dim dash.
+fn panel_value(value: Option<&str>, room: usize) -> (String, String) {
+    match value {
+        Some(value) => {
+            let value = clip(value, room);
+            (value.clone(), value)
+        }
+        None => (format!("{DIM}{NOTHING}{RESET}"), NOTHING.to_string()),
+    }
 }
 
 /// `command` on one line, for a field line that has one row to hold it.
@@ -6115,10 +6224,11 @@ mod tests {
 
     /// The panel opens on a blank row and a dim label naming the task in
     /// bold, runs a dim rail down the left of every field line, and closes
-    /// on a dim corner with the right side left open.
+    /// on a dim corner with the right side left open. A pane too narrow for
+    /// two columns draws one field to a line.
     #[test]
     fn the_task_panel_is_a_dim_open_bracket_around_a_bold_name() {
-        let drawn = task_panel("cart-totals", None, 140);
+        let drawn = task_panel("cart-totals", None, NARROW);
         let lines: Vec<&str> = drawn.lines().collect();
         assert_eq!(lines.len(), 8, "{drawn}");
         assert_eq!(lines[0], "");
@@ -6164,13 +6274,17 @@ mod tests {
         }
     }
 
-    /// The panel's field lines alone, colour taken out.
+    /// A 64-column pane, too narrow for the panel's two columns.
+    const NARROW: usize = 64;
+
+    /// The panel's field lines alone, colour taken out: every line between
+    /// the label line and the closing corner.
     fn fields(details: &TaskDetails, pane: usize) -> Vec<String> {
-        strip(&task_panel("eval-keep-rows", Some(details), pane))
-            .lines()
-            .skip(2)
-            .take(5)
-            .map(str::to_string)
+        let drawn = strip(&task_panel("eval-keep-rows", Some(details), pane));
+        let lines: Vec<&str> = drawn.lines().collect();
+        lines[2..lines.len() - 1]
+            .iter()
+            .map(|line| line.to_string())
             .collect()
     }
 
@@ -6179,7 +6293,7 @@ mod tests {
     #[test]
     fn a_running_step_fills_every_field_line() {
         assert_eq!(
-            fields(&reviewing(), 140),
+            fields(&reviewing(), NARROW),
             [
                 " │  pipeline    impl_ui 1.3",
                 " │  model       claude-opus-5-5 · effort high",
@@ -6196,7 +6310,7 @@ mod tests {
             ..reviewing()
         };
         assert_eq!(
-            fields(&skilled, 140)[2],
+            fields(&skilled, NARROW)[2],
             " │  skills      code-review, spoolway-doctor"
         );
     }
@@ -6215,7 +6329,10 @@ mod tests {
             }),
             ..reviewing()
         };
-        assert_eq!(fields(&details, 140)[1], " │  model       claude-haiku-5-5");
+        assert_eq!(
+            fields(&details, NARROW)[1],
+            " │  model       claude-haiku-5-5"
+        );
     }
 
     /// A command step's second line is `run` and its command, in place of
@@ -6230,7 +6347,7 @@ mod tests {
             ..reviewing()
         };
         assert_eq!(
-            fields(&gate("scripts/gate.sh"), 140)[1],
+            fields(&gate("scripts/gate.sh"), NARROW)[1],
             " │  run         scripts/gate.sh"
         );
         let long = fields(
@@ -6252,10 +6369,10 @@ mod tests {
             }),
             ..reviewing()
         };
-        let drawn = strip(&task_panel("cart-totals", Some(&details), 140));
+        let drawn = strip(&task_panel("cart-totals", Some(&details), NARROW));
         assert_eq!(drawn.lines().count(), 8, "{drawn}");
         assert_eq!(
-            fields(&details, 140)[1],
+            fields(&details, NARROW)[1],
             " │  run         set -e; cargo build; scripts/gate.sh"
         );
     }
@@ -6274,13 +6391,13 @@ mod tests {
             complexity: None,
             ..reviewing()
         };
-        let drawn = task_panel("checkout-charge", Some(&details), 140);
+        let drawn = task_panel("checkout-charge", Some(&details), NARROW);
         assert!(
             drawn.contains(&format!("model       {DIM}{NOTHING}{RESET}")),
             "{drawn:?}"
         );
         assert_eq!(
-            fields(&details, 140),
+            fields(&details, NARROW),
             [
                 " │  pipeline    impl_ui 1.3",
                 " │  model       —",
@@ -6301,7 +6418,118 @@ mod tests {
             step: None,
             ..reviewing()
         };
-        assert_eq!(fields(&details, 140)[0], " │  pipeline    gone");
+        assert_eq!(fields(&details, NARROW)[0], " │  pipeline    gone");
+    }
+
+    /// The details the board's own panel is drawn with: a running agent
+    /// step with two skills, a stop and a complexity.
+    fn totalling() -> TaskDetails {
+        TaskDetails {
+            pipeline: "impl_ui".into(),
+            version: Some("1.2".into()),
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                },
+                skills: vec!["rust".into(), "testing".into()],
+            }),
+            stops: Some(Stops {
+                blocked: 1,
+                paused: 0,
+            }),
+            complexity: Some(42),
+            planned: false,
+        }
+    }
+
+    /// On a pane wide enough for both columns the panel is its label line,
+    /// three field lines and its closing corner: `stops` and `complexity`
+    /// sit to the right of `pipeline` and `model`, their names in one
+    /// column three spaces past the longer value on the left.
+    #[test]
+    fn a_wide_pane_sets_the_panel_in_two_columns() {
+        let drawn = strip(&task_panel("cart-totals", Some(&totalling()), 120));
+        assert_eq!(
+            drawn,
+            "\n ╭─ details current selected task · cart-totals\n \
+             │  pipeline  impl_ui 1.2          stops       blocked 1× · paused 0×\n \
+             │  model     opus · effort high   complexity  42 / 100\n \
+             │  skills    rust, testing\n \
+             ╰─\n"
+        );
+        let blank = strip(&task_panel("cart-totals", None, 120));
+        assert_eq!(
+            blank,
+            "\n ╭─ details current selected task · cart-totals\n \
+             │  pipeline  —   stops       —\n \
+             │  model     —   complexity  —\n \
+             │  skills    —\n \
+             ╰─\n"
+        );
+    }
+
+    /// A pane one column short of two columns draws one field to a line,
+    /// the panel of the narrow pane, and the narrowest pane that fits both
+    /// draws two.
+    #[test]
+    fn a_pane_too_narrow_for_two_columns_keeps_one() {
+        assert_eq!(
+            fields(&totalling(), NARROW),
+            [
+                " │  pipeline    impl_ui 1.2",
+                " │  model       opus · effort high",
+                " │  skills      rust, testing",
+                " │  stops       blocked 1× · paused 0×",
+                " │  complexity  42 / 100",
+            ]
+        );
+        assert_eq!(fields(&totalling(), PANEL_TWO_COLUMNS - 1).len(), 5);
+        let both = fields(&totalling(), PANEL_TWO_COLUMNS);
+        assert_eq!(both.len(), 3, "{both:#?}");
+        assert!(
+            both.iter()
+                .all(|line| line.chars().count() <= PANEL_TWO_COLUMNS),
+            "{both:#?}"
+        );
+    }
+
+    /// A command too long for the left column ends in `…` there, the right
+    /// column keeps its room, and the panel keeps its height, so the table
+    /// above it does not move as the cursor reaches a command step.
+    #[test]
+    fn a_long_command_is_cut_to_the_left_column_and_keeps_the_height() {
+        let gate = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command(format!("cargo test --locked {}", "x".repeat(200))),
+                skills: Vec::new(),
+            }),
+            ..totalling()
+        };
+        let drawn = strip(&task_panel("cart-totals", Some(&gate), 120));
+        assert_eq!(
+            drawn.lines().count(),
+            strip(&task_panel("cart-totals", Some(&totalling()), 120))
+                .lines()
+                .count(),
+            "{drawn}"
+        );
+        let lines = fields(&gate, 120);
+        assert!(
+            lines[1].starts_with(" │  run       cargo test"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].ends_with("complexity  42 / 100"), "{lines:#?}");
+        assert!(lines[1].contains("… "), "{lines:#?}");
+        assert!(
+            lines[0].ends_with("stops       blocked 1× · paused 0×"),
+            "{lines:#?}"
+        );
+        let column = |line: &str, name: &str| line.find(name).map(|at| line[..at].chars().count());
+        assert_eq!(column(&lines[0], "stops"), column(&lines[1], "complexity"));
+        for line in &lines {
+            assert!(line.chars().count() <= 120, "{line}");
+        }
     }
 
     /// A name too long for the pane is cut to it, ending in `…`, so the

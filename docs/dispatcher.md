@@ -570,6 +570,25 @@ group's lead task.
 
 ```
  ╭─ details current selected task · cart-totals
+ │  pipeline  impl_ui 1.2          stops       blocked 1× · paused 0×
+ │  model     opus · effort high   complexity  42 / 100
+ │  skills    rust, testing
+ ╰─
+```
+
+The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
+a short corner closes it. The bracket and the label are dim. The right side is left open, so the
+panel does not look like one of the board's popups, which are full boxes.
+
+The fields sit in two columns, so the panel takes five lines and leaves the rest to the table.
+`stops` and `complexity` sit in the right column, beside `pipeline` and `model`. A value too long
+for its column ends in `…`.
+
+A pane narrower than 77 columns has no room for both columns. There the panel draws one field to
+a line, in seven lines:
+
+```
+ ╭─ details current selected task · cart-totals
  │  pipeline    impl_ui 1.2
  │  model       opus · effort high
  │  skills      rust, testing
@@ -578,9 +597,8 @@ group's lead task.
  ╰─
 ```
 
-The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
-a short corner closes it. The bracket and the label are dim. The right side is left open, so the
-panel does not look like one of the board's popups, which are full boxes.
+Only the pane's width decides the layout. The panel keeps its height as the cursor moves, so the
+table above it does not jump.
 
 Each field line reads as follows. A value the board cannot show reads a dim dash.
 

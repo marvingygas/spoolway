@@ -20013,7 +20013,7 @@ mod tests {
                 &collapsed,
                 None,
                 None,
-                Some(38),
+                Some(36),
             );
             let lines: Vec<String> = strip(&frame).lines().map(str::to_string).collect();
             // A collapsed row reads as its mark and group, which
@@ -20067,23 +20067,23 @@ mod tests {
         );
     }
 
-    /// Six frames of the full board, on 38-row panes with the cursor at the
+    /// Six frames of the full board, on 36-row panes with the cursor at the
     /// top, the middle and the end and on a view that starts on a group's
-    /// total line, and on a 30-row pane and a 22-row one: the table
+    /// total line, and on a 28-row pane and a 22-row one: the table
     /// takes every row between the column header and the task panel, the
     /// marker is its last, and the footer and the key line stay on screen.
     /// The panel keeps its rows while the table can still show the cursor's
     /// row and the marker beside it, and goes whole on the 22-row pane,
     /// where the table takes its rows back. Fails before the change: the
-    /// panel gave way to every table that did not fit whole, so the 38-row
-    /// and 30-row panes drew none.
+    /// panel gave way to every table that did not fit whole, so the 36-row
+    /// and 28-row panes drew none.
     #[test]
     fn a_full_board_scrolls_its_table_under_the_cursor() {
         let (repo, _root_guard) = fixture("board-full-scrolls");
         let cases: [(&str, usize, &[&str], bool); 6] = [
             (
                 "cart-empty-state",
-                38,
+                36,
                 &[
                     "",
                     "▌cart",
@@ -20101,7 +20101,7 @@ mod tests {
             ),
             (
                 "search-ranking",
-                38,
+                36,
                 &[
                     "▌billing",
                     "  invoice-email",
@@ -20119,7 +20119,7 @@ mod tests {
             ),
             (
                 "infra-backup",
-                38,
+                36,
                 &[
                     "▌reports",
                     "  report-csv",
@@ -20139,11 +20139,11 @@ mod tests {
             // and the marker.
             (
                 "cart-empty-state",
-                30,
+                28,
                 &["▌cart", "▸ cart-empty-state", "↓ 30 tasks below"],
                 true,
             ),
-            // Three rows in all, too few for the panel's eight beside them,
+            // Three rows in all, too few for the panel's six beside them,
             // so the panel goes and the table keeps all three.
             (
                 "cart-empty-state",
@@ -20155,7 +20155,7 @@ mod tests {
             // the band is pinned in the total line's place.
             (
                 "invoice-pdf",
-                38,
+                36,
                 &[
                     "▌cart",
                     "",
@@ -20275,17 +20275,17 @@ mod tests {
 
     /// At the exact pane height where the task panel stops fitting beside
     /// the cursor's row and the marker, the panel goes whole and the table
-    /// takes its eight rows back, and one row taller it is drawn whole over
+    /// takes its six rows back, and one row taller it is drawn whole over
     /// a table of those two rows. Neither frame is taller than the pane, so
     /// the terminal never scrolls. Fails before the change: neither pane
-    /// drew a panel, and the 29-row one gave the table ten rows.
+    /// drew a panel, and the 27-row one gave the table eight rows.
     #[test]
     fn the_task_panel_goes_whole_where_the_cursor_and_marker_no_longer_fit() {
         let (repo, _root_guard) = fixture("board-full-panel-edge");
         // Eighteen fixed rows, the one `clamp_rows` holds back, and the
-        // panel's eight leave two rows for the table at 29.
-        let kept = full_frame(&repo, "search-ranking", 29);
-        assert_eq!(kept.len(), 28, "{kept:#?}");
+        // two-column panel's six leave two rows for the table at 27.
+        let kept = full_frame(&repo, "search-ranking", 27);
+        assert_eq!(kept.len(), 26, "{kept:#?}");
         assert_eq!(
             table_rows(&kept)
                 .iter()
@@ -20298,10 +20298,10 @@ mod tests {
             .iter()
             .position(|l| l == " ╭─ details current selected task · search-ranking")
             .unwrap_or_else(|| panic!("{kept:#?}"));
-        assert_eq!(kept[opening + 6], " ╰─", "{kept:#?}");
+        assert_eq!(kept[opening + 4], " ╰─", "{kept:#?}");
 
-        let dropped = full_frame(&repo, "search-ranking", 28);
-        assert_eq!(dropped.len(), 27, "{dropped:#?}");
+        let dropped = full_frame(&repo, "search-ranking", 26);
+        assert_eq!(dropped.len(), 25, "{dropped:#?}");
         assert!(
             !dropped
                 .iter()
@@ -20309,7 +20309,7 @@ mod tests {
             "{dropped:#?}"
         );
         let rows: Vec<String> = table_rows(&dropped).iter().map(|l| read_row(l)).collect();
-        assert_eq!(rows.len(), 9, "{dropped:#?}");
+        assert_eq!(rows.len(), 7, "{dropped:#?}");
         assert!(rows.contains(&"▸ search-ranking".to_string()), "{rows:#?}");
         assert!(rows.last().unwrap().starts_with('↑'), "{rows:#?}");
         assert!(
@@ -20406,8 +20406,8 @@ mod tests {
             .position(|l| l.contains("────"))
             .unwrap_or_else(|| panic!("{frame}"));
         assert_eq!(lines[opening - 1], "", "{frame}");
-        assert_eq!(lines[opening + 6], " ╰─", "{frame}");
-        assert!(opening + 6 < rule, "{frame}");
+        assert_eq!(lines[opening + 4], " ╰─", "{frame}");
+        assert!(opening + 4 < rule, "{frame}");
     }
 
     /// The label line of the task panel in a stripped `frame`, if it has one.
@@ -20690,9 +20690,9 @@ mod tests {
     fn the_dispatch_tab_scrolls_a_full_board_inside_its_box() {
         let (repo, _root_guard) = fixture("board-full-hosted");
         let _hosting = crate::screen::shell::Hosting::open(crate::screen::shell::Tab::Dispatch);
-        // What `pane_height` leaves inside the box of a 35-row terminal: the
+        // What `pane_height` leaves inside the box of a 33-row terminal: the
         // strip's three rows and the box's two borders come off first.
-        let height = 30;
+        let height = 28;
         let frame = full_frame(&repo, "search-ranking", height);
         assert_eq!(frame.len(), height + 1, "{frame:#?}");
         assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
@@ -20703,7 +20703,7 @@ mod tests {
         let inside = |text: &str| frame.iter().any(|l| l.starts_with('│') && l.contains(text));
         assert!(inside("▸ search-ranking"), "{frame:#?}");
         assert!(inside("▌search"), "{frame:#?}");
-        // One row more than the 30-row pane `spoolway dispatch` draws in:
+        // One row more than the 28-row pane `spoolway dispatch` draws in:
         // the box has no top margin over the lockup.
         assert!(inside("↑ 11 tasks above · ↓ 18 tasks below"), "{frame:#?}");
         assert!(inside("nightly-audit"), "{frame:#?}");
