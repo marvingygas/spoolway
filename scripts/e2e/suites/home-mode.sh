@@ -767,7 +767,7 @@ has "the repeat setup wrote the unblocker prompt" "" .spoolway/prompts/unblocker
 must "a second repeat setup runs" "$SPOOLWAY" init --setup repo --yes </dev/null
 must "a third repeat setup runs" "$SPOOLWAY" init --setup repo --yes </dev/null
 if [ -z "$(ls -A .spoolway/pipelines)" ]; then ok "the repeat setups install no example pipeline"
-else bad "the repeat setup installs no example pipeline"; ls .spoolway/pipelines | sed 's/^/        /'; fi
+else bad "the repeat setups install no example pipeline"; ls .spoolway/pipelines | sed 's/^/        /'; fi
 cd "$LIVE" || exit 2
 
 finish
