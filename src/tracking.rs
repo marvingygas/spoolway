@@ -1650,6 +1650,7 @@ mod tests {
             parked_from: None,
             escalated: false,
             parked_by_stop: false,
+            person_resumed: false,
             resume: None,
             restart: None,
             pipeline: None,
@@ -1692,6 +1693,7 @@ mod tests {
             held_pass_to: None,
             unblocked_from: None,
             cleanup_hold: false,
+            held_tip: None,
             arrived_from: None,
             extra: Default::default(),
         };

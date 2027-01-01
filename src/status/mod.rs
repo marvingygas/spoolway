@@ -1575,7 +1575,7 @@ impl Board {
     ///
     /// A no-op on a task the queue and the archive no longer have, or one
     /// `spoolway restart` itself would refuse — one that never started, one
-    /// that is done or one held by a hook.
+    /// that is done, one held by a hook or one held at cleanup.
     /// [`crate::commands::restart_step`] is asked rather than the row's
     /// state, so the panel only ever offers a restart the command carries
     /// out.
@@ -6149,9 +6149,10 @@ fn teardown_hold(task: &crate::task::Task) -> Option<String> {
 /// past — see [`landed`].
 ///
 /// A task teardown held on its way out of `done` names the hold's reason
-/// instead, such as `worktree on a detached HEAD, not `task/t3``. Its
-/// remedy is in the worktree, not in picking a step. Any other cleanup hold
-/// names `done`, where a plain resume sends it.
+/// instead, such as `worktree on a detached HEAD, not `task/t3`, holding
+/// commit abc1234: put the work back on `task/t3` (merge or fast-forward it
+/// to abc1234)`. Its remedy is in the worktree, not in picking a step. Any
+/// other cleanup hold names `done`, where a plain resume sends it.
 fn blocked_next(
     task: &crate::task::Task,
     pipeline: &crate::pipeline::Pipeline,

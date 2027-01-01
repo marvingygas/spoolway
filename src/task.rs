@@ -303,6 +303,23 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked_by_stop: bool,
 
+    /// Whether a person's `spoolway resume` is the newest thing to have moved
+    /// this task off a stop, as against an unblocker lane's pass.
+    ///
+    /// Every block goes to an unblocker first, so the lane a person resumes
+    /// was paused by one, and the last `## Status Log` entry is the person's
+    /// own note. `prepare_boot` reads this to tell the resumed lane that a
+    /// person cleared its block rather than that an unblocker ran, and to
+    /// tell a later, session-carrying unblocker that a person stepped in
+    /// between its visits. Set by `back_onto_its_step` and
+    /// `past_the_gate` in `src/commands/report.rs`; cleared by `resume_at`, which every
+    /// unblocker's pass goes through, by `close_as_done`, and by the launch of
+    /// the `blocked` step, whichever prompt it was sent. Only the lane that
+    /// was resumed and a carried `blocked` step read it; no other carried
+    /// step does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_resumed: bool,
+
     /// The step whose lane is to be *continued* rather than started fresh, for
     /// exactly one launch.
     ///
@@ -874,6 +891,15 @@ pub struct Frontmatter {
     /// to a stage other than `blocked` or `paused`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_hold: bool,
+
+    /// The commit cleanup held this task for: the tip of a worktree found on
+    /// another branch, or on a detached HEAD, when the last step was done.
+    /// Cleanup refuses to remove the worktree until `task/<id>` reaches it,
+    /// because a bare `git checkout task/<id>` leaves the last step's commits
+    /// on a stray branch, or on no branch at all. A resume that names a stage
+    /// clears it, since that is a person deciding what to do about the work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_tip: Option<String>,
 
     /// The step this task last moved here from, written by [`Task::set_stage`]
     /// and read by the dispatcher to key the two counters above.
@@ -1477,15 +1503,31 @@ impl Task {
     /// person put it back from. A repeat check counts only these, because
     /// after a resume the same fault met again is a first meeting.
     pub fn blocker_has_open(&self, entry: &str) -> bool {
+        self.open_blocker_lines()
+            .iter()
+            .any(|line| line.trim_end() == entry)
+    }
+
+    /// Whether a line of `## Blocker` below its last cleared mark contains
+    /// `text`: the same stop as [`Task::blocker_has_open`], for a fault whose
+    /// line reads differently each time it is met.
+    pub fn blocker_open_mentions(&self, text: &str) -> bool {
+        self.open_blocker_lines()
+            .iter()
+            .any(|line| line.contains(text))
+    }
+
+    /// The lines of `## Blocker` below its last cleared mark.
+    fn open_blocker_lines(&self) -> Vec<&str> {
         let Some((start, end)) = self.find_section("## Blocker") else {
-            return false;
+            return Vec::new();
         };
         let lines: Vec<&str> = self.body[start..end].lines().collect();
         let open = lines
             .iter()
             .rposition(|line| line.starts_with(BLOCKER_CLEARED))
             .map_or(0, |at| at + 1);
-        lines[open..].iter().any(|line| line.trim_end() == entry)
+        lines[open..].to_vec()
     }
 
     /// Append `text` under `heading`, creating the section if it is absent.

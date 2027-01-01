@@ -9211,6 +9211,12 @@ fn finish_launch_bookkeeping(
     if boot.resuming {
         task.front.resume = None;
     }
+    // A person's resume is told to the lane it resumed and to an unblocker
+    // that carries its session next; `blocked` is the only step that is the
+    // second, and it has had its launch here whether or not it carried one.
+    if step.id == crate::pipeline::BLOCKED {
+        task.front.person_resumed = false;
+    }
     // The workspace's first pane has a lane in it now, so it is no longer
     // spare. Cleared here rather than when the pane was chosen: a boot that
     // failed in between left it empty.
@@ -9662,6 +9668,14 @@ fn lanes_over_limit(
 /// here, so they never land on different placements.
 fn lane_tabs(repo: &Repo, task: &Task) -> bool {
     repo.config.dispatch.lane_layout.is_tabs() && task.front.tab_id.is_some()
+}
+
+/// Whether a carried `step` is the unblocker coming back after a person's
+/// `spoolway resume` of the task. Only `blocked` is told: `person_resumed`
+/// stays set after the resumed lane has launched, so any other carried step
+/// would read a resume that is long behind it.
+fn person_between(task: &Task, step: &Step) -> bool {
+    step.id == crate::pipeline::BLOCKED && task.front.person_resumed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10208,9 +10222,19 @@ fn prepare_boot(
     // change the answer to.
     let prompts = match (previous.is_some(), via_session, parked) {
         (true, _, true) => vec![crate::compose::park_prompt(task, pipeline, escalated)],
-        (true, true, false) => vec![crate::compose::carry_prompt(task, pipeline)],
+        (true, true, false) => vec![crate::compose::carry_prompt(
+            task,
+            pipeline,
+            person_between(task, step),
+        )],
         (true, false, false) => {
-            vec![crate::compose::resume_prompt(task, pipeline, true)]
+            // `resume` is set by an unblocker's pass and by a person's
+            // `spoolway resume` alike; `person_resumed` says which.
+            vec![crate::compose::resume_prompt(
+                task,
+                pipeline,
+                task.front.person_resumed,
+            )]
         }
         // A resume that opens fresh comes back to a worktree that already
         // holds the earlier lane's work, which the new lane has no memory of.
@@ -12657,6 +12681,7 @@ mod tests {
             parked_from: None,
             escalated: false,
             parked_by_stop: false,
+            person_resumed: false,
             resume: None,
             restart: None,
             // Required now — a test naming a task with no `pipeline:` of
@@ -12704,6 +12729,7 @@ mod tests {
             held_pass_to: None,
             unblocked_from: None,
             cleanup_hold: false,
+            held_tip: None,
             arrived_from: None,
             extra: Default::default(),
         };
@@ -24776,6 +24802,73 @@ mod tests {
         );
     }
 
+    /// A carried `blocked` lane is told a person resumed the task in between
+    /// only while `person_resumed` stands, and its launch spends the mark so a
+    /// later unblocker visit reads as any other.
+    #[test]
+    fn a_carried_unblocker_launch_reads_the_person_mark_and_spends_it() {
+        for (marked, wanted, refused) in [
+            (
+                true,
+                "after a person resumed it in between",
+                "nobody in between",
+            ),
+            (false, "with nobody in between", "a person resumed it"),
+        ] {
+            let (mut repo, _root_guard) = fixture("carry-blocked-person");
+            repo.config.agents.get_mut("pi").unwrap().session_reuse_ctx = 0;
+            let path = add_task_with(&repo, "demo", "blocked", |f| {
+                f.blocked_from = Some("fix".into());
+                f.person_resumed = marked;
+            });
+            let kind = local_kind(&repo);
+            write_entry(
+                &repo,
+                "demo",
+                "implement",
+                &kind,
+                "test-model",
+                "unblocker-session",
+            );
+            let mux = FakeMux::new(vec![]);
+            // `session_pipelines` declares no `blocked` step, so this adds
+            // one on the same prompt as `implement`, whose ledger entry the
+            // carry then finds.
+            let mut pipelines = session_pipelines();
+            let yaml = "steps:\n  \
+                 - id: implement\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    on_pass: fix\n  \
+                 - id: fix\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    session: true\n    on_pass: closeout\n  \
+                 - id: blocked\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    session: true\n  \
+                 - id: closeout\n    run: x\n    on_pass: done\n";
+            let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
+            pipelines.pipelines.insert("default".into(), pipeline);
+
+            let home = pi_home_with("unblocker-session", 10);
+            with_home(&home, || {
+                Dispatcher::new(&repo, &pipelines, &mux)
+                    .pass(&mut || {})
+                    .unwrap();
+            });
+            std::fs::remove_dir_all(&home).ok();
+
+            assert_eq!(
+                load_lane_records(&repo)["demo · blocked"].session,
+                "unblocker-session",
+                "the unblocker's earlier session is carried"
+            );
+            let sent = mux.read("demo · blocked", 9999).unwrap();
+            assert!(sent.contains(wanted), "marked {marked}: {sent}");
+            assert!(!sent.contains(refused), "marked {marked}: {sent}");
+            assert!(
+                !reload(&path).front.person_resumed,
+                "the launch of `blocked` spends the mark"
+            );
+        }
+    }
+
     /// An enabled size bound needs a model with a known window to measure against —
     /// a model neither `[models]` nor either shared price table prices has nothing
     /// to compare the transcript to, so the step opens fresh rather than
@@ -25164,6 +25257,165 @@ mod tests {
         assert!(!sent.contains("a person has cleared it"), "{sent}");
     }
 
+    /// A lane a person sends back with `spoolway resume`, with or without a
+    /// note, is told that a person cleared its block and that the last
+    /// `## Status Log` entry is theirs. It is never told an unblocker lane
+    /// has since run: an unblocker lane's work is not what sits there.
+    #[test]
+    fn a_lane_resumed_by_a_person_is_told_a_person_cleared_it() {
+        for message in [Some("Decision from me: update the test"), None] {
+            let (repo, _root_guard) = fixture("resume-person-prompt");
+            let path = add_task_with(&repo, "demo", "blocked", |f| {
+                f.blocked_from = Some("fix".into());
+            });
+            let kind = local_kind(&repo);
+            record_lane(&repo, "demo · fix", "blocked-session", &kind);
+            crate::commands::resume(
+                &repo,
+                &session_pipelines(),
+                &crate::cli::ResumeArgs {
+                    task: "demo".into(),
+                    stage: None,
+                    message: message.map(str::to_string),
+                    skip_hook: false,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(reload(&path).front.resume.as_deref(), Some("fix"));
+            let mux = FakeMux::new(vec![]);
+
+            Dispatcher::new(&repo, &session_pipelines(), &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let sent = mux.read("demo · fix", 9999).unwrap();
+            assert!(
+                sent.contains("a person has cleared it"),
+                "resumed with note {message:?}: {sent}"
+            );
+            assert!(
+                !sent.contains("an unblocker lane has since run"),
+                "resumed with note {message:?}: {sent}"
+            );
+        }
+    }
+
+    /// A lane an unblocker's pass sent back — `resume` set with no person in
+    /// between — is still told an unblocker lane has since run, and a person's
+    /// mark left behind by an earlier resume does not outlive that pass.
+    #[test]
+    fn a_lane_resumed_by_an_unblockers_pass_is_told_an_unblocker_ran() {
+        let (repo, _root_guard) = fixture("resume-unblocker-prompt");
+        let path = add_task_with(&repo, "demo", "fix", |f| {
+            f.resume = Some("fix".into());
+        });
+        let kind = local_kind(&repo);
+        record_lane(&repo, "demo · fix", "blocked-session", &kind);
+        let mux = FakeMux::new(vec![]);
+
+        Dispatcher::new(&repo, &session_pipelines(), &mux)
+            .pass(&mut || {})
+            .unwrap();
+
+        let sent = mux.read("demo · fix", 9999).unwrap();
+        assert!(sent.contains("an unblocker lane has since run"), "{sent}");
+        assert!(!sent.contains("a person has cleared it"), "{sent}");
+
+        let mut task = reload(&path);
+        task.front.person_resumed = true;
+        task.front.blocked_from = Some("fix".into());
+        crate::commands::resume_at(&mut task, "fix");
+        assert!(!task.front.person_resumed, "an unblocker's pass spends it");
+    }
+
+    /// The task's own scenario: an unblocker paused the task — `paused_at`
+    /// and `blocked_from` both name the step — and a person resumes it with
+    /// or without a note. That is the gate road, not the one off `blocked`,
+    /// and the lane is still told a person cleared it. The mark survives the
+    /// launch for a later carried unblocker.
+    #[test]
+    fn a_person_resuming_an_unblockers_pause_is_told_a_person_cleared_it() {
+        for message in [Some("Decision from me: update the test"), None] {
+            let (repo, _root_guard) = fixture("resume-paused-prompt");
+            let path = add_task_with(&repo, "demo", "paused", |f| {
+                f.paused_at = Some("fix".into());
+                f.blocked_from = Some("fix".into());
+            });
+            let kind = local_kind(&repo);
+            record_lane(&repo, "demo · fix", "blocked-session", &kind);
+            crate::commands::resume(
+                &repo,
+                &session_pipelines(),
+                &crate::cli::ResumeArgs {
+                    task: "demo".into(),
+                    stage: None,
+                    message: message.map(str::to_string),
+                    skip_hook: false,
+                },
+                None,
+            )
+            .unwrap();
+            assert!(reload(&path).front.person_resumed, "{message:?}");
+            let mux = FakeMux::new(vec![]);
+
+            Dispatcher::new(&repo, &session_pipelines(), &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let sent = mux.read("demo · fix", 9999).unwrap();
+            assert!(
+                sent.contains("a person has cleared it"),
+                "resumed with note {message:?}: {sent}"
+            );
+            assert!(
+                reload(&path).front.person_resumed,
+                "kept for a later carried unblocker"
+            );
+        }
+    }
+
+    /// The mark stays set after the resumed lane has launched, and a carried
+    /// step other than the unblocker must not read it: its next visit has
+    /// nobody in between, however long ago a person resumed the task.
+    #[test]
+    fn only_the_blocked_step_is_told_a_person_resumed_in_between() {
+        let (repo, _root_guard) = fixture("carry-person-mark");
+        let mut task = reload(&add_task(&repo, "demo", "fix"));
+        let pipelines = session_pipelines();
+        let pipeline = pipelines.get("default").unwrap();
+        let blocked = crate::pipeline::Step {
+            id: crate::pipeline::BLOCKED.to_string(),
+            ..pipeline.step("fix").unwrap().clone()
+        };
+        let fix = pipeline.step("fix").unwrap();
+
+        task.front.person_resumed = true;
+        assert!(person_between(&task, &blocked));
+        assert!(!person_between(&task, fix));
+        task.front.person_resumed = false;
+        assert!(!person_between(&task, &blocked));
+    }
+
+    /// An unblocker carried back after a person resumed the task in between
+    /// is not told nobody was. The caller passes `true` for the `blocked`
+    /// step alone.
+    #[test]
+    fn a_carried_unblocker_is_told_a_person_resumed_in_between() {
+        let (repo, _root_guard) = fixture("carry-person-prompt");
+        let task = reload(&add_task(&repo, "demo", "fix"));
+        let pipelines = session_pipelines();
+        let pipeline = pipelines.get("default").unwrap();
+
+        let carried = crate::compose::carry_prompt(&task, pipeline, true);
+
+        assert!(!carried.contains("nobody in between"), "{carried}");
+        assert!(
+            carried.contains("after a person resumed it in between"),
+            "{carried}"
+        );
+    }
+
     /// The park road onto the same kind of step: a fresh conversation with
     /// the opening prompt rather than `park_prompt`, and both one-shot keys
     /// spent.
@@ -25344,8 +25596,8 @@ mod tests {
         let pipelines = session_pipelines();
         let pipeline = pipelines.get("default").unwrap();
 
-        let carried = crate::compose::carry_prompt(&task, pipeline);
-        let unblocked = crate::compose::resume_prompt(&task, pipeline, false);
+        let carried = crate::compose::carry_prompt(&task, pipeline, false);
+        let unblocked = crate::compose::resume_prompt(&task, pipeline, true);
 
         assert!(carried.contains("nobody in between"), "{carried}");
         assert!(!carried.contains("unblocked"), "{carried}");
@@ -25367,12 +25619,12 @@ mod tests {
         let pipelines = session_pipelines();
         let pipeline = pipelines.get("default").unwrap();
 
-        let alone = crate::compose::resume_prompt(&task, pipeline, true);
+        let alone = crate::compose::resume_prompt(&task, pipeline, false);
 
         assert!(!alone.contains("a person has"), "{alone}");
         assert!(alone.contains("an unblocker lane has since run"), "{alone}");
         assert!(alone.contains("## Blocker"), "{alone}");
-        assert_ne!(alone, crate::compose::resume_prompt(&task, pipeline, false));
+        assert_ne!(alone, crate::compose::resume_prompt(&task, pipeline, true));
     }
 
     /// `resume_prompt`, `carry_prompt` and `park_prompt` no longer repeat the
@@ -25386,9 +25638,9 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
 
         for prompt in [
-            crate::compose::resume_prompt(&task, pipeline, false),
             crate::compose::resume_prompt(&task, pipeline, true),
-            crate::compose::carry_prompt(&task, pipeline),
+            crate::compose::resume_prompt(&task, pipeline, false),
+            crate::compose::carry_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, true),
         ] {
@@ -25418,11 +25670,8 @@ mod tests {
 
         assert!(parked.contains("Nothing changed"), "{parked}");
         assert!(!parked.contains("## Blocker"), "{parked}");
-        assert_ne!(
-            parked,
-            crate::compose::resume_prompt(&task, pipeline, false)
-        );
-        assert_ne!(parked, crate::compose::carry_prompt(&task, pipeline));
+        assert_ne!(parked, crate::compose::resume_prompt(&task, pipeline, true));
+        assert_ne!(parked, crate::compose::carry_prompt(&task, pipeline, false));
     }
 
     /// `park_prompt(.., true)` — a lane `escalate_clock` gave up on — must
@@ -30210,6 +30459,211 @@ mod tests {
         }
     }
 
+    /// A cleanup hold for a last step's commits off `task/demo` keeps holding
+    /// until a branch of the task reaches them. It names the commit in
+    /// `## Blocker`, and a bare `git checkout task/demo` that leaves the
+    /// commit behind changes neither the hold nor the worktree.
+    #[test]
+    fn a_cleanup_hold_for_off_branch_commits_stays_until_task_branch_reaches_them() {
+        for detached in [false, true] {
+            let name = format!("cleanup-held-tip-{detached}");
+            let (repo, _root_guard) = fixture(&name);
+            let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
+            let _ = std::fs::remove_dir_all(&worktree);
+            std::fs::create_dir_all(&worktree).unwrap();
+            let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+            git(&["init", "-q", "-b", "task/demo"]);
+            git(&["config", "user.email", "t@example.com"]);
+            git(&["config", "user.name", "t"]);
+            std::fs::write(worktree.join("a.txt"), "one").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "one"]);
+            if detached {
+                git(&["checkout", "-q", "--detach"]);
+            } else {
+                git(&["checkout", "-q", "-b", "side-demo"]);
+            }
+            std::fs::write(worktree.join("last-step.txt"), "the last step's work").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "the last step's work"]);
+            let tip = git(&["rev-parse", "HEAD"]).trim().to_string();
+
+            let path = add_task_with(&repo, "demo", "done", |f| {
+                f.workspace_id = Some("w1".into());
+                f.branch = Some("task/demo".into());
+                f.worktree_path = Some(worktree.to_path_buf());
+                f.last_report = Some(crate::task::LastReport {
+                    step: "implement".into(),
+                    ..crate::task::LastReport::neutral()
+                });
+            });
+            let mux = FakeMux::new(vec![]);
+            run_pass(&repo, &mux);
+
+            let held = reload(&path);
+            assert_eq!(
+                held.stage(),
+                crate::pipeline::BLOCKED,
+                "detached={detached}"
+            );
+            let blocker = held.section("## Blocker").unwrap_or_default();
+            assert!(
+                blocker.contains(&tip[..7]),
+                "detached={detached}: the blocker must name the held commit {tip}: {blocker}"
+            );
+            assert!(
+                blocker.contains("put the work back on `task/demo`"),
+                "detached={detached}: {blocker}"
+            );
+
+            // The unblocker's bare checkout: the commit stays where it was.
+            git(&["checkout", "-q", "task/demo"]);
+            crate::commands::resume_held_row(&repo, &Pipelines::builtin(), &plain_resume("demo"))
+                .unwrap();
+            let mux = FakeMux::new(vec![]);
+            run_pass(&repo, &mux);
+
+            assert!(
+                path.exists(),
+                "detached={detached}: the task must stay queued while {tip} is unreached"
+            );
+            assert!(!repo.archive_dir().join("demo.md").exists());
+            assert!(
+                mux.did("remove_workspace").is_empty(),
+                "detached={detached}: the worktree must not be removed"
+            );
+            assert!(worktree.exists());
+            let again = reload(&path);
+            assert_eq!(
+                again.stage(),
+                crate::pipeline::BLOCKED,
+                "detached={detached}"
+            );
+            assert!(
+                again
+                    .section("## Blocker")
+                    .unwrap_or_default()
+                    .contains(&tip[..7]),
+                "detached={detached}: the second hold must name {tip}"
+            );
+
+            // Once the branch reaches the commit, cleanup goes through.
+            git(&["merge", "-q", "--ff-only", &tip]);
+            crate::commands::resume_held_row(&repo, &Pipelines::builtin(), &plain_resume("demo"))
+                .unwrap();
+            run_pass(&repo, &mux);
+            assert!(
+                repo.archive_dir().join("demo.md").exists(),
+                "detached={detached}: cleanup goes through once task/demo holds {tip}"
+            );
+        }
+    }
+
+    /// A held tip that `task/demo` already holds lets cleanup go through when
+    /// the checkout is gone: the branch is asked in the repository, since a
+    /// git command run in a missing directory fails and would read as "not
+    /// reached".
+    #[test]
+    fn a_held_tip_on_the_task_branch_is_reached_when_the_worktree_is_gone() {
+        let (repo, _root_guard) = fixture("held-tip-worktree-gone");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["branch", "task/demo"]);
+        let worktree = crate::scratch::root("dispatch-held-tip-worktree-gone-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.held_tip = Some(git(&["rev-parse", "task/demo"]).trim().to_string());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass(&repo, &mux);
+
+        assert!(
+            repo.archive_dir().join("demo.md").exists(),
+            "cleanup goes through: {}",
+            reload(&path).body
+        );
+    }
+
+    /// The unblocker's bare checkout passes without carrying the commit, so
+    /// the second meeting is a repeat of the first hold: it parks on `paused`
+    /// and starts no further unblocker.
+    #[test]
+    fn a_bare_checkout_pass_after_a_held_tip_parks_at_the_second_meeting() {
+        let (repo, _root_guard) = fixture("held-tip-park");
+        let worktree = crate::scratch::root("dispatch-held-tip-park-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+        std::fs::write(worktree.join("last-step.txt"), "work").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "work"]);
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
+
+        git(&["checkout", "-q", "task/demo"]);
+        crate::commands::report(
+            &repo,
+            &pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        let starts_before = mux.did("start ").len();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let task = reload(&path);
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the unblocker's bare checkout is the repeat: {}",
+            task.body
+        );
+        assert_eq!(mux.did("start ").len(), starts_before);
+        assert!(worktree.exists());
+    }
+
     #[test]
     fn an_off_branch_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
         cleanup_hold_met_twice("cleanup-twice-detached", |wt| {
@@ -30321,6 +30775,33 @@ mod tests {
         run_pass_with(repo, mux, pipelines);
         assert!(mux.did("start ").is_empty(), "no lane starts");
         assert!(repo.archive_dir().join("demo.md").exists());
+    }
+
+    /// Resuming with `--stage done` or another step is the way past a hold for
+    /// an off-branch tip that the hold itself names, so both must succeed and
+    /// end the record of the tip.
+    #[test]
+    fn a_resume_with_a_stage_drops_the_held_tip() {
+        // `--stage done` lists the task's lanes through the backend, and the
+        // real one is `herdr`, which a CI runner does not have.
+        crate::mux::force_headless_for_test();
+        for stage in ["done", "publish"] {
+            let held = held_at_done("cleanup-hold-tip-stage", PUBLISH_STEPS, "publish");
+            let mut task = reload(&held.path);
+            task.front.held_tip = Some("abc1234def".into());
+            task.save().unwrap();
+
+            let resume = crate::cli::ResumeArgs {
+                stage: Some(stage.into()),
+                ..plain_resume("demo")
+            };
+            crate::commands::resume_held_row(&held.repo, &held.pipelines, &resume)
+                .unwrap_or_else(|e| panic!("--stage {stage}: {e}"));
+
+            let task = reload(&held.path);
+            assert_eq!(task.stage(), stage);
+            assert_eq!(task.front.held_tip, None, "--stage {stage}");
+        }
     }
 
     /// `--stage` still overrides the hold's road: a person who names a step
@@ -36009,7 +36490,7 @@ mod tests {
         let system_prompt =
             crate::compose::system_prompt(&repo, &task, pipeline, step, "[the project's prompt]")
                 .unwrap();
-        let typed = crate::compose::carry_prompt(&task, pipeline);
+        let typed = crate::compose::carry_prompt(&task, pipeline, false);
 
         assert!(system_prompt.contains("Fix pass"), "{system_prompt}");
         for claim in ["has been done", "asked for, or left"] {

@@ -493,10 +493,24 @@ fn stands_in_for_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> Str
     // `origin` is no craft of this pass, and sending the task back to it
     // would spend a lane on work that is done.
     if task.front.cleanup_hold {
+        let tip = match task.front.held_tip.as_deref() {
+            Some(tip) => format!(
+                " Cleanup held it for commit {tip}, the last step's work, which is not on \
+                 `{branch}`. Checking out `{branch}` alone does not carry that commit there, \
+                 and cleanup holds the task again until `{branch}` reaches it: merge or \
+                 fast-forward `{branch}` to {tip} before you pass.",
+                branch = task
+                    .front
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| crate::task::default_branch(task.id())),
+            ),
+            None => String::new(),
+        };
         return format!(
             "`{task}` passed every step, and cleanup then held it at `done`. A plain pass \
              sends it back to `done`, where only cleanup runs again: no step runs a second \
-             time.",
+             time.{tip}",
             task = task.id(),
         );
     }
@@ -1092,13 +1106,14 @@ pub(crate) fn opening_messages(
 /// It is the same session: it has the task, the work it did and the reason it
 /// stopped, and handing it the opening prompt again is an instruction to redo
 /// the reading a resume exists to avoid. What it cannot know is what happened
-/// while it was stopped, so that is what this says — and the two runs have
-/// opposite answers.
+/// while it was stopped, so that is what this says, and it depends on who
+/// moved the task: a person or an unblocker lane.
 ///
-/// Attended, a person has been and gone, and the `## Status Log` says what
-/// they did. Unattended, an unblocker lane has — the default staffing for
-/// `blocked` under `unattended.blocked_prompt` — and its `## Status Log`
-/// entries say what it did, with `## Blocker` for a stop the dispatcher made.
+/// With `by_person` true, a person has been and gone (`Task::person_resumed`),
+/// and the last `## Status Log` entry is their note. With it false, an
+/// unblocker lane has — the default staffing for `blocked` under
+/// `unattended.blocked_prompt` — and its `## Status Log` entries say what it
+/// did, with `## Blocker` for a stop the dispatcher made.
 ///
 /// No report form and no `stage:` warning here any more — both are already
 /// in [`system_prompt`], which a resumed lane was also launched with, so
@@ -1106,14 +1121,14 @@ pub(crate) fn opening_messages(
 /// duplication this task cuts. `pipeline` is unused for the same reason it
 /// still appears: kept so the three prompt functions share one shape and a
 /// caller never has to remember which needs it.
-pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool) -> String {
+pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, by_person: bool) -> String {
     let task_file = task.path.display();
-    match unattended {
-        false => format!(
+    match by_person {
+        true => format!(
             "This lane was blocked; a person has cleared it. Same session — do not start \
              over. What they did is the last `## Status Log` entry in {task_file}."
         ),
-        true => format!(
+        false => format!(
             "This lane was blocked; an unblocker lane has since run. Same session — do not \
              start over. What it did is the last `## Status Log` entry in {task_file}; if the \
              dispatcher stopped you, why is in `## Blocker`."
@@ -1124,13 +1139,19 @@ pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool)
 /// What a lane resumed by `session:` is told, instead of the opening
 /// briefing — distinct from [`resume_prompt`], because nothing here stopped.
 ///
-/// A blocked lane was unblocked *by a person*, and that is the fact
-/// `resume_prompt` exists to say. A `session:` step's prompt simply comes
-/// back for its next visit — a fix after a review, a second review after the
-/// fix — with nobody in between and nothing to explain except what changed.
-pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline) -> String {
+/// A `session:` step's prompt simply comes back for its next visit — a fix
+/// after a review, a second review after the fix — with nobody in between and
+/// nothing to explain except what changed. The exception is an unblocker
+/// that a person resumed a task from in between: `person_between` is then
+/// true, and saying "nobody" would be false. The caller sets it only for the
+/// `blocked` step, since a person's resume is not news to any other step.
+pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline, person_between: bool) -> String {
+    let between = match person_between {
+        true => "after a person resumed it in between",
+        false => "with nobody in between",
+    };
     format!(
-        "Same session, continued: your next visit to this task, with nobody in between. Do \
+        "Same session, continued: your next visit to this task, {between}. Do \
          not start over. Why you are back is in `THIS PASS`; what changed is in the `## \
          Status Log` of {}.",
         task.path.display(),
@@ -1195,9 +1216,9 @@ pub(crate) fn lane_prompt_for_state(
     match state {
         "opening" => opening_messages(task, pipeline, step, false),
         "restart" => opening_messages(task, pipeline, step, true),
-        "resume" => vec![resume_prompt(task, pipeline, false)],
-        "resume-unattended" => vec![resume_prompt(task, pipeline, true)],
-        "carry" => vec![carry_prompt(task, pipeline)],
+        "resume" => vec![resume_prompt(task, pipeline, true)],
+        "resume-unattended" => vec![resume_prompt(task, pipeline, false)],
+        "carry" => vec![carry_prompt(task, pipeline, false)],
         "park" => vec![park_prompt(task, pipeline, false)],
         "park-escalated" => vec![park_prompt(task, pipeline, true)],
         "reminder" => vec![reminder_prompt(task, pipeline, step)],
@@ -1317,6 +1338,29 @@ mod tests {
         assert!(paragraph.contains("sends it back to `done`"), "{paragraph}");
         assert!(!paragraph.contains("--stage"), "{paragraph}");
         assert!(!paragraph.contains("craft"), "{paragraph}");
+    }
+
+    /// A cleanup hold that protects a commit tells the unblocker which one,
+    /// and that a bare checkout of the task branch does not carry it there.
+    #[test]
+    fn an_unblocker_for_a_held_tip_is_told_the_work_must_reach_the_task_branch() {
+        let yaml = "steps:\n  \
+                    - id: look\n    agent: pi\n    on_pass: done\n  \
+                    - id: blocked\n    agent: pi\n    session: true\n";
+        let pipeline = Pipeline::parse("demo", yaml).unwrap();
+        let task = Task::parse(
+            std::path::PathBuf::from("example.md"),
+            "---\nid: example\nstage: blocked\nblocked_from: look\ncleanup_hold: true\n\
+             held_tip: abc1234def\n---\n",
+        )
+        .unwrap();
+        let paragraph =
+            stands_in_for_paragraph(&task, &pipeline, pipeline.step("blocked").unwrap());
+        assert!(paragraph.contains("abc1234def"), "{paragraph}");
+        assert!(
+            paragraph.contains("`task/example` reaches it"),
+            "{paragraph}"
+        );
     }
 
     /// A stuck lane writes facts only, for every step.
