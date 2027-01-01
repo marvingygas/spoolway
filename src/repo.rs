@@ -7033,6 +7033,56 @@ mod tests {
         assert_eq!(repo.dependency_start("empty").unwrap(), "main");
     }
 
+    /// A dependent already cut from its parent's branch is moved to where the
+    /// parent's pull request merged as soon as that branch is gone from
+    /// `origin`, even when GitHub was asked about the parent a moment before,
+    /// while its pull request was still open. GitHub deletes the head branch
+    /// on merge, so a dependent left on it would open its pull request
+    /// against a branch that no longer exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_dependent_is_moved_off_a_parent_branch_deleted_right_after_its_merge() {
+        let (origin, work, _base_guard) = fixture("merged-parent-quick-merge");
+        let (repo, _home) = discover_registered(&work).unwrap();
+        archive_done(&repo, "a", 2, "starts_from: main\n");
+        git(&work, &["branch", "task/a"]);
+        git(&work, &["push", "-q", "origin", "task/a"]);
+        let merged = work.join("a-merged");
+        let gh = stub_gh(
+            &work,
+            "quick-merge",
+            &format!(
+                "if [ -e '{}' ]; then\n\
+                 echo '[{{\"number\":1,\"state\":\"MERGED\",\"baseRefName\":\"main\"}}]'\n\
+                 else\n\
+                 echo '[{{\"number\":1,\"state\":\"OPEN\",\"baseRefName\":\"main\"}}]'\n\
+                 fi",
+                merged.display()
+            ),
+        );
+        let _gh = crate::platform::GhOverride::new(&gh);
+        let cut = Task::parse(
+            PathBuf::from("cut.md"),
+            "---\nid: cut\nstage: handover\ndepends_on: [a]\n\
+             starts_from: task/a\n---\n## Goal\nok\n",
+        )
+        .unwrap();
+
+        // While the pull request is open and the branch exists, the dependent
+        // stays where it is.
+        assert_eq!(repo.retarget_cut_start(&cut, "task/a", true), None);
+
+        // The pull request merges and GitHub deletes its head branch.
+        std::fs::write(&merged, "").unwrap();
+        git(&origin, &["branch", "-q", "-D", "task/a"]);
+        git(&work, &["branch", "-q", "-D", "task/a"]);
+
+        assert_eq!(
+            repo.retarget_cut_start(&cut, "task/a", true).as_deref(),
+            Some("main")
+        );
+    }
+
     /// In a chain `a -> b -> c` where `b` closes with nothing to hand over,
     /// `c` is cut from where `b` stood, which is `a`'s branch: `a`'s work is
     /// not on `main` yet. It records the chain's base, which is where `a`
