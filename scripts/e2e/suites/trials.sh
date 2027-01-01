@@ -161,8 +161,8 @@ task_doc "$SPOOLWAY_PROJECT_HOME/archive/old-run.md" old-run "$BODY" \
   "stage: done" \
   "run: r00000000000000af" \
   "branch: task/old-run" \
-  "base: master" \
-  "starts_from: master" \
+  "base: main" \
+  "starts_from: main" \
   "base_commit: 0000000000000000000000000000000000000000" \
   "attempts: 2" \
   "pipeline:"
@@ -172,6 +172,8 @@ on_screen 'fold-run\ro\rj \r\rn' /dev/null
 works "the reset lets a stamped task reach \`finish_trial\` at all" \
   test -f "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
 has "under the pipeline ticked for it" "pipeline: default" \
+  "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
+has "the arm keeps its source's planned base" "base: main" \
   "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
 lacks "the reset held: no stamped stage on the forked arm" "stage: done" \
   "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"

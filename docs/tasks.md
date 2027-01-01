@@ -52,7 +52,7 @@ as JSON.
 | `pipeline` | you | The pipeline this task runs on. Required, and must name a pipeline that exists. |
 | `depends_on` | you | Task ids that must finish (reach `done`, be cleaned up and be archived) before this one starts. See [Expressing order](#expressing-order). |
 | `gate_at` | you | An agent step id, or `blocked`. The task pauses after that step reports, once, whatever it reports. See [Paused is the other one, and it is not a block](#paused-is-the-other-one-and-it-is-not-a-block). |
-| `base` | `spoolway-tasks`, or you | The branch the group lands in. `spoolway-tasks` writes it from `spoolway task contract`'s own `base`, the branch your checkout has out. Otherwise required, here or with `spoolway queue add --base`. Must exist locally or on `origin`. |
+| `base` | `spoolway-tasks`, or you | The branch the group lands in. `spoolway-tasks` writes it from `spoolway task contract`'s own `base`, the branch your checkout has out. Otherwise required, here or with `spoolway queue add --base`. Must exist locally or on `origin`. A base only your checkout has is queued with a warning to push it. See [`queue add`](cli-reference.md#spoolway-queue-add). |
 | `source` | you | The URL of the tracker item the task came from: an issue, a pull request or a Jira item. Never parsed. |
 | `plan` | you | The plan page's absolute path, whenever a page exists, with or without an issue. The `o` menu's `open plan` opens it in your default browser, on a board row and on a queue screen group. Never parsed. |
 | `group_description` | you | The group's own words for its tracker issue. See [Issue tracking](configuration.md#open--a-fifth-event-run-by-queue-add-itself). |
@@ -94,7 +94,8 @@ reads as a field of this table once case, `-` and `_` are ignored, such as `gate
 `id`, `title` and `group` are required. The other keys marked "you" are optional. A task
 with an empty body is refused.
 
-Eight keys are refused in a task: `stage`, `run`, `attempts`, `base_commit`, `trial`, `trial_group`, `branch` and `routine`.
+Ten keys are refused in a task: `stage`, `run`, `attempts`, `base_commit`, `trial`, `trial_group`, `skip`, `branch`, `routine` and `starts_from_given`.
+The message for `skip` says to remove it, and to set `gate_at:` to stop the task short of a step.
 
 ```
 $ spoolway queue add --from mine.md
@@ -285,6 +286,17 @@ either.
 A task file's body may contain a line that is exactly `---`. Only a stream on standard input
 (`--from -`) may not, because `---` is what separates its tasks. The task starts on its
 pipeline's first step.
+
+A file holds one task. `spoolway queue add` and `spoolway task contract --from` refuse a file
+whose body holds a second task, meaning a `---` line, a block that sets `id:`, and a closing
+`---` line. The refusal names the second id. A plain `---` rule in the body, or a second task
+quoted inside a code fence, is not refused.
+
+```
+$ spoolway queue add --from two.md
+two.md holds a second task, `second-one`, after the first — a file is one task. pipe the tasks to
+`--from -` together, or put each task in a file of its own (one file per task).
+```
 
 ### Read the queue
 

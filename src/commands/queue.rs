@@ -574,6 +574,11 @@ pub(crate) fn longest_agent_step(pipeline: &crate::pipeline::Pipeline) -> &str {
 /// reads. Being reserved also makes unqueueing drop it, so a copy carried
 /// back to pending and queued again is an ordinary task.
 ///
+/// `skip` is here because only the trial picker may write it, onto an arm
+/// after [`parse_submission`]: a hand-written one used to be dropped, so
+/// every step ran, `create-pr` included, whatever the person meant to walk
+/// past. Being reserved also makes unqueueing drop it from a trial arm.
+///
 /// `starts_from_given` is here because it is how unqueue tells a person's
 /// `starts_from:` from the branch the cut stamped. Only `queue add` and the
 /// task's start copy it, from the `starts_from:` the person wrote; a task that
@@ -585,6 +590,7 @@ pub(crate) const RESERVED_KEYS: &[&str] = &[
     "base_commit",
     "trial",
     "trial_group",
+    "skip",
     "branch",
     "routine",
     "starts_from_given",
@@ -678,6 +684,7 @@ fn queue_add_dry_run(
     // person checks a command line with before they trust it.
     let mut asks = OriginAsks::default();
     let tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
+    warn_local_only_bases(repo, &tasks, &mut asks);
     println!("dry run — nothing written");
     println!("  project: {}", repo.root.display());
     println!("  home:    {}", repo.home.display());
@@ -1253,7 +1260,7 @@ fn read_stdin() -> Result<String> {
     Ok(body)
 }
 
-/// Parse one task into a task, refusing the four keys spoolway owns and
+/// Parse one task into a task, refusing the [`RESERVED_KEYS`] spoolway owns and
 /// stamping in the ones a task may not set at all.
 ///
 /// Reuses [`crate::task::Frontmatter`]'s own `Deserialize` rather than a
@@ -1267,6 +1274,18 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     let (yaml, body) =
         crate::task::split_fence(raw).with_context(|| format!("{name}: not a task"))?;
 
+    // One file is one task. `split_fence` hands everything after the first
+    // closing fence over as the body, so a second `---`-separated task would
+    // otherwise be queued inside the first one's body and its lane asked to
+    // do both.
+    if let Some(second) = crate::task::second_task_id(body) {
+        bail!(
+            "{name} holds a second task, `{second}`, after the first — a file is one \
+             task. pipe the tasks to `--from -` together, or put each task in a file \
+             of its own (one file per task)."
+        );
+    }
+
     let value: serde_norway::Value = serde_norway::from_str(yaml)
         .with_context(|| format!("{name}: frontmatter is not valid YAML"))?;
     let mapping = value
@@ -1275,6 +1294,15 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
 
     for key in RESERVED_KEYS {
         if mapping.contains_key(*key) {
+            // `skip:` reads like a setting a person may make, so its refusal
+            // says what to write instead; the others are plain spoolway state.
+            if *key == "skip" {
+                bail!(
+                    "{name} sets `skip:`, which only the trial picker writes, onto a trial \
+                     arm. remove it from the task. to stop the task short of a step, set \
+                     `gate_at:` to that step, or pick the steps to skip in the trial picker."
+                );
+            }
             bail!(
                 "{name} sets `{key}:`, which spoolway sets on every task itself — \
                  remove it from the task"
@@ -2434,6 +2462,48 @@ fn check_task_base_with(
     }
 }
 
+/// The distinct bases of `tasks` that this checkout has but `origin` lacks,
+/// in the order the tasks name them. Nothing is refused over one: a base that
+/// never hands over is valid, and pushing it is the person's call. But a pull
+/// request cannot open against a branch `origin` lacks, so without a warning a
+/// task spends all its lanes before `create-pr` blocks.
+///
+/// The answer comes from `asks`, which the leftover-branch check has already
+/// filled for every new task, so no further question reaches `origin`; where
+/// nothing filled it, the first base asks once for the whole submission. An
+/// `origin` that could not be asked names nothing.
+fn local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut only_here = Vec::new();
+    for task in tasks {
+        let Some(base) = task.front.base.as_deref() else {
+            continue;
+        };
+        if !seen.insert(base.to_string()) {
+            continue;
+        }
+        if ref_exists(repo, base) && asks.has_branch(repo, base) == Some(false) {
+            only_here.push(base.to_string());
+        }
+    }
+    only_here
+}
+
+/// Warns on standard error about each base [`local_only_bases`] names.
+///
+/// `queue add`, its dry run and `task contract --from` call this, so the
+/// check that proves a set reports what `queue add` would. The board draws
+/// over standard error, so its submits stay silent.
+pub(crate) fn warn_local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) {
+    for base in local_only_bases(repo, tasks, asks) {
+        eprintln!(
+            "warning: `base: {base}` is not on `origin`, so a pull request cannot open \
+             against it until it is pushed — run `git push origin {base}` before the \
+             task hands over"
+        );
+    }
+}
+
 /// [`check_task_base`] without asking `origin`: refuses a base git would
 /// read as a flag or that is no branch name, and says whether the branch
 /// exists in this repository. `Ok(false)` means it is not a local branch and
@@ -2745,6 +2815,7 @@ fn queue_add_tasks(
     // `open_tickets` looks, so it passes them by.
     let mut asks = OriginAsks::default();
     let mut tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
+    warn_local_only_bases(repo, &tasks, &mut asks);
     // `esc` from an interactive run — a real terminal on both ends of
     // `queue add --from` — is not a refusal: it means the same thing it
     // means on the queue screen, "go back", so it is caught here rather
@@ -9111,9 +9182,10 @@ fn gate_dependents(
 ///
 /// Read through [`parse_submission`] rather than [`Task::parse`], for two
 /// reasons. A pending task carries no `stage:`, which `Task::parse` requires.
-/// And submission clears a task's own `skip:` (only a trial arm is given
-/// one), so a pending `skip:` hides nothing; judging the raw doc would leave
-/// out a step the queued task will in fact run. The base handed in is a
+/// And submission refuses a task's own `skip:` (only a trial arm is given
+/// one), so a pending `skip:` hides nothing: a task that sets it is `None`
+/// here, and judging the raw doc would leave out a step the task would run
+/// if it were queued without the key. The base handed in is a
 /// placeholder: none of the fields [`crate::dispatch::walk_past`] or the
 /// dependency graph read depend on it.
 fn as_submitted(task: &PendingTask, doc: &str) -> Option<Task> {
@@ -12170,6 +12242,13 @@ const AUTHORED_FIELDS: &[&str] = &[
     "source",
     "plan",
     "gate_at",
+    // The branch the group was planned on, and the group's own labels and
+    // description: dropping them sent a routine or trial arm to whatever
+    // branch the checkout had out and, with an issue hook configured, made
+    // queuing the routine refuse it for having no `group_description:`.
+    "base",
+    "labels",
+    "group_description",
 ];
 
 /// Passthrough keys that still have to go, despite landing in
@@ -12188,9 +12267,11 @@ const DROPPED_PASSTHROUGH_FIELDS: &[&str] = &["epic", "ticket", "slug", "url"];
 /// A task's text with its frontmatter reduced to what its author owns —
 /// [`AUTHORED_FIELDS`], plus any key that is not a typed `Frontmatter` field
 /// at all, so a project's own metadata keeps passing through. The body
-/// travels byte for byte; only the frontmatter mapping is rebuilt, in its own
-/// original key order, so a task already free of stamped keys reads back
-/// unchanged.
+/// travels byte for byte except for the run sections spoolway appended on the
+/// earlier run, which [`crate::commands::stack::without_run_history`] cuts so
+/// the new run does not start from the old one's log. The frontmatter mapping
+/// is rebuilt in its own original key order, so a task already free of stamped
+/// keys and run sections reads back unchanged.
 ///
 /// The untyped set is read off `Frontmatter` itself rather than a copied
 /// list of every stamped field's name: the task is deserialised into a
@@ -12260,6 +12341,7 @@ pub(crate) fn reset_for_reuse(name: &str, doc: &str) -> Result<String> {
 
     let yaml = serde_norway::to_string(&serde_norway::Value::Mapping(kept))
         .with_context(|| format!("{name}: re-serialising the reset frontmatter"))?;
+    let body = crate::commands::stack::without_run_history(body);
     Ok(format!("---\n{yaml}---\n{body}"))
 }
 
@@ -12311,11 +12393,11 @@ struct TrialStamp<'a> {
 /// the pipeline this arm runs, and the ticked steps that pipeline is asked
 /// to walk past.
 ///
-/// `parse_submission` always resets `front.skip` to empty, since a task
-/// may not set it itself (see that function's own comment); this is the one
-/// caller allowed to put it back; here it is spoolway naming the task, not
-/// the task. `front.trial` and `front.trial_group` are reserved the same
-/// way. `front.branch` is recomputed too, after the id changes —
+/// `parse_submission` refuses a task that sets `skip:` and leaves
+/// `front.skip` empty, since a task may not set it itself (see that
+/// function's own comment); this is the one caller allowed to put it back,
+/// because here it is spoolway naming the task, not the task. `front.trial`
+/// and `front.trial_group` are reserved the same way. `front.branch` is recomputed too, after the id changes —
 /// `parse_submission` already built one, but off the task's own bare
 /// id, before this ever had a minted one to use.
 ///
@@ -12461,6 +12543,9 @@ fn begin_trial(
         Err(err) => return outcome("trial refused", format!("{err:#}")),
     };
 
+    // Shared across the arms, so a base several arms name is looked up once.
+    let mut reads = LocalReads::default();
+    let mut asks = OriginAsks::default();
     let mut minted: std::collections::BTreeSet<String> = Default::default();
     let mut claimed: std::collections::BTreeSet<String> = Default::default();
     let mut arms = Vec::with_capacity(group.tasks.len() * ticked.len());
@@ -12521,6 +12606,25 @@ fn begin_trial(
                     return outcome("trial refused", format!("{err:#}"));
                 }
             };
+            // The base the arm ended up with — the source's own `base:`, or
+            // the checkout's branch where it set none — has to exist, as
+            // `queue add` requires. A source archived after its plan branch
+            // was merged and deleted would otherwise write an arm the
+            // dispatcher refuses to start with, which stalls the whole queue.
+            let resolved = arm
+                .front
+                .base
+                .as_deref()
+                .expect("build_trial_arm always resolves a base");
+            if let Err(err) = check_task_base_with(
+                repo,
+                &task.path.display().to_string(),
+                resolved,
+                &mut reads,
+                &mut asks,
+            ) {
+                return outcome("trial refused", format!("{err:#}"));
+            }
             // The skeleton check `queue add` runs. The task was written from
             // its own pipeline's skeleton, which is not the ticked one's, so
             // both are read: a trial of a pending row would otherwise queue an
@@ -14665,6 +14769,56 @@ mod tests {
         assert_eq!(origin_calls(&calls), 0);
     }
 
+    /// A base this checkout has and `origin` lacks is named once, however
+    /// many tasks sit on it. A base `origin` has is not named.
+    #[test]
+    fn local_only_bases_names_each_base_only_here_once() {
+        let (repo, _root_guard) = fixture("local-only-bases");
+        crate::repo::run(&repo.root, "git", &["branch", "release-0.2"]).unwrap();
+        let tasks: Vec<Task> = [
+            ("a", "release-0.2"),
+            ("b", "release-0.2"),
+            ("c", "plan/demo"),
+        ]
+        .iter()
+        .map(|(id, base)| {
+            parse_submission(
+                &format!("{id}.md"),
+                &task_text(id, &format!("group: g{id}\n"), BODY),
+                Some(base),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut asks = OriginAsks {
+            answer: Some(Some(BTreeSet::from(["plan/demo".to_string()]))),
+        };
+
+        assert_eq!(
+            local_only_bases(&repo, &tasks, &mut asks),
+            vec!["release-0.2".to_string()]
+        );
+    }
+
+    /// An `origin` that could not be asked says nothing about a base, so
+    /// nothing is warned of.
+    #[test]
+    fn local_only_bases_names_nothing_when_origin_cannot_be_asked() {
+        let (repo, _root_guard) = fixture("local-only-bases-silent");
+        crate::repo::run(&repo.root, "git", &["branch", "release-0.2"]).unwrap();
+        let tasks = vec![
+            parse_submission(
+                "a.md",
+                &task_text("a", "group: ga\n", BODY),
+                Some("release-0.2"),
+            )
+            .unwrap(),
+        ];
+        let mut asks = OriginAsks { answer: Some(None) };
+
+        assert!(local_only_bases(&repo, &tasks, &mut asks).is_empty());
+    }
+
     /// An `origin` that cannot be asked fails the one call for every check
     /// at once: the batch still queues, as a non-answer always let it, and
     /// the wait is one question however many tasks there are.
@@ -16741,6 +16895,89 @@ mod tests {
             assert!(err.to_string().contains(key), "{key}: {err:#}");
             assert!(err.to_string().contains("mine.md"), "{key}: {err:#}");
         }
+    }
+
+    /// A task's `skip:` is written by the trial picker, never by hand, so a
+    /// task that sets it is refused rather than having the key dropped and
+    /// every step run anyway. The refusal names the task and the key, and
+    /// points at `gate_at:` and the trial picker as the way forward.
+    #[test]
+    fn a_hand_written_skip_is_refused_by_name_and_points_at_the_way_forward() {
+        let text = task_text("demo", "group: demo\nskip: [review, create-pr]\n", BODY);
+        let err = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect_err("a task that sets `skip:` must be refused, not have it dropped");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mine.md"), "{msg}");
+        assert!(msg.contains("skip"), "{msg}");
+        assert!(msg.contains("gate_at"), "{msg}");
+        assert!(msg.contains("trial"), "{msg}");
+    }
+
+    /// One file is one task. A file whose body holds a second
+    /// `---`-separated task is refused, naming the second task's `id` and
+    /// pointing at `--from -` or one file per task, rather than queuing the
+    /// first task with the second folded into its body.
+    #[test]
+    fn a_file_holding_a_second_task_is_refused_naming_its_id() {
+        let text = format!(
+            "{}\n{}",
+            task_text("first-one", "group: demo\n", BODY),
+            task_text("second-one", "group: demo\n", BODY),
+        );
+        let err = parse_submission("two.md", &text, Some("plan/demo"))
+            .expect_err("a file that holds two tasks must be refused, not queued as one");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("second-one"), "{msg}");
+        assert!(msg.contains("--from -"), "{msg}");
+        assert!(msg.contains("one file per task"), "{msg}");
+    }
+
+    /// A plain `---` rule in a task's body is prose, not a second task, so
+    /// the task is accepted and the rule stays in its body.
+    #[test]
+    fn a_body_with_a_plain_horizontal_rule_is_still_one_task() {
+        let body = "## Goal\n\nBefore.\n\n---\n\nAfter the rule.\n";
+        let text = task_text("demo", "group: demo\n", body);
+        let task = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("a plain rule in the body is not a second task");
+        assert!(task.body.contains("After the rule."));
+    }
+
+    /// A second task whose opening fence carries a byte order mark, as when a
+    /// file saved by a Windows editor is joined on with `cat`, is still
+    /// refused rather than folded into the first task's body.
+    #[test]
+    fn a_second_task_behind_a_byte_order_mark_is_still_refused() {
+        let text = format!(
+            "{}\n\u{feff}{}",
+            task_text("first-one", "group: demo\n", BODY),
+            task_text("second-one", "group: demo\n", BODY),
+        );
+        let err = parse_submission("two.md", &text, Some("plan/demo"))
+            .expect_err("a BOM must not hide the second task");
+        assert!(format!("{err:#}").contains("second-one"), "{err:#}");
+    }
+
+    /// Two plain `---` rules with prose between them frame a section, not a
+    /// second task, because no `id:` sits between them. Both rules stay in
+    /// the body.
+    #[test]
+    fn two_plain_rules_around_prose_are_still_one_task() {
+        let body = "## Goal\n\n---\n\nFramed prose.\n\n---\n\nAfter.\n";
+        let text = task_text("demo", "group: demo\n", body);
+        let task = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("two plain rules are not a second task");
+        assert_eq!(task.body.matches("\n---\n").count(), 2, "{}", task.body);
+    }
+
+    /// A task that quotes another task inside a code fence is still one
+    /// task: the fenced `---` lines are an example, not a second task.
+    #[test]
+    fn a_body_quoting_a_task_in_a_code_fence_is_still_one_task() {
+        let body = "## Goal\n\n```\n---\nid: example\n---\nbody\n```\n";
+        let text = task_text("demo", "group: demo\n", body);
+        parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("a task quoted in a code fence is not a second task");
     }
 
     /// `base:` is a task's to set, and what it sets is kept — a branch
@@ -24965,7 +25202,7 @@ mod tests {
             .skip
             .insert("default".to_string(), ["implement".to_string()].into());
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         assert!(matches!(mode, Mode::Browsing), "{mode:?}");
 
         assert_eq!(
@@ -25002,13 +25239,46 @@ mod tests {
             .skip
             .insert("default".to_string(), ["implement".to_string()].into());
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         let Mode::Outcome { .. } = &mode else {
             panic!("expected a refusal: {mode:?}");
         };
         let said = format!("{mode:?}");
         assert!(said.contains("the trial skips `implement`"), "{said}");
         assert!(said.contains("untick `implement`"), "{said}");
+        assert_eq!(
+            repo.queue_dir().read_dir().unwrap().count(),
+            0,
+            "a refused trial must write no arm"
+        );
+    }
+
+    /// An arm keeps its source's `base:`, so a source whose planned branch no
+    /// longer exists anywhere is refused up front, naming the source file,
+    /// rather than queuing an arm every dispatcher start would then refuse.
+    /// Fails without `begin_trial`'s base check: the arm is written.
+    #[test]
+    fn a_trial_of_a_source_whose_base_exists_nowhere_writes_nothing() {
+        let (repo, _root_guard) = fixture("screen-trial-dead-base");
+        write_pending(
+            &repo,
+            "solo",
+            &task_text("solo", "group: audits\nbase: plan/deleted\n", BODY),
+        );
+        let groups = listed(&repo);
+        let pipelines = Pipelines::builtin();
+
+        let mut trial = TrialState::new(&pipelines, &groups[0]);
+        trial.ticked.insert("bugfix".to_string());
+        trial.stage = TrialStage::ChooseSkips;
+
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
+        let Mode::Outcome { .. } = &mode else {
+            panic!("expected a refusal: {mode:?}");
+        };
+        let said = format!("{mode:?}");
+        assert!(said.contains("solo.md"), "names the source file: {said}");
+        assert!(said.contains("plan/deleted"), "names the base: {said}");
         assert_eq!(
             repo.queue_dir().read_dir().unwrap().count(),
             0,
@@ -25036,7 +25306,7 @@ mod tests {
         trial.ticked.insert("bugfix".to_string());
         trial.stage = TrialStage::ChooseSkips;
 
-        let mode = begin_trial(&repo, &pipelines, "main", &groups, &trial);
+        let mode = begin_trial(&repo, &pipelines, "plan/demo", &groups, &trial);
         assert!(matches!(mode, Mode::Outcome { .. }), "{mode:?}");
         assert_eq!(
             repo.queue_dir().read_dir().unwrap().count(),
@@ -33103,6 +33373,7 @@ body\n";
                 "- cursor-in-gap",
                 "pipeline: ui",
                 "group: board-key-map",
+                "base: master",
                 "my_custom: kept",
             ] {
                 assert!(reset.contains(kept), "missing `{kept}`:\n{reset}");
@@ -33115,7 +33386,6 @@ body\n";
                 "slug:",
                 "url:",
                 "branch:",
-                "base:",
                 "run:",
                 "starts_from:",
                 "base_commit:",
@@ -33134,6 +33404,111 @@ body\n";
             assert!(
                 reset.ends_with("## Context\n\nbody\n"),
                 "the body must travel byte for byte:\n{reset}"
+            );
+        }
+
+        /// A group's planned `base:`, its `labels:` and its `group_description:`
+        /// are the author's own keys, so reusing the task keeps all three —
+        /// for a routine saved from the queue screen and for a trial arm
+        /// alike. The base is the group's, not whichever branch the checkout
+        /// has out.
+        #[test]
+        fn reusing_a_task_keeps_its_base_labels_and_group_description() {
+            let doc = task_text(
+                "planned",
+                "group: feat\nbase: plan/feat\nlabels:\n- backend\n- urgent\n\
+                 group_description: Ship the feature\nstage: done\n",
+                BODY,
+            );
+            let reset = reset_for_reuse("planned.md", &doc).unwrap();
+            for kept in [
+                "base: plan/feat",
+                "labels:",
+                "- backend",
+                "- urgent",
+                "group_description: Ship the feature",
+            ] {
+                assert!(reset.contains(kept), "missing `{kept}`:\n{reset}");
+            }
+            assert!(!reset.contains("stage:"), "`stage:` survived:\n{reset}");
+        }
+
+        /// A trial arm is cut from its source group's `base:`, and keeps the
+        /// group's `labels:` and `group_description:`; the checkout's branch
+        /// (`main` here) is used only when the source sets no `base:`.
+        #[test]
+        fn a_trial_arm_is_cut_from_its_source_groups_base() {
+            let pipelines = Pipelines::builtin();
+            let pipeline = pipelines.get("default").unwrap();
+            let stamp = TrialStamp {
+                trial: "t1",
+                source_group: "feat",
+                group: "feat-default",
+            };
+            let skip = Default::default();
+
+            let planned = task_text(
+                "planned",
+                "group: feat\nbase: plan/feat\nlabels:\n- backend\n\
+                 group_description: Ship the feature\nstage: done\n",
+                BODY,
+            );
+            let arm = build_trial_arm(
+                "planned.md",
+                &planned,
+                "main",
+                "planned-1",
+                &stamp,
+                pipeline,
+                &skip,
+            )
+            .unwrap();
+            assert_eq!(arm.front.base.as_deref(), Some("plan/feat"));
+            assert_eq!(arm.front.labels, vec!["backend".to_string()]);
+            assert_eq!(
+                arm.front.group_description.as_deref(),
+                Some("Ship the feature")
+            );
+
+            let unplanned = task_text("plain", "group: feat\nstage: done\n", BODY);
+            let arm = build_trial_arm(
+                "plain.md", &unplanned, "main", "plain-1", &stamp, pipeline, &skip,
+            )
+            .unwrap();
+            assert_eq!(arm.front.base.as_deref(), Some("main"));
+        }
+
+        /// A reused task starts a fresh run, so it carries none of the earlier
+        /// run's `## Status Log`, `## Handoff`, `## Blocker` or `## Hook error`
+        /// sections. Every other section, the person's own included, travels
+        /// byte for byte.
+        #[test]
+        fn reusing_a_task_drops_the_earlier_runs_sections_and_keeps_the_rest() {
+            let body = "## Context\n\nWhy.\n\n\
+                        ## Status Log\n- 2026-12-31 10:00 → `implement`\n- 2026-12-31 10:05 `create-pr` — opened the PR\n\n\
+                        ## Handoff\n- the PR is open\n\n\
+                        ## Notes\n\nMine, kept.\n\n\
+                        ## Blocker\nwaiting on review\n\n\
+                        ## Hook error\nhook exited 1\n";
+            let doc = task_text("done-task", "group: g\nstage: done\n", body);
+            let reset = reset_for_reuse("done-task.md", &doc).unwrap();
+            for dropped in [
+                "## Status Log",
+                "## Handoff",
+                "## Blocker",
+                "## Hook error",
+                "opened the PR",
+                "the PR is open",
+                "waiting on review",
+                "hook exited 1",
+            ] {
+                assert!(!reset.contains(dropped), "`{dropped}` survived:\n{reset}");
+            }
+            assert!(
+                reset
+                    .trim_end()
+                    .ends_with("## Context\n\nWhy.\n\n## Notes\n\nMine, kept."),
+                "every other section must travel byte for byte:\n{reset}"
             );
         }
 
@@ -33222,6 +33597,33 @@ body\n";
         assert!(text.contains("id: login"), "{text}");
 
         // And it is a task again: the same path in queues it back.
+        queue_add(
+            &repo,
+            &Pipelines::builtin(),
+            &from_args(&[pending.to_str().unwrap()]),
+            &repo.root,
+            false,
+        )
+        .unwrap();
+        assert!(repo.queue_dir().join("login.md").exists());
+    }
+
+    /// A trial arm carries `skip:`, and `skip:` is refused on input, so
+    /// unqueueing must drop it or the pending copy could never be queued
+    /// again. Nothing else pins that `skip` is among the keys unqueue strips.
+    #[test]
+    fn unqueueing_a_task_that_carries_skip_lets_it_be_queued_again() {
+        let (repo, _root_guard) = fixture("queue-unqueue-skip");
+        add(&repo, "login", &[]);
+        let mut task = queued(&repo, "login");
+        task.front.skip = vec!["handover".to_string()];
+        task.save().unwrap();
+
+        queue_unqueue(&repo, &Pipelines::builtin(), &unqueue_args("login")).unwrap();
+
+        let pending = repo.pending_dir().join("login.md");
+        let text = std::fs::read_to_string(&pending).unwrap();
+        assert!(!text.contains("skip:"), "{text}");
         queue_add(
             &repo,
             &Pipelines::builtin(),
@@ -34640,7 +35042,8 @@ body\n";
     }
 
     /// A pending task's own `skip:` hides nothing from the picker:
-    /// submission clears it, so the queued task runs `check` after all.
+    /// submission refuses it, so the task is never queued with `check`
+    /// walked past.
     #[test]
     fn gate_picker_lists_a_step_a_pending_skip_names() {
         let (repo, _root_guard) = fixture("gate-pending-skip");

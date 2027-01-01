@@ -238,6 +238,57 @@ says "and queues it once starts_from: main is written" "queued after" \
 says "the queued task starts from main" \
   "starts_from: main" cat "$SPOOLWAY_PROJECT_HOME/queue/after.md"
 
+# A base only this checkout has. A person cuts a release branch locally and
+# queues work onto it before pushing it. That is valid, so `queue add` still
+# queues the task, but the pull request the task ends on cannot open against a
+# branch `origin` lacks. `queue add` says so on standard error, naming the
+# branch and the push that fixes it, and pushes nothing itself. A base `origin`
+# has gets no such warning.
+LOCAL_ONLY=release-0.2
+must "a base branch made here and never pushed" git branch "$LOCAL_ONLY" main
+works "origin really has no such branch" \
+  test -z "$(git ls-remote --heads origin "$LOCAL_ONLY")"
+task_doc "$LIVE/local-only.md" local-only "$BODY" "group: local-only" \
+  "base: $LOCAL_ONLY"
+task_doc "$LIVE/on-origin.md" on-origin "$BODY" "group: on-origin" \
+  "base: plan/live"
+warnings_of() { "$SPOOLWAY" queue add --from "$1" 2>&1 >/dev/null; }
+contract_warnings() {
+  "$SPOOLWAY" task contract --from "$1" 2>&1 >/dev/null || echo "contract exited non-zero"
+}
+warnings_of_dry() { "$SPOOLWAY" queue add --dry-run --from "$1" 2>&1 >/dev/null; }
+says "a dry run warns too, and writes nothing" \
+  "$LOCAL_ONLY" warnings_of_dry "$LIVE/local-only.md"
+works "the dry run queued nothing" \
+  test ! -e "$SPOOLWAY_PROJECT_HOME/queue/local-only.md"
+says "task contract warns the same" \
+  "$LOCAL_ONLY" contract_warnings "$LIVE/local-only.md"
+silent_about "the contract did not fail over it" "exited non-zero" \
+  contract_warnings "$LIVE/local-only.md"
+says "queue add warns that a local-only base is not on origin, naming it" \
+  "$LOCAL_ONLY" warnings_of "$LIVE/local-only.md"
+works "and the task is still queued" \
+  test -e "$SPOOLWAY_PROJECT_HOME/queue/local-only.md"
+works "and nothing was pushed for it" \
+  test -z "$(git ls-remote --heads origin "$LOCAL_ONLY")"
+for n in 2 3; do
+  task_doc "$LIVE/local-only-$n.md" "local-only-$n" "$BODY" \
+    "group: local-only-$n" "base: $LOCAL_ONLY"
+done
+pair_warnings=$("$SPOOLWAY" queue add --from "$LIVE/local-only-2.md" \
+  --from "$LIVE/local-only-3.md" 2>&1 >/dev/null)
+works "two tasks on one local-only base warn once" \
+  test "$(grep -c "$LOCAL_ONLY" <<<"$pair_warnings")" = 1
+works "and both of them are queued" \
+  test -e "$SPOOLWAY_PROJECT_HOME/queue/local-only-2.md" -a \
+       -e "$SPOOLWAY_PROJECT_HOME/queue/local-only-3.md"
+silent_about "a base origin has is not warned about" "not on \`origin\`" \
+  warnings_of "$LIVE/on-origin.md"
+# Taken out again so the dispatcher below has only the tasks it is about.
+for id in local-only local-only-2 local-only-3 on-origin; do
+  must "$id is unqueued" "$SPOOLWAY" queue unqueue "$id"
+done
+
 # A task whose own branch an earlier run left on `origin`. Unqueue deletes the
 # local branch and keeps the published one, and the shipped `create-pr` prompt
 # never force-pushes, so a redo of the same id would run to its push and be

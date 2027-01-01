@@ -716,6 +716,20 @@ refuses "and by task contract --from" \
   "is 240 characters long, and the limit is 100" \
   "$SPOOLWAY" task contract --from "$TOO_LONG_DOC"
 
+# One file is one task. A file holding a second `---`-separated task is
+# refused by both commands, naming the second id, rather than queued as the
+# first task with the second folded into its body.
+TWO_DOC="$LIVE/two-tasks.md"
+{
+  cat "$LONG_ID_DOC"
+  echo
+  sed "s/^id: .*/id: second-in-file/" "$LONG_ID_DOC"
+} > "$TWO_DOC"
+refuses "queue add --from refuses a file holding a second task, naming its id" \
+  "second-in-file" "$SPOOLWAY" queue add --dry-run --from "$TWO_DOC"
+refuses "and task contract --from does too" \
+  "one file per task" "$SPOOLWAY" task contract --from "$TWO_DOC"
+
 # ------------------------------------------------------ no pipelines/ at all
 # A missing `.spoolway/pipelines/` used to be answered from the pipelines
 # compiled into the binary; an empty one was already a hard `no pipelines

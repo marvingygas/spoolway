@@ -337,7 +337,7 @@ If a file cannot be written, the popup names the files already changed and the f
 
 `gate` opens a picker of the agent steps the pending task will run. `enter` gates the task at the step
 under the cursor, and `enter` on the step already gated clears the gate. `esc` closes the picker
-with nothing changed. A step the task walks past is not listed. These are a `first:` step when the task is not its chain's root, a `last:` step while a task above this one in its group runs a `last:` step of its own, and a step its own `skip:` names. Dependents are counted across the pending tasks and the open queue together. A pending task's own `skip:` is cleared when it is queued, so it hides no step in the picker.
+with nothing changed. A step the task walks past is not listed. These are a `first:` step when the task is not its chain's root, a `last:` step while a task above this one in its group runs a `last:` step of its own, and a step its own `skip:` names. Dependents are counted across the pending tasks and the open queue together. A pending task that sets `skip:` is refused when it is queued, so it hides no step in the picker.
 
 Queueing deletes the group's pending tasks from the pending directory. A sibling task
 already in the queue or the archive is left where it is. A group that fails validation is
@@ -430,7 +430,7 @@ spoolway queue add --from <PATH> --base <BRANCH>
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--from <PATH>` | | A task to queue: a file, a directory of `*.md` files, or `-` for a `---`-separated stream on stdin. A directory skips dotfiles and links that point nowhere, and names each on standard error. Repeatable. Every task is validated together and written all or none |
+| `--from <PATH>` | | A task to queue: a file that holds one task, a directory of `*.md` files, or `-` for a `---`-separated stream on stdin. A directory skips dotfiles and links that point nowhere, and names each on standard error. Repeatable. Every task is validated together and written all or none |
 | `--base <BRANCH>` | | The branch the whole submission is cut from and merges into. A task's own `base:` wins over it |
 | `--dry-run` | | Validate and print what would happen. Writes nothing and opens no ticket |
 | `--no-tracking [<GROUP>]` | | Queue a group with `tracking: off` and call no `open` hook for it. Repeatable, once per group. With no group, it covers every group in the batch |
@@ -443,6 +443,16 @@ A task that sets neither its own `base:` nor `--base` is refused by name and not
 written. A `base:` that exists only on `origin` is accepted; the worktree is cut from
 `origin/<base>` later, with no local branch made for it. A base on neither is refused, naming
 both places.
+
+A `base:` that exists locally but not on `origin` is accepted and queued. `queue add`, its
+`--dry-run` and `spoolway task contract --from` print one warning on standard error for each
+such base, however many tasks name it. The warning names the branch and says to run
+`git push origin <base>`. Nothing is pushed. No warning is printed when `origin` cannot be
+reached. The queue screen prints no warning.
+
+```
+warning: `base: release-0.2` is not on `origin`, so a pull request cannot open against it until it is pushed — run `git push origin release-0.2` before the task hands over
+```
 
 A task whose id is already in the queue or the archive refuses the whole batch and writes
 nothing. A queue file holds an id under any name, so `dd1 - Copy.md` holds `dd1` as much as

@@ -729,6 +729,18 @@ fn extract_run_history(body: &mut String) -> Option<String> {
     Some(fold)
 }
 
+/// `body` without the four sections spoolway itself appends as a task runs.
+///
+/// For a task being copied into a new run, where the earlier run's log and
+/// handoff would be read by the new run's lanes as their own. Every other
+/// section, whoever wrote it, is left as it was.
+pub(crate) fn without_run_history(body: &str) -> String {
+    let mut body = body.to_string();
+    // The fold it returns is only wanted by the pull request body.
+    extract_run_history(&mut body);
+    body
+}
+
 /// The byte range of a section — its heading line through its content, up
 /// to the next heading of the same or higher level, or the end of `body`.
 ///
