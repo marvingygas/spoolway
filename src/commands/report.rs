@@ -11589,6 +11589,94 @@ mod tests {
         assert_eq!(restart_step(&blocked, pipeline).unwrap(), "handover");
     }
 
+    /// A task held at cleanup whose unblocker is live is refused a plain
+    /// resume with advice that ends on `done`: the held step already passed,
+    /// so naming it would run it a second time, and a resume without `--stage`
+    /// does not put the task back on `blocked`.
+    #[test]
+    fn a_cleanup_held_task_with_a_live_unblocker_is_told_to_resume_at_done() {
+        let (repo, _root_guard) = fixture("resume-advice-cleanup-hold");
+        crate::mux::force_headless_for_test();
+        add(&repo, "held", &[]);
+        let mut task = queued(&repo, "held");
+        task.front.blocked_from = Some("implement".into());
+        task.front.cleanup_hold = true;
+        task.set_stage_unbanked(crate::pipeline::BLOCKED, "test setup");
+        task.save().unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
+        let mut claims = crate::claim::Claims::new(&repo);
+        claims.claim("held", crate::pipeline::BLOCKED);
+
+        let err = resume(
+            &repo,
+            &Pipelines::builtin(),
+            &resume_args("held", None),
+            None,
+        )
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`spoolway resume held --stage done`"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("back on `blocked`"),
+            "a resume of a cleanup hold goes to `done`, not back to `blocked`: {message}"
+        );
+    }
+
+    /// A task blocked at a step keeps the advice that names that step.
+    #[test]
+    fn a_blocked_task_with_a_live_unblocker_is_told_to_resume_at_its_step() {
+        let (repo, _root_guard) = fixture("resume-advice-blocked");
+        crate::mux::force_headless_for_test();
+        add(&repo, "stuck", &[]);
+        let mut task = queued(&repo, "stuck");
+        task.front.blocked_from = Some("implement".into());
+        task.set_stage_unbanked(crate::pipeline::BLOCKED, "test setup");
+        task.save().unwrap();
+        let _lock = crate::lock::Lock::acquire(&repo.lock_file(), None).unwrap();
+        let mut claims = crate::claim::Claims::new(&repo);
+        claims.claim("stuck", crate::pipeline::BLOCKED);
+
+        let err = resume(
+            &repo,
+            &Pipelines::builtin(),
+            &resume_args("stuck", None),
+            None,
+        )
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("`spoolway resume stuck --stage implement`"),
+            "{message}"
+        );
+        assert!(message.contains("back on `blocked`"), "{message}");
+    }
+
+    /// A restart of a task held at cleanup never starts a pipeline step over:
+    /// the held step already passed, so it goes to `done` or is refused with
+    /// the resume that does.
+    #[test]
+    fn restarting_a_cleanup_held_task_does_not_rerun_a_step() {
+        let (repo, _root_guard) = fixture("restart-cleanup-hold");
+        let pipelines = Pipelines::builtin();
+        add(&repo, "held", &[]);
+        let mut task = queued(&repo, "held");
+        task.set_stage_unbanked("implement", "test setup");
+        task.front.blocked_from = Some("implement".into());
+        task.front.cleanup_hold = true;
+        task.set_stage_unbanked(crate::pipeline::BLOCKED, "blocked");
+        let pipeline = pipelines.for_task(&task).unwrap();
+
+        match restart_step(&task, pipeline) {
+            Ok(step) => assert_eq!(step, crate::pipeline::DONE),
+            Err(err) => assert!(err.to_string().contains("spoolway resume held"), "{err:#}"),
+        }
+    }
+
     /// A blocked task whose stopped step the pipeline dropped is refused,
     /// because `resume_target` would answer with the entry and the restart
     /// would run every passed step again. The refusal names the resume that
