@@ -619,7 +619,7 @@ the task.
 | ``has no pipeline — set `pipeline:` in the task file`` | The task file has no `pipeline:`. |
 | ``` `<id>` is not a task — fix `depends_on` ``` | A queued task depends on an id with no task in the queue and no task in the archive. |
 | ``` `<a>`, `<b>` are not tasks — fix `depends_on` ``` | The same, for several ids. |
-| `→ <step>` | A command step has exited non-zero. The step is the destination of its failure: its `on_fail`, or `blocked` when it has none, or the exit of a `loop:` that is spent. |
+| `→ <step>` | A command step has exited non-zero. The step is the destination of its failure: its `on_fail`, or `blocked` when it has none, or `blocked` when that step has used its `loop:` or its route leads back to a step past its `loop:`. |
 
 A dependency whose queue file does not parse is still a task. A task waiting on it reads
 `waiting on: <id>`.

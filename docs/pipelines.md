@@ -33,7 +33,7 @@ steps:
     prompt: implementer
     model: claude-opus-5
     session: true
-    loop: 2               # two arrivals at most, then blocked
+    loop: 2               # a fail after two arrivals goes to blocked
     on_pass: review
 
   - id: review
@@ -167,7 +167,7 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
 ```yaml
   - id: implement
     session: true
-    loop: 3          # at most three arrivals here, then blocked
+    loop: 3          # a fail after three arrivals goes to blocked
 ```
 
 - Every cycle needs a `loop:` on one of its steps, or the pipeline is refused. A cycle whose
@@ -535,8 +535,9 @@ first step the task runs as its stage: a lane's report, a command step's exit,
 many hops as the pipeline has steps. A hidden step with no `on_pass` is where the task lands.
 
 The step the task lands on spends one `loop:` arrival. Each hidden step that carries a `loop:`
-spends one as well, and a spent one sends the task to `blocked`. A task's start off `queued`
-spends none at the hidden steps. The task's `## Status Log` names each hidden step in order,
+spends one as well. A pass goes through whatever the counts are. A fail adds the arrival at each
+hidden step on its way to the counts it checks, as [Loops](#loops) describes. A task's start off
+`queued` spends none at the hidden steps. The task's `## Status Log` names each hidden step in order,
 with its rule, on the line for the step it landed on, after any message the move carries:
 
 ```
@@ -578,8 +579,8 @@ here, and an agent step that shares the id is never held. `serial:` is allowed o
 ### `skip:` — walking past a step
 
 A task's own `skip:` field walks the named steps to their `on_pass` without starting a lane.
-The step it lands on spends its `loop:` budget, and so does each named step that carries a
-`loop:`. A task over a limit lands on `blocked`.
+The step it lands on spends one `loop:` arrival, and so does each named step that carries a
+`loop:`. The move is a pass, so it is never parked by a limit.
 The queue screen's `trial` menu item writes it for the steps you tick to skip in a trial. See
 [Runs](eval.md#runs).
 

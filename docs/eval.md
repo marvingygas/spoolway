@@ -189,7 +189,7 @@ Rows read newest start first. `--json` and `--csv` carry the same label in `task
 |---|---|
 | `TASKS` | Tasks that touched this row |
 | `PASS` | Share of lanes that reported `pass`. Lanes that never reported are left out. |
-| `BLOCKS` | Lanes that reported `--block`, and lanes whose pass or fail left the task on `blocked`. A pass or fail does that when the next step's `loop:` is spent, when a failing step has no `on_fail`, or when a passing step's worktree cannot be committed. A lane counts once, and a pass still counts in `PASS`. Per task, `BLOCKS/TASK` is that count divided by `TASKS`, with two decimals. |
+| `BLOCKS` | Lanes that reported `--block`, and lanes whose pass or fail left the task on `blocked`. A fail does that when its next step's `loop:` is spent or its route leads back to a step past its `loop:`, or when a failing step has no `on_fail`. A pass does that when its worktree cannot be committed. A lane counts once, and a pass still counts in `PASS`. Per task, `BLOCKS/TASK` is that count divided by `TASKS`, with two decimals. |
 | `TURNS` | The model's replies in the row's lanes, subagents included. Each reply reads the whole conversation again from the cache, so `CACHE R` grows with `TURNS` times context. Read `TURNS` beside `CTX AVG` to see which of the two drove the cache reads. Per task: `TURNS/TASK`, divided by `TASKS` and rounded to a whole number. |
 | `CTX AVG` | The mean of the row's lanes' own peak context reading, each as a share of its model's window. A raw token count when no lane's model has a `context_window`. `—` when no lane banked one. |
 | `CTX PEAK` | Drawn under `--by task` only, right after `CTX AVG`. The highest share of its own model's window any of the task's lanes reached. A task can mix models with different windows, so this is not always the largest raw reading. A raw token count when no lane's model has a `context_window`. `—` when no lane banked one. |
@@ -324,7 +324,7 @@ total               45             7  2h 00m
 |---|---|
 | `RUNS` | Command step runs on this row. This counts runs of the command, so it is not the task that the lanes table's `TASKS` counts. |
 | `PASS` | Share of the runs that exited 0, out of those that got a verdict. A run stopped at its `timeout:` counts as a failure. A run that vanished without an exit code is left out of both sides, as a lane that never reported is. |
-| `BLOCKS` | Runs whose move went to `blocked`: a failing run with no `on_fail`, a spent `loop:`, or the third kill in a row. |
+| `BLOCKS` | Runs whose move went to `blocked`: a failing run with no `on_fail`, a fail turned aside by a `loop:`, or the third kill in a row. |
 | `TIME` | Wall time, summed. |
 
 The `total` line adds `RUNS`, `BLOCKS` and `TIME` and leaves `PASS` blank. The table has the
