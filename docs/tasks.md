@@ -94,7 +94,8 @@ reads as a field of this table once case, `-` and `_` are ignored, such as `gate
 `id`, `title` and `group` are required. The other keys marked "you" are optional. A task
 with an empty body is refused.
 
-Eight keys are refused in a task: `stage`, `run`, `attempts`, `base_commit`, `trial`, `trial_group`, `branch` and `routine`.
+Ten keys are refused in a task: `stage`, `run`, `attempts`, `base_commit`, `trial`, `trial_group`, `skip`, `branch`, `routine` and `starts_from_given`.
+The message for `skip` says to remove it, and to set `gate_at:` to stop the task short of a step.
 
 ```
 $ spoolway queue add --from mine.md

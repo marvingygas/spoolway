@@ -569,9 +569,8 @@ The step it lands on spends its `loop:` budget, and so does each named step that
 The queue screen's `trial` menu item writes it for the steps you tick to skip in a trial. See
 [Runs](eval.md#runs).
 
-Only the trial picker writes `skip:`. A task that sets it by hand is refused by `queue add` and
-`spoolway task contract`, because dropping it would run every step, `create-pr` included. To stop
-one task short of a step, set `gate_at:` to that step.
+Only the trial picker writes `skip:`. `queue add` and `spoolway task contract` refuse a task that
+sets it by hand. To stop one task short of a step, set `gate_at:` to that step.
 
 ## Gates
 
