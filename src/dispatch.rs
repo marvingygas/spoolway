@@ -29931,6 +29931,106 @@ mod tests {
         }
     }
 
+    /// A cleanup hold for a last step's commits off `task/demo` keeps holding
+    /// until a branch of the task reaches them. It names the commit in
+    /// `## Blocker`, and a bare `git checkout task/demo` that leaves the
+    /// commit behind changes neither the hold nor the worktree.
+    #[test]
+    fn a_cleanup_hold_for_off_branch_commits_stays_until_task_branch_reaches_them() {
+        for detached in [false, true] {
+            let name = format!("cleanup-held-tip-{detached}");
+            let (repo, _root_guard) = fixture(&name);
+            let worktree = crate::scratch::root(&format!("dispatch-{name}-wt"));
+            let _ = std::fs::remove_dir_all(&worktree);
+            std::fs::create_dir_all(&worktree).unwrap();
+            let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+            git(&["init", "-q", "-b", "task/demo"]);
+            git(&["config", "user.email", "t@example.com"]);
+            git(&["config", "user.name", "t"]);
+            std::fs::write(worktree.join("a.txt"), "one").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "one"]);
+            if detached {
+                git(&["checkout", "-q", "--detach"]);
+            } else {
+                git(&["checkout", "-q", "-b", "side-demo"]);
+            }
+            std::fs::write(worktree.join("last-step.txt"), "the last step's work").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "the last step's work"]);
+            let tip = git(&["rev-parse", "HEAD"]);
+
+            let path = add_task_with(&repo, "demo", "done", |f| {
+                f.workspace_id = Some("w1".into());
+                f.branch = Some("task/demo".into());
+                f.worktree_path = Some(worktree.to_path_buf());
+                f.last_report = Some(crate::task::LastReport {
+                    step: "implement".into(),
+                    ..crate::task::LastReport::neutral()
+                });
+            });
+            let mux = FakeMux::new(vec![]);
+            run_pass(&repo, &mux);
+
+            let held = reload(&path);
+            assert_eq!(
+                held.stage(),
+                crate::pipeline::BLOCKED,
+                "detached={detached}"
+            );
+            let blocker = held.section("## Blocker").unwrap_or_default();
+            assert!(
+                blocker.contains(&tip[..7]),
+                "detached={detached}: the blocker must name the held commit {tip}: {blocker}"
+            );
+            assert!(
+                blocker.contains("put the work back on `task/demo`"),
+                "detached={detached}: {blocker}"
+            );
+
+            // The unblocker's bare checkout: the commit stays where it was.
+            git(&["checkout", "-q", "task/demo"]);
+            crate::commands::resume_held_row(&repo, &Pipelines::builtin(), &plain_resume("demo"))
+                .unwrap();
+            let mux = FakeMux::new(vec![]);
+            run_pass(&repo, &mux);
+
+            assert!(
+                path.exists(),
+                "detached={detached}: the task must stay queued while {tip} is unreached"
+            );
+            assert!(!repo.archive_dir().join("demo.md").exists());
+            assert!(
+                mux.did("remove_workspace").is_empty(),
+                "detached={detached}: the worktree must not be removed"
+            );
+            assert!(worktree.exists());
+            let again = reload(&path);
+            assert_eq!(
+                again.stage(),
+                crate::pipeline::BLOCKED,
+                "detached={detached}"
+            );
+            assert!(
+                again
+                    .section("## Blocker")
+                    .unwrap_or_default()
+                    .contains(&tip[..7]),
+                "detached={detached}: the second hold must name {tip}"
+            );
+
+            // Once the branch reaches the commit, cleanup goes through.
+            git(&["merge", "-q", "--ff-only", &tip]);
+            crate::commands::resume_held_row(&repo, &Pipelines::builtin(), &plain_resume("demo"))
+                .unwrap();
+            run_pass(&repo, &mux);
+            assert!(
+                repo.archive_dir().join("demo.md").exists(),
+                "detached={detached}: cleanup goes through once task/demo holds {tip}"
+            );
+        }
+    }
+
     #[test]
     fn an_off_branch_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
         cleanup_hold_met_twice("cleanup-twice-detached", |wt| {
