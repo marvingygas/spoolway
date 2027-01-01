@@ -3317,7 +3317,9 @@ fn bind_stamped(root: &Path, id: &str, mode: Bind) -> Result<PathBuf> {
         binding.root.display(),
     );
     if let Some(note) = repair_task_worktrees(root, &home) {
-        println!("{note}");
+        // Stderr, so the first `--json` command after a move keeps stdout to
+        // its own output.
+        eprintln!("{note}");
     }
     Ok(home)
 }
@@ -3329,8 +3331,8 @@ fn bind_stamped(root: &Path, id: &str, mode: Bind) -> Result<PathBuf> {
 /// the worktrees live in the project home, so the move leaves them pointing
 /// at a folder that is gone. Every git command inside one then fails with
 /// "not a git repository", the next step cannot start, and cleanup reads the
-/// failure as unrecorded work. `git worktree repair` only fixes a worktree
-/// whose path it is given, so each folder under `worktrees/` is named.
+/// failure as unrecorded work. Only the folders spoolway cut under
+/// `worktrees/` are named, so a person's own linked worktrees are left alone.
 ///
 /// Best-effort in outcome, not in visibility: a rebind that worked must not
 /// become an error over housekeeping a person can rerun, but the failure is
@@ -8406,8 +8408,8 @@ mod tests {
         });
     }
 
-    /// When `git worktree repair` fails, the line says so and names the
-    /// command to run by hand, rather than the rebind turning into an error.
+    /// When `git worktree repair` cannot run, the returned line says so and
+    /// names the command to run by hand, with the worktree's path.
     #[test]
     fn a_failed_worktree_repair_names_the_command_to_run_by_hand() {
         let (home, _guard) = scratch_home("repair-fails");
