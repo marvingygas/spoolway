@@ -9127,9 +9127,10 @@ fn gate_dependents(
 ///
 /// Read through [`parse_submission`] rather than [`Task::parse`], for two
 /// reasons. A pending task carries no `stage:`, which `Task::parse` requires.
-/// And submission clears a task's own `skip:` (only a trial arm is given
-/// one), so a pending `skip:` hides nothing; judging the raw doc would leave
-/// out a step the queued task will in fact run. The base handed in is a
+/// And submission refuses a task's own `skip:` (only a trial arm is given
+/// one), so a pending `skip:` hides nothing: a task that sets it is `None`
+/// here, and judging the raw doc would leave out a step the task would run
+/// if it were queued without the key. The base handed in is a
 /// placeholder: none of the fields [`crate::dispatch::walk_past`] or the
 /// dependency graph read depend on it.
 fn as_submitted(task: &PendingTask, doc: &str) -> Option<Task> {
@@ -12337,10 +12338,10 @@ struct TrialStamp<'a> {
 /// the pipeline this arm runs, and the ticked steps that pipeline is asked
 /// to walk past.
 ///
-/// `parse_submission` always resets `front.skip` to empty, since a task
-/// may not set it itself (see that function's own comment); this is the one
-/// caller allowed to put it back; here it is spoolway naming the task, not
-/// the task. `front.trial` and `front.trial_group` are reserved the same
+/// `parse_submission` refuses a task that sets `skip:` and leaves
+/// `front.skip` empty, since a task may not set it itself (see that
+/// function's own comment); this is the one caller allowed to put it back,
+/// because here it is spoolway naming the task, not the task. `front.trial` and `front.trial_group` are reserved the same
 /// way. `front.branch` is recomputed too, after the id changes —
 /// `parse_submission` already built one, but off the task's own bare
 /// id, before this ever had a minted one to use.
@@ -34842,7 +34843,8 @@ body\n";
     }
 
     /// A pending task's own `skip:` hides nothing from the picker:
-    /// submission clears it, so the queued task runs `check` after all.
+    /// submission refuses it, so the task is never queued with `check`
+    /// walked past.
     #[test]
     fn gate_picker_lists_a_step_a_pending_skip_names() {
         let (repo, _root_guard) = fixture("gate-pending-skip");
