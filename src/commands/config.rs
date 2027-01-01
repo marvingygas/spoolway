@@ -223,27 +223,29 @@ fn shadow_note(
 /// while the source is missing or holds no `.spoolway/`, and that refusal is
 /// what sends a person to this command.
 pub fn config_source(cwd: &Path, folder: Option<&Path>, in_lane: bool) -> Result<()> {
-    // A lane that changed into the main checkout is outside every lane
-    // worktree, which is all `change_source` looks at. `in_lane` is read from
-    // `SPOOLWAY_TASK` at the CLI boundary. The project is read leniently for
-    // the problem log, and the refusal stands where it cannot be read.
-    if in_lane {
-        if let Ok((repo, _, _)) = Repo::discover_lenient(cwd) {
+    // `in_lane` is read from `SPOOLWAY_TASK` at the CLI boundary. A lane's
+    // refusal is logged here, where a `Repo` can be had: the project is read
+    // leniently, and the refusal stands where it cannot be read.
+    let change = crate::repo::change_source(
+        cwd,
+        folder,
+        &crate::commands::refusal::CONFIG_SOURCE,
+        in_lane,
+    )
+    .inspect_err(|err| {
+        if err.is::<crate::repo::SourceRefusedInLane>()
+            && let Ok((repo, _, _)) = Repo::discover_lenient(cwd)
+        {
             crate::commands::note_lane_refused(
                 &repo,
                 &crate::commands::refusal::CONFIG_SOURCE.spoken(),
-                "the source is the project's setup, not this worktree's",
+                crate::repo::SourceRefusedInLane::WHY,
                 None,
                 None,
             );
         }
-        bail!(
-            "the source is the project's setup, not this worktree's.\n  a lane does not change \
-             the project's setup. write the change you wanted into your report, and a person \
-             will make the change."
-        );
-    }
-    match crate::repo::change_source(cwd, folder, &crate::commands::refusal::CONFIG_SOURCE)? {
+    })?;
+    match change {
         crate::repo::SourceChange::Set(folder) => println!(
             "  spoolway uses {} as its setup",
             crate::repo::shorten_home(&folder)

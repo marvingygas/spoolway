@@ -1547,7 +1547,12 @@ pub fn init_in(root: &Path, at: &Path, args: &InitArgs) -> Result<()> {
     // `.spoolway/`. Recorded in the main checkout's record, the one `bind`
     // above settled, so the stamp, the record and the source agree.
     if in_worktree {
-        crate::repo::change_source(root, Some(at), &crate::commands::refusal::CONFIG_SOURCE)?;
+        crate::repo::change_source(
+            root,
+            Some(at),
+            &crate::commands::refusal::CONFIG_SOURCE,
+            false,
+        )?;
     }
 
     // The retired version marker was a tracked file in the setup folder, so
