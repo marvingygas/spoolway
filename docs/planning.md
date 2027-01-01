@@ -348,7 +348,8 @@ source chain: a task's `depends_on` on another task in the group points at that 
 minted id in the same copy. All arms, across every copy, share one trial id. A step ticked to
 skip on the second screen is skipped by every arm of that pipeline's own copy. The source tasks
 stay in the pending directory. Each arm keeps its source task's `base:`, `labels:` and
-`group_description:`. A source task with no `base:` gives its arm the branch the checkout has
+`group_description:`. An arm does not carry the source task's `## Status Log`, `## Handoff`,
+`## Blocker` or `## Hook error` section. A source task with no `base:` gives its arm the branch the checkout has
 out. Any refusal writes nothing at all. A trial refuses a group that
 fails validation, a task still holding its skeleton's `[[…]]` placeholder text, an arm whose
 `base:` exists neither locally nor on `origin`, and a task whose
@@ -504,7 +505,8 @@ not come back onto the board, so the group's total line is the cost of the run i
 
 Pick `save as routine` from a pending group's options menu to save it as a routine. The panel is prefilled with the group's
 name, and `enter` copies the tasks into `.spoolway/routines/<name>/`. Keys from an earlier
-run are removed on the way. Each task keeps its `base:`, `labels:` and `group_description:`, so
+run are removed on the way, and so are the `## Status Log`, `## Handoff`, `## Blocker` and
+`## Hook error` sections. Every other section is copied as written. Each task keeps its `base:`, `labels:` and `group_description:`, so
 a queued copy lands on the group's own base. A folder that already holds tasks is refused.
 
 Pick `delete routine` from a routine's options menu to delete it. The popup names the routine, its task count, and every
