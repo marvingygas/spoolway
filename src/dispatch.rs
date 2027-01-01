@@ -925,6 +925,10 @@ pub struct PublishTimer {
     /// stop can tell whether anything finished since; see
     /// [`PublishTimer::finish`].
     published: Option<WorkStamp>,
+    /// When a stop began waiting, plus the exit wait: the one moment by which
+    /// the stop is over, whether it waited in [`PublishTimer::finish`] or in
+    /// dropping the timer. `None` until [`PublishTimer::finish`] runs.
+    stop_deadline: Option<Instant>,
     /// How long dropping the timer waits for a running publish.
     exit_wait: Duration,
 }
@@ -969,6 +973,7 @@ impl Default for PublishTimer {
             tried_at: None,
             running: None,
             published: None,
+            stop_deadline: None,
             exit_wait: Self::EXIT_WAIT,
         }
     }
@@ -977,7 +982,12 @@ impl Default for PublishTimer {
 impl Drop for PublishTimer {
     fn drop(&mut self) {
         if let Some(running) = &self.running {
-            running.wait(self.exit_wait);
+            // A stop that already waited in `finish` has only what is left of
+            // its one wait, so a hung share holds it for `exit_wait` in all.
+            let left = self.stop_deadline.map_or(self.exit_wait, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            running.wait(left);
         }
     }
 }
@@ -1042,12 +1052,15 @@ impl PublishTimer {
     /// up to the exit wait, because it may have read the share before the
     /// last work landed; one that is still stuck after that is left alone
     /// rather than joined by a second. The new publish is then waited for by
-    /// dropping the timer, which keeps a hung share from holding the stop
-    /// for longer than that one wait.
+    /// dropping the timer, which waits only for what is left of the same
+    /// deadline, so a hung share holds the stop for the exit wait in all and
+    /// not once in each place.
     pub fn finish(&mut self, repo: &Repo, publish: impl FnOnce(Repo) + Send + 'static) -> bool {
         if !crate::publish::sharing_on(repo) {
             return false;
         }
+        let deadline = Instant::now() + self.exit_wait;
+        self.stop_deadline = Some(deadline);
         if let Some(running) = &self.running
             && !running.wait(self.exit_wait)
         {
@@ -38315,6 +38328,31 @@ exit 0"#,
             finished.load(std::sync::atomic::Ordering::SeqCst),
             "the timer was dropped under a running publish"
         );
+    }
+
+    /// A stop over a publish that never ends waits the exit wait once, not
+    /// once in `finish` and again in the drop.
+    ///
+    /// Fails before the shared deadline: `finish` and the drop each waited
+    /// the whole exit wait, so the stop took twice as long.
+    #[test]
+    fn a_stop_over_a_hung_publish_waits_the_exit_wait_once() {
+        let (repo, _guard) = sharing_project("timer-stop-hung", Duration::from_secs(60));
+        let mut timer = PublishTimer::default();
+        timer.exit_wait = Duration::from_millis(400);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(timer.tick(&repo, Instant::now(), move |_| {
+            let _ = held.recv();
+        }));
+        let started = Instant::now();
+        assert!(!timer.finish(&repo, |_| {}));
+        drop(timer);
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the stop waited twice: {:?}",
+            started.elapsed()
+        );
+        drop(release);
     }
 
     /// A publish that never ends does not hold the dispatcher at its exit
