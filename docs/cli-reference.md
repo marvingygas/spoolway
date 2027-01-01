@@ -430,7 +430,7 @@ spoolway queue add --from <PATH> --base <BRANCH>
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--from <PATH>` | | A task to queue: a file, a directory of `*.md` files, or `-` for a `---`-separated stream on stdin. A directory skips dotfiles and links that point nowhere, and names each on standard error. Repeatable. Every task is validated together and written all or none |
+| `--from <PATH>` | | A task to queue: a file that holds one task, a directory of `*.md` files, or `-` for a `---`-separated stream on stdin. A directory skips dotfiles and links that point nowhere, and names each on standard error. Repeatable. Every task is validated together and written all or none |
 | `--base <BRANCH>` | | The branch the whole submission is cut from and merges into. A task's own `base:` wins over it |
 | `--dry-run` | | Validate and print what would happen. Writes nothing and opens no ticket |
 | `--no-tracking [<GROUP>]` | | Queue a group with `tracking: off` and call no `open` hook for it. Repeatable, once per group. With no group, it covers every group in the batch |

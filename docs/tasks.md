@@ -287,6 +287,17 @@ A task file's body may contain a line that is exactly `---`. Only a stream on st
 (`--from -`) may not, because `---` is what separates its tasks. The task starts on its
 pipeline's first step.
 
+A file holds one task. `spoolway queue add` and `spoolway task contract --from` refuse a file
+whose body holds a second task, meaning a `---` line, a block that sets `id:`, and a closing
+`---` line. The refusal names the second id. A plain `---` rule in the body, or a second task
+quoted inside a code fence, is not refused.
+
+```
+$ spoolway queue add --from two.md
+two.md holds a second task, `second-one`, after the first — a file is one task. pipe the tasks to
+`--from -` together, or put each task in a file of its own (one file per task).
+```
+
 ### Read the queue
 
 | Command | What it does |
