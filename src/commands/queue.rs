@@ -684,6 +684,7 @@ fn queue_add_dry_run(
     // person checks a command line with before they trust it.
     let mut asks = OriginAsks::default();
     let tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
+    warn_local_only_bases(repo, &tasks, &mut asks);
     println!("dry run — nothing written");
     println!("  project: {}", repo.root.display());
     println!("  home:    {}", repo.home.display());
@@ -2461,6 +2462,36 @@ fn check_task_base_with(
     }
 }
 
+/// Warns on standard error, once per distinct base, about a base of `tasks`
+/// that this checkout has but `origin` lacks. Nothing is refused: a base that
+/// never hands over is valid, and pushing it is the person's call. But the
+/// pull request a task ends on cannot open against a branch `origin` lacks,
+/// so without this the task spends all its lanes before `create-pr` blocks.
+///
+/// Only `queue add` and its dry run call this. The board draws over standard
+/// error, so its submits stay silent. The answer comes from `asks`, which the
+/// base check already filled, so no further question reaches `origin`. An
+/// `origin` that could not be asked warns of nothing.
+fn warn_local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) {
+    let mut seen = BTreeSet::new();
+    for task in tasks {
+        let Some(base) = task.front.base.as_deref() else {
+            continue;
+        };
+        if !seen.insert(base.to_string()) {
+            continue;
+        }
+        let local = check_task_base_locally(repo, task.id(), base).unwrap_or(false);
+        if local && asks.has_branch(repo, base) == Some(false) {
+            eprintln!(
+                "warning: `base: {base}` is not on `origin`, so the pull request cannot open \
+                 against it and the handover will fail until it is pushed — run \
+                 `git push origin {base}` before the task reaches `create-pr`"
+            );
+        }
+    }
+}
+
 /// [`check_task_base`] without asking `origin`: refuses a base git would
 /// read as a flag or that is no branch name, and says whether the branch
 /// exists in this repository. `Ok(false)` means it is not a local branch and
@@ -2772,6 +2803,7 @@ fn queue_add_tasks(
     // `open_tickets` looks, so it passes them by.
     let mut asks = OriginAsks::default();
     let mut tasks = validate_submission(repo, pipelines, base, submitted, no_tracking, &mut asks)?;
+    warn_local_only_bases(repo, &tasks, &mut asks);
     // `esc` from an interactive run — a real terminal on both ends of
     // `queue add --from` — is not a refusal: it means the same thing it
     // means on the queue screen, "go back", so it is caught here rather
