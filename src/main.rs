@@ -144,6 +144,14 @@ fn exit_dispatch(result: Result<i32>) -> Result<()> {
     }
 }
 
+/// Whether this process runs in a lane's environment: the dispatcher sets
+/// `SPOOLWAY_TASK` on every lane it starts and nothing else does. Read here, at
+/// the CLI boundary, and handed to the commands that refuse a lane's writes,
+/// because the library reads no environment for this.
+fn lane_env() -> bool {
+    std::env::var(commands::TASK_ENV).is_ok()
+}
+
 fn run() -> Result<()> {
     let cli = cli::parse();
 
@@ -333,14 +341,14 @@ fn run() -> Result<()> {
             commands::config_get(&Repo::discover(&cwd)?, key)
         }
         Command::Config(ConfigCommand::Set { key, value }) => {
-            commands::config_set(&Repo::discover(&cwd)?, key, value)
+            commands::config_set(&Repo::discover(&cwd)?.with_lane_env(lane_env()), key, value)
         }
         // Before a project is discovered: the refusal for a source that is
         // gone or holds no `.spoolway/` names this command as the way out,
         // and `Repo::discover` would stop on that same source first.
         Command::Config(ConfigCommand::Source { folder, .. }) => {
             commands::refuse_json("config source", cli.json)?;
-            commands::config_source(&cwd, folder.as_deref())
+            commands::config_source(&cwd, folder.as_deref(), lane_env())
         }
         // Lenient on purpose: a config that no longer parses is exactly when
         // you want to open it.
@@ -354,14 +362,14 @@ fn run() -> Result<()> {
         Command::Config(ConfigCommand::Override { set: None }) => {
             commands::refuse_json("config override", cli.json)?;
             let (repo, _, home_error) = Repo::discover_lenient(&cwd)?;
-            commands::config_override(&repo, home_error.as_ref())
+            commands::config_override(&repo.with_lane_env(lane_env()), home_error.as_ref())
         }
         // Strict, unlike the editor form: the value is checked against the
         // config in effect, so a config that does not load has nothing to
         // check it against.
         Command::Config(ConfigCommand::Override { set: Some(set) }) => {
             commands::refuse_json("config override", cli.json)?;
-            commands::config_override_set(&Repo::discover(&cwd)?, set)
+            commands::config_override_set(&Repo::discover(&cwd)?.with_lane_env(lane_env()), set)
         }
         command => {
             // `sync` and `override drop` are the commands below that have to
@@ -414,6 +422,10 @@ fn run() -> Result<()> {
             } else {
                 Repo::discover(&cwd)?
             };
+            // The one place `SPOOLWAY_TASK` reaches a `Repo` for the commands
+            // that take this arm, so a lane that changed into the main
+            // checkout is still refused the writes a lane's worktree refuses.
+            let repo = repo.with_lane_env(lane_env());
 
             // Before anything can take a lock, and apart from the sweep below:
             // the sweep is skipped for `sync` and runs late on bare

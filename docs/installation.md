@@ -211,6 +211,12 @@ restores any of its example files that went missing. An example pipeline whose n
 pipeline already uses is skipped instead: `init` prints a line naming the private file, and
 renaming that private pipeline lets the example come back on the next run.
 
+A project set up without the examples still needs the prompt its `blocked` step runs. A repeat
+`init` writes that one prompt, `unblocker` by default, when no prompt of that name exists yet. It
+prints `wrote .spoolway/prompts/unblocker/PROMPT.md`. It writes no pipeline, no other prompt and
+no template. `spoolway init --setup repo` is the command `spoolway doctor` names for a missing
+`unblocker` prompt. `--examples` installs the full example setup.
+
 ```mermaid
 flowchart LR
   I[spoolway init] --> C[.spoolway/config.toml]

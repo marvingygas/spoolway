@@ -522,6 +522,9 @@ pub fn doctor(
     if let Some(note) = repo.checkout_note()? {
         note.print(json)?;
     }
+    // The checks below read this worktree's `config.toml`, which in a lane
+    // with its own branch copy is not the file the dispatcher runs on.
+    super::config::lane_config_note(repo);
 
     // A stamped home that could not be resolved at all takes a distinct
     // path, before anything below gets the chance to touch it: `repo.home`
@@ -4641,6 +4644,7 @@ mod tests {
             Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 root: checkout.to_path_buf(),
                 home: checkout.join(".home"),
                 checkout: checkout.to_path_buf(),
@@ -6355,6 +6359,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6415,6 +6420,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6457,6 +6463,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6501,6 +6508,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6534,6 +6542,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6570,6 +6579,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6609,6 +6619,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -6758,6 +6769,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),

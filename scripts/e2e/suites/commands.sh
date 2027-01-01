@@ -1483,6 +1483,41 @@ else bad "and the project's own config is left untouched"; fi
 must "removing the worktree" git worktree remove --force "$WT"
 must "removing its branch" git branch -D task/config-diff
 
+# ------------------------------- a lane's worktree config is not the dispatcher's
+# The dispatcher runs on the config it loaded from the main checkout, never on
+# a task branch's copy. A lane that edits its worktree's `config.toml` and then
+# runs `doctor` or `config get` there sees its own edit pass, so both say that
+# this is not the file the dispatcher reads. The value `config get` prints does
+# not change, and the main checkout hears nothing of it.
+LANE_WT="$SPOOLWAY_PROJECT_HOME/worktrees/config-lane"
+LANE_NOTE="the dispatcher reads the project's config, not this worktree's"
+must "cutting a lane's worktree under the project's worktree folder" \
+  git worktree add -q -b task/config-lane "$LANE_WT" plan/live
+must "giving the lane's worktree a config value of its own" \
+  sed -i 's|^blocked_agent = .*|blocked_agent = "from-the-lane"|' \
+  "$LANE_WT/.spoolway/config.toml"
+must "committing the lane's own config" git -C "$LANE_WT" add .spoolway/config.toml
+must "committing the lane's own config" \
+  git -C "$LANE_WT" commit -qm "e2e: a config value only this lane has"
+
+says "config get in a lane's worktree says the dispatcher does not read its config" \
+  "$LANE_NOTE" "$SPOOLWAY" -C "$LANE_WT" config get unattended.blocked_agent
+says "doctor in a lane's worktree says the dispatcher does not read its config" \
+  "$LANE_NOTE" "$SPOOLWAY" -C "$LANE_WT" doctor --no-live
+LANE_GOT=$("$SPOOLWAY" -C "$LANE_WT" config get unattended.blocked_agent 2>/dev/null | tail -n 1)
+if [ "$LANE_GOT" = "from-the-lane" ]; then
+  ok "and config get still prints the worktree's value last on standard output"
+else
+  bad "and config get still prints the worktree's value last on standard output (got \"$LANE_GOT\")"
+fi
+silent_about "config get in the main checkout says nothing of the kind" \
+  "$LANE_NOTE" "$SPOOLWAY" config get unattended.blocked_agent
+silent_about "doctor in the main checkout says nothing of the kind" \
+  "$LANE_NOTE" "$SPOOLWAY" doctor --no-live
+
+must "removing the lane's worktree" git worktree remove --force "$LANE_WT"
+must "removing the lane's branch" git branch -D task/config-lane
+
 # ----------------------------------- a worktree's setup while main has none
 # The project is the main checkout, and a linked worktree that carries the
 # only `.spoolway/` supplies every file while the main checkout's branch has

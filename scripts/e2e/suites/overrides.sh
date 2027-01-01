@@ -505,6 +505,48 @@ has "and the other key stayed" "visible_lanes = 5" "$CONFIG_LAYER"
 must "drop the last key" "$SPOOLWAY" override drop config.toml dispatch.visible_lanes
 works "which takes the file off" test ! -e "$CONFIG_LAYER"
 
+# ------------------------- a lane is refused the config writes everywhere
+# A lane does not change the person's config, and that holds wherever it runs
+# the command. `SPOOLWAY_TASK` is what marks a lane's environment, so a lane
+# that changes into the main checkout is refused the same as in its worktree,
+# each refusal is logged as `lane.refused-command`, and nothing is written.
+LANE_LOG="$HOME/.spoolway/logs/$(basename "$SPOOLWAY_PROJECT_HOME").log"
+must "a key in the layer for a lane to try to drop" \
+  "$SPOOLWAY" config override --set dispatch.lane_quiet=5m
+cp "$TRACKED_CONFIG" "$LIVE/config.beforelane"
+cp "$CONFIG_LAYER" "$LIVE/layer.beforelane"
+lane_refused_before=$(grep -c "lane.refused-command" "$LANE_LOG" 2>/dev/null || true)
+refuses "a lane in the main checkout cannot override a config key" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" config override --set dispatch.visible_lanes=9
+refuses "a lane in the main checkout cannot set a config key" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" config set unattended.max_cost_usd 99
+refuses "a lane in the main checkout cannot drop a key from the person's layer" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" override drop config.toml dispatch.lane_quiet
+refuses "a lane in the main checkout cannot patch a pipeline" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" pipeline override default --set implement.model=fake-opus
+refuses "a lane in the main checkout cannot fork a prompt" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" prompt override implementer
+refuses "a lane in the main checkout cannot change the source" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" config source "$PWD"
+works "the tracked config is untouched by the lane" \
+  cmp "$TRACKED_CONFIG" "$LIVE/config.beforelane"
+works "and so is the person's layer" \
+  cmp "$CONFIG_LAYER" "$LIVE/layer.beforelane"
+lane_refused_after=$(grep -c "lane.refused-command" "$LANE_LOG" 2>/dev/null || true)
+if [ "$((${lane_refused_after:-0} - ${lane_refused_before:-0}))" -eq 6 ]; then
+  ok "each refusal is logged as lane.refused-command"
+else
+  bad "each refusal is logged as lane.refused-command (before ${lane_refused_before:-0}, after ${lane_refused_after:-0})"
+fi
+must "a person, with no lane environment, still drops the key" \
+  "$SPOOLWAY" override drop config.toml dispatch.lane_quiet
+
 # ------------------------------- a session pair that is valid as a pair
 # The layer was applied one key at a time, each against the partly merged
 # config, so a reuse of 5 and a blocked of 12 over the tracked 20/40 applied

@@ -50,6 +50,18 @@ pub struct Repo {
     /// directory and never from `SPOOLWAY_WORKTREE`, which a person's shell
     /// can carry by accident. See [`Repo::in_lane_worktree`].
     pub started_in_lane: bool,
+    /// Whether the caller says the command runs in a lane's own environment,
+    /// which is `SPOOLWAY_TASK` being set. A lane that changed into the main
+    /// checkout is outside every lane worktree, so `started_in_lane` cannot
+    /// see it. This is the caller's word and never read here: `main.rs` sets
+    /// it through [`Repo::with_lane_env`], and it stays `false` in the
+    /// library, so a test that runs inside a real lane is unaffected. Only
+    /// the refusals of a lane's writes read it: [`Repo::refuse_in_lane`],
+    /// [`Repo::tracked_write_root`] and [`Repo::source_write_root`], which
+    /// skips the source for it. [`Repo::in_lane_worktree`] and
+    /// [`Repo::writable_source`] do not, because they also decide where a
+    /// write lands, as `sync`'s does.
+    pub lane_env: bool,
     pub config: Config,
     /// `~/.spoolway/<label>-<id>/` — where every runtime file this project's
     /// spoolway writes actually lives, `<label>` and `<id>` being
@@ -210,6 +222,7 @@ impl Repo {
                 let stand_in = Repo {
                     borrowed,
                     started_in_lane,
+                    lane_env: false,
                     root,
                     checkout,
                     config: Config::default(),
@@ -229,6 +242,7 @@ impl Repo {
         let repo = Repo {
             borrowed,
             started_in_lane,
+            lane_env: false,
             root,
             checkout,
             config,
@@ -372,6 +386,7 @@ impl Repo {
                 Repo {
                     borrowed,
                     started_in_lane,
+                    lane_env: false,
                     root,
                     checkout,
                     config,
@@ -384,6 +399,7 @@ impl Repo {
                 Repo {
                     borrowed,
                     started_in_lane,
+                    lane_env: false,
                     root,
                     checkout,
                     config: Config::default(),
@@ -1869,17 +1885,20 @@ impl Repo {
     /// A worktree that refuses names the folder to run the command in on its
     /// `-C` line: the main checkout, or its `source` folder while it has one.
     ///
-    /// `_command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
+    /// A lane is refused from its folder or from [`Repo::lane_env`], and the
+    /// refusal is written to the problem log under `command`'s name.
+    ///
+    /// `command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
     /// command asking, for the same reason as in [`Repo::refuse_in_lane`].
     pub fn tracked_write_root(
         &self,
-        _command: &crate::commands::LaneRefusal,
+        command: &crate::commands::LaneRefusal,
         reads: &str,
         typed: &str,
     ) -> Result<TrackedWrite<'_>> {
         // A lane in home mode has `checkout == root`, so it is not a linked
         // worktree by that test. It still has to reach the refusal below.
-        if !self.in_linked_worktree() && !self.in_lane_worktree() {
+        if !self.in_linked_worktree() && !self.in_lane_worktree() && !self.lane_env {
             if let Some(source) = self.source_in_use() {
                 bail!("{}", source_write_refusal(&self.checkout, &source));
             }
@@ -1889,7 +1908,14 @@ impl Repo {
                 source: false,
             });
         }
-        if self.in_lane_worktree() {
+        if self.in_lane_worktree() || self.lane_env {
+            crate::commands::note_lane_refused(
+                self,
+                &command.spoken(),
+                &format!("the dispatcher reads the project's {reads}, not this worktree's"),
+                None,
+                None,
+            );
             // No `-C` line here: a lane that read one might run it and write
             // the main checkout's setup while its task is still running.
             bail!(
@@ -1952,7 +1978,12 @@ impl Repo {
         reads: &str,
         typed: &str,
     ) -> Result<TrackedWrite<'_>> {
-        if let Some(source) = self.writable_source()? {
+        // A lane's environment skips the source and goes straight to the
+        // refusal below. `writable_source` itself stays the folder's answer,
+        // because `on_source` asks it too, and `sync` must follow the source.
+        if !self.lane_env
+            && let Some(source) = self.writable_source()?
+        {
             return Ok(TrackedWrite {
                 root: std::borrow::Cow::Owned(source),
                 branch: None,
@@ -2006,8 +2037,8 @@ impl Repo {
         Ok(Some(source))
     }
 
-    /// Refuses, in a dispatcher lane's worktree, a command that writes the
-    /// project's setup outside [`tracked_write_root`](Repo::tracked_write_root)'s
+    /// Refuses, in a dispatcher lane's worktree or where [`Repo::lane_env`]
+    /// is set, a command that writes the project's setup outside [`tracked_write_root`](Repo::tracked_write_root)'s
     /// reach: the overrides layer, or the files `pipeline copy` and `prompt
     /// copy` create. `owner` names what the command would have written, as
     /// the first line of the refusal reads it.
@@ -2027,7 +2058,7 @@ impl Repo {
         command: &crate::commands::LaneRefusal,
         owner: &str,
     ) -> Result<()> {
-        if self.in_lane_worktree() {
+        if self.in_lane_worktree() || self.lane_env {
             crate::commands::note_lane_refused(
                 self,
                 &command.spoken(),
@@ -2043,6 +2074,12 @@ impl Repo {
             );
         }
         Ok(())
+    }
+
+    /// This repo, with [`Repo::lane_env`] set to the caller's answer.
+    pub fn with_lane_env(mut self, lane_env: bool) -> Self {
+        self.lane_env = lane_env;
+        self
     }
 
     /// Whether the command runs in a dispatcher lane's worktree: `checkout`
@@ -2744,10 +2781,16 @@ pub(crate) enum SourceChange {
 ///
 /// `_command` is the entry in [`crate::commands::LANE_REFUSALS`] for the
 /// command asking, for the same reason as in [`Repo::refuse_in_lane`].
+///
+/// `in_lane` is the caller's word that the command runs in a lane's
+/// environment, read from `SPOOLWAY_TASK` at the CLI boundary. A lane that
+/// changed into the main checkout is outside every lane worktree, which is all
+/// the folder check sees. Either refuses with [`SourceRefusedInLane`].
 pub(crate) fn change_source(
     start: &Path,
     folder: Option<&Path>,
     _command: &crate::commands::LaneRefusal,
+    in_lane: bool,
 ) -> Result<SourceChange> {
     // A relative folder is read from where the command ran, as the person
     // typed it; `start` is that directory.
@@ -2774,12 +2817,8 @@ pub(crate) fn change_source(
         );
     }
     let home = bind_as(&project, Bind::Peek)?;
-    if started_in_lane(&start, &home) {
-        bail!(
-            "the source is the project's setup, not this worktree's.\n  a lane does not change \
-             the project's setup. write the change you wanted into your report, and a person \
-             will make the change."
-        );
+    if in_lane || started_in_lane(&start, &home) {
+        return Err(SourceRefusedInLane.into());
     }
     let _lock = crate::lock::EditLock::acquire(&crate::lock::EditLock::path_in(&home))?;
     let mut binding = read_binding(&home)?.with_context(|| {
@@ -2936,6 +2975,7 @@ pub(crate) fn record_picked_source(project: &Path, folder: &Path) -> Result<()> 
         project,
         Some(folder),
         &crate::commands::refusal::CONFIG_SOURCE,
+        false,
     )?;
     Ok(())
 }
@@ -3334,7 +3374,49 @@ fn bind_stamped(root: &Path, id: &str, mode: Bind) -> Result<PathBuf> {
         root.display(),
         binding.root.display(),
     );
+    if let Some(note) = repair_task_worktrees(root, &home) {
+        // Stderr, so the first `--json` command after a move keeps stdout to
+        // its own output.
+        eprintln!("{note}");
+    }
     Ok(home)
+}
+
+/// Point git at the task worktrees of a checkout that has just been rebound
+/// after a move.
+///
+/// Each worktree's `.git` file names `<old path>/.git/worktrees/<name>`, and
+/// the worktrees live in the project home, so the move leaves them pointing
+/// at a folder that is gone. Every git command inside one then fails with
+/// "not a git repository", the next step cannot start, and cleanup reads the
+/// failure as unrecorded work. Only the folders spoolway cut under
+/// `worktrees/` are named, so a person's own linked worktrees are left alone.
+///
+/// Best-effort in outcome, not in visibility: a rebind that worked must not
+/// become an error over housekeeping a person can rerun, but the failure is
+/// reported, as the returned line, with the command to run by hand.
+fn repair_task_worktrees(root: &Path, home: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(home.join(crate::mux::WORKTREES_DIR)).ok()?;
+    let mut paths: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.join(".git").exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    paths.sort();
+    let mut args: Vec<&str> = vec!["worktree", "repair"];
+    args.extend(paths.iter().map(String::as_str));
+    let err = run(root, "git", &args).err()?;
+    let quoted: Vec<String> = paths.iter().map(|p| crate::platform::quote(p)).collect();
+    Some(format!(
+        "spoolway: task worktrees may still point at the old checkout: {err:#}\n  run \
+         this by hand in {}:\n    git worktree repair {}",
+        root.display(),
+        quoted.join(" "),
+    ))
 }
 
 /// The advisory lock held while a clone's stamp and its home's record are
@@ -5446,6 +5528,30 @@ pub(crate) fn refuse_init_in_lane(start: &Path, project: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What [`change_source`] refuses a lane with. A type of its own, so the
+/// command can tell this refusal from any other and write it to the problem
+/// log, which needs a `Repo` that `change_source` does not have.
+#[derive(Debug)]
+pub(crate) struct SourceRefusedInLane;
+
+impl SourceRefusedInLane {
+    /// Why it is refused, as the problem log's line names it.
+    pub(crate) const WHY: &'static str = "the source is the project's setup, not this worktree's";
+}
+
+impl std::fmt::Display for SourceRefusedInLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}.\n  a lane does not change the project's setup. write the change you wanted \
+             into your report, and a person will make the change.",
+            Self::WHY
+        )
+    }
+}
+
+impl std::error::Error for SourceRefusedInLane {}
+
 /// Whether `start` sits under the worktree folder of the project home `home`.
 fn started_in_lane(start: &Path, home: &Path) -> bool {
     crate::platform::is_within(start, &home.join(crate::mux::WORKTREES_DIR))
@@ -6367,6 +6473,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: base.to_path_buf(),
             root: base.to_path_buf(),
             config: Config::default(),
@@ -7478,6 +7585,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: base.to_path_buf(),
             root: base.to_path_buf(),
             config: Config::default(),
@@ -7788,6 +7896,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: base.to_path_buf(),
             root: base.to_path_buf(),
             config: crate::config::Config::default(),
@@ -8516,6 +8625,76 @@ mod tests {
                 moved.display().to_string()
             );
             std::fs::rename(&moved, &*work).unwrap();
+        });
+    }
+
+    /// When `git worktree repair` cannot run, the returned line says so and
+    /// names the command to run by hand, with the worktree's path.
+    #[test]
+    fn a_failed_worktree_repair_names_the_command_to_run_by_hand() {
+        let (home, _guard) = scratch_home("repair-fails");
+        let worktree = home.join(crate::mux::WORKTREES_DIR).join("task-a2");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /gone/.git/worktrees/a2\n").unwrap();
+        let not_a_checkout = home.join("missing-checkout");
+
+        let note = repair_task_worktrees(&not_a_checkout, &home).expect("a failure is reported");
+
+        assert!(
+            note.contains("git worktree repair") && note.contains("task-a2"),
+            "the line names the command and the worktree; got: {note}"
+        );
+    }
+
+    /// A task worktree lives in the project home, which does not move with
+    /// the checkout. Rebinding a moved checkout leaves git working inside
+    /// every such worktree, so a task parked in one resumes without a manual
+    /// `git worktree repair`.
+    #[test]
+    fn rebinding_a_moved_checkout_leaves_git_working_in_its_task_worktrees() {
+        let work = bind_fixture("moved-worktrees");
+        let (home, _home_guard) = scratch_home("moved-worktrees");
+        crate::platform::test_home::with_home(&home, || {
+            std::fs::write(work.join("seed"), "seed\n").unwrap();
+            run(&work, "git", &["add", "seed"]).unwrap();
+            run(&work, "git", &["commit", "-qm", "seed"]).unwrap();
+            let bound = bind(&work).unwrap();
+            let worktree = bound.join(crate::mux::WORKTREES_DIR).join("task-a2");
+            std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+            run(
+                &work,
+                "git",
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "task/a2",
+                    &worktree.display().to_string(),
+                ],
+            )
+            .unwrap();
+
+            let moved = work.with_file_name(format!(
+                "{}-moved",
+                work.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::rename(&*work, &moved).unwrap();
+            let moved = moved.canonical().unwrap();
+
+            bind(&moved).unwrap();
+            let status = run(&worktree, "git", &["status", "--porcelain"]);
+            let listed = run(&moved, "git", &["worktree", "list"]).unwrap();
+            std::fs::rename(&moved, &*work).unwrap();
+
+            assert!(
+                status.is_ok(),
+                "git works in the task worktree after the rebind; got {status:?}"
+            );
+            assert!(
+                slashed(&listed).contains(&slashed(worktree.display().to_string())),
+                "the moved checkout still lists its task worktree; got:\n{listed}"
+            );
         });
     }
 
@@ -9519,6 +9698,28 @@ mod tests {
         });
     }
 
+    /// A lane's environment in the main checkout is refused a source write,
+    /// and is not handed the source folder. `sync` asks `on_source` for that
+    /// folder, so it still follows the source for the same caller.
+    #[test]
+    fn a_lane_environment_is_refused_the_source_write_but_sync_still_follows_it() {
+        let project = source_project("source-lane-env");
+        crate::platform::test_home::with_home(&project.home, || {
+            let repo = Repo::discover(&project.work).unwrap().with_lane_env(true);
+            let Err(refused) = repo.source_write_root(
+                &crate::commands::refusal::CONFIG_SET,
+                "config",
+                "config set k v",
+            ) else {
+                panic!("a lane's environment must not write the source");
+            };
+            let said = format!("{refused:#}");
+            assert!(said.contains("into your report"), "{said}");
+            let on_source = repo.on_source().unwrap().expect("sync follows the source");
+            assert_eq!(on_source.checkout, repo.source_in_use().unwrap());
+        });
+    }
+
     /// A `source` line written by hand can name a folder outside this
     /// repository. A write there would be keyed off another project's
     /// overrides, so `config set`, `override promote` and `sync` refuse it,
@@ -9578,14 +9779,14 @@ mod tests {
             std::fs::create_dir_all(other.join(crate::config::STATE_DIR)).unwrap();
             let command = &crate::commands::refusal::CONFIG_SOURCE;
             let relative = std::path::Path::new("../limits");
-            let set = change_source(&project.work, Some(relative), command).unwrap();
+            let set = change_source(&project.work, Some(relative), command, false).unwrap();
             let canonical = other.canonicalize().unwrap();
             assert_eq!(set, SourceChange::Set(canonical.clone()));
             assert_eq!(source_of(&project.work), Some(canonical.clone()));
-            let cleared = change_source(&project.work, None, command).unwrap();
+            let cleared = change_source(&project.work, None, command, false).unwrap();
             assert_eq!(cleared, SourceChange::Cleared(canonical));
             assert_eq!(source_of(&project.work), None);
-            let again = change_source(&project.work, None, command).unwrap();
+            let again = change_source(&project.work, None, command, false).unwrap();
             assert_eq!(again, SourceChange::NothingSet);
         });
     }
@@ -9623,7 +9824,7 @@ mod tests {
         crate::platform::test_home::with_home(&project.home, || {
             assert!(source_choice(&project.work).is_none(), "a source is set");
             let command = &crate::commands::refusal::CONFIG_SOURCE;
-            change_source(&project.work, None, command).unwrap();
+            change_source(&project.work, None, command, false).unwrap();
             let lane = lane_worktree(&project.work, &project.detached, "task-x");
             assert!(lane.join(crate::config::STATE_DIR).is_dir());
 
@@ -9654,7 +9855,7 @@ mod tests {
         let project = source_project("source-picked");
         crate::platform::test_home::with_home(&project.home, || {
             let command = &crate::commands::refusal::CONFIG_SOURCE;
-            change_source(&project.work, None, command).unwrap();
+            change_source(&project.work, None, command, false).unwrap();
             let choice = source_choice(&project.work).unwrap();
             record_picked_source(&choice.project, &project.detached).unwrap();
             let picked = project.detached.canonicalize().unwrap();
@@ -9749,7 +9950,7 @@ mod tests {
         crate::platform::test_home::with_home(&project.home, || {
             let lane = lane_worktree(&project.work, &project.detached, "task-y");
             let command = &crate::commands::refusal::CONFIG_SOURCE;
-            let said = change_source(&project.work, Some(&lane), command)
+            let said = change_source(&project.work, Some(&lane), command, false)
                 .unwrap_err()
                 .to_string();
             let lane_shown = shorten_home(&lane.canonical().unwrap());
@@ -9777,12 +9978,12 @@ mod tests {
                 &["worktree", "add", "-q", "--detach", bare.to_str().unwrap()],
             );
             let command = &crate::commands::refusal::CONFIG_SOURCE;
-            let said = change_source(&project.work, Some(&bare), command)
+            let said = change_source(&project.work, Some(&bare), command, false)
                 .unwrap_err()
                 .to_string();
             assert!(said.contains("holds no .spoolway/"), "{said}");
             assert!(said.contains("spoolway init"), "{said}");
-            let said = change_source(&project.work, Some(&bare.join("gone")), command)
+            let said = change_source(&project.work, Some(&bare.join("gone")), command, false)
                 .unwrap_err()
                 .to_string();
             assert!(said.contains("does not exist"), "{said}");
@@ -9790,7 +9991,7 @@ mod tests {
             // repository.
             let stray = project.work.parent().unwrap().join("stray");
             std::fs::create_dir_all(stray.join(crate::config::STATE_DIR)).unwrap();
-            let said = change_source(&project.work, Some(&stray), command)
+            let said = change_source(&project.work, Some(&stray), command, false)
                 .unwrap_err()
                 .to_string();
             assert!(said.contains("not a checkout or worktree of"), "{said}");
@@ -10813,6 +11014,29 @@ mod tests {
                     "the overrides layer",
                 )
                 .expect("a worktree outside the dispatcher's worktree folder is not a lane");
+
+            // A lane that changed into the main checkout is told apart by
+            // its environment, which the caller hands over.
+            let env_lane = own.clone().with_lane_env(true);
+            assert!(
+                !env_lane.in_lane_worktree(),
+                "the folder is still not a lane's"
+            );
+            let err = env_lane
+                .refuse_in_lane(
+                    &crate::commands::refusal::OVERRIDE_DROP,
+                    "the overrides layer",
+                )
+                .expect_err("a lane's environment in the main checkout must be refused");
+            assert!(err.to_string().contains("into your report"), "{err}");
+            let err = env_lane
+                .tracked_write_root(
+                    &crate::commands::refusal::CONFIG_SET,
+                    "config",
+                    "config set a b",
+                )
+                .expect_err("`config set` from a lane's environment must be refused");
+            assert!(err.to_string().contains("into your report"), "{err}");
         });
     }
 

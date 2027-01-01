@@ -7,11 +7,43 @@ use serde::Serialize;
 
 use super::*;
 
+/// What to tell a lane whose `config.toml` is its own branch's copy, or
+/// `None` where the file it reads is the dispatcher's.
+///
+/// The gate is [`Repo::checkout_in_lane_dir`], not [`Repo::in_lane_worktree`]:
+/// a home-mode lane, or a lane whose branch has no `.spoolway/`, has a
+/// `checkout` that is the dispatcher's own folder. It reads the file the
+/// dispatcher runs on, so the note would be untrue there.
+fn lane_config_note_text(repo: &Repo) -> Option<&'static str> {
+    repo.checkout_in_lane_dir().then_some(
+        "note: the dispatcher reads the project's config, not this worktree's. \
+         a change to this worktree's config.toml does not reach it; put the \
+         setting you wanted in your report, and a person will make the change.",
+    )
+}
+
+/// Tells a lane that the branch copy of `config.toml` a read command is about
+/// to show is not the one the dispatcher runs on.
+///
+/// The dispatcher loads the main checkout's `config.toml` once. A lane that
+/// edits its own worktree's copy and then reads it back here sees its edit
+/// pass, commits it, and finds the task refused again, with an unreviewed
+/// config change riding in its pull request. The line goes to standard
+/// error, so the value `config get` prints, and the JSON `config list` and
+/// `doctor` print, stay exactly what a script parsing them expects.
+/// Nothing is printed outside a lane's own worktree.
+pub(crate) fn lane_config_note(repo: &Repo) {
+    if let Some(note) = lane_config_note_text(repo) {
+        eprintln!("{note}");
+    }
+}
+
 /// Reads the checkout's own file — see [`config_get`] for why.
 pub fn config_show(repo: &Repo) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(false)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     print!("{}", toml::to_string_pretty(&config)?);
     Ok(())
@@ -34,6 +66,7 @@ pub fn config_list(repo: &Repo, json: bool) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(json)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     let entries = crate::confkv::all_settings(&config)?;
 
@@ -65,11 +98,14 @@ fn render_config_list(entries: &[crate::confkv::Entry]) -> String {
 /// worktree is asking about the file beside it, and `repo.config` (loaded
 /// from `Repo::setup_source` once, in `Repo::discover`) would answer for a file that is not
 /// the one in front of the command. In the main checkout the two are the same
-/// directory, so this changes nothing there.
+/// directory, so this changes nothing there. In a lane's worktree the value
+/// is the worktree's, so [`lane_config_note`] says on standard error that the
+/// dispatcher does not run on it.
 pub fn config_get(repo: &Repo, key: &str) -> Result<()> {
     if let Some(note) = repo.checkout_note()? {
         note.print(false)?;
     }
+    lane_config_note(repo);
     let config = Config::load(&repo.checkout)?;
     println!("{}", crate::confkv::get(&config, key)?);
     Ok(())
@@ -222,8 +258,30 @@ fn shadow_note(
 /// Takes the working directory, not a `Repo`: a `Repo` cannot be discovered
 /// while the source is missing or holds no `.spoolway/`, and that refusal is
 /// what sends a person to this command.
-pub fn config_source(cwd: &Path, folder: Option<&Path>) -> Result<()> {
-    match crate::repo::change_source(cwd, folder, &crate::commands::refusal::CONFIG_SOURCE)? {
+pub fn config_source(cwd: &Path, folder: Option<&Path>, in_lane: bool) -> Result<()> {
+    // `in_lane` is read from `SPOOLWAY_TASK` at the CLI boundary. A lane's
+    // refusal is logged here, where a `Repo` can be had: the project is read
+    // leniently, and the refusal stands where it cannot be read.
+    let change = crate::repo::change_source(
+        cwd,
+        folder,
+        &crate::commands::refusal::CONFIG_SOURCE,
+        in_lane,
+    )
+    .inspect_err(|err| {
+        if err.is::<crate::repo::SourceRefusedInLane>()
+            && let Ok((repo, _, _)) = Repo::discover_lenient(cwd)
+        {
+            crate::commands::note_lane_refused(
+                &repo,
+                &crate::commands::refusal::CONFIG_SOURCE.spoken(),
+                crate::repo::SourceRefusedInLane::WHY,
+                None,
+                None,
+            );
+        }
+    })?;
+    match change {
         crate::repo::SourceChange::Set(folder) => println!(
             "  spoolway uses {} as its setup",
             crate::repo::shorten_home(&folder)
@@ -785,6 +843,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config: Config::default(),
@@ -869,6 +928,44 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(Config::path_in(&repo.checkout)).unwrap(),
             before_wt
+        );
+    }
+
+    /// The note is for a lane that reads its own branch's copy of the file.
+    /// A home-mode lane has `checkout == root`, the dispatcher's folder, and
+    /// is told nothing. Fails if the gate is `in_lane_worktree`, which counts
+    /// that lane by where it started.
+    #[test]
+    fn the_lane_config_note_is_only_for_a_lanes_own_branch_copy() {
+        let root = crate::scratch::root("config-lane-note");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let person = Repo {
+            borrowed: false,
+            started_in_lane: false,
+            lane_env: false,
+            home: root.join(".home"),
+            checkout: root.to_path_buf(),
+            root: root.to_path_buf(),
+            config: Config::default(),
+        };
+        assert!(lane_config_note_text(&person).is_none());
+
+        let home_mode_lane = Repo {
+            started_in_lane: true,
+            ..person.clone()
+        };
+        assert!(home_mode_lane.in_lane_worktree());
+        assert!(lane_config_note_text(&home_mode_lane).is_none());
+
+        let branch_lane = Repo {
+            checkout: person.worktree_root().join("task-x"),
+            ..person.clone()
+        };
+        assert!(
+            lane_config_note_text(&branch_lane)
+                .unwrap()
+                .contains("the dispatcher reads the project's config, not this worktree's")
         );
     }
 
@@ -1229,6 +1326,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.clone(),
                 root: root.clone(),
                 config: Config::load(&root).unwrap(),
@@ -1460,6 +1558,7 @@ mod tests {
                 let repo = Repo {
                     borrowed: false,
                     started_in_lane: false,
+                    lane_env: false,
                     checkout: root.to_path_buf(),
                     root: root.to_path_buf(),
                     config: Config::load(root).unwrap(),

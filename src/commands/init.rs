@@ -17,6 +17,15 @@ struct Answers {
     /// one reads it off its own pipelines unless a flag answers it — see
     /// [`Answers::examples`].
     examples: bool,
+    /// The prompt the `blocked` step names, when it is to be restored although
+    /// the examples are not placed: set on a repeat run that declines them.
+    /// Every pipeline's `blocked` step needs that prompt, and a project that
+    /// wrote its own pipelines never had it, so `doctor`'s advice to repeat
+    /// the setup would otherwise change nothing. Read once, off the tracked
+    /// config, so [`Answers::examples`] and the placing agree on the name and
+    /// a person's private override cannot send another prompt into the
+    /// shared setup.
+    blocked_prompt_only: Option<String>,
     /// The tracker `[issue_tracking]` names — `Tracker::None` when the
     /// config is staying as it is, because there is nothing to land it in.
     tracker: Tracker,
@@ -62,7 +71,11 @@ impl Answers {
         let fresh = !established || args.force;
 
         let provider = Self::provider(root, args, established)?;
-        let examples = Self::examples(root, args, fresh)?;
+        let blocked_prompt = Config::load_tracked(root)
+            .map(|config| config.unattended.blocked_prompt)
+            .unwrap_or_else(|_| Config::default().unattended.blocked_prompt);
+        let examples = Self::examples(root, args, fresh, &blocked_prompt)?;
+        let blocked_prompt_only = (!fresh && !examples).then_some(blocked_prompt);
 
         // Tracker and project key are asked, or answered outright, for a
         // project with no config of its own, and for an established one
@@ -88,6 +101,7 @@ impl Answers {
             return Ok(Self {
                 provider,
                 examples,
+                blocked_prompt_only,
                 tracker: Tracker::None,
                 project_key: String::new(),
                 tracker_touched: false,
@@ -98,6 +112,7 @@ impl Answers {
             Some((tracker, project_key)) => Ok(Self {
                 provider,
                 examples,
+                blocked_prompt_only,
                 tracker,
                 project_key,
                 tracker_touched: true,
@@ -116,6 +131,7 @@ impl Answers {
                 Ok(Self {
                     provider,
                     examples,
+                    blocked_prompt_only,
                     tracker: Tracker::None,
                     project_key: String::new(),
                     tracker_touched: false,
@@ -171,6 +187,7 @@ impl Answers {
             // did.
             provider: Self::provider(root, args, true)?,
             examples: false,
+            blocked_prompt_only: None,
             tracker: Tracker::None,
             project_key: String::new(),
             tracker_touched: false,
@@ -244,12 +261,16 @@ impl Answers {
     /// An established project is not asked, for the same reason the tracker
     /// question is skipped there: its setup is already chosen, and it keeps
     /// the answer its own files give. One that still has any shipped
-    /// pipeline or shipped prompt took the examples, so a repeat run restores
-    /// whatever of them went missing — the documented way back from a
-    /// deleted `pipelines/` folder, which leaves the prompts behind. One
-    /// with neither declined them, and a repeat run, say to add another
-    /// agent's skills, must not drop the examples in now.
-    fn examples(root: &Path, args: &InitArgs, fresh: bool) -> Result<bool> {
+    /// pipeline, or any shipped prompt other than `blocked_prompt`, took the
+    /// examples, so a repeat run restores whatever of them went missing — the
+    /// documented way back from a deleted `pipelines/` folder, which leaves
+    /// the prompts behind. One with neither declined them, and a repeat run,
+    /// say to add another agent's skills, must not drop the examples in now.
+    /// It does restore the one prompt the `blocked` step names; see
+    /// [`Answers::blocked_prompt_only`]. That prompt is why it is no
+    /// evidence: a project that took the examples but kept only it reads as
+    /// declined, and gets them back with `--examples`.
+    fn examples(root: &Path, args: &InitArgs, fresh: bool, blocked_prompt: &str) -> Result<bool> {
         if args.examples {
             return Ok(true);
         }
@@ -261,11 +282,16 @@ impl Answers {
                 &crate::config::setup_dir_in(root),
                 crate::config::PROMPTS_DIR,
             );
+            // The prompt the `blocked` step names is no evidence: a repeat
+            // run that declined the examples writes it on its own (see
+            // [`Answers::blocked_prompt_only`]), and counting it would make
+            // the next repeat run read that project as one that took them.
             return Ok(crate::pipeline::BUILTIN_PIPELINES
                 .iter()
                 .any(|(name, _)| Pipelines::file_in(root, name).exists())
                 || assets::PROMPTS
                     .iter()
+                    .filter(|prompt| prompt.name != blocked_prompt)
                     .any(|prompt| prompts.join(prompt.name).exists()));
         }
         let menu = [("yes", ""), ("no", "")];
@@ -957,6 +983,46 @@ impl Placer {
     }
 }
 
+/// Whether the prompt loader would already find a prompt called `name` for
+/// the project at `root`: its tracked file in either shape, or in repo mode a
+/// private one. The same places [`crate::prompt::path_for`] reads, from a bare
+/// path because `init` runs before any [`crate::repo::Repo`] is built.
+fn prompt_resolves(root: &Path, name: &str) -> Result<bool> {
+    if crate::prompt::tracked_path_in(root, name).is_file() {
+        return Ok(true);
+    }
+    if crate::local::is_repo_mode(root) && crate::local::is_plain_name(name) {
+        let private = crate::local::prompts_dir(&crate::local::dir_for(root)?)
+            .join(name)
+            .join(assets::PROMPT_FILE);
+        return Ok(private.is_file());
+    }
+    Ok(false)
+}
+
+/// One shipped prompt and its belongings, each handed to [`Placer::file`].
+/// Whether anything was actually written.
+fn place_prompt(
+    root: &Path,
+    state: &Path,
+    prompt: &assets::Prompt,
+    placer: &mut Placer,
+) -> Result<bool> {
+    let dir = state.join("prompts").join(prompt.name);
+    let path = dir.join(assets::PROMPT_FILE);
+    let rel = shown(root, &path);
+    let mut wrote = placer.file(path, &rel, prompt.body.as_bytes(), false)?;
+    // A prompt's belongings follow its prose: written once, never updated,
+    // and the project's to restyle from here on. No setting names them —
+    // the prompt that fills them is the only thing that reads them.
+    for (name, body) in prompt.assets {
+        let path = dir.join(assets::PROMPT_ASSETS).join(name);
+        let rel = shown(root, &path);
+        wrote |= placer.file(path, &rel, body.as_bytes(), false)?;
+    }
+    Ok(wrote)
+}
+
 /// The example setup: the shipped pipelines, prompts, task templates and
 /// ticket templates, each handed to [`Placer::file`] so it reports `wrote` or
 /// `kept` in call order — except a pipeline whose name a private pipeline
@@ -1008,18 +1074,7 @@ fn place_examples(
     // the moment `init` finishes: no sync rewrites one, so nothing here has to
     // be a shape a later binary can still find its way around in.
     for prompt in assets::PROMPTS {
-        let dir = state.join("prompts").join(prompt.name);
-        let path = dir.join(assets::PROMPT_FILE);
-        let rel = shown(root, &path);
-        wrote |= placer.file(path, &rel, prompt.body.as_bytes(), false)?;
-        // A prompt's belongings follow its prose: written once, never updated,
-        // and the project's to restyle from here on. No setting names them —
-        // the prompt that fills them is the only thing that reads them.
-        for (name, body) in prompt.assets {
-            let path = dir.join(assets::PROMPT_ASSETS).join(name);
-            let rel = shown(root, &path);
-            wrote |= placer.file(path, &rel, body.as_bytes(), false)?;
-        }
+        wrote |= place_prompt(root, state, prompt, placer)?;
     }
     // One task skeleton per shipped pipeline, named for the pipeline that takes
     // it. A project adds a pipeline's shape by writing a file beside these, and
@@ -1070,6 +1125,20 @@ fn place_setup(
         ] {
             let rel = format!("{}/", shown(root, &dir));
             wrote_any |= placer.dir(&dir, &rel)?;
+        }
+        // Every pipeline's `blocked` step runs this prompt, so a project
+        // that declined the examples still needs it, or each block fails
+        // three launches and parks for a person. Only the one prompt: a
+        // project that declined has no use for the others. A name `init`
+        // does not ship is the project's own to write, and is left alone, as
+        // is one that already resolves: the prompt loader also reads the flat
+        // `<name>.md` and, in repo mode, a private prompt, and writing the
+        // shipped file beside either would shadow the project's own.
+        if let Some(name) = &answers.blocked_prompt_only
+            && let Some(prompt) = assets::prompt(name)
+            && !prompt_resolves(root, name)?
+        {
+            wrote_any |= place_prompt(root, state, prompt, placer)?;
         }
     }
     // The hook scripts, every one of them, but only for a project with a
@@ -1547,7 +1616,12 @@ pub fn init_in(root: &Path, at: &Path, args: &InitArgs) -> Result<()> {
     // `.spoolway/`. Recorded in the main checkout's record, the one `bind`
     // above settled, so the stamp, the record and the source agree.
     if in_worktree {
-        crate::repo::change_source(root, Some(at), &crate::commands::refusal::CONFIG_SOURCE)?;
+        crate::repo::change_source(
+            root,
+            Some(at),
+            &crate::commands::refusal::CONFIG_SOURCE,
+            false,
+        )?;
     }
 
     // The retired version marker was a tracked file in the setup folder, so
@@ -2692,6 +2766,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -3048,6 +3123,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&pipelines).unwrap().count(), 0);
     }
 
+    /// A project set up without the examples still has the `unblocker`
+    /// prompt every pipeline's `blocked` step names after `init --setup repo`
+    /// is run again, which is the command `doctor` names for a missing
+    /// shipped prompt. The repeat run installs no example pipeline.
+    #[test]
+    fn a_repeat_init_gives_a_project_without_the_examples_its_unblocker_prompt() {
+        let root = scaffold(
+            "examples-declined-unblocker",
+            &InitArgs {
+                no_examples: true,
+                ..confirmed()
+            },
+        );
+        let prompt = crate::config::under_setup(
+            &crate::config::setup_dir_in(&root),
+            crate::config::PROMPTS_DIR,
+        )
+        .join("unblocker")
+        .join(assets::PROMPT_FILE);
+        assert!(!prompt.exists(), "a declined setup starts without it");
+
+        run_init(&root, &confirmed()).expect("repeat init");
+        // The restored prompt must not read as proof of the examples on the
+        // runs after it.
+        run_init(&root, &confirmed()).expect("second repeat init");
+        run_init(&root, &confirmed()).expect("third repeat init");
+
+        assert!(
+            prompt.is_file(),
+            "a repeat init must write the blocked step's prompt at {}",
+            prompt.display()
+        );
+        assert_eq!(
+            std::fs::read_dir(Pipelines::dir_in(&root)).unwrap().count(),
+            0,
+            "a repeat init must not install the example pipelines"
+        );
+    }
+
+    /// A project's own `unblocker` prompt, in the flat `<name>.md` shape the
+    /// loader still reads or as a private prompt, already answers the
+    /// `blocked` step. A repeat `init` must not write the shipped file beside
+    /// it, where the nested file would take over from the project's own.
+    #[test]
+    fn a_repeat_init_leaves_a_projects_own_unblocker_prompt_alone() {
+        let root = scaffold(
+            "examples-declined-own-unblocker",
+            &InitArgs {
+                no_examples: true,
+                ..confirmed()
+            },
+        );
+        let nested = crate::prompt::directory_form_in(&root, "unblocker");
+        let flat = nested
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("unblocker.md");
+        std::fs::write(&flat, "mine\n").unwrap();
+        run_init(&root, &confirmed()).expect("repeat init");
+        assert!(!nested.exists(), "a flat prompt already answers the step");
+        assert_eq!(std::fs::read_to_string(&flat).unwrap(), "mine\n");
+
+        std::fs::remove_file(&flat).unwrap();
+        let local = crate::platform::test_home::with_home(&home_for(&root), || {
+            crate::local::dir_for(&root).unwrap()
+        });
+        let private = crate::local::prompts_dir(&local)
+            .join("unblocker")
+            .join(assets::PROMPT_FILE);
+        std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+        std::fs::write(&private, "mine\n").unwrap();
+        run_init(&root, &confirmed()).expect("repeat init");
+        assert!(
+            !nested.exists(),
+            "a private prompt already answers the step"
+        );
+    }
+
     /// The rule a prompt or a task skeleton already follows, proven for a
     /// hook script too: once `init` has written one, `spoolway sync` must
     /// leave it exactly as it is, whatever a project has done to it since.
@@ -3070,6 +3225,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             config: Config::load(&root).unwrap(),
             home: root.join(".home"),

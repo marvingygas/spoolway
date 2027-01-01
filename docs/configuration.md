@@ -74,6 +74,8 @@ change.
 | A worktree the dispatcher made for a task | The dispatcher reads the project's config, not this worktree's. A lane does not change the project's setup, so it writes the setting into its report. |
 | A worktree on a detached HEAD | The change would have no branch to be committed on. Check a branch out first. |
 
+A lane is refused in the main checkout too. See [Commands in a lane](#commands-in-a-lane).
+
 ### What `config set` checks
 
 `config set` checks the value's type. It also runs the checks of `spoolway doctor` that read only
@@ -206,7 +208,7 @@ The binding is two files that must agree: the stamp at `.git/spoolway-id`, and t
 |---|---|
 | The home already records this checkout | The command runs. |
 | The checkout has no stamp and no home records it | It stamps itself and writes the record. A fresh clone needs no `init` first. Commands started together in a fresh clone agree on one home. |
-| The record names a checkout that is gone, one without the id, or a linked worktree of this clone | The record is rewritten to name this checkout. One line says so. A moved checkout, or a moved superproject, finds its queue this way. |
+| The record names a checkout that is gone, one without the id, or a linked worktree of this clone | The record is rewritten to name this checkout. One line says so. A moved checkout, or a moved superproject, finds its queue this way. The command then runs `git worktree repair` on the task worktrees under the home, so git works in them again. When that repair fails, a note on stderr names the `git worktree repair` command to run by hand. |
 | `.git/spoolway-label` is missing, and a home's `project.toml` records this id | The label is read from that home and written back. |
 | `.git/spoolway-label` is missing, and no home records this id | The command refuses, names `.git/spoolway-id` and tells you to delete it and run `spoolway init`. |
 | Anything else | The command refuses, naming both files by absolute path. |
@@ -444,7 +446,7 @@ overridden values until you remove the entry with `spoolway override drop`. In a
 that has its own `.spoolway/`, it writes that worktree's pipeline file, prompt or `config.toml`.
 The layer belongs to the whole project, so the entry stays there for every checkout. The main
 checkout's files stay as they were until the branch merges. A worktree with no `.spoolway/` of
-its own, a dispatcher lane's worktree and a worktree on a detached HEAD refuse, as `config set`
+its own, a dispatcher lane and a worktree on a detached HEAD refuse, as `config set`
 does.
 
 The overrides tab's active section promotes whole files onto a branch you pick, in the checkout
@@ -471,13 +473,17 @@ of a pipeline or config patch. A file left with no key is removed from the layer
 
 ### Commands in a lane
 
-A dispatcher lane does not write the layer. In a task's worktree, these commands exit 1 and
-write nothing. This holds in repo mode and in home mode, where a lane's worktree sits under the
-dispatcher folder's `worktrees/`. `spoolway config set` refuses there too.
-Run from your own checkout, the same commands work.
+A dispatcher lane does not change the project's setup. These commands exit 1 and write nothing,
+wherever the lane runs them: in its own worktree or in the main checkout. The dispatcher sets
+`SPOOLWAY_TASK` on every lane, and the commands read it to tell a lane from a person. Each refusal is
+logged as `lane.refused-command`. Run from your own checkout, without that variable, the same
+commands work. The rule holds in repo mode and in home mode, where a lane's worktree sits under
+the dispatcher folder's `worktrees/`.
 
 | Command | What it would write |
 |---|---|
+| `spoolway config set` | The project's `config.toml`. |
+| `spoolway config source` | The `source` line of the project's `project.toml`. |
 | `spoolway override drop` | Removes the layer, one entry of it, or one key of an entry. |
 | `spoolway pipeline override` | `overrides/pipelines/<name>.yml` |
 | `spoolway prompt override` | `overrides/prompts/<name>/PROMPT.md` |
@@ -487,6 +493,11 @@ Run from your own checkout, the same commands work.
 
 The refusal tells the lane to write the change it wanted into its report, so a person makes it.
 `spoolway override promote` and `spoolway pipeline promote` refuse in a lane as well.
+
+The dispatcher reads the main checkout's `config.toml`, not the copy on a lane's own branch. In a
+worktree that carries that copy, `spoolway config show`, `config list`, `config get` and `doctor`
+read the branch copy and print a note on standard error saying so. A value read there is not the
+value the dispatcher runs on.
 
 ## `[dispatch]` — the run loop
 

@@ -32,6 +32,9 @@ impl Project {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", self.0.join("home"))
+            // The suite may run inside a lane, which carries this variable.
+            // `config set` refuses a lane, and this project is a person's.
+            .env_remove("SPOOLWAY_TASK")
             .output()
             .expect("run spoolway");
         assert!(
@@ -50,6 +53,9 @@ impl Project {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", self.0.join("home"))
+            // The suite may run inside a lane, which carries this variable.
+            // `config set` refuses a lane, and this project is a person's.
+            .env_remove("SPOOLWAY_TASK")
             .output()
             .expect("run spoolway")
     }

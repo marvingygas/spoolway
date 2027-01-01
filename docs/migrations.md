@@ -67,10 +67,25 @@ wsl npm install -g spoolway
 
 Run `spoolway sync` in each project and commit what it writes. It drops `unattended.enabled` from
 `config.toml` and from the private override layer, and prints `1 retired setting(s) dropped:
-unattended.enabled` even where the value was `false`. Every run was already unattended, so nothing
-about how a run behaves changes. Until you run `sync`, a config that still names the key loads
-with a note.
+unattended.enabled` even where the value was `false`. Until you run `sync`, a config that still
+names the key loads with a note.
 
+Every run is now unattended. 0.21.0 defaulted `unattended.enabled` to `false`, so a project at its
+defaults ran attended, and two things change for it:
+
+- A task left waiting on `blocked` for a person gets an unblocker lane at the first start.
+- `unattended.max_output_tokens` and `unattended.max_cost_usd` now stop every run. 0.21.0 read them
+  only in an unattended run. A ceiling sized for an occasional overnight run now also stops a
+  daytime dispatcher, such as the board's, once the run reaches it.
+
+Teammates still on 0.21.0 or 0.20.0 run attended after you commit this sync. Their release reads
+the missing `unattended.enabled` as `false`, so a plain `spoolway dispatch` leaves every block
+waiting for a person, and nothing says the mode changed. This lasts until they upgrade. Until
+then, they can pass `--unattended` to `spoolway dispatch` on their own release.
+
+- `spoolway dispatch --unattended` fails with `error: unexpected argument '--unattended' found` and
+  exits 2, and `--attended` fails the same way. Drop the flag from scripts, aliases and cron lines.
+  A plain `spoolway dispatch` already runs unattended.
 - `spoolway config set unattended.enabled` fails with `no config key`. Delete the call from any
   script.
 - `spoolway doctor` and the dispatch warnings screen print `unattended has no ceiling: set
