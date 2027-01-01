@@ -2699,7 +2699,8 @@ pub(super) enum Runs {
 /// sit flush on the table's last line. Drawn whole or not at all: the frame
 /// scrolls the table to keep every line of it, and leaves it off only when
 /// the rows left could no longer hold the cursor's row and the table's
-/// marker — see `paint_at` in [`super`].
+/// marker, or when `d` has hidden the details — see `paint_at` in
+/// [`super`].
 pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize) -> String {
     let opening = format!("╭─ {PANEL_LABEL} · ");
     // Cut to the pane, less the one leading column and the opening before

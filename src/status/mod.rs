@@ -5554,8 +5554,8 @@ fn paint_at(
             .saturating_sub(usize::from(last.is_some()))
     });
     // Only the table scrolls: the lockup, the slots and the jobs keep their
-    // rows, and only a pane too short for them alone loses any, to
-    // `clamp_rows` below. The task panel keeps its rows too, and the table
+    // rows while the details show, and only a pane too short for them alone
+    // loses any, to `clamp_rows` below. The task panel keeps its rows too, and the table
     // gives up its own and scrolls under the cursor instead. The panel goes
     // only once the rows it leaves are too few for the cursor's row and the
     // marker under it, and then it goes whole, never cut short, and the
