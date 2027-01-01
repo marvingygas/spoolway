@@ -3316,7 +3316,47 @@ fn bind_stamped(root: &Path, id: &str, mode: Bind) -> Result<PathBuf> {
         root.display(),
         binding.root.display(),
     );
+    if let Some(note) = repair_task_worktrees(root, &home) {
+        println!("{note}");
+    }
     Ok(home)
+}
+
+/// Point git at the task worktrees of a checkout that has just been rebound
+/// after a move.
+///
+/// Each worktree's `.git` file names `<old path>/.git/worktrees/<name>`, and
+/// the worktrees live in the project home, so the move leaves them pointing
+/// at a folder that is gone. Every git command inside one then fails with
+/// "not a git repository", the next step cannot start, and cleanup reads the
+/// failure as unrecorded work. `git worktree repair` only fixes a worktree
+/// whose path it is given, so each folder under `worktrees/` is named.
+///
+/// Best-effort in outcome, not in visibility: a rebind that worked must not
+/// become an error over housekeeping a person can rerun, but the failure is
+/// reported, as the returned line, with the command to run by hand.
+fn repair_task_worktrees(root: &Path, home: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(home.join(crate::mux::WORKTREES_DIR)).ok()?;
+    let mut paths: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.join(".git").exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    paths.sort();
+    let mut args: Vec<&str> = vec!["worktree", "repair"];
+    args.extend(paths.iter().map(String::as_str));
+    let err = run(root, "git", &args).err()?;
+    let quoted: Vec<String> = paths.iter().map(|p| crate::platform::quote(p)).collect();
+    Some(format!(
+        "spoolway: task worktrees may still point at the old checkout: {err:#}\n  run \
+         this by hand in {}:\n    git worktree repair {}",
+        root.display(),
+        quoted.join(" "),
+    ))
 }
 
 /// The advisory lock held while a clone's stamp and its home's record are
@@ -8364,6 +8404,24 @@ mod tests {
             );
             std::fs::rename(&moved, &*work).unwrap();
         });
+    }
+
+    /// When `git worktree repair` fails, the line says so and names the
+    /// command to run by hand, rather than the rebind turning into an error.
+    #[test]
+    fn a_failed_worktree_repair_names_the_command_to_run_by_hand() {
+        let (home, _guard) = scratch_home("repair-fails");
+        let worktree = home.join(crate::mux::WORKTREES_DIR).join("task-a2");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /gone/.git/worktrees/a2\n").unwrap();
+        let not_a_checkout = home.join("missing-checkout");
+
+        let note = repair_task_worktrees(&not_a_checkout, &home).expect("a failure is reported");
+
+        assert!(
+            note.contains("git worktree repair") && note.contains("task-a2"),
+            "the line names the command and the worktree; got: {note}"
+        );
     }
 
     /// A task worktree lives in the project home, which does not move with
