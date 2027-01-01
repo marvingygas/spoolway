@@ -304,11 +304,12 @@ pub struct Report {
 /// file is the only other place they live. Written beside the lane, they
 /// survive it.
 ///
-/// Holds everything the cut and the start write onto the task, so the restored
-/// file reads as if the save never happened: `starts_from` and its given
-/// value, which the cut stamps with the branch it cut from and a dependent's
-/// pull request is aimed by; and the counters `steps`, `arrivals`,
-/// `arrived_from` and `attempts`, which the step's round cap reads.
+/// Also holds what the cut and the run write that a copy from before the start
+/// lacks: `starts_from` and its given value, which the cut stamps with the
+/// branch it cut from and which a dependent's pull request is opened against;
+/// and the counters `steps`, `rounds`, `arrivals`, `arrived_from`, `attempts`
+/// and `unblock_laps`, which the loop budget, the unblocker's lap bound and
+/// the retry-then-escalate rule read. The task's `last_report` is not held.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RunFrame {
     run: Option<String>,
@@ -325,7 +326,9 @@ pub(crate) struct RunFrame {
     starts_from: Option<String>,
     starts_from_given: Option<String>,
     steps: BTreeMap<String, u32>,
+    rounds: BTreeMap<String, u32>,
     arrivals: BTreeMap<String, u32>,
+    unblock_laps: BTreeMap<String, u32>,
     arrived_from: Option<String>,
     attempts: u32,
 }
@@ -351,7 +354,9 @@ impl RunFrame {
             starts_from: front.starts_from.clone(),
             starts_from_given: front.starts_from_given.clone(),
             steps: front.steps.clone(),
+            rounds: front.rounds.clone(),
             arrivals: front.arrivals.clone(),
+            unblock_laps: front.unblock_laps.clone(),
             arrived_from: front.arrived_from.clone(),
             attempts: front.attempts,
         })
@@ -374,7 +379,9 @@ impl RunFrame {
         front.starts_from = self.starts_from.clone();
         front.starts_from_given = self.starts_from_given.clone();
         front.steps = self.steps.clone();
+        front.rounds = self.rounds.clone();
         front.arrivals = self.arrivals.clone();
+        front.unblock_laps = self.unblock_laps.clone();
         front.arrived_from = self.arrived_from.clone();
         front.attempts = self.attempts;
     }
@@ -37778,6 +37785,10 @@ exit 0"#,
             f.run = Some("rb-stale-save".into());
             f.starts_from = Some("work".into());
             f.arrivals.insert("implement".into(), 1);
+            f.steps.insert("queued->implement".into(), 1);
+            f.rounds.insert("queued->implement".into(), 1);
+            f.unblock_laps.insert("implement".into(), 2);
+            f.arrived_from = Some("queued".into());
             f.base_commit = Some(repo.git(&["rev-parse", "work"]).unwrap().trim().to_string());
         });
         let started_at = now_secs() - 120;
@@ -37807,6 +37818,12 @@ exit 0"#,
         task.front.worktree_path = None;
         task.front.branch = None;
         task.front.base = None;
+        task.front.starts_from = None;
+        task.front.arrivals.clear();
+        task.front.steps.clear();
+        task.front.rounds.clear();
+        task.front.unblock_laps.clear();
+        task.front.arrived_from = None;
         task.save().unwrap();
 
         let mux = FakeMux::new(vec![lane_at(
@@ -37843,6 +37860,16 @@ exit 0"#,
             after.front.arrivals.get("implement"),
             Some(&1),
             "the step's arrival is counted again"
+        );
+        assert_eq!(
+            (
+                after.front.steps.get("queued->implement"),
+                after.front.rounds.get("queued->implement"),
+                after.front.unblock_laps.get("implement"),
+                after.front.arrived_from.as_deref(),
+            ),
+            (Some(&1), Some(&1), Some(&2), Some("queued")),
+            "the run's counters come back"
         );
         assert!(
             after.body.contains("put back"),

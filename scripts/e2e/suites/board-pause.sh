@@ -1443,7 +1443,6 @@ else bad "and does not take spoolway's own worktree for a borrowed one"; fi
 dispatcher_stop
 board_start
 
-
 # ------------------------------ `k` skips a failed hook, behind its panel
 # A task held on `hook_failed` by its `done` hook offers `[k] skip hook`, and
 # `k` opens a panel rather than skipping: `esc` there leaves the task held,
