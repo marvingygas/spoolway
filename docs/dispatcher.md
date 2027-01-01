@@ -219,8 +219,12 @@ archive. With sharing off, the dispatcher never publishes.
 The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
 pass. A publish that is still running when the next interval comes is not joined by a second one.
 
-When the dispatcher stops, it waits up to 30 seconds for a publish that is still running, so the
-last publish of a run is not cut off. A publish that has not finished by then is left behind.
+When the dispatcher stops, it publishes once more if the ledger or the finished task files changed
+since the last publish started. This covers the empty-queue stop, the ctrl-c stop and the spend
+ceiling stop, so a run shorter than `publish_every` still reaches the team's share. With sharing
+off, or with nothing new, the stop publishes nothing. The stop waits up to 30 seconds for a publish
+that is still running, including this last one, so the last publish of a run is not cut off. A
+publish that has not finished by then is left behind.
 
 A failed publish does not stop or slow the dispatcher. The dispatcher tries again at the next
 interval, and not on every pass, so an unreachable folder is asked once per interval. Each publish

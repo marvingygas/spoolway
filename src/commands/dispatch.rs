@@ -560,6 +560,9 @@ fn run_dispatch(
         // picks them up from exactly there.
         if let Some(ceiling) = spent_out {
             stop(&live, &live_pipelines, mux.as_ref())?;
+            publish_timer.finish(&live, |repo| {
+                let _ = crate::publish::publish_recorded(&repo);
+            });
             // The screen shows stderr as the reason its dispatcher stopped,
             // and prints nothing of stdout at all.
             if args.screen {
@@ -584,6 +587,9 @@ fn run_dispatch(
         // in the handler, which may do nothing but set the flag.
         if crate::platform::stop::asked() {
             stop(&live, &live_pipelines, mux.as_ref())?;
+            publish_timer.finish(&live, |repo| {
+                let _ = crate::publish::publish_recorded(&repo);
+            });
             if let Some(line) = ctrl_c_line(args.screen) {
                 crate::problem_log::append(repo, &line);
             }
@@ -601,6 +607,9 @@ fn run_dispatch(
                 // on the queue read before the loop.
                 if idle_may_end(repo) && !args.screen {
                     stop(&live, &live_pipelines, mux.as_ref())?;
+                    publish_timer.finish(&live, |repo| {
+                        let _ = crate::publish::publish_recorded(&repo);
+                    });
                     crate::problem_log::append(
                         repo,
                         &stop_line("stopped on an empty queue", "every task is done"),

@@ -905,6 +905,9 @@ impl PassMemory {
 /// early, so a folder that stays unreachable is asked once per interval and
 /// not once per pass.
 ///
+/// A stop starts one last publish through [`PublishTimer::finish`], so the
+/// share holds what the run finished and not only what it had when it began.
+///
 /// The thread is not detached for good: dropping the timer, which every way
 /// out of the dispatcher's loop does, waits for a running publish for up to
 /// [`PublishTimer::EXIT_WAIT`]. A run whose queue is empty on its first pass
@@ -918,8 +921,46 @@ pub struct PublishTimer {
     /// The last try, so a hung publish is not joined by a second one that
     /// would wait on its lock.
     running: Option<crate::publish::Background>,
+    /// What the ledger and the archive held when the last try started, so a
+    /// stop can tell whether anything finished since; see
+    /// [`PublishTimer::finish`].
+    published: Option<WorkStamp>,
     /// How long dropping the timer waits for a running publish.
     exit_wait: Duration,
+}
+
+/// What a publish would carry out of a project: the ledger's size, and the
+/// number and newest write time of the archived task files. Two equal stamps
+/// mean the same publish would write the same share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkStamp {
+    ledger_len: u64,
+    archived: usize,
+    newest: Option<std::time::SystemTime>,
+}
+
+impl WorkStamp {
+    fn of(repo: &Repo) -> Self {
+        let ledger_len = std::fs::metadata(repo.usage_file()).map_or(0, |m| m.len());
+        let mut archived = 0;
+        let mut newest = None;
+        // An archive that cannot be read counts as empty: the stamp only
+        // decides whether to publish, and the publish reports its own error.
+        for entry in std::fs::read_dir(repo.archive_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            archived += 1;
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            newest = newest.max(modified);
+        }
+        Self {
+            ledger_len,
+            archived,
+            newest,
+        }
+    }
 }
 
 impl Default for PublishTimer {
@@ -927,6 +968,7 @@ impl Default for PublishTimer {
         Self {
             tried_at: None,
             running: None,
+            published: None,
             exit_wait: Self::EXIT_WAIT,
         }
     }
@@ -974,6 +1016,7 @@ impl PublishTimer {
             return false;
         }
         self.tried_at = Some(now);
+        self.published = Some(WorkStamp::of(repo));
         let repo = repo.clone();
         match crate::publish::spawn(move || publish(repo)) {
             Ok(running) => {
@@ -981,6 +1024,45 @@ impl PublishTimer {
                 true
             }
             // No thread to publish on: the next interval tries again.
+            Err(_) => {
+                self.running = None;
+                false
+            }
+        }
+    }
+
+    /// Start one last publish as the dispatcher stops, and say whether it
+    /// did. Each stop path calls it, because the timer alone publishes at the
+    /// first tick and then once an interval: a run shorter than that would
+    /// leave the share without anything it finished.
+    ///
+    /// It publishes only when sharing is on and the ledger or the archive
+    /// changed since the last try started, so a run that banked nothing adds
+    /// no commit to a clone. A publish still running is waited for first, for
+    /// up to the exit wait, because it may have read the share before the
+    /// last work landed; one that is still stuck after that is left alone
+    /// rather than joined by a second. The new publish is then waited for by
+    /// dropping the timer, which keeps a hung share from holding the stop
+    /// for longer than that one wait.
+    pub fn finish(&mut self, repo: &Repo, publish: impl FnOnce(Repo) + Send + 'static) -> bool {
+        if !crate::publish::sharing_on(repo) {
+            return false;
+        }
+        if let Some(running) = &self.running
+            && !running.wait(self.exit_wait)
+        {
+            return false;
+        }
+        if self.published.as_ref() == Some(&WorkStamp::of(repo)) {
+            return false;
+        }
+        self.published = Some(WorkStamp::of(repo));
+        let repo = repo.clone();
+        match crate::publish::spawn(move || publish(repo)) {
+            Ok(running) => {
+                self.running = Some(running);
+                true
+            }
             Err(_) => {
                 self.running = None;
                 false
@@ -38045,6 +38127,41 @@ exit 0"#,
             }
         }
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A stop publishes once more only when sharing is on and the ledger
+    /// changed since the last try started.
+    ///
+    /// Fails before `PublishTimer::finish`: a stop never published.
+    #[test]
+    fn a_stop_publishes_once_more_only_for_work_since_the_last_try() {
+        let (repo, _guard) = sharing_project("timer-stop", Duration::from_secs(3600));
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = |tries: &std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            let tries = tries.clone();
+            move |_: Repo| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let mut timer = PublishTimer::default();
+        assert!(timer.tick(&repo, Instant::now(), count(&tries)));
+        wait_for_publish(&timer);
+
+        // Nothing finished since the first try: no second publish.
+        assert!(!timer.finish(&repo, count(&tries)));
+
+        // A row banked after it: the stop publishes.
+        std::fs::write(repo.usage_file(), "{}\n").unwrap();
+        assert!(timer.finish(&repo, count(&tries)));
+        wait_for_publish(&timer);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Sharing off: the stop publishes nothing, whatever changed.
+        let mut off = repo.clone();
+        off.config.shared.enabled = false;
+        std::fs::write(repo.usage_file(), "{}\n{}\n").unwrap();
+        assert!(!timer.finish(&off, count(&tries)));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A publish that fails is tried again at the next interval and not
