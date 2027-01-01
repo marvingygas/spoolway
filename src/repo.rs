@@ -1739,10 +1739,11 @@ impl Repo {
     /// a dependent cut from that branch would be left on a branch that is
     /// gone. `origin` is asked only while such an answer would still be
     /// served: an older one is asked about again anyway, so the question
-    /// could change nothing. A branch `origin` was seen to have is not
-    /// asked about again for [`ORIGIN_RECHECK`], since one step launch
-    /// reaches this three times and each would be a round trip, up to
-    /// [`REMOTE_ASK_TIMEOUT`] long when `origin` hangs.
+    /// could change nothing. A branch `origin` was seen to have, or could
+    /// not be asked about, is not asked about again for [`ORIGIN_RECHECK`],
+    /// since one step launch reaches this three times and each would be a
+    /// round trip, up to [`REMOTE_ASK_TIMEOUT`] long when `origin` hangs.
+    /// Only `origin` answering that the branch is gone drops the answer.
     fn forget_answer_for_deleted_branch(&self, gh: &str, branch: &str) {
         use std::time::Instant;
         let key = self.asked_key(gh, branch);
@@ -1755,7 +1756,7 @@ impl Repo {
         if !serving {
             return;
         }
-        let seen = origin_has_branch_seen();
+        let seen = origin_recently_asked();
         if let Ok(seen) = seen.lock()
             && seen
                 .get(&key)
@@ -1769,12 +1770,11 @@ impl Repo {
                     asked.remove(&key);
                 }
             }
-            Some(true) => {
+            Some(true) | None => {
                 if let Ok(mut seen) = seen.lock() {
                     seen.insert(key, Instant::now());
                 }
             }
-            None => {}
         }
     }
 
@@ -5488,13 +5488,15 @@ type Asked = std::collections::HashMap<String, (Option<PullRequestFacts>, std::t
 const PULL_REQUEST_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long [`Repo::forget_answer_for_deleted_branch`] trusts having seen a
-/// branch on `origin`. It is short: a merge can delete the branch any moment,
+/// branch on `origin`, or having failed to ask. It is short: a merge can delete the branch any moment,
 /// and only the three asks of one step launch, a moment apart, are to share
 /// one round trip.
 const ORIGIN_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// When each branch of [`Repo::asked_key`] was last seen on `origin`.
-fn origin_has_branch_seen()
+/// When `origin` was last asked about each branch of [`Repo::asked_key`] and
+/// either had it or did not answer. A branch it answered is gone is not kept:
+/// its answer is dropped instead.
+fn origin_recently_asked()
 -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
     static SEEN: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
