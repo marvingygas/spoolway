@@ -9391,7 +9391,6 @@ fn lane_tabs(repo: &Repo, task: &Task) -> bool {
     repo.config.dispatch.lane_layout.is_tabs() && task.front.tab_id.is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Whether a carried `step` is the unblocker coming back after a person's
 /// `spoolway resume` of the task. Only `blocked` is told: `person_resumed`
 /// stays set after the resumed lane has launched, so any other carried step
@@ -9400,6 +9399,7 @@ fn person_between(task: &Task, step: &Step) -> bool {
     step.id == crate::pipeline::BLOCKED && task.front.person_resumed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_boot(
     repo: &Repo,
     pipeline: &Pipeline,
