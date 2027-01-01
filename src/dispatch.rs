@@ -30145,6 +30145,30 @@ mod tests {
         assert!(repo.archive_dir().join("demo.md").exists());
     }
 
+    /// Resuming with `--stage done` or another step is the way past a hold for
+    /// an off-branch tip that the hold itself names, so both must succeed and
+    /// end the record of the tip.
+    #[test]
+    fn a_resume_with_a_stage_drops_the_held_tip() {
+        for stage in ["done", "publish"] {
+            let held = held_at_done("cleanup-hold-tip-stage", PUBLISH_STEPS, "publish");
+            let mut task = reload(&held.path);
+            task.front.held_tip = Some("abc1234def".into());
+            task.save().unwrap();
+
+            let resume = crate::cli::ResumeArgs {
+                stage: Some(stage.into()),
+                ..plain_resume("demo")
+            };
+            crate::commands::resume_held_row(&held.repo, &held.pipelines, &resume)
+                .unwrap_or_else(|e| panic!("--stage {stage}: {e}"));
+
+            let task = reload(&held.path);
+            assert_eq!(task.stage(), stage);
+            assert_eq!(task.front.held_tip, None, "--stage {stage}");
+        }
+    }
+
     /// `--stage` still overrides the hold's road: a person who names a step
     /// sends the task there, and the mark ends with the move.
     #[test]

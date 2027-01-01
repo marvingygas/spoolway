@@ -2709,14 +2709,17 @@ fn resume_checked(
             args.task
         );
     }
-    // A person who names a stage has decided what to do about the work a
-    // cleanup hold was protecting, so the hold's record of it ends.
-    if args.stage.is_some() {
-        task.front.held_tip = None;
-    }
     if closing {
         let mux = crate::mux::backend(repo).ok();
         return close_as_done(repo, pipelines, task, args, mux.as_deref());
+    }
+    // A person who names a stage has decided what to do about the work a
+    // cleanup hold was protecting, so the hold's record of it ends. A close
+    // does the same inside `close_as_done`, after its fingerprint of the task
+    // as read: clearing it here would make `persist_task` see a task changed
+    // under it and refuse the close.
+    if args.stage.is_some() {
+        task.front.held_tip = None;
     }
 
     // A gate is the one road out of `paused` that answers a *question*
@@ -3032,6 +3035,7 @@ fn close_as_done(
         crate::dispatch::file_fingerprint(&task),
     )]);
 
+    task.front.held_tip = None;
     task.front.parked_by_stop = false;
     task.front.missing_start_branch = None;
     task.front.paused_at = None;
