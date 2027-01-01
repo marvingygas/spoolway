@@ -523,7 +523,7 @@ pub fn doctor(
         note.print(json)?;
     }
     // The checks below read this worktree's `config.toml`, which in a lane
-    // is not the file the dispatcher runs on.
+    // with its own branch copy is not the file the dispatcher runs on.
     super::config::lane_config_note(repo);
 
     // A stamped home that could not be resolved at all takes a distinct

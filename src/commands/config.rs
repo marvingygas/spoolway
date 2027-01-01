@@ -7,8 +7,23 @@ use serde::Serialize;
 
 use super::*;
 
-/// Tells a lane that the file a read command is about to show is not the one
-/// the dispatcher runs on.
+/// What to tell a lane whose `config.toml` is its own branch's copy, or
+/// `None` where the file it reads is the dispatcher's.
+///
+/// The gate is [`Repo::checkout_in_lane_dir`], not [`Repo::in_lane_worktree`]:
+/// a home-mode lane, or a lane whose branch has no `.spoolway/`, has a
+/// `checkout` that is the dispatcher's own folder. It reads the file the
+/// dispatcher runs on, so the note would be untrue there.
+fn lane_config_note_text(repo: &Repo) -> Option<&'static str> {
+    repo.checkout_in_lane_dir().then_some(
+        "note: the dispatcher reads the project's config, not this worktree's. \
+         a change to this worktree's config.toml does not reach it; put the \
+         setting you wanted in your report, and a person will make the change.",
+    )
+}
+
+/// Tells a lane that the branch copy of `config.toml` a read command is about
+/// to show is not the one the dispatcher runs on.
 ///
 /// The dispatcher loads the main checkout's `config.toml` once. A lane that
 /// edits its own worktree's copy and then reads it back here sees its edit
@@ -16,14 +31,10 @@ use super::*;
 /// config change riding in its pull request. The line goes to standard
 /// error, so the value `config get` prints, and the JSON `config list` and
 /// `doctor` print, stay exactly what a script parsing them expects.
-/// Nothing is printed outside a lane's worktree.
+/// Nothing is printed outside a lane's own worktree.
 pub(crate) fn lane_config_note(repo: &Repo) {
-    if repo.in_lane_worktree() {
-        eprintln!(
-            "note: the dispatcher reads the project's config, not this worktree's. \
-             a change to this worktree's config.toml does not reach it; put the \
-             setting you wanted in your report, and a person will make the change."
-        );
+    if let Some(note) = lane_config_note_text(repo) {
+        eprintln!("{note}");
     }
 }
 
@@ -917,6 +928,44 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(Config::path_in(&repo.checkout)).unwrap(),
             before_wt
+        );
+    }
+
+    /// The note is for a lane that reads its own branch's copy of the file.
+    /// A home-mode lane has `checkout == root`, the dispatcher's folder, and
+    /// is told nothing. Fails if the gate is `in_lane_worktree`, which counts
+    /// that lane by where it started.
+    #[test]
+    fn the_lane_config_note_is_only_for_a_lanes_own_branch_copy() {
+        let root = crate::scratch::root("config-lane-note");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let person = Repo {
+            borrowed: false,
+            started_in_lane: false,
+            lane_env: false,
+            home: root.join(".home"),
+            checkout: root.to_path_buf(),
+            root: root.to_path_buf(),
+            config: Config::default(),
+        };
+        assert!(lane_config_note_text(&person).is_none());
+
+        let home_mode_lane = Repo {
+            started_in_lane: true,
+            ..person.clone()
+        };
+        assert!(home_mode_lane.in_lane_worktree());
+        assert!(lane_config_note_text(&home_mode_lane).is_none());
+
+        let branch_lane = Repo {
+            checkout: person.worktree_root().join("task-x"),
+            ..person.clone()
+        };
+        assert!(
+            lane_config_note_text(&branch_lane)
+                .unwrap()
+                .contains("the dispatcher reads the project's config, not this worktree's")
         );
     }
 
