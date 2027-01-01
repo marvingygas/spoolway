@@ -1821,6 +1821,7 @@ impl Pipeline {
             }
         }
 
+        self.check_pass_only_loops()?;
         self.check_bounded_loops()?;
 
         Ok(())
@@ -1987,6 +1988,67 @@ impl Pipeline {
             )],
             Some(_) => Vec::new(),
         }
+    }
+
+    /// Refuse a cycle made only of `on_pass` routes.
+    ///
+    /// A `loop:` limit escalates to `blocked` only when a step fails, so a
+    /// cycle no `on_fail:` runs along has nothing to carry the escalation: a
+    /// task could go round it by passing alone and never reach `done`. This
+    /// runs before [`Pipeline::check_bounded_loops`], so such a cycle is named
+    /// for what is wrong with it rather than told to take a `loop:` it would
+    /// still be refused with.
+    ///
+    /// Only declared `on_pass` routes between real steps form the graph. The
+    /// implicit route to `blocked` and a route to an unknown step are not
+    /// edges: `blocked` has no `on_pass`, so no walk returns from it.
+    fn check_pass_only_loops(&self) -> Result<()> {
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        for step in &self.steps {
+            let mut path: Vec<&str> = Vec::new();
+            if let Some(cycle) = self.find_pass_cycle(&step.id, &mut done, &mut path) {
+                bail!(
+                    "steps {} form a loop only passes take — no route along it is an \
+                     `on_fail:`, so a task could go round it and never escalate. make one of \
+                     these routes an `on_fail:`.",
+                    cycle
+                        .iter()
+                        .map(|id| format!("`{id}`"))
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// One depth-first walk of [`Pipeline::check_pass_only_loops`] along
+    /// `on_pass` routes, returning the first cycle it closes. `done` holds the
+    /// steps already explored to the end, shared across walks.
+    fn find_pass_cycle<'a>(
+        &'a self,
+        id: &'a str,
+        done: &mut BTreeSet<&'a str>,
+        path: &mut Vec<&'a str>,
+    ) -> Option<Vec<&'a str>> {
+        if done.contains(id) {
+            return None;
+        }
+        if let Some(start) = path.iter().position(|seen| *seen == id) {
+            let mut cycle: Vec<&str> = path[start..].to_vec();
+            cycle.push(id);
+            return Some(cycle);
+        }
+        let step = self.step(id)?;
+        path.push(&step.id);
+        if let Some(next) = step.on_pass.as_deref() {
+            if let Some(cycle) = self.find_pass_cycle(next, done, path) {
+                return Some(cycle);
+            }
+        }
+        path.pop();
+        done.insert(&step.id);
+        None
     }
 
     /// Refuse a cycle that nothing bounds.
@@ -4657,12 +4719,47 @@ mod tests {
     /// `blocked` now, which leaves every cycle from wherever it is spent, so
     /// this same file is a bounded loop and the check accepts it — the bound
     /// living on `build`, the step the cycle's edge arrives at, rather than on
-    /// `fix`, the step that sends it.
+    /// `fix`, the step that sends it. One route of the cycle is an `on_fail:`,
+    /// because a cycle of passes alone is refused however it is bounded.
     #[test]
     fn a_bounded_route_breaks_its_cycle_wherever_the_bound_sits() {
         parse(
             "steps:\n  - id: fix\n    agent: pi\n    on_pass: build\n    on_fail: blocked\n  \
-             - id: build\n    agent: pi\n    loop: 3\n    on_pass: fix\n    on_fail: blocked\n",
+             - id: build\n    agent: pi\n    loop: 3\n    on_pass: done\n    on_fail: fix\n",
+        )
+        .unwrap();
+    }
+
+    /// Steps `a` → `b` → `a` joined by passes alone: a `loop:` on one of them
+    /// does not help, since no fail runs along the cycle to carry the
+    /// escalation. The message names the steps and the fix.
+    #[test]
+    fn rejects_a_cycle_made_only_of_passes() {
+        for bound in ["", "    loop: 2\n"] {
+            let err = parse(&format!(
+                "steps:\n  - id: a\n    agent: pi\n{bound}    on_pass: b\n    on_fail: blocked\n  \
+                 - id: b\n    agent: pi\n    on_pass: a\n    on_fail: blocked\n"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "steps `a` → `b` → `a` form a loop only passes take — no route along it is \
+                     an `on_fail:`, so a task could go round it and never escalate. make one of \
+                     these routes an `on_fail:`."
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    /// The same two steps with one route an `on_fail:` are accepted, as the
+    /// shipped pipelines are: a fixer passing back to a review that fails
+    /// into it.
+    #[test]
+    fn accepts_a_cycle_holding_one_fail_route() {
+        parse(
+            "steps:\n  - id: a\n    agent: pi\n    on_pass: b\n    on_fail: blocked\n  \
+             - id: b\n    agent: pi\n    loop: 2\n    on_pass: done\n    on_fail: a\n",
         )
         .unwrap();
     }
@@ -4967,17 +5064,17 @@ mod tests {
         let pipeline = parse(
             "steps:\n  - id: a\n    agent: pi\n    loop: 2\n    on_pass: b\n    on_fail: b\n  \
              - id: b\n    agent: pi\n    \
-             on_pass: a\n    on_fail: z\n  - id: z\n    run: x\n    on_pass: done\n",
+             on_pass: z\n    on_fail: a\n  - id: z\n    run: x\n    on_pass: done\n",
         )
         .unwrap();
         for id in ["a", "b", "z"] {
             assert_eq!(pipeline.step(id).unwrap().loop_exit(), BLOCKED);
         }
-        // `b` routes a pass to `a` and a failure to `z`, and those are the
+        // `b` routes a pass to `z` and a failure to `a`, and those are the
         // whole of its edges: the spent budget adds none.
         assert_eq!(
             pipeline.destinations(pipeline.step("b").unwrap()),
-            vec!["a", "z"]
+            vec!["z", "a"]
         );
     }
 

@@ -14503,13 +14503,16 @@ mod tests {
         let (repo, _root_guard) = fixture("skip-loop-limit");
         let yaml = "steps:\n  \
              - id: a\n    run: true\n    loop: 2\n    on_pass: b\n  \
-             - id: b\n    run: true\n    on_pass: a\n    on_fail: z\n  \
+             - id: b\n    run: true\n    on_pass: done\n    on_fail: z\n  \
              - id: z\n    run: x\n    on_pass: done\n";
+        // A pipeline refuses to parse a cycle of passes alone, so the pass
+        // from `b` back to `a` is wired after parsing.
+        let mut pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
+        pipeline.steps[1].on_pass = Some("a".into());
         let mut pipelines = Pipelines::builtin();
-        pipelines.pipelines.insert(
-            "default".into(),
-            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
-        );
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
         let path = add_task_with(&repo, "demo", "a", |f| {
             f.skip = vec!["a".into(), "b".into()];
         });
@@ -27188,13 +27191,22 @@ mod tests {
         repo.config.dispatch.priority = crate::config::Priority::Reserve;
         repo.config.agents.get_mut("pi").unwrap().concurrency = 2;
         add_task_with(&repo, "cart-totals", "a", |f| f.group = Some("cart".into()));
-        let pipelines = pipelines_of(
+        // A pipeline refuses to parse a cycle of passes alone, so the pass
+        // from `b` back to `a` is wired after parsing.
+        let mut pipeline = crate::pipeline::Pipeline::parse(
+            "default",
             "steps:\n  \
              - id: a\n    run: true\n    loop: 3\n    on_pass: b\n  \
-             - id: b\n    run: true\n    on_pass: a\n  \
+             - id: b\n    run: true\n    on_pass: c\n  \
              - id: c\n    agent: pi\n    prompt: implementer\n    model: test-model\n    \
              on_pass: done\n",
-        );
+        )
+        .unwrap();
+        pipeline.steps[1].on_pass = Some("a".into());
+        let mut pipelines = Pipelines::builtin();
+        pipelines
+            .pipelines
+            .insert("default".into(), staffed(pipeline));
 
         let holds = holds_for(&repo, &pipelines, &[]);
 

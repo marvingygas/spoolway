@@ -12338,12 +12338,15 @@ mod tests {
             task.front.skip = vec!["a".into(), "b".into(), "end".into()];
             task
         };
-        let cycle = Pipeline::parse(
+        // A pipeline refuses to parse a cycle of passes alone, and the walk
+        // follows `on_pass` only, so the cycle is closed after parsing.
+        let mut cycle = Pipeline::parse(
             "default",
             "steps:\n  - id: a\n    agent: pi\n    loop: 5\n    on_pass: b\n  \
-             - id: b\n    agent: pi\n    on_pass: a\n",
+             - id: b\n    agent: pi\n    on_pass: done\n",
         )
         .unwrap();
+        cycle.steps[1].on_pass = Some("a".into());
         let landing = crate::dispatch::land_past_hidden(&cycle, &task, "a".into(), 0);
         assert_eq!(landing.passed.len(), cycle.steps.len());
 
