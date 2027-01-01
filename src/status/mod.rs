@@ -425,6 +425,12 @@ pub struct Board {
     /// groups always names the group's first task — see
     /// [`Board::settle_cursor`].
     collapsed: BTreeSet<String>,
+    /// Whether `d` has hidden the task panel, the slots row and the jobs
+    /// row. A copy of `board-view.json` in the project home, read again with
+    /// every new reading and written on every change — see
+    /// [`crate::board_view`] — so the choice holds through every restart of
+    /// bare `spoolway` and `spoolway dispatch` alike.
+    hide_details: bool,
     /// What an `o`, `r`, `f` or `k` keypress is waiting on, if anything — see
     /// [`BoardMode`]. `Browsing` on every other key, including the plain
     /// cursor moves, which never open a panel at all.
@@ -486,6 +492,7 @@ impl Board {
             _term: term,
             cursor: None,
             collapsed: BTreeSet::new(),
+            hide_details: false,
             mode: BoardMode::Browsing,
             drawn: Vec::new(),
             current: None,
@@ -671,6 +678,7 @@ impl Board {
             snapshot,
             self.cursor.as_deref(),
             &self.collapsed,
+            !self.hide_details,
             name.as_deref(),
             tip,
         );
@@ -765,6 +773,7 @@ impl Board {
             &snapshot,
             self.cursor.as_deref(),
             &self.collapsed,
+            !self.hide_details,
             name.as_deref(),
             tip,
         );
@@ -788,6 +797,9 @@ impl Board {
         // The file is the truth, so a group another board collapsed, or the
         // dispatcher dropped on finishing, shows on this reading too.
         self.collapsed = crate::collapsed_groups::load(repo);
+        // The same for the details, which the other of bare `spoolway` and
+        // `spoolway dispatch` may have hidden or shown since.
+        self.hide_details = crate::board_view::load(repo).hide_details;
         // Lands the cursor on the first row of the first group before the
         // very first reading this board ever draws is shown, rather than
         // leaving a person's first `↑`/`↓` press go to discover it — see
@@ -921,6 +933,26 @@ impl Board {
             }
         }
         self.settle_cursor();
+    }
+
+    /// `d`: hide the task panel, the slots row and the jobs row, or show
+    /// them again, through [`crate::board_view::update`], which reads the
+    /// file again first, so the press flips what the file holds now rather
+    /// than this board's older copy. A file that cannot be written changes
+    /// nothing, as every new reading reloads it. A no-op on the empty board,
+    /// which draws none of the three and no `d` pair.
+    fn toggle_details(&mut self, repo: &Repo) {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.rows.is_empty())
+        {
+            return;
+        }
+        let flip = |view: &mut crate::board_view::BoardView| view.hide_details = !view.hide_details;
+        if let Ok(view) = crate::board_view::update(repo, flip) {
+            self.hide_details = view.hide_details;
+        }
     }
 
     /// The group of the cursor's task in the last reading, `None` with no
@@ -1166,6 +1198,7 @@ impl Board {
             Key::Left => self.collapse_cursor_group(repo),
             Key::Right => self.expand_cursor_group(repo),
             Key::Char('c') => self.toggle_all_groups(repo),
+            Key::Char('d') => self.toggle_details(repo),
             Key::Char('o') => self.open_options(repo, pipelines)?,
             Key::Char('r') => self.resume_cursor(repo, pipelines)?,
             Key::Char('f') => self.focus_cursor(repo, pipelines)?,
@@ -5207,7 +5240,9 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// same reason — see [`Board::collapsed`]. A cursor on a collapsed group's
 /// row selects no task of its own: the panel and `[r] resume` then go by the
 /// task the row speaks for, `[f] focus` is never drawn, and `[o] options`
-/// only while the group's tasks name a plan. `takes_enter` is whether
+/// only while the group's tasks name a plan. `details` is whether the task
+/// panel, the slots row and the jobs row are drawn, live for the same reason
+/// as `collapsed` — see [`Board::hide_details`]. `takes_enter` is whether
 /// `enter` would reach the tab and start or stop dispatching — see
 /// [`Board::takes_enter`] — and the key line names it only then. `tip` is
 /// the one the board's deck has up, drawn on the box's last row inside the
@@ -5221,6 +5256,7 @@ fn paint(
     snapshot: &Snapshot,
     cursor: Option<&str>,
     collapsed: &BTreeSet<String>,
+    details: bool,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
 ) -> String {
@@ -5232,6 +5268,7 @@ fn paint(
         snapshot,
         cursor,
         collapsed,
+        details,
         name,
         tip,
         pane_height(),
@@ -5263,6 +5300,7 @@ fn paint_at(
     snapshot: &Snapshot,
     cursor: Option<&str>,
     collapsed: &BTreeSet<String>,
+    details: bool,
     name: Option<&str>,
     tip: Option<crate::tips::Tip<'_>>,
     height: Option<usize>,
@@ -5380,18 +5418,24 @@ fn paint_at(
     let mut tail = String::new();
     // The rule under the board, cut to the pane rather than wrapped: a rule
     // that wraps is two rules, and the second one lands where the footer goes.
+    // With the details hidden the rule stays, to close the table, and the
+    // slots and jobs rows under it go, so the table takes their rows.
     let rule = "─".repeat(60.min(pane.saturating_sub(1)));
     tail.push_str(&format!("\n {DIM}{rule}{RESET}\n"));
-    for line in footer(
-        repo,
-        pipelines,
-        &used,
-        &model_used,
-        &agent_model,
-        &snapshot.held,
-        &snapshot.active_jobs,
-        pane,
-    ) {
+    let footer_lines = match details {
+        true => footer(
+            repo,
+            pipelines,
+            &used,
+            &model_used,
+            &agent_model,
+            &snapshot.held,
+            &snapshot.active_jobs,
+            pane,
+        ),
+        false => Vec::new(),
+    };
+    for line in footer_lines {
         tail.push_str(&format!(" {line}\n"));
     }
     // The `config changed:` line, while a reload has something to load, or
@@ -5428,6 +5472,8 @@ fn paint_at(
     // has been asked — see [`enter_hint`]. `[c] collapse all`, or `[c]
     // expand all` once every named group is collapsed, follows `[o] options`
     // while the board has a named group to fold — see [`groups_folded`].
+    // `[d] hide details`, or `[d] show details` once they are hidden,
+    // follows it on every board with a row — see [`Board::toggle_details`].
     // `[u] update config` sits between that and `q` while a dispatcher
     // holds the lock and a reload has something to load, drawn out of the
     // dim — see [`update_hint`].
@@ -5469,6 +5515,10 @@ fn paint_at(
         Some(false) => &[("c", "collapse all")],
         Some(true) => &[("c", "expand all")],
     };
+    let toggle: &[(&str, &str)] = match details {
+        true => &[("d", "hide details")],
+        false => &[("d", "show details")],
+    };
     let enter = enter_hint(phase, takes_enter);
     let keys = [
         enter.as_slice(),
@@ -5476,6 +5526,7 @@ fn paint_at(
         focus,
         options,
         fold,
+        toggle,
         update_hint(phase, &snapshot.waiting),
         crate::screen::shell::quit_hint(),
     ]
@@ -5514,8 +5565,10 @@ fn paint_at(
     // no task to describe, and an empty bracket would say nothing. On a
     // collapsed group's row the panel describes the task the row speaks
     // for, and its title names that task, since the row itself names the
-    // group.
+    // group. With the details hidden there is no panel, and the table takes
+    // its rows.
     let panel = described
+        .filter(|_| details)
         .map(|row| task_panel(row.name(), snapshot.details.get(&row.id), pane))
         .filter(|panel| match rows {
             // Nothing to overflow: draw it whole. See [`pane_height`].
@@ -9058,6 +9111,7 @@ mod tests {
             &snapshot,
             None,
             &BTreeSet::new(),
+            true,
             None,
             None,
             Some(60),
@@ -9365,6 +9419,7 @@ mod tests {
             &snapshot,
             None,
             &BTreeSet::new(),
+            true,
             None,
             None,
         ));
@@ -9405,6 +9460,7 @@ mod tests {
                 },
                 Some("task-0"),
                 &BTreeSet::new(),
+                true,
                 Some("Marvin"),
                 None,
             ));
@@ -9448,6 +9504,7 @@ mod tests {
             },
             Some("cart-empty-state"),
             &BTreeSet::new(),
+            true,
             None,
             None,
             Some(60),
@@ -9465,6 +9522,7 @@ mod tests {
                 },
                 None,
                 &BTreeSet::new(),
+                true,
                 None,
                 None,
             ))
@@ -9509,6 +9567,7 @@ mod tests {
                 snapshot,
                 None,
                 &BTreeSet::new(),
+                true,
                 None,
                 None,
                 Some(60),
@@ -9656,7 +9715,7 @@ mod tests {
         let running = frame(&mut board);
         let keys = running.lines().last().unwrap().trim();
         assert_eq!(
-            keys, "[enter] start dispatching   [o] options   [c] collapse all",
+            keys, "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details",
             "{running}"
         );
 
@@ -9671,7 +9730,8 @@ mod tests {
         );
         let keys = held.lines().last().unwrap().trim();
         assert_eq!(
-            keys, "[enter] start dispatching   [r] resume   [o] options   [c] collapse all",
+            keys,
+            "[enter] start dispatching   [r] resume   [o] options   [c] collapse all   [d] hide details",
             "{held}"
         );
         assert!(
@@ -9726,19 +9786,19 @@ mod tests {
         board.cursor = Some("login".to_string());
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [c] collapse all   [q] quit"
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   [q] quit"
         );
 
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [c] collapse all   \
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   \
              [u] update config   [q] quit"
         );
         assert!(board.offers_update());
         assert_eq!(
             keys(&mut board, None),
-            "[enter] start dispatching   [o] options   [c] collapse all   [q] quit"
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   [q] quit"
         );
         assert!(!board.offers_update());
         let task = repo.task("login").unwrap();
@@ -9800,6 +9860,7 @@ mod tests {
                     snapshot,
                     None,
                     &BTreeSet::new(),
+                    true,
                     None,
                     None,
                 ))
@@ -9889,6 +9950,7 @@ mod tests {
                 snapshot,
                 None,
                 &BTreeSet::new(),
+                true,
                 None,
                 tip,
             )
@@ -9989,6 +10051,7 @@ mod tests {
                 &snapshot,
                 board.cursor.as_deref(),
                 &BTreeSet::new(),
+                true,
                 name.as_deref(),
                 None,
             );
@@ -10022,6 +10085,7 @@ mod tests {
                 &snapshot,
                 Some("cart-empty-state"),
                 &BTreeSet::new(),
+                true,
                 None,
                 tip,
             ))
@@ -10114,6 +10178,7 @@ mod tests {
             &snapshot,
             None,
             &BTreeSet::new(),
+            true,
             None,
             Some(tip),
         ));
@@ -10153,7 +10218,7 @@ mod tests {
         assert!(
             busy.contains(&format!(
                 "{DIM} [enter] start dispatching{GUTTER}[o] options{GUTTER}\
-                 [c] collapse all{GUTTER}{lit}{RESET}"
+                 [c] collapse all{GUTTER}[d] hide details{GUTTER}{lit}{RESET}"
             )),
             "{busy:?}"
         );
@@ -13065,7 +13130,7 @@ mod tests {
         board.cursor = Some("loose".to_string());
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options",
+            "[enter] start dispatching   [o] options   [d] hide details",
             "no named group, nothing to fold"
         );
 
@@ -13073,25 +13138,108 @@ mod tests {
         add_to(&repo, "charge", &[], Some("implement"), Some("billing"));
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options   [c] collapse all"
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details"
         );
         board.cursor = Some("login".to_string());
         board.on_key(&repo, &pipelines, Key::Left).unwrap();
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [c] collapse all",
+            "[enter] start dispatching   [c] collapse all   [d] hide details",
             "one group of two still open"
         );
         board.on_key(&repo, &pipelines, Key::Char('c')).unwrap();
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [c] expand all"
+            "[enter] start dispatching   [c] expand all   [d] hide details"
         );
         board.cursor = Some("loose".to_string());
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options   [c] expand all"
+            "[enter] start dispatching   [o] options   [c] expand all   [d] hide details"
         );
+    }
+
+    /// `d` hides the task panel and names `[d] show details` after the `c`
+    /// pair, and saves the choice in `board-view.json`, so a fresh board —
+    /// the other of bare `spoolway` and `spoolway dispatch`, or the same one
+    /// restarted — opens with the details hidden. `d` again shows them and
+    /// saves that too. Fails before the change: `d` was read by no arm, so
+    /// the panel stayed and nothing was saved.
+    #[test]
+    fn d_hides_the_details_and_a_fresh_board_keeps_the_choice() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("details-toggle");
+        let pipelines = Pipelines::builtin();
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        let frame = |board: &mut Board| strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        let panel = "details current selected task · login";
+
+        let mut board = Board::for_test();
+        let shown = frame(&mut board);
+        assert!(shown.contains(panel), "{shown}");
+        assert_eq!(
+            shown.lines().last().unwrap().trim(),
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details"
+        );
+
+        board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(crate::board_view::load(&repo).hide_details);
+        let hidden = frame(&mut board);
+        assert!(!hidden.contains(panel), "{hidden}");
+        assert!(hidden.contains("────"), "the rule stays: {hidden}");
+        assert_eq!(
+            hidden.lines().last().unwrap().trim(),
+            "[enter] start dispatching   [o] options   [c] collapse all   [d] show details"
+        );
+
+        let mut fresh = Board::for_test();
+        let reopened = frame(&mut fresh);
+        assert!(!reopened.contains(panel), "{reopened}");
+        assert!(reopened.contains("[d] show details"), "{reopened}");
+
+        fresh.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(!crate::board_view::load(&repo).hide_details);
+        let again = frame(&mut fresh);
+        assert!(again.contains(panel), "{again}");
+        assert!(again.contains("[d] hide details"), "{again}");
+    }
+
+    /// `d` does nothing where `c` does nothing of its own: on the empty
+    /// board, which draws no `d` pair, and while a menu reads the keys.
+    /// Neither press writes `board-view.json`. Fails before the change
+    /// only through its last step: a `d` pressed after the menu closes is
+    /// the one press that hides the details.
+    #[test]
+    fn d_does_nothing_on_the_empty_board_or_under_a_menu() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("details-toggle-inert");
+        crate::mux::force_headless_for_test();
+        let pipelines = Pipelines::builtin();
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        let mut board = Board::for_test();
+        let empty = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(!empty.contains("[d]"), "{empty}");
+        board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(!crate::board_view::path(&repo).exists());
+
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        board.frame(&repo, &pipelines, watching).unwrap();
+        board.on_key(&repo, &pipelines, Key::Char('o')).unwrap();
+        assert!(!board.at_rest());
+        board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(!crate::board_view::path(&repo).exists());
+        assert!(!board.hide_details);
+
+        board.on_key(&repo, &pipelines, Key::Esc).unwrap();
+        board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(board.hide_details);
     }
 
     /// A group finishing takes its last row off the board entirely — see
@@ -14099,6 +14247,7 @@ mod tests {
                 &snapshot,
                 cursor,
                 &BTreeSet::new(),
+                true,
                 None,
                 None,
             ));
@@ -14143,6 +14292,7 @@ mod tests {
                 snapshot,
                 Some(&id),
                 collapsed,
+                true,
                 None,
                 None,
                 None,
@@ -19949,6 +20099,7 @@ mod tests {
             &full_board(),
             Some(cursor),
             &BTreeSet::new(),
+            true,
             None,
             None,
             Some(height),
@@ -20010,6 +20161,7 @@ mod tests {
                 &full_board(),
                 Some(cursor),
                 &collapsed,
+                true,
                 None,
                 None,
                 Some(32),
@@ -20201,6 +20353,81 @@ mod tests {
                 "the panel is drawn whole or not at all: {frame:#?}"
             );
         }
+    }
+
+    /// With the details hidden, a full board draws no task panel, no slots
+    /// row and no jobs row, keeps the rule under the table and names
+    /// `[d] show details`, and the table takes every row the three left: the
+    /// frame still fills the pane. Fails before the change: `paint_at` drew
+    /// the panel and the footer whatever the board's choice.
+    #[test]
+    fn hidden_details_give_their_rows_to_the_table() {
+        let (repo, _root_guard) = fixture("board-full-details-hidden");
+        let height = 30;
+        let frame = |details: bool| -> Vec<String> {
+            let frame = paint_at(
+                &repo,
+                &Pipelines::builtin(),
+                false,
+                true,
+                &full_board(),
+                Some("cart-totals"),
+                &BTreeSet::new(),
+                details,
+                None,
+                None,
+                Some(height),
+            );
+            strip(&frame).lines().map(str::to_string).collect()
+        };
+        let shown = frame(true);
+        let hidden = frame(false);
+        assert!(
+            shown.last().unwrap().contains("[d] hide details"),
+            "{shown:#?}"
+        );
+        assert!(
+            hidden.last().unwrap().contains("[d] show details"),
+            "{hidden:#?}"
+        );
+
+        // What the details take on the shown frame: the panel with the blank
+        // row above it, and the rows between the rule and the blank row over
+        // the key line.
+        let top = shown
+            .iter()
+            .position(|l| l.contains("╭─ details current selected task"))
+            .expect("a panel");
+        let bottom = shown.iter().position(|l| l.trim() == "╰─").unwrap();
+        let rule = shown.iter().position(|l| l.contains("────")).unwrap();
+        let under = shown[rule + 1..]
+            .iter()
+            .take_while(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(under, 2, "the slots row and the jobs row: {shown:#?}");
+        let taken = bottom - top + 1 + 1 + under;
+
+        assert!(
+            !hidden
+                .iter()
+                .any(|l| l.contains("details current selected task") || l.trim() == "╰─"),
+            "{hidden:#?}"
+        );
+        assert!(
+            !hidden
+                .iter()
+                .any(|l| l.contains("slots") || l.contains("nightly-audit")),
+            "{hidden:#?}"
+        );
+        let rule = hidden.iter().position(|l| l.contains("────")).unwrap();
+        assert_eq!(hidden[rule + 1].trim(), "", "{hidden:#?}");
+        assert_eq!(hidden.len(), height - 1, "fills the pane: {hidden:#?}");
+        assert_eq!(shown.len(), height - 1, "fills the pane: {shown:#?}");
+        assert_eq!(
+            table_rows(&hidden).len(),
+            table_rows(&shown).len() + taken,
+            "the table takes the rows: {shown:#?} {hidden:#?}"
+        );
     }
 
     /// At every cursor position and height, the cursor's row is drawn, each
@@ -20430,6 +20657,7 @@ mod tests {
             &snapshot,
             Some("alpha"),
             &BTreeSet::new(),
+            true,
             None,
             None,
             Some(30),
@@ -20508,6 +20736,7 @@ mod tests {
                 &snapshot,
                 cursor,
                 &BTreeSet::new(),
+                true,
                 None,
                 None,
                 Some(30),
@@ -20536,6 +20765,7 @@ mod tests {
                 &snapshot,
                 Some("alpha"),
                 &BTreeSet::new(),
+                true,
                 None,
                 None,
                 Some(height),
