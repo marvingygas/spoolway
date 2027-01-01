@@ -1299,13 +1299,16 @@ pub fn apply_loop_budget(
     };
     let sentence = match (kind, refusal.cause) {
         // A fail names the step that failed and the limit it reached, which
-        // the unblocker's brief repeats from `Frontmatter::loop_spent`. The
-        // round is counted the way a reader counts: the budget is spent, so
-        // the one being refused is the next arrival after it.
-        (Move::Fail { .. }, Cause::Spent { count, .. }) if current == step => format!(
+        // the unblocker's brief repeats from `Frontmatter::loop_spent`.
+        //
+        // A step that fails onto itself is never `Spent`, since a step may not
+        // name itself as its own `on_fail`; it is a fail leading back round to
+        // it, past its limit, and is counted the way the step itself has: by
+        // its own arrivals.
+        (Move::Fail { .. }, Cause::Over { .. }) if current == step => format!(
             "`{current}` failed on its {} round — `{step}` has `loop: {limit}`; carrying on \
              to `{exit}`",
-            ordinal(count + 1)
+            ordinal(task.rounds_at(step))
         ),
         (Move::Fail { .. }, Cause::Spent { .. }) => format!(
             "`{current}` failed, and `{step}` has had its `loop: {limit}` rounds; carrying on \
@@ -8757,11 +8760,35 @@ mod tests {
         assert_eq!(task.front.blocked_from.as_deref(), Some("review"));
         assert!(
             task.section("## Status Log").unwrap_or_default().contains(
-                "`review` failed, and its route leads back to `review`, which is past its \
-                 `loop: 2`; carrying on to `blocked`"
+                "`review` failed on its 3rd round — `review` has `loop: 2`; carrying on to \
+                 `blocked`"
             ),
             "{}",
             task.body
+        );
+        // The brief reads it back: one sentence naming the step that failed
+        // and the limit, for a fail leading back round to a review past it.
+        assert_eq!(
+            task.front.loop_spent,
+            Some(crate::task::LoopSpent {
+                failed: "review".into(),
+                step: "review".into(),
+                limit: 2,
+            })
+        );
+        let pipeline = pipelines.get("default").unwrap();
+        let brief = crate::compose::policy(
+            &repo,
+            &task,
+            pipeline,
+            pipeline.step(crate::pipeline::BLOCKED).unwrap(),
+        );
+        assert!(
+            brief.contains(
+                "`review` failed, and `review` has had its `loop: 2` rounds. This is \
+                 escalated to you."
+            ),
+            "{brief}"
         );
     }
 
@@ -12498,6 +12525,8 @@ mod tests {
 
         task.set_stage(crate::pipeline::BLOCKED, None);
         assert!(task.front.loop_spent.is_some(), "the stop it describes");
+        task.set_stage(crate::pipeline::PAUSED, None);
+        assert!(task.front.loop_spent.is_some(), "a pause is the same stop");
         task.set_stage("work", None);
         assert_eq!(task.front.loop_spent, None, "spent when the task leaves");
     }

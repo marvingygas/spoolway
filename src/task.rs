@@ -307,10 +307,10 @@ pub struct Frontmatter {
     /// move that logs the refusal, and read by the unblocker's brief, which
     /// cannot tell a limit's stop from any other from the route alone: every
     /// fail with no `on_fail` of its own lands on `blocked` too. Cleared by
-    /// [`Task::set_stage`] the moment the task moves anywhere but `blocked`
-    /// (and when it leaves it), so it only ever describes the stop the task
-    /// is on. A task file written by an older spoolway has none, and its
-    /// brief keeps the wording it had.
+    /// [`Task::set_stage`] the moment the task moves onto a step (`blocked` and
+    /// `paused` keep it, so a paused stop resumes with its cause), so it only
+    /// ever describes the stop the task is on. A task file written by an older
+    /// spoolway has none, and its brief keeps the wording it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_spent: Option<LoopSpent>,
 
@@ -1361,8 +1361,9 @@ impl Task {
             self.front.escalated = false;
         }
         // `apply_loop_budget` records the limit before the move to `blocked`,
-        // so only a move elsewhere, or out of `blocked`, ends it.
-        if stage != crate::pipeline::BLOCKED || from == crate::pipeline::BLOCKED {
+        // and a `pause` of that stop, then its resume, is still the same stop,
+        // so only a move onto a step ends it.
+        if !is_hold_stage(stage) {
             self.front.loop_spent = None;
         }
         if !is_hold_stage(stage) {
