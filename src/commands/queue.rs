@@ -14770,8 +14770,7 @@ mod tests {
     }
 
     /// A base this checkout has and `origin` lacks is named once, however
-    /// many tasks sit on it. A base `origin` has, and one the checkout does
-    /// not have at all, are not named.
+    /// many tasks sit on it. A base `origin` has is not named.
     #[test]
     fn local_only_bases_names_each_base_only_here_once() {
         let (repo, _root_guard) = fixture("local-only-bases");

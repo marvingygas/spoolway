@@ -253,11 +253,18 @@ task_doc "$LIVE/local-only.md" local-only "$BODY" "group: local-only" \
 task_doc "$LIVE/on-origin.md" on-origin "$BODY" "group: on-origin" \
   "base: plan/live"
 warnings_of() { "$SPOOLWAY" queue add --from "$1" 2>&1 >/dev/null; }
+contract_warnings() {
+  "$SPOOLWAY" task contract --from "$1" 2>&1 >/dev/null || echo "contract exited non-zero"
+}
 warnings_of_dry() { "$SPOOLWAY" queue add --dry-run --from "$1" 2>&1 >/dev/null; }
 says "a dry run warns too, and writes nothing" \
   "$LOCAL_ONLY" warnings_of_dry "$LIVE/local-only.md"
 works "the dry run queued nothing" \
   test ! -e "$SPOOLWAY_PROJECT_HOME/queue/local-only.md"
+says "task contract warns the same" \
+  "$LOCAL_ONLY" contract_warnings "$LIVE/local-only.md"
+silent_about "the contract did not fail over it" "exited non-zero" \
+  contract_warnings "$LIVE/local-only.md"
 says "queue add warns that a local-only base is not on origin, naming it" \
   "$LOCAL_ONLY" warnings_of "$LIVE/local-only.md"
 works "and the task is still queued" \
