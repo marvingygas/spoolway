@@ -32,9 +32,9 @@ configure_project plan/live
 BODY="$LIVE/body.md"
 task_body "$BODY"
 
-# The board's job ledger is read off bare `spoolway`'s dispatch tab, kept open
+# The board's jobs row is read off bare `spoolway`'s dispatch tab, kept open
 # by `lib.sh`'s `screen_start` and walked onto the tab by `screen_board`. A
-# busy board draws the ledger whether or not anything is dispatching, so the
+# busy board draws the row whether or not anything is dispatching, so the
 # tab starts no run for it; an empty board draws it only while a dispatcher
 # holds the lock, so the tab starts one there with `screen_dispatch`.
 BOARD_LOG="$LIVE/board.out"
@@ -58,8 +58,8 @@ task_doc .spoolway/routines/weekly/release-check.md release-check "$BODY" "group
 # The job, written straight into the user-scoped store — the screen that
 # writes one is a later task, so the suite writes the TOML itself. A second,
 # always-enabled job alongside it — never due during this suite's run — so
-# the dispatcher board's job ledger further down has two rows to show, not
-# one.
+# the dispatcher board's jobs row further down has a count to show, not
+# just a name.
 cat > "$SPOOLWAY_PROJECT_HOME/jobs.toml" <<TOML
 [jobs.nightly-audit]
 schedule = "* * * * *"
@@ -255,14 +255,14 @@ must "and the project key" "$SPOOLWAY" config set issue_tracking.project_key ""
 must "and ticket slugs in names are back on, their default" \
   "$SPOOLWAY" config set issue_tracking.key_in_names true
 
-# ------------- the dispatcher board's job ledger, busy and empty
-# Every enabled job is on the board's own ledger — beneath the slot lines,
-# above the key controls — while the queue has work in it. Once it is empty,
-# the ledger stays under the greeting only while a dispatcher holds the lock,
-# since no job fires without one. No `covers:` tag here either, for the same
+# ------------- the dispatcher board's jobs row, busy and empty
+# One row names the next job to fire and counts the others — beneath the slots
+# row, above the key controls — while the queue has work in it. Once it is
+# empty, the row stays under the greeting only while a dispatcher holds the
+# lock, since no job fires without one. No `covers:` tag here either, for the same
 # reason the top of this file gives.
 #
-# The busy board is read with nothing dispatching, so the ledger is all that
+# The busy board is read with nothing dispatching, so the row is all that
 # is being watched. `nightly-audit` still moves off `* * * * *` first,
 # straight in the store the same way it was written, so no job is due while
 # the board is read at all — not even once the dispatcher below is up.
@@ -283,18 +283,19 @@ must "a plain task queues, to keep the board busy" \
 
 BEFORE=$(wc -l < "$BOARD_LOG" 2>/dev/null || echo 0)
 board_open
-if poll_until 15 screen_drew_since "$BEFORE" "2 active"; then
-  ok "a busy board draws the job ledger"
+if poll_until 15 screen_drew_since "$BEFORE" "1 more active"; then
+  ok "a busy board draws the jobs row"
 else
-  bad "a busy board draws the job ledger"
+  bad "a busy board draws the jobs row"
 fi
 tail -n +"$((BEFORE + 1))" "$BOARD_LOG" > "$LIVE/busy-board.out"
-if grep -qaF "2 active" "$LIVE/busy-board.out" \
-   && grep -qaF "nightly-audit" "$LIVE/busy-board.out" \
-   && grep -qaF "release-readiness" "$LIVE/busy-board.out"; then
-  ok "the busy board's ledger names both enabled jobs"
+# `nightly-audit` fires every day at 03:00, so it always comes before the
+# weekly job, which the row counts and does not name.
+if grep -qaE "next nightly-audit in .* · 1 more active" "$LIVE/busy-board.out" \
+   && ! grep -qaF "release-readiness" "$LIVE/busy-board.out"; then
+  ok "the busy board's row names the next job and counts the other"
 else
-  bad "the busy board's ledger names both enabled jobs"
+  bad "the busy board's row names the next job and counts the other"
   sed 's/^/        /' "$LIVE/busy-board.out"
 fi
 screen_stop
@@ -314,33 +315,32 @@ fi
 tail -n +"$((BEFORE + 1))" "$BOARD_LOG" > "$LIVE/stopped-board.out"
 # With no dispatcher up nothing will fire, so the stopped board lists no job;
 # the routines tab still shows each routine's job and its next firing.
-lacks "the stopped empty board leaves the job ledger off" "2 active" \
+lacks "the stopped empty board leaves the jobs row off" "more active" \
   "$LIVE/stopped-board.out"
 
 screen_stop
 
-# The same empty board, once a dispatcher holds the lock: the ledger comes
+# The same empty board, once a dispatcher holds the lock: the jobs row comes
 # back under the greeting, in the busy board's words. The tab starts the
 # dispatcher itself — a `spoolway dispatch` of the suite's own is refused while
 # the screen is open — and it stays up on the empty queue.
 BEFORE=$(wc -l < "$BOARD_LOG" 2>/dev/null || echo 0)
 screen_start "$BOARD_LOG"
 screen_dispatch
-if poll_until 15 screen_drew_since "$BEFORE" "2 active"; then
-  ok "an idle dispatcher's empty board draws the job ledger"
+if poll_until 15 screen_drew_since "$BEFORE" "1 more active"; then
+  ok "an idle dispatcher's empty board draws the jobs row"
 else
-  bad "an idle dispatcher's empty board draws the job ledger"
+  bad "an idle dispatcher's empty board draws the jobs row"
 fi
 tail -n +"$((BEFORE + 1))" "$BOARD_LOG" > "$LIVE/empty-board.out"
-if grep -qaF "nightly-audit" "$LIVE/empty-board.out" \
-   && grep -qaF "release-readiness" "$LIVE/empty-board.out"; then
-  ok "the idle board's ledger names both enabled jobs"
+if grep -qaE "next nightly-audit in .* · 1 more active" "$LIVE/empty-board.out"; then
+  ok "the idle board's row names the next job and counts the other"
 else
-  bad "the idle board's ledger names both enabled jobs"
+  bad "the idle board's row names the next job and counts the other"
   sed 's/^/        /' "$LIVE/empty-board.out"
 fi
 # The plain run prints a "next: ..." line under its own "nothing queued"
-# line; the board draws the ledger instead, never that line.
+# line; the board draws the jobs row instead, never that line.
 lacks "the empty board does not draw the plain run's next line" \
   "next: nightly-audit," "$LIVE/empty-board.out"
 screen_stop
