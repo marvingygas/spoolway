@@ -20318,6 +20318,48 @@ mod tests {
         );
     }
 
+    /// On a pane too narrow for two columns the one-column panel scrolls the
+    /// table and goes whole the same way: at the shortest pane that draws
+    /// it, all seven of its lines sit over a table of the cursor's row and
+    /// the marker, and one row shorter no line of it is drawn. Neither frame
+    /// is taller than the pane.
+    #[test]
+    fn the_one_column_panel_goes_whole_where_the_cursor_and_marker_no_longer_fit() {
+        let (repo, _root_guard) = fixture("board-full-narrow-panel-edge");
+        let _terminal = crate::screen::test_terminal((64, 40));
+        let opening = " ╭─ details current selected task · search-ranking";
+        let fits = (10..40)
+            .find(|&h| {
+                full_frame(&repo, "search-ranking", h)
+                    .iter()
+                    .any(|l| l == opening)
+            })
+            .expect("some pane is tall enough for the panel");
+
+        let kept = full_frame(&repo, "search-ranking", fits);
+        assert!(kept.len() < fits, "{kept:#?}");
+        let at = kept.iter().position(|l| l == opening).unwrap();
+        assert_eq!(kept[at + 1], " │  pipeline    —", "{kept:#?}");
+        assert_eq!(kept[at + 6], " ╰─", "{kept:#?}");
+        assert_eq!(
+            table_rows(&kept)
+                .iter()
+                .map(|l| read_row(l))
+                .collect::<Vec<_>>(),
+            ["▸ search-ranking", "↑ 12 tasks above · ↓ 18 tasks below"],
+            "{kept:#?}"
+        );
+
+        let dropped = full_frame(&repo, "search-ranking", fits - 1);
+        assert!(dropped.len() < fits - 1, "{dropped:#?}");
+        assert!(
+            !dropped
+                .iter()
+                .any(|l| l.contains("details current selected task") || l.trim() == "╰─"),
+            "{dropped:#?}"
+        );
+    }
+
     /// A pane no taller than the lockup, the footer and the key line leaves
     /// the table no rows at all, and the frame is still cut to the pane by
     /// `clamp_rows` rather than scrolling the terminal.
