@@ -1484,6 +1484,7 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     front.held_pass_to = None;
     front.unblocked_from = None;
     front.cleanup_hold = false;
+    front.held_tip = None;
     front.arrived_from = None;
 
     let body = ends_with_newline(body.to_string());

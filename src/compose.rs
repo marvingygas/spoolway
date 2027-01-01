@@ -493,10 +493,24 @@ fn stands_in_for_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> Str
     // `origin` is no craft of this pass, and sending the task back to it
     // would spend a lane on work that is done.
     if task.front.cleanup_hold {
+        let tip = match task.front.held_tip.as_deref() {
+            Some(tip) => format!(
+                " Cleanup held it for commit {tip}, the last step's work, which is not on \
+                 `{branch}`. Checking out `{branch}` alone does not carry that commit there, \
+                 and cleanup holds the task again until `{branch}` reaches it: merge or \
+                 fast-forward `{branch}` to {tip} before you pass.",
+                branch = task
+                    .front
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| crate::task::default_branch(task.id())),
+            ),
+            None => String::new(),
+        };
         return format!(
             "`{task}` passed every step, and cleanup then held it at `done`. A plain pass \
              sends it back to `done`, where only cleanup runs again: no step runs a second \
-             time.",
+             time.{tip}",
             task = task.id(),
         );
     }
@@ -1317,6 +1331,29 @@ mod tests {
         assert!(paragraph.contains("sends it back to `done`"), "{paragraph}");
         assert!(!paragraph.contains("--stage"), "{paragraph}");
         assert!(!paragraph.contains("craft"), "{paragraph}");
+    }
+
+    /// A cleanup hold that protects a commit tells the unblocker which one,
+    /// and that a bare checkout of the task branch does not carry it there.
+    #[test]
+    fn an_unblocker_for_a_held_tip_is_told_the_work_must_reach_the_task_branch() {
+        let yaml = "steps:\n  \
+                    - id: look\n    agent: pi\n    on_pass: done\n  \
+                    - id: blocked\n    agent: pi\n    session: true\n";
+        let pipeline = Pipeline::parse("demo", yaml).unwrap();
+        let task = Task::parse(
+            std::path::PathBuf::from("example.md"),
+            "---\nid: example\nstage: blocked\nblocked_from: look\ncleanup_hold: true\n\
+             held_tip: abc1234def\n---\n",
+        )
+        .unwrap();
+        let paragraph =
+            stands_in_for_paragraph(&task, &pipeline, pipeline.step("blocked").unwrap());
+        assert!(paragraph.contains("abc1234def"), "{paragraph}");
+        assert!(
+            paragraph.contains("`task/example` reaches it"),
+            "{paragraph}"
+        );
     }
 
     /// A stuck lane writes facts only, for every step.

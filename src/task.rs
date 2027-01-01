@@ -875,6 +875,15 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_hold: bool,
 
+    /// The commit cleanup held this task for: the tip of a worktree found on
+    /// another branch, or on a detached HEAD, when the last step was done.
+    /// Cleanup refuses to remove the worktree until `task/<id>` reaches it,
+    /// because a bare `git checkout task/<id>` leaves the last step's commits
+    /// on a stray branch, or on no branch at all. A resume that names a stage
+    /// clears it, since that is a person deciding what to do about the work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_tip: Option<String>,
+
     /// The step this task last moved here from, written by [`Task::set_stage`]
     /// and read by the dispatcher to key the two counters above.
     ///

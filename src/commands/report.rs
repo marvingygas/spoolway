@@ -2709,6 +2709,11 @@ fn resume_checked(
             args.task
         );
     }
+    // A person who names a stage has decided what to do about the work a
+    // cleanup hold was protecting, so the hold's record of it ends.
+    if args.stage.is_some() {
+        task.front.held_tip = None;
+    }
     if closing {
         let mux = crate::mux::backend(repo).ok();
         return close_as_done(repo, pipelines, task, args, mux.as_deref());

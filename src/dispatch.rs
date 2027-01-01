@@ -12425,6 +12425,7 @@ mod tests {
             held_pass_to: None,
             unblocked_from: None,
             cleanup_hold: false,
+            held_tip: None,
             arrived_from: None,
             extra: Default::default(),
         };
@@ -29958,7 +29959,7 @@ mod tests {
             std::fs::write(worktree.join("last-step.txt"), "the last step's work").unwrap();
             git(&["add", "-A"]);
             git(&["commit", "-q", "-m", "the last step's work"]);
-            let tip = git(&["rev-parse", "HEAD"]);
+            let tip = git(&["rev-parse", "HEAD"]).trim().to_string();
 
             let path = add_task_with(&repo, "demo", "done", |f| {
                 f.workspace_id = Some("w1".into());

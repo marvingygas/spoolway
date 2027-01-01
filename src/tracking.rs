@@ -1692,6 +1692,7 @@ mod tests {
             held_pass_to: None,
             unblocked_from: None,
             cleanup_hold: false,
+            held_tip: None,
             arrived_from: None,
             extra: Default::default(),
         };

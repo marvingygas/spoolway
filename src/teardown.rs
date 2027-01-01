@@ -84,6 +84,10 @@ pub(crate) struct OffBranch {
     pub(crate) found: String,
     /// The hold's own reason, which the board's NEXT column shows.
     pub(crate) reason: String,
+    /// The commit HEAD stood on when the worktree was on another branch or a
+    /// detached HEAD: the work the hold protects. `None` for an operation in
+    /// progress, where HEAD is mid-way and no commit is meant to be kept.
+    pub(crate) tip: Option<String>,
 }
 
 /// The `git.branch-left` line for a task branch cleanup found, decided to
@@ -109,6 +113,31 @@ fn task_branch(task: &Task) -> String {
         .branch
         .clone()
         .unwrap_or_else(|| crate::task::default_branch(task.id()))
+}
+
+/// `found` with the commit HEAD stands on recorded, and the way out named in
+/// its reason. A bare `git checkout {expected}` would leave that commit on a
+/// stray branch, or on no branch at all, so the reason says what must reach
+/// `{expected}` rather than only where HEAD is. A HEAD git cannot read leaves
+/// `found` as it was: there is no commit to protect.
+fn held_tip(worktree: &Path, found: Option<OffBranch>, expected: &str) -> Option<OffBranch> {
+    let mut off = found?;
+    let Ok(tip) = crate::repo::run(worktree, "git", &["rev-parse", "HEAD"]) else {
+        return Some(off);
+    };
+    let tip = tip.trim().to_string();
+    off.reason = format!(
+        "{}, holding commit {}: put the work back on `{expected}`",
+        off.reason,
+        short(&tip),
+    );
+    off.tip = Some(tip);
+    Some(off)
+}
+
+/// The abbreviation of a commit id that a person can paste into `git show`.
+fn short(tip: &str) -> &str {
+    tip.get(..7).unwrap_or(tip)
 }
 
 /// What is wrong with `worktree`'s git state, or `None` when it is on the
@@ -138,6 +167,7 @@ pub(crate) fn off_branch(task: &Task, worktree: &Path) -> Option<OffBranch> {
         Some(OffBranch {
             found: found.to_string(),
             reason: reason.to_string(),
+            tip: None,
         })
     };
     if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
@@ -170,13 +200,21 @@ pub(crate) fn off_branch(task: &Task, worktree: &Path) -> Option<OffBranch> {
     let on = crate::repo::current_branch_at(worktree).ok()?;
     match on {
         Some(branch) if branch == expected => None,
-        Some(branch) => off(
-            &format!("the worktree is on `{branch}`, not `{expected}`"),
-            &format!("worktree on `{branch}`, not `{expected}`"),
+        Some(branch) => held_tip(
+            worktree,
+            off(
+                &format!("the worktree is on `{branch}`, not `{expected}`"),
+                &format!("worktree on `{branch}`, not `{expected}`"),
+            ),
+            &expected,
         ),
-        None => off(
-            &format!("the worktree is on a detached HEAD, not `{expected}`"),
-            &format!("worktree on a detached HEAD, not `{expected}`"),
+        None => held_tip(
+            worktree,
+            off(
+                &format!("the worktree is on a detached HEAD, not `{expected}`"),
+                &format!("worktree on a detached HEAD, not `{expected}`"),
+            ),
+            &expected,
         ),
     }
 }
@@ -341,6 +379,9 @@ impl<'a> Dispatcher<'a> {
                     worktree.display(),
                     task.id(),
                 );
+                if off.tip.is_some() {
+                    task.front.held_tip = off.tip.clone();
+                }
                 let parked = self.hold_before_cleanup(task, &log, &advice, &off.reason)?;
                 let at = task.stage().to_string();
                 report.problems.push(
@@ -357,6 +398,60 @@ impl<'a> Dispatcher<'a> {
                                 ""
                             },
                             branch = task_branch(task),
+                            worktree = worktree.display(),
+                        ),
+                    )
+                    .task(task.id()),
+                );
+                return Ok(false);
+            }
+            // A hold for an off-branch tip ends when `task/<id>` reaches that
+            // commit, not when HEAD merely sits on the branch again: a bare
+            // `git checkout task/<id>` passes `off_branch` while the last
+            // step's commits stay on a stray branch, or on none once the
+            // worktree below is removed.
+            if let Some(tip) = task.front.held_tip.clone()
+                && !crate::repo::run(
+                    Path::new(&worktree),
+                    "git",
+                    &["merge-base", "--is-ancestor", &tip, &task_branch(task)],
+                )
+                .is_ok()
+            {
+                let branch = task_branch(task);
+                let reason = format!(
+                    "commit {} is not on `{branch}`: merge it into `{branch}`, or resume \
+                     with --stage done if the work is to be dropped",
+                    short(&tip),
+                );
+                let log = format!(
+                    "reached `{}` but `{branch}` does not hold commit {tip} — held at `{}` \
+                     rather than committing or removing anything",
+                    task.stage(),
+                    crate::pipeline::BLOCKED,
+                );
+                let advice = format!(
+                    "merge {tip} into `{branch}` in {}, then: spoolway resume {}. to drop it \
+                     instead: spoolway resume {} --stage done",
+                    worktree.display(),
+                    task.id(),
+                    task.id(),
+                );
+                let parked = self.hold_before_cleanup(task, &log, &advice, &reason)?;
+                let at = task.stage().to_string();
+                report.problems.push(
+                    Problem::new(
+                        Kind::TeardownHeld,
+                        format!(
+                            "commit {tip} is not on `{branch}` — held on `{at}`{again}. \
+                             nothing was committed or removed. merge it into `{branch}` in \
+                             {worktree}, then: spoolway resume {id}",
+                            id = task.id(),
+                            again = if parked {
+                                ", the unblocker having already passed without fixing it"
+                            } else {
+                                ""
+                            },
                             worktree = worktree.display(),
                         ),
                     )
