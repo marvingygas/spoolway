@@ -37594,6 +37594,85 @@ exit 0"#,
         assert!(!lines[0].blocked);
     }
 
+    /// A person's editor can write back a copy of a task file taken before
+    /// the task started. That copy says `stage: queued` and carries none of
+    /// the run's own records. The task keeps its step, its run and its own
+    /// worktree, and the lane running it is left alone, so the step does not
+    /// run twice and the worktree is never taken for a borrowed one.
+    #[test]
+    fn a_stale_save_of_a_started_task_keeps_its_step_its_run_and_its_lane() {
+        const SESSION: &str = "stale-save-session";
+        let (mut repo, _root_guard) = fixture("stale-save-keeps-step");
+        priced(&mut repo, "priced-model");
+        let worktree = cut_own_worktree(&repo, "demo");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.branch = Some("task/demo".into());
+            f.base = Some("work".into());
+            f.worktree_path = Some(worktree.clone());
+            f.run = Some("rb-stale-save".into());
+            f.base_commit = Some(repo.git(&["rev-parse", "work"]).unwrap().trim().to_string());
+        });
+        let started_at = now_secs() - 120;
+        let mut records = HashMap::new();
+        records.insert(
+            "demo · implement".to_string(),
+            LaneRecord {
+                started_at,
+                last_progress: started_at,
+                session: SESSION.into(),
+                kind: local_kind(&repo),
+                agent: "pi".into(),
+                model: "priced-model".into(),
+                ..LaneRecord::adopted(started_at)
+            },
+        );
+        save_lane_records(&repo, &records).unwrap();
+        let home = pi_home_with(SESSION, 6_000);
+
+        // The editor writes back the copy it opened before the task started:
+        // the same body, queued, and none of the run's records.
+        let mut task = reload(&path);
+        task.front.stage = crate::pipeline::QUEUED.into();
+        task.front.run = None;
+        task.front.base_commit = None;
+        task.front.worktree_path = None;
+        task.front.branch = None;
+        task.front.base = None;
+        task.save().unwrap();
+
+        let mux =
+            FakeMux::new(vec![lane(&repo, "demo · implement", LaneStatus::Working)]).detached();
+        with_home(&home, || {
+            run_pass(&repo, &mux);
+        });
+
+        let after = reload(&path);
+        assert_eq!(after.front.stage, "implement", "the task keeps its step");
+        assert_eq!(
+            after.front.run.as_deref(),
+            Some("rb-stale-save"),
+            "the run is not minted again"
+        );
+        assert!(
+            !after.front.borrowed,
+            "spoolway's own worktree is not borrowed"
+        );
+        assert_eq!(
+            after.front.worktree_path.as_deref(),
+            Some(worktree.as_path())
+        );
+        assert!(
+            mux.did("stop demo").is_empty(),
+            "the running lane is not stopped: {:?}",
+            mux.calls()
+        );
+        assert!(
+            mux.did("create_workspace").is_empty(),
+            "the step is not started a second time: {:?}",
+            mux.calls()
+        );
+    }
+
     /// A report an earlier lane left on the same step is not the verdict of
     /// the lane that runs there next. A task resumed to a step after a block
     /// keeps that block as its report, so a headless lane started after it
