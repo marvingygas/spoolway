@@ -199,6 +199,8 @@ works "a task an earlier run already stamped still saves as a routine" \
   test -f .spoolway/routines/archived-reuse/archived-reuse.md
 has "the author's own group survives the reset" "group: archived-reuse" \
   .spoolway/routines/archived-reuse/archived-reuse.md
+has "the group's planned base survives, not the checkout's branch" \
+  "base: master" .spoolway/routines/archived-reuse/archived-reuse.md
 lacks "stage: is dropped, not copied verbatim" "stage:" \
   .spoolway/routines/archived-reuse/archived-reuse.md
 lacks "so is the run id the earlier run minted" "run:" \

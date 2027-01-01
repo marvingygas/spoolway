@@ -173,6 +173,8 @@ works "the reset lets a stamped task reach \`finish_trial\` at all" \
   test -f "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
 has "under the pipeline ticked for it" "pipeline: default" \
   "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
+has "the arm keeps its source's planned base" "base: master" \
+  "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
 lacks "the reset held: no stamped stage on the forked arm" "stage: done" \
   "$SPOOLWAY_PROJECT_HOME/queue/old-run-1.md"
 lacks "nor the run id the earlier run minted" "run: r00000000000000af" \

@@ -12170,6 +12170,12 @@ const AUTHORED_FIELDS: &[&str] = &[
     "source",
     "plan",
     "gate_at",
+    // The branch the group was planned on, and the group's own labels and
+    // description: dropping them sent a routine or trial arm to whatever
+    // branch the checkout had out, and made an issue hook refuse the routine.
+    "base",
+    "labels",
+    "group_description",
 ];
 
 /// Passthrough keys that still have to go, despite landing in
@@ -33103,6 +33109,7 @@ body\n";
                 "- cursor-in-gap",
                 "pipeline: ui",
                 "group: board-key-map",
+                "base: master",
                 "my_custom: kept",
             ] {
                 assert!(reset.contains(kept), "missing `{kept}`:\n{reset}");
@@ -33115,7 +33122,6 @@ body\n";
                 "slug:",
                 "url:",
                 "branch:",
-                "base:",
                 "run:",
                 "starts_from:",
                 "base_commit:",
@@ -33202,13 +33208,7 @@ body\n";
 
             let unplanned = task_text("plain", "group: feat\nstage: done\n", BODY);
             let arm = build_trial_arm(
-                "plain.md",
-                &unplanned,
-                "main",
-                "plain-1",
-                &stamp,
-                pipeline,
-                &skip,
+                "plain.md", &unplanned, "main", "plain-1", &stamp, pipeline, &skip,
             )
             .unwrap();
             assert_eq!(arm.front.base.as_deref(), Some("main"));
