@@ -1109,10 +1109,11 @@ pub(crate) fn opening_messages(
 /// while it was stopped, so that is what this says — and the two runs have
 /// opposite answers.
 ///
-/// Attended, a person has been and gone, and the `## Status Log` says what
-/// they did. Unattended, an unblocker lane has — the default staffing for
-/// `blocked` under `unattended.blocked_prompt` — and its `## Status Log`
-/// entries say what it did, with `## Blocker` for a stop the dispatcher made.
+/// With `unattended` false, a person has been and gone (`Task::person_resumed`),
+/// and the last `## Status Log` entry is their note. With it true, an unblocker
+/// lane has — the default staffing for `blocked` under
+/// `unattended.blocked_prompt` — and its `## Status Log` entries say what it
+/// did, with `## Blocker` for a stop the dispatcher made.
 ///
 /// No report form and no `stage:` warning here any more — both are already
 /// in [`system_prompt`], which a resumed lane was also launched with, so
@@ -1138,13 +1139,18 @@ pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool)
 /// What a lane resumed by `session:` is told, instead of the opening
 /// briefing — distinct from [`resume_prompt`], because nothing here stopped.
 ///
-/// A blocked lane was unblocked *by a person*, and that is the fact
-/// `resume_prompt` exists to say. A `session:` step's prompt simply comes
-/// back for its next visit — a fix after a review, a second review after the
-/// fix — with nobody in between and nothing to explain except what changed.
+/// A `session:` step's prompt simply comes back for its next visit — a fix
+/// after a review, a second review after the fix — with nobody in between and
+/// nothing to explain except what changed. The exception is an unblocker
+/// that a person resumed a task from in between: `person_resumed` still
+/// stands when it is carried back, and saying "nobody" then would be false.
 pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline) -> String {
+    let between = match task.front.person_resumed {
+        true => "a person resumed the task in between",
+        false => "with nobody in between",
+    };
     format!(
-        "Same session, continued: your next visit to this task, with nobody in between. Do \
+        "Same session, continued: your next visit to this task, {between}. Do \
          not start over. Why you are back is in `THIS PASS`; what changed is in the `## \
          Status Log` of {}.",
         task.path.display(),

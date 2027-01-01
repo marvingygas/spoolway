@@ -8932,6 +8932,12 @@ fn finish_launch_bookkeeping(
     if boot.resuming {
         task.front.resume = None;
     }
+    // A person's resume is told to the lane it resumed and to an unblocker
+    // that carries its session next; `blocked` is the only step that is the
+    // second, and it has had its launch here whether or not it carried one.
+    if step.id == crate::pipeline::BLOCKED {
+        task.front.person_resumed = false;
+    }
     // The workspace's first pane has a lane in it now, so it is no longer
     // spare. Cleared here rather than when the pane was chosen: a boot that
     // failed in between left it empty.
@@ -9931,7 +9937,13 @@ fn prepare_boot(
         (true, _, true) => vec![crate::compose::park_prompt(task, pipeline, escalated)],
         (true, true, false) => vec![crate::compose::carry_prompt(task, pipeline)],
         (true, false, false) => {
-            vec![crate::compose::resume_prompt(task, pipeline, true)]
+            // `resume` is set by an unblocker's pass and by a person's
+            // `spoolway resume` alike; `person_resumed` says which.
+            vec![crate::compose::resume_prompt(
+                task,
+                pipeline,
+                !task.front.person_resumed,
+            )]
         }
         // A resume that opens fresh comes back to a worktree that already
         // holds the earlier lane's work, which the new lane has no memory of.
@@ -12378,6 +12390,7 @@ mod tests {
             parked_from: None,
             escalated: false,
             parked_by_stop: false,
+            person_resumed: false,
             resume: None,
             restart: None,
             // Required now — a test naming a task with no `pipeline:` of
@@ -24928,6 +24941,54 @@ mod tests {
                 "resumed with note {message:?}: {sent}"
             );
         }
+    }
+
+    /// A lane an unblocker's pass sent back — `resume` set with no person in
+    /// between — is still told an unblocker lane has since run, and a person's
+    /// mark left behind by an earlier resume does not outlive that pass.
+    #[test]
+    fn a_lane_resumed_by_an_unblockers_pass_is_told_an_unblocker_ran() {
+        let (repo, _root_guard) = fixture("resume-unblocker-prompt");
+        let path = add_task_with(&repo, "demo", "fix", |f| {
+            f.resume = Some("fix".into());
+        });
+        let kind = local_kind(&repo);
+        record_lane(&repo, "demo · fix", "blocked-session", &kind);
+        let mux = FakeMux::new(vec![]);
+
+        Dispatcher::new(&repo, &session_pipelines(), &mux)
+            .pass(&mut || {})
+            .unwrap();
+
+        let sent = mux.read("demo · fix", 9999).unwrap();
+        assert!(sent.contains("an unblocker lane has since run"), "{sent}");
+        assert!(!sent.contains("a person has cleared it"), "{sent}");
+
+        let mut task = reload(&path);
+        task.front.person_resumed = true;
+        task.front.blocked_from = Some("fix".into());
+        crate::commands::resume_at(&mut task, "fix");
+        assert!(!task.front.person_resumed, "an unblocker's pass spends it");
+    }
+
+    /// An unblocker carried back after a person resumed the task in between
+    /// is not told nobody was; the launch of the `blocked` step spends the
+    /// mark so the visit after that reads as any other.
+    #[test]
+    fn a_carried_unblocker_is_told_a_person_resumed_in_between() {
+        let (repo, _root_guard) = fixture("carry-person-prompt");
+        let mut task = reload(&add_task(&repo, "demo", "fix"));
+        let pipelines = session_pipelines();
+        let pipeline = pipelines.get("default").unwrap();
+        task.front.person_resumed = true;
+
+        let carried = crate::compose::carry_prompt(&task, pipeline);
+
+        assert!(!carried.contains("nobody in between"), "{carried}");
+        assert!(
+            carried.contains("a person resumed the task in between"),
+            "{carried}"
+        );
     }
 
     /// The park road onto the same kind of step: a fresh conversation with

@@ -303,6 +303,21 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked_by_stop: bool,
 
+    /// Whether a person's `spoolway resume` is the newest thing to have moved
+    /// this task off a stop, as against an unblocker lane's pass.
+    ///
+    /// Every block goes to an unblocker first, so the lane a person resumes
+    /// was paused by one, and the last `## Status Log` entry is the person's
+    /// own note. `prepare_boot` reads this to tell the resumed lane that a
+    /// person cleared its block rather than that an unblocker ran, and to
+    /// tell a later, session-carrying unblocker that a person stepped in
+    /// between its visits. Set by `back_onto_its_step` in
+    /// `src/commands/report.rs`; cleared by `resume_at`, which every
+    /// unblocker's pass goes through, by a restart, and by the launch of the
+    /// `blocked` step, whichever prompt it was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_resumed: bool,
+
     /// The step whose lane is to be *continued* rather than started fresh, for
     /// exactly one launch.
     ///

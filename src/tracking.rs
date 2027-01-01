@@ -1650,6 +1650,7 @@ mod tests {
             parked_from: None,
             escalated: false,
             parked_by_stop: false,
+            person_resumed: false,
             resume: None,
             restart: None,
             pipeline: None,

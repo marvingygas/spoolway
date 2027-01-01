@@ -2384,6 +2384,10 @@ pub fn resume_at(task: &mut Task, target: &str) {
     }
     task.front.blocked_from = None;
     task.front.held_pass_to = None;
+    // Every unblocker's pass comes through here, and a person's resume sets
+    // the mark again right after its own call: the mark only survives when
+    // the person was the last to move the task.
+    task.front.person_resumed = false;
 }
 
 /// Which road a bare `spoolway resume <task>` takes out of a stop, and the
@@ -3043,6 +3047,7 @@ fn close_as_done(
     task.front.parked_from = None;
     task.front.blocked_from = None;
     task.front.resume = None;
+    task.front.person_resumed = false;
     task.front.restart = None;
     task.front.escalated = false;
     task.front.unblock_laps.clear();
@@ -3460,6 +3465,9 @@ fn back_onto_its_step(
     let current = task.stage().to_string();
     let (target, walked_past, spent) = land_resume(pipeline, &mut task, &current, landing);
     resume_at(&mut task, &target);
+    // After `resume_at`, which clears it: this lane is told a person cleared
+    // its block, not that an unblocker ran.
+    task.front.person_resumed = true;
     // Whatever gate it was waiting on, it is not waiting on it here any more.
     task.front.paused_at = None;
     task.front.paused_by = None;
