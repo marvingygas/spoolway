@@ -3979,8 +3979,10 @@ fn past_the_gate(
         resume_at(&mut task, &destination);
         // An unblocker's pause leaves the task on this road, so it is the one
         // a person's answer to a paused block almost always takes. After
-        // `resume_at`, which clears the mark.
-        task.front.person_resumed = true;
+        // `resume_at`, which clears the mark. Not for a released unblocker
+        // pass: there the unblocker cleared the block, its work is the entry
+        // the lane should read, and the person only opened the gate.
+        task.front.person_resumed = cleared_block;
     }
     // A person answering the gate is stepping in, so the unblocker laps start
     // from zero. `route` counts a pass before `gate_at: blocked` holds it,
@@ -6846,6 +6848,10 @@ mod tests {
         assert_eq!(
             task.front.held_pass_to, None,
             "the resume spends the record"
+        );
+        assert!(
+            !task.front.person_resumed,
+            "the unblocker cleared the block; the person only opened the gate"
         );
     }
 

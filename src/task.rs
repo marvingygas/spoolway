@@ -311,8 +311,8 @@ pub struct Frontmatter {
     /// own note. `prepare_boot` reads this to tell the resumed lane that a
     /// person cleared its block rather than that an unblocker ran, and to
     /// tell a later, session-carrying unblocker that a person stepped in
-    /// between its visits. Set by `back_onto_its_step` in
-    /// `src/commands/report.rs`; cleared by `resume_at`, which every
+    /// between its visits. Set by `back_onto_its_step` and
+    /// `past_the_gate` in `src/commands/report.rs`; cleared by `resume_at`, which every
     /// unblocker's pass goes through, by `close_as_done`, and by the launch of
     /// the `blocked` step, whichever prompt it was sent. Only the lane that
     /// was resumed and a carried `blocked` step read it; no other carried

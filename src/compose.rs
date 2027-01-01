@@ -1106,12 +1106,12 @@ pub(crate) fn opening_messages(
 /// It is the same session: it has the task, the work it did and the reason it
 /// stopped, and handing it the opening prompt again is an instruction to redo
 /// the reading a resume exists to avoid. What it cannot know is what happened
-/// while it was stopped, so that is what this says — and the two runs have
-/// opposite answers.
+/// while it was stopped, so that is what this says, and it depends on who
+/// moved the task: a person or an unblocker lane.
 ///
-/// With `unattended` false, a person has been and gone (`Task::person_resumed`),
-/// and the last `## Status Log` entry is their note. With it true, an unblocker
-/// lane has — the default staffing for `blocked` under
+/// With `by_person` true, a person has been and gone (`Task::person_resumed`),
+/// and the last `## Status Log` entry is their note. With it false, an
+/// unblocker lane has — the default staffing for `blocked` under
 /// `unattended.blocked_prompt` — and its `## Status Log` entries say what it
 /// did, with `## Blocker` for a stop the dispatcher made.
 ///
@@ -1121,14 +1121,14 @@ pub(crate) fn opening_messages(
 /// duplication this task cuts. `pipeline` is unused for the same reason it
 /// still appears: kept so the three prompt functions share one shape and a
 /// caller never has to remember which needs it.
-pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool) -> String {
+pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, by_person: bool) -> String {
     let task_file = task.path.display();
-    match unattended {
-        false => format!(
+    match by_person {
+        true => format!(
             "This lane was blocked; a person has cleared it. Same session — do not start \
              over. What they did is the last `## Status Log` entry in {task_file}."
         ),
-        true => format!(
+        false => format!(
             "This lane was blocked; an unblocker lane has since run. Same session — do not \
              start over. What it did is the last `## Status Log` entry in {task_file}; if the \
              dispatcher stopped you, why is in `## Blocker`."
@@ -1147,7 +1147,7 @@ pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool)
 /// `blocked` step, since a person's resume is not news to any other step.
 pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline, person_between: bool) -> String {
     let between = match person_between {
-        true => "a person resumed the task in between",
+        true => "after a person resumed it in between",
         false => "with nobody in between",
     };
     format!(
@@ -1216,8 +1216,8 @@ pub(crate) fn lane_prompt_for_state(
     match state {
         "opening" => opening_messages(task, pipeline, step, false),
         "restart" => opening_messages(task, pipeline, step, true),
-        "resume" => vec![resume_prompt(task, pipeline, false)],
-        "resume-unattended" => vec![resume_prompt(task, pipeline, true)],
+        "resume" => vec![resume_prompt(task, pipeline, true)],
+        "resume-unattended" => vec![resume_prompt(task, pipeline, false)],
         "carry" => vec![carry_prompt(task, pipeline, false)],
         "park" => vec![park_prompt(task, pipeline, false)],
         "park-escalated" => vec![park_prompt(task, pipeline, true)],

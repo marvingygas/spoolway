@@ -9954,7 +9954,7 @@ fn prepare_boot(
             vec![crate::compose::resume_prompt(
                 task,
                 pipeline,
-                !task.front.person_resumed,
+                task.front.person_resumed,
             )]
         }
         // A resume that opens fresh comes back to a worktree that already
@@ -25057,16 +25057,15 @@ mod tests {
     #[test]
     fn a_carried_unblocker_is_told_a_person_resumed_in_between() {
         let (repo, _root_guard) = fixture("carry-person-prompt");
-        let mut task = reload(&add_task(&repo, "demo", "fix"));
+        let task = reload(&add_task(&repo, "demo", "fix"));
         let pipelines = session_pipelines();
         let pipeline = pipelines.get("default").unwrap();
-        task.front.person_resumed = true;
 
         let carried = crate::compose::carry_prompt(&task, pipeline, true);
 
         assert!(!carried.contains("nobody in between"), "{carried}");
         assert!(
-            carried.contains("a person resumed the task in between"),
+            carried.contains("after a person resumed it in between"),
             "{carried}"
         );
     }
@@ -25252,7 +25251,7 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
 
         let carried = crate::compose::carry_prompt(&task, pipeline, false);
-        let unblocked = crate::compose::resume_prompt(&task, pipeline, false);
+        let unblocked = crate::compose::resume_prompt(&task, pipeline, true);
 
         assert!(carried.contains("nobody in between"), "{carried}");
         assert!(!carried.contains("unblocked"), "{carried}");
@@ -25274,12 +25273,12 @@ mod tests {
         let pipelines = session_pipelines();
         let pipeline = pipelines.get("default").unwrap();
 
-        let alone = crate::compose::resume_prompt(&task, pipeline, true);
+        let alone = crate::compose::resume_prompt(&task, pipeline, false);
 
         assert!(!alone.contains("a person has"), "{alone}");
         assert!(alone.contains("an unblocker lane has since run"), "{alone}");
         assert!(alone.contains("## Blocker"), "{alone}");
-        assert_ne!(alone, crate::compose::resume_prompt(&task, pipeline, false));
+        assert_ne!(alone, crate::compose::resume_prompt(&task, pipeline, true));
     }
 
     /// `resume_prompt`, `carry_prompt` and `park_prompt` no longer repeat the
@@ -25293,8 +25292,8 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
 
         for prompt in [
-            crate::compose::resume_prompt(&task, pipeline, false),
             crate::compose::resume_prompt(&task, pipeline, true),
+            crate::compose::resume_prompt(&task, pipeline, false),
             crate::compose::carry_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, true),
@@ -25325,10 +25324,7 @@ mod tests {
 
         assert!(parked.contains("Nothing changed"), "{parked}");
         assert!(!parked.contains("## Blocker"), "{parked}");
-        assert_ne!(
-            parked,
-            crate::compose::resume_prompt(&task, pipeline, false)
-        );
+        assert_ne!(parked, crate::compose::resume_prompt(&task, pipeline, true));
         assert_ne!(parked, crate::compose::carry_prompt(&task, pipeline, false));
     }
 
