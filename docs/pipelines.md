@@ -305,6 +305,11 @@ lane without a session, set `blocked_session = false` in the config.
   `spoolway resume <task> --stage <step>` with the step it blocked on. A resume without `--stage`
   puts the task back on `blocked` and starts another unblocker. `spoolway resume <task> --stage
   done` is the exception: it stops the unblocker lane and closes the task.
+- A task that cleanup holds has passed every step, so the refusal does not name a step. It says to
+  run `spoolway queue pause <task>`, then a plain `spoolway resume <task>` once the work is
+  committed on its task branch. Cleanup then checks it again and keeps the held commit.
+  `spoolway resume <task> --stage done` stops the unblocker and drops the record of any held
+  commit. `spoolway restart` refuses such a task and names `spoolway resume <task>`.
 - An unblocker cannot close a task. `spoolway report --pass --stage done` from its lane exits 1.
   Only a person closes a task, as described in
   [Closing a stuck task](tasks.md#closing-a-stuck-task).
