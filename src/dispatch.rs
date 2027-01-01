@@ -30032,6 +30032,111 @@ mod tests {
         }
     }
 
+    /// A held tip that `task/demo` already holds lets cleanup go through when
+    /// the checkout is gone: the branch is asked in the repository, since a
+    /// git command run in a missing directory fails and would read as "not
+    /// reached".
+    #[test]
+    fn a_held_tip_on_the_task_branch_is_reached_when_the_worktree_is_gone() {
+        let (repo, _root_guard) = fixture("held-tip-worktree-gone");
+        let git = |args: &[&str]| crate::repo::run(&repo.root, "git", args).unwrap();
+        git(&["branch", "task/demo"]);
+        let worktree = crate::scratch::root("dispatch-held-tip-worktree-gone-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.held_tip = Some(git(&["rev-parse", "task/demo"]).trim().to_string());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+
+        let mux = FakeMux::new(vec![]);
+        run_pass(&repo, &mux);
+
+        assert!(
+            repo.archive_dir().join("demo.md").exists(),
+            "cleanup goes through: {}",
+            reload(&path).body
+        );
+    }
+
+    /// The unblocker's bare checkout passes without carrying the commit, so
+    /// the second meeting is a repeat of the first hold: it parks on `paused`
+    /// and starts no further unblocker.
+    #[test]
+    fn a_bare_checkout_pass_after_a_held_tip_parks_at_the_second_meeting() {
+        let (repo, _root_guard) = fixture("held-tip-park");
+        let worktree = crate::scratch::root("dispatch-held-tip-park-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let git = |args: &[&str]| crate::repo::run(&worktree, "git", args).unwrap();
+        git(&["init", "-q", "-b", "task/demo"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(worktree.join("a.txt"), "one").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "--detach"]);
+        std::fs::write(worktree.join("last-step.txt"), "work").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "work"]);
+
+        let yaml = "steps:\n  \
+                     - id: implement\n    agent: pi\n    on_pass: done\n  \
+                     - id: blocked\n    agent: pi\n    session: true\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            staffed(crate::pipeline::Pipeline::parse("default", yaml).unwrap()),
+        );
+        let path = add_task_with(&repo, "demo", "done", |f| {
+            f.workspace_id = Some("w1".into());
+            f.branch = Some("task/demo".into());
+            f.worktree_path = Some(worktree.to_path_buf());
+            f.last_report = Some(crate::task::LastReport {
+                step: "implement".into(),
+                ..crate::task::LastReport::neutral()
+            });
+        });
+        let mux = FakeMux::new(vec![]);
+        run_pass_with(&repo, &mux, &pipelines);
+        assert_eq!(reload(&path).stage(), crate::pipeline::BLOCKED);
+
+        git(&["checkout", "-q", "task/demo"]);
+        crate::commands::report(
+            &repo,
+            &pipelines,
+            &crate::cli::ReportArgs {
+                task: Some("demo".into()),
+                stage: None,
+                pass: true,
+                fail: false,
+                block: false,
+                pause: false,
+                message: None,
+                handoff: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        let starts_before = mux.did("start ").len();
+        run_pass_with(&repo, &mux, &pipelines);
+
+        let task = reload(&path);
+        assert_eq!(
+            task.stage(),
+            crate::pipeline::PAUSED,
+            "the unblocker's bare checkout is the repeat: {}",
+            task.body
+        );
+        assert_eq!(mux.did("start ").len(), starts_before);
+        assert!(worktree.exists());
+    }
+
     #[test]
     fn an_off_branch_cleanup_hold_met_again_after_an_unblocker_parks_on_paused() {
         cleanup_hold_met_twice("cleanup-twice-detached", |wt| {

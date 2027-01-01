@@ -86,7 +86,8 @@ pub(crate) struct OffBranch {
     pub(crate) reason: String,
     /// The commit HEAD stood on when the worktree was on another branch or a
     /// detached HEAD: the work the hold protects. `None` for an operation in
-    /// progress, where HEAD is mid-way and no commit is meant to be kept.
+    /// progress, where HEAD is mid-way and no commit is meant to be kept, or
+    /// when git cannot read HEAD.
     pub(crate) tip: Option<String>,
 }
 
@@ -127,12 +128,20 @@ fn held_tip(worktree: &Path, found: Option<OffBranch>, expected: &str) -> Option
     };
     let tip = tip.trim().to_string();
     off.reason = format!(
-        "{}, holding commit {}: put the work back on `{expected}`",
+        "{}, holding commit {}: put the work back on `{expected}`{}",
         off.reason,
         short(&tip),
+        reach_clause(&tip),
     );
     off.tip = Some(tip);
     Some(off)
+}
+
+/// What "put the work back" means for a held commit. The hold accepts only
+/// the commit itself on the branch, not a copy of its changes under a new id
+/// made by `git cherry-pick` or a rebase, so the texts say how to get it there.
+fn reach_clause(tip: &str) -> String {
+    format!(" (merge or fast-forward it to {})", short(tip))
 }
 
 /// The abbreviation of a commit id that a person can paste into `git show`.
@@ -373,8 +382,9 @@ impl<'a> Dispatcher<'a> {
                     worktree.display(),
                     crate::pipeline::BLOCKED,
                 );
+                let reach = off.tip.as_deref().map(reach_clause).unwrap_or_default();
                 let advice = format!(
-                    "put the work back on `{}` in {}, then: spoolway resume {}",
+                    "put the work back on `{}`{reach} in {}, then: spoolway resume {}",
                     task_branch(task),
                     worktree.display(),
                     task.id(),
@@ -382,15 +392,15 @@ impl<'a> Dispatcher<'a> {
                 if off.tip.is_some() {
                     task.front.held_tip = off.tip.clone();
                 }
-                let parked = self.hold_before_cleanup(task, &log, &advice, &off.reason)?;
+                let parked = self.hold_before_cleanup(task, &log, &advice, &off.reason, None)?;
                 let at = task.stage().to_string();
                 report.problems.push(
                     Problem::new(
                         Kind::TeardownHeld,
                         format!(
                             "{found} — held on `{at}`{again}. nothing was committed or \
-                             removed. put the work back on `{branch}` in {worktree}, then: \
-                             spoolway resume {id}",
+                             removed. put the work back on `{branch}`{reach} in {worktree}, \
+                             then: spoolway resume {id}",
                             id = task.id(),
                             again = if parked {
                                 ", the unblocker having already passed without fixing it"
@@ -410,13 +420,25 @@ impl<'a> Dispatcher<'a> {
             // `git checkout task/<id>` passes `off_branch` while the last
             // step's commits stay on a stray branch, or on none once the
             // worktree below is removed.
-            if let Some(tip) = task.front.held_tip.clone()
-                && !crate::repo::run(
-                    Path::new(&worktree),
+            //
+            // Asked of the repository when the checkout is gone or unreadable:
+            // `off_branch` lets such a worktree through, so a check that failed
+            // there would read as "not reached" for a branch that holds the
+            // commit, and hold the task for a worktree nobody can act on.
+            let reached = |tip: &str| {
+                let dir = match crate::repo::worktree_git_dir(Path::new(&worktree)) {
+                    Ok(_) => Path::new(&worktree),
+                    Err(_) => self.repo.root.as_path(),
+                };
+                crate::repo::run(
+                    dir,
                     "git",
-                    &["merge-base", "--is-ancestor", &tip, &task_branch(task)],
+                    &["merge-base", "--is-ancestor", tip, &task_branch(task)],
                 )
                 .is_ok()
+            };
+            if let Some(tip) = task.front.held_tip.clone()
+                && !reached(&tip)
             {
                 let branch = task_branch(task);
                 let reason = format!(
@@ -437,7 +459,13 @@ impl<'a> Dispatcher<'a> {
                     task.id(),
                     task.id(),
                 );
-                let parked = self.hold_before_cleanup(task, &log, &advice, &reason)?;
+                // The first hold's line for this commit counts as an earlier
+                // meeting: the unblocker it sent was told the same thing, and
+                // a bare checkout that passed without it is the repeat the
+                // park exists for.
+                let earlier = format!("holding commit {}", short(&tip));
+                let parked =
+                    self.hold_before_cleanup(task, &log, &advice, &reason, Some(&earlier))?;
                 let at = task.stage().to_string();
                 report.problems.push(
                     Problem::new(
@@ -477,6 +505,7 @@ impl<'a> Dispatcher<'a> {
                     &log,
                     &advice,
                     crate::commands::UNRECORDED_HOLD_REASON,
+                    None,
                 )?;
                 let at = task.stage().to_string();
                 // The reason travels with the line: a commit stopped by a
@@ -1108,12 +1137,19 @@ impl<'a> Dispatcher<'a> {
     /// hold again, every lap. `log` is the status line for a hold on
     /// `blocked`. The park writes "<id>: parked at paused — <reason>" with
     /// `advice`, what a person does about it, indented beneath.
+    ///
+    /// `earlier` is text an open `## Blocker` line of an earlier hold for the
+    /// same fault holds, when that hold's reason is not `reason` itself: the
+    /// second meeting with a held tip reads differently from the first, since
+    /// the worktree is no longer off its branch. It counts as a repeat of
+    /// that hold, with the same rule as for `reason`.
     fn hold_before_cleanup(
         &self,
         task: &mut Task,
         log: &str,
         advice: &str,
         reason: &str,
+        earlier: Option<&str>,
     ) -> Result<bool> {
         let back = self
             .pipelines
@@ -1139,11 +1175,11 @@ impl<'a> Dispatcher<'a> {
             task.front.blocked_from = stopped;
         }
         task.front.cleanup_hold = true;
-        let parked = crate::commands::cleanup_hold_repeated(
-            task,
-            self.pipelines.for_task(task).ok(),
-            reason,
-        );
+        let pipeline = self.pipelines.for_task(task).ok();
+        let earlier_open = earlier.is_some_and(|text| task.blocker_open_mentions(text));
+        let parked = crate::commands::cleanup_hold_repeated(task, pipeline, reason)
+            || (earlier_open
+                && pipeline.is_some_and(crate::pipeline::Pipeline::blocked_is_staffed));
         if parked {
             crate::commands::park_repeated_hold(task, &back);
             // The board's task panel counts this line as a pause by its

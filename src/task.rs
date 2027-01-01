@@ -1486,15 +1486,31 @@ impl Task {
     /// person put it back from. A repeat check counts only these, because
     /// after a resume the same fault met again is a first meeting.
     pub fn blocker_has_open(&self, entry: &str) -> bool {
+        self.open_blocker_lines()
+            .iter()
+            .any(|line| line.trim_end() == entry)
+    }
+
+    /// Whether a line of `## Blocker` below its last cleared mark contains
+    /// `text`: the same stop as [`Task::blocker_has_open`], for a fault whose
+    /// line reads differently each time it is met.
+    pub fn blocker_open_mentions(&self, text: &str) -> bool {
+        self.open_blocker_lines()
+            .iter()
+            .any(|line| line.contains(text))
+    }
+
+    /// The lines of `## Blocker` below its last cleared mark.
+    fn open_blocker_lines(&self) -> Vec<&str> {
         let Some((start, end)) = self.find_section("## Blocker") else {
-            return false;
+            return Vec::new();
         };
         let lines: Vec<&str> = self.body[start..end].lines().collect();
         let open = lines
             .iter()
             .rposition(|line| line.starts_with(BLOCKER_CLEARED))
             .map_or(0, |at| at + 1);
-        lines[open..].iter().any(|line| line.trim_end() == entry)
+        lines[open..].to_vec()
     }
 
     /// Append `text` under `heading`, creating the section if it is absent.

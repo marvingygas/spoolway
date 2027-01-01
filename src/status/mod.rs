@@ -6149,9 +6149,10 @@ fn teardown_hold(task: &crate::task::Task) -> Option<String> {
 /// past — see [`landed`].
 ///
 /// A task teardown held on its way out of `done` names the hold's reason
-/// instead, such as `worktree on a detached HEAD, not `task/t3``. Its
-/// remedy is in the worktree, not in picking a step. Any other cleanup hold
-/// names `done`, where a plain resume sends it.
+/// instead, such as `worktree on a detached HEAD, not `task/t3`, holding
+/// commit abc1234: put the work back on `task/t3` (merge or fast-forward it
+/// to abc1234)`. Its remedy is in the worktree, not in picking a step. Any
+/// other cleanup hold names `done`, where a plain resume sends it.
 fn blocked_next(
     task: &crate::task::Task,
     pipeline: &crate::pipeline::Pipeline,
