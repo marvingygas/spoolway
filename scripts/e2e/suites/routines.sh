@@ -176,8 +176,15 @@ has "and its own group" "group: release" \
 # it reaches the filter as ordinary text: `s` no longer fires anything
 # mid-query the way it once did, so nothing here has to dodge a letter to
 # keep from triggering an action early.
+# It carries the sections the earlier run appended, which the routine must
+# not inherit.
+ARCHIVED_BODY="$LIVE/archived-body.md"
+{
+  cat "$BODY"
+  printf '\n## Status Log\n- earlier run: opened the PR\n\n## Handoff\n- earlier run: handoff\n'
+} >"$ARCHIVED_BODY"
 mkdir -p "$SPOOLWAY_PROJECT_HOME/archive"
-task_doc "$SPOOLWAY_PROJECT_HOME/archive/archived-reuse.md" archived-reuse "$BODY" \
+task_doc "$SPOOLWAY_PROJECT_HOME/archive/archived-reuse.md" archived-reuse "$ARCHIVED_BODY" \
   "group: archived-reuse" \
   "stage: done" \
   "run: r00000000000000ar" \
@@ -208,6 +215,10 @@ lacks "so is the run id the earlier run minted" "run:" \
 lacks "and the ticket that earlier run's own hook opened" "ticket:" \
   .spoolway/routines/archived-reuse/archived-reuse.md
 lacks "and the epic a fresh run must not inherit" "epic:" \
+  .spoolway/routines/archived-reuse/archived-reuse.md
+lacks "the earlier run's Status Log is not copied" "## Status Log" \
+  .spoolway/routines/archived-reuse/archived-reuse.md
+lacks "nor its Handoff" "## Handoff" \
   .spoolway/routines/archived-reuse/archived-reuse.md
 
 # The routines tab reads its folders fresh on the `3` that reaches it, so

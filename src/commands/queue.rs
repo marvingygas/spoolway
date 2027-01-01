@@ -12195,9 +12195,11 @@ const DROPPED_PASSTHROUGH_FIELDS: &[&str] = &["epic", "ticket", "slug", "url"];
 /// A task's text with its frontmatter reduced to what its author owns —
 /// [`AUTHORED_FIELDS`], plus any key that is not a typed `Frontmatter` field
 /// at all, so a project's own metadata keeps passing through. The body
-/// travels byte for byte; only the frontmatter mapping is rebuilt, in its own
-/// original key order, so a task already free of stamped keys reads back
-/// unchanged.
+/// travels byte for byte except for the run sections spoolway appended on the
+/// earlier run, which [`crate::commands::stack::without_run_history`] cuts so
+/// the new run does not start from the old one's log. The frontmatter mapping
+/// is rebuilt in its own original key order, so a task already free of stamped
+/// keys and run sections reads back unchanged.
 ///
 /// The untyped set is read off `Frontmatter` itself rather than a copied
 /// list of every stamped field's name: the task is deserialised into a
@@ -12267,6 +12269,7 @@ pub(crate) fn reset_for_reuse(name: &str, doc: &str) -> Result<String> {
 
     let yaml = serde_norway::to_string(&serde_norway::Value::Mapping(kept))
         .with_context(|| format!("{name}: re-serialising the reset frontmatter"))?;
+    let body = crate::commands::stack::without_run_history(body);
     Ok(format!("---\n{yaml}---\n{body}"))
 }
 
