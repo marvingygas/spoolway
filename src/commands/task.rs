@@ -71,7 +71,6 @@ const IGNORED_KEYS: &[&str] = &[
     "resume",
     "restart",
     "patch",
-    "skip",
     "replay_of",
     "worktree_path",
     "workspace_id",

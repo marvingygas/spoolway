@@ -574,6 +574,11 @@ pub(crate) fn longest_agent_step(pipeline: &crate::pipeline::Pipeline) -> &str {
 /// reads. Being reserved also makes unqueueing drop it, so a copy carried
 /// back to pending and queued again is an ordinary task.
 ///
+/// `skip` is here because only the trial picker may write it, onto an arm
+/// after [`parse_submission`]: a hand-written one used to be dropped, so
+/// every step ran, `create-pr` included, whatever the person meant to walk
+/// past. Being reserved also makes unqueueing drop it from a trial arm.
+///
 /// `starts_from_given` is here because it is how unqueue tells a person's
 /// `starts_from:` from the branch the cut stamped. Only `queue add` and the
 /// task's start copy it, from the `starts_from:` the person wrote; a task that
@@ -585,6 +590,7 @@ pub(crate) const RESERVED_KEYS: &[&str] = &[
     "base_commit",
     "trial",
     "trial_group",
+    "skip",
     "branch",
     "routine",
     "starts_from_given",
@@ -1275,6 +1281,16 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
 
     for key in RESERVED_KEYS {
         if mapping.contains_key(*key) {
+            // `skip:` reads like a setting a person may make, so its refusal
+            // says what to write instead; the others are plain spoolway state.
+            if *key == "skip" {
+                bail!(
+                    "{name} sets `skip:`, which only the trial picker writes — a hand-written \
+                     one would be dropped and every step would run. to stop the task short of \
+                     a step, set `gate_at:` to that step, or pick the steps to skip in the \
+                     trial picker."
+                );
+            }
             bail!(
                 "{name} sets `{key}:`, which spoolway sets on every task itself — \
                  remove it from the task"
