@@ -9724,7 +9724,8 @@ mod tests {
         let running = frame(&mut board);
         let keys = running.lines().last().unwrap().trim();
         assert_eq!(
-            keys, "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details",
+            keys,
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details",
             "{running}"
         );
 
@@ -20641,7 +20642,10 @@ mod tests {
             );
         }
         let frame = full_frame(&repo, "cart-empty-state", 15);
-        assert!(frame.last().unwrap().contains("[o] task options"), "{frame:#?}");
+        assert!(
+            frame.last().unwrap().contains("[o] task options"),
+            "{frame:#?}"
+        );
     }
 
     /// The screen's own path through the greeting: a first call returns at
@@ -21001,7 +21005,10 @@ mod tests {
         let height = 24;
         let frame = full_frame(&repo, "search-ranking", height);
         assert_eq!(frame.len(), height + 1, "{frame:#?}");
-        assert!(frame.last().unwrap().contains("[o] task options"), "{frame:#?}");
+        assert!(
+            frame.last().unwrap().contains("[o] task options"),
+            "{frame:#?}"
+        );
         assert!(
             frame[frame.len() - 2].starts_with(BOTTOM_LEFT),
             "{frame:#?}"

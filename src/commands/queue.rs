@@ -11150,20 +11150,24 @@ struct Live {
     select: bool,
     /// `enter`: there is something ticked for it to queue.
     queue: bool,
-    /// `o`: the focused pane has a row under its cursor to open a menu on.
-    options: bool,
+    /// `o`: the focused pane has a row under its cursor to open a menu on,
+    /// and the pair's label, which names that row: `task options`, `group
+    /// options`, `routine options` or `job options`. The two tabs share this
+    /// line, so the label is picked by [`screen_footer`] from the tab and its
+    /// focused row rather than fixed here.
+    options: Option<&'static str>,
 }
 
 impl Live {
     /// The pairs for the keys that would act, in the line's fixed order.
     fn keys(self) -> Vec<(&'static str, &'static str)> {
         [
-            (self.select, ("space", "select")),
-            (self.queue, ("enter", "queue")),
-            (self.options, ("o", "options")),
+            self.select.then_some(("space", "select")),
+            self.queue.then_some(("enter", "queue")),
+            self.options.map(|label| ("o", label)),
         ]
         .into_iter()
-        .filter_map(|(live, pair)| live.then_some(pair))
+        .flatten()
         .collect()
     }
 }
@@ -11177,12 +11181,15 @@ impl Live {
 /// search shows: a group ticked before the query hid it still queues, so a
 /// search that matches nothing keeps `enter` named. `space` acts over a
 /// group [`selectable`] accepts, and `o` wherever [`pending_options`] opens
-/// a menu.
+/// a menu, named `group options` over the groups pane and `task options`
+/// over the tasks pane.
 ///
 /// On the routines tab `space` acts over a routine, from either pane, and
 /// not over a job row, which has no tick. `enter` needs a routine ticked
 /// and the cursor off a job row, the guard `run_screen` reads it under, and
-/// `o` acts wherever [`routine_options`] opens a menu.
+/// `o` acts wherever [`routine_options`] opens a menu, named `routine
+/// options` on a routine, `job options` on a job row and `task options`
+/// over a task in the details pane.
 fn screen_footer(groups: &[Group], panes: &Panes, state: &ScreenState) -> String {
     let live = match routines_beneath(&state.mode) {
         Some(nav) => {
@@ -11190,6 +11197,8 @@ fn screen_footer(groups: &[Group], panes: &Panes, state: &ScreenState) -> String
             Live {
                 select: on_routine,
                 queue: on_routine && !nav.selected.is_empty(),
+                // The list's cursor runs past the routines onto the job
+                // rows, so a list row that is no routine is a job's.
                 options: routine_options(
                     panes.repo,
                     panes.pipelines,
@@ -11197,7 +11206,11 @@ fn screen_footer(groups: &[Group], panes: &Panes, state: &ScreenState) -> String
                     &state.jobs,
                     nav,
                 )
-                .is_some(),
+                .map(|_| match nav.focus {
+                    Focus::Tasks => "task options",
+                    Focus::Groups if on_routine => "routine options",
+                    Focus::Groups => "job options",
+                }),
             }
         }
         None => Live {
@@ -11205,7 +11218,10 @@ fn screen_footer(groups: &[Group], panes: &Panes, state: &ScreenState) -> String
                 .get(state.group_cursor)
                 .is_some_and(|group| selectable(group)),
             queue: !state.selected.is_empty(),
-            options: pending_options(groups, state).is_some(),
+            options: pending_options(groups, state).map(|_| match state.focus {
+                Focus::Groups => "group options",
+                Focus::Tasks => "task options",
+            }),
         },
     };
     footer(state, live)
@@ -18549,17 +18565,19 @@ mod tests {
         assert_eq!(state.group_cursor, 1);
     }
 
-    /// The key line is the same in both panes: hosted, it leads with
-    /// `space` then `enter` and then `o` options, names no row key the menu
-    /// took over, and names neither `tab` nor the arrows that move focus.
-    /// On screen, with nothing selected, `enter` is left out of it.
+    /// The key line is the same in both panes but for the `o` pair, which
+    /// names the focused pane's row: hosted, it leads with `space` then
+    /// `enter` and then `o`, names no row key the menu took over, and names
+    /// neither `tab` nor the arrows that move focus. On screen, with nothing
+    /// selected, `enter` is left out of it, the tasks pane reads `[o] task
+    /// options`, and `esc` back to the groups pane `[o] group options`.
     #[test]
     fn hosted_the_key_line_is_the_same_in_both_panes() {
         use crate::screen::shell::{Hosting, Tab};
         let (repo, _root_guard) = fixture("screen-hosted-footer-focus");
         write_pending(&repo, "wire", &task_text("wire", "group: a\n", BODY));
         let _hosting = Hosting::open(Tab::Queue);
-        let keys = "[space] select   [enter] queue   [o] options   [f] search   \
+        let keys = "[space] select   [enter] queue   [o] group options   [f] search   \
                     [h] show done tasks   [q] quit";
 
         // `key_hint` opens every key line on one column of indent.
@@ -18570,22 +18588,26 @@ mod tests {
         let line = crate::status::strip_ansi(&footer(&state, EVERY_KEY));
         assert_eq!(line, format!(" {keys}"));
 
-        let unselected = "[space] select   [o] options   [f] search   \
-                          [h] show done tasks   [q] quit";
-        for input in ["\x1b[C", "\x1b[C\x1b"] {
+        // `esc` over the tasks pane hands focus back to the groups pane.
+        for (input, row) in [("\x1b[C", "task"), ("\x1b[C\x1b", "group")] {
+            let unselected = format!(
+                "[space] select   [o] {row} options   [f] search   \
+                 [h] show done tasks   [q] quit"
+            );
             let drawn = screen(&repo, listed(&repo), input);
             let last = crate::status::strip_ansi(last_frame(&drawn));
-            assert!(last.contains(unselected), "{input:?}: {last}");
+            assert!(last.contains(&unselected), "{input:?}: {last}");
             assert!(!last.contains("[tab]"), "{input:?}: {last}");
         }
     }
 
     /// Every row key acting at once, for a test of the key line's order
-    /// rather than of when each key is named.
+    /// rather than of when each key is named. `o` carries the groups pane's
+    /// label, the pane a fresh screen focuses.
     const EVERY_KEY: Live = Live {
         select: true,
         queue: true,
-        options: true,
+        options: Some("group options"),
     };
 
     /// The queue tab's key line, unhosted, for `groups` and `state` over a
@@ -18619,13 +18641,19 @@ mod tests {
         let groups = listed(&repo);
         assert_eq!(
             queue_line(&repo, &groups, &state),
-            format!(" [space] select   [o] options   {tail}")
+            format!(" [space] select   [o] group options   {tail}")
         );
         state.selected.insert(group_key(&groups[0]));
         assert_eq!(
             queue_line(&repo, &groups, &state),
-            format!(" [space] select   [enter] queue   [o] options   {tail}")
+            format!(" [space] select   [enter] queue   [o] group options   {tail}")
         );
+        state.focus = Focus::Tasks;
+        assert_eq!(
+            queue_line(&repo, &groups, &state),
+            format!(" [space] select   [enter] queue   [o] task options   {tail}")
+        );
+        state.focus = Focus::Groups;
 
         state.filter = "zzzz".to_string();
         assert!(shown(&groups, &state).is_empty());
@@ -18654,7 +18682,7 @@ mod tests {
         state.hide_scope = HideScope::PlusDone;
         assert_eq!(
             queue_line(&repo, &groups, &state),
-            " [o] options   [f] search   [h] hide done tasks"
+            " [o] group options   [f] search   [h] hide done tasks"
         );
     }
 
@@ -18674,14 +18702,14 @@ mod tests {
         let tasks = line(Focus::Tasks, HideScope::Pending);
         assert_eq!(
             groups,
-            " [space] select   [enter] queue   [o] options   [f] search   [h] show done tasks"
+            " [space] select   [enter] queue   [o] group options   [f] search   [h] show done tasks"
         );
         assert_eq!(groups, tasks);
 
         let shown = line(Focus::Tasks, HideScope::PlusDone);
         assert_eq!(
             shown,
-            " [space] select   [enter] queue   [o] options   [f] search   [h] hide done tasks"
+            " [space] select   [enter] queue   [o] group options   [f] search   [h] hide done tasks"
         );
     }
 
@@ -19000,7 +19028,7 @@ mod tests {
         assert!(last.contains("│  > open task  "), "{last}");
         assert!(last.contains("│    gate  "), "{last}");
         assert!(last.contains("[enter] confirm   [esc] close"), "{last}");
-        assert!(last.contains("[o] options   [f] search"), "{last}");
+        assert!(last.contains("[o] task options   [f] search"), "{last}");
 
         let last = crate::screen::shell::plain(last_frame(&screen(&repo, listed(&repo), "o")));
         assert!(last.contains(&format!("{TOP_LEFT}─ cart ")), "{last}");
@@ -21033,11 +21061,11 @@ mod tests {
         );
         assert!(last.contains("│  > edit schedule  "), "{last}");
         assert!(last.contains("│    delete routine  "), "{last}");
-        assert!(last.contains("[o] options"), "{last}");
+        assert!(last.contains("[o] routine options"), "{last}");
         let last = crate::screen::shell::plain(last_frame(&routines_screen(&repo, "\x1b[Co")));
         assert!(last.contains(&format!("{TOP_LEFT}─ prune ")), "{last}");
         assert!(last.contains("│  > open task  "), "{last}");
-        assert!(last.contains("[o] options"), "{last}");
+        assert!(last.contains("[o] task options"), "{last}");
         assert!(!last.contains("[tab]"), "{last}");
     }
 
@@ -21100,7 +21128,7 @@ mod tests {
         let (exit, drawn) = routines_exit(&repo, "q");
         assert_eq!(exit, ScreenExit::Leave(Leave::Quit));
         assert!(
-            last_frame(&drawn).contains(" [space] select   [o] options   [q] quit"),
+            last_frame(&drawn).contains(" [space] select   [o] routine options   [q] quit"),
             "{drawn}"
         );
         assert!(last_frame(&drawn).contains("[3] ROUTINES"), "{drawn}");
@@ -26395,7 +26423,10 @@ mod tests {
         );
         assert!(last.contains("nightly"), "{last}");
         assert!(!last.contains("1 task"), "no task count on the row: {last}");
-        assert!(last.contains("[space] select   [o] options"), "{last}");
+        assert!(
+            last.contains("[space] select   [o] routine options"),
+            "{last}"
+        );
         assert!(!last.contains("[enter] queue"), "nothing is ticked: {last}");
         assert!(!last.contains("[esc] back"), "{last}");
         assert!(
@@ -26578,7 +26609,7 @@ mod tests {
 
         let tasks = last_frame(&routines_screen(&repo, "\x1b[C")).to_string();
         assert!(
-            tasks.contains(" [space] select   [o] options   [q] quit"),
+            tasks.contains(" [space] select   [o] task options   [q] quit"),
             "{tasks}"
         );
         assert!(tasks.contains("> audit-deps"), "{tasks}");
@@ -26587,7 +26618,7 @@ mod tests {
         assert!(back.contains("─ [routines] ─"), "still in the view: {back}");
         assert!(back.contains("> [ ] nightly"), "{back}");
         assert!(
-            back.contains(" [space] select   [o] options   [q] quit"),
+            back.contains(" [space] select   [o] routine options   [q] quit"),
             "{back}"
         );
     }
@@ -27239,13 +27270,18 @@ mod tests {
         let (repo, _root_guard) = fixture("routine-delete-tasks-pane");
         seed_two_routines(&repo);
 
-        for input in ["x", "n", "\x1b[Cx", "\x1b[Cn"] {
+        for (input, pair) in [
+            ("x", "[o] routine options"),
+            ("n", "[o] routine options"),
+            ("\x1b[Cx", "[o] task options"),
+            ("\x1b[Cn", "[o] task options"),
+        ] {
             let last = last_frame(&routines_screen(&repo, input)).to_string();
             assert!(!last.contains("delete this routine"), "{input:?}: {last}");
             assert!(!last.contains("when does"), "{input:?}: {last}");
             assert!(!last.contains("[x] delete"), "{input:?}: {last}");
             assert!(!last.contains("[n] new job"), "{input:?}: {last}");
-            assert!(last.contains("[o] options"), "{input:?}: {last}");
+            assert!(last.contains(pair), "{input:?}: {last}");
         }
         assert!(repo.routines_dir().join("maintenance").exists());
         assert!(job_names(&repo).is_empty());
@@ -27378,13 +27414,13 @@ mod tests {
             saved.contains(&key_hint(&[("enter", "confirm")])),
             "{saved}"
         );
-        assert!(!saved.contains("[o] options"), "{saved}");
+        assert!(!saved.contains("[o] "), "{saved}");
 
         std::fs::remove_file(repo.user_jobs_file()).unwrap();
         let back = last_frame(&routines_screen(&repo, "o\r0 3 * * 1-5\rbug\r\r")).to_string();
         assert!(!back.contains("job saved"), "{back}");
         assert!(back.contains("> [ ] maintenance"), "{back}");
-        assert!(back.contains("[o] options"), "{back}");
+        assert!(back.contains("[o] routine options"), "{back}");
         assert!(!back.contains("[tab]"), "{back}");
     }
 
@@ -28412,10 +28448,10 @@ mod tests {
         );
     }
 
-    /// On a job row the key line is `o` and `q` alone, since the row can be
-    /// neither ticked, queued nor moved into, even with a routine ticked
-    /// above it; on a routine it is the routine's own line, with `enter`
-    /// once a routine is ticked.
+    /// On a job row the key line is `[o] job options` and `q` alone, since
+    /// the row can be neither ticked, queued nor moved into, even with a
+    /// routine ticked above it; on a routine it is the routine's own line,
+    /// with `enter` once a routine is ticked.
     #[test]
     fn hosted_a_job_rows_key_line_is_options_and_quit() {
         use crate::screen::shell::{Hosting, Tab};
@@ -28444,13 +28480,16 @@ mod tests {
         };
 
         for ticked in [false, true] {
-            assert_eq!(line(2, ticked), " [o] options   [q] quit");
-            assert_eq!(line(3, ticked), " [o] options   [q] quit");
+            assert_eq!(line(2, ticked), " [o] job options   [q] quit");
+            assert_eq!(line(3, ticked), " [o] job options   [q] quit");
         }
-        assert_eq!(line(1, false), " [space] select   [o] options   [q] quit");
+        assert_eq!(
+            line(1, false),
+            " [space] select   [o] routine options   [q] quit"
+        );
         assert_eq!(
             line(1, true),
-            " [space] select   [enter] queue   [o] options   [q] quit"
+            " [space] select   [enter] queue   [o] routine options   [q] quit"
         );
     }
 
@@ -28486,15 +28525,18 @@ mod tests {
 
         seed_two_routines(&repo);
         let routines = super::super::routines::list_routines(&repo).unwrap();
-        for focus in [Focus::Groups, Focus::Tasks] {
+        for (focus, pair) in [
+            (Focus::Groups, "[o] routine options"),
+            (Focus::Tasks, "[o] task options"),
+        ] {
             assert_eq!(
                 line(&routines, focus, false),
-                " [space] select   [o] options",
+                format!(" [space] select   {pair}"),
                 "{focus:?}"
             );
             assert_eq!(
                 line(&routines, focus, true),
-                " [space] select   [enter] queue   [o] options",
+                format!(" [space] select   [enter] queue   {pair}"),
                 "{focus:?}"
             );
         }

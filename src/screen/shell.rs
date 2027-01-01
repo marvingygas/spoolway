@@ -2664,7 +2664,7 @@ mod tests {
         assert!(idle.popup.as_ref().unwrap().reads_keys());
         let line = key_line(&idle);
         assert!(!line.contains("[enter]"), "{line}");
-        assert!(line.contains("[o] options"), "{line}");
+        assert!(line.contains("[o] task options"), "{line}");
 
         let mut running = running_tab();
         running.popup = Some(Popup::Starting {
@@ -2841,7 +2841,7 @@ mod tests {
         assert!(last.contains("─ [routines] ─"), "{last}");
         assert!(last.contains("> [ ] nightly"), "{last}");
         assert!(
-            last.contains(" [space] select   [o] options   [q] quit"),
+            last.contains(" [space] select   [o] routine options   [q] quit"),
             "{last}"
         );
 
