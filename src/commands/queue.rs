@@ -1432,6 +1432,10 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     front.missing_start_branch = None;
     front.parent_work_tip = None;
     front.resume = None;
+    // The dispatcher's record of who moved a task last: left on a submitted
+    // document, the first `blocked` visit would be told a person had resumed
+    // a task that never ran.
+    front.person_resumed = false;
     front.restart = None;
     front.branch = Some(format!("task/{}", front.id));
     // The cut overwrites `starts_from` with the branch it used, so the
@@ -33279,6 +33283,16 @@ body\n";
         assert_eq!(task.front.hook_paused, None);
         assert_eq!(task.front.missing_start_branch, None);
         assert_eq!(task.front.parent_work_tip, None);
+    }
+
+    /// A submitted task carrying `person_resumed: true` is queued without it,
+    /// so its first carried unblocker is not told a person resumed a task
+    /// that never ran.
+    #[test]
+    fn parse_submission_drops_the_person_resumed_mark() {
+        let doc = task_text("solo", "group: g\nperson_resumed: true\n", BODY);
+        let task = parse_submission("solo.md", &doc, Some("master")).unwrap();
+        assert!(!task.front.person_resumed);
     }
 
     /// A task on `queued` carries every task after it in its group to pending

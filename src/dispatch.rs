@@ -24523,6 +24523,73 @@ mod tests {
         );
     }
 
+    /// A carried `blocked` lane is told a person resumed the task in between
+    /// only while `person_resumed` stands, and its launch spends the mark so a
+    /// later unblocker visit reads as any other.
+    #[test]
+    fn a_carried_unblocker_launch_reads_the_person_mark_and_spends_it() {
+        for (marked, wanted, refused) in [
+            (
+                true,
+                "after a person resumed it in between",
+                "nobody in between",
+            ),
+            (false, "with nobody in between", "a person resumed it"),
+        ] {
+            let (mut repo, _root_guard) = fixture("carry-blocked-person");
+            repo.config.agents.get_mut("pi").unwrap().session_reuse_ctx = 0;
+            let path = add_task_with(&repo, "demo", "blocked", |f| {
+                f.blocked_from = Some("fix".into());
+                f.person_resumed = marked;
+            });
+            let kind = local_kind(&repo);
+            write_entry(
+                &repo,
+                "demo",
+                "implement",
+                &kind,
+                "test-model",
+                "unblocker-session",
+            );
+            let mux = FakeMux::new(vec![]);
+            // `session_pipelines` declares no `blocked` step, so this adds
+            // one on the same prompt as `implement`, whose ledger entry the
+            // carry then finds.
+            let mut pipelines = session_pipelines();
+            let yaml = "steps:\n  \
+                 - id: implement\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    on_pass: fix\n  \
+                 - id: fix\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    session: true\n    on_pass: closeout\n  \
+                 - id: blocked\n    agent: pi\n    prompt: implementer\n    \
+                   model: test-model\n    session: true\n  \
+                 - id: closeout\n    run: x\n    on_pass: done\n";
+            let pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
+            pipelines.pipelines.insert("default".into(), pipeline);
+
+            let home = pi_home_with("unblocker-session", 10);
+            with_home(&home, || {
+                Dispatcher::new(&repo, &pipelines, &mux)
+                    .pass(&mut || {})
+                    .unwrap();
+            });
+            std::fs::remove_dir_all(&home).ok();
+
+            assert_eq!(
+                load_lane_records(&repo)["demo · blocked"].session,
+                "unblocker-session",
+                "the unblocker's earlier session is carried"
+            );
+            let sent = mux.read("demo · blocked", 9999).unwrap();
+            assert!(sent.contains(wanted), "marked {marked}: {sent}");
+            assert!(!sent.contains(refused), "marked {marked}: {sent}");
+            assert!(
+                !reload(&path).front.person_resumed,
+                "the launch of `blocked` spends the mark"
+            );
+        }
+    }
+
     /// An enabled size bound needs a model with a known window to measure against —
     /// a model neither `[models]` nor either shared price table prices has nothing
     /// to compare the transcript to, so the step opens fresh rather than
