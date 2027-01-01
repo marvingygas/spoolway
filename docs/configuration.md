@@ -494,6 +494,11 @@ the dispatcher folder's `worktrees/`.
 The refusal tells the lane to write the change it wanted into its report, so a person makes it.
 `spoolway override promote` and `spoolway pipeline promote` refuse in a lane as well.
 
+The dispatcher reads the main checkout's `config.toml`, not the copy on a lane's own branch. In a
+worktree that carries that copy, `spoolway config show`, `config list`, `config get` and `doctor`
+read the branch copy and print a note on standard error saying so. A value read there is not the
+value the dispatcher runs on.
+
 ## `[dispatch]` — the run loop
 
 ```toml

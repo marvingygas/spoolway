@@ -1920,6 +1920,17 @@ spoolway config edit
 | `set <key> <value>` | Write one value into the project's file. In a linked worktree that has its own `.spoolway/`, it writes that worktree's file and prints which branch carries it. In a main checkout that reads a [source folder](configuration.md#the-source-folder), it writes the source folder's file and prints `  spoolway uses <folder> as its setup`. Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane and on a detached HEAD. Refused when the source is not a checkout or worktree of this repository. Parallel calls run one after another. Refuses a value that can never be right, such as a negative `unattended.max_cost_usd`. Saves a value that names something not set up yet and warns that `doctor` fails until it is. Edits the tracked file against tracked values, and prints a note when the overrides layer still decides the value in effect. See [Configuration](configuration.md#what-config-set-checks) and [With an active overrides layer](configuration.md#with-an-active-overrides-layer) |
 | `edit` | Open the file in `$VISUAL`, else `$EDITOR`, else `vim`, and validate it on save. Fails when the file does not load, and when it holds a value `doctor` fails, such as a `session_blocked_ctx` at or below `session_reuse_ctx`. See [Wrong values written by hand](configuration.md#wrong-values-written-by-hand) |
 
+In a dispatcher lane's worktree that carries its own branch copy of `config.toml`, `show`, `list`,
+`get` and `doctor` read that copy. They print this line on standard error:
+
+```
+note: the dispatcher reads the project's config, not this worktree's. a change to this worktree's config.toml does not reach it; put the setting you wanted in your report, and a person will make the change.
+```
+
+Standard output, including the `--json` output, is the same as without the line. The main checkout
+and a lane that reads the dispatcher's own folder print no such line. See
+[Commands in a lane](configuration.md#commands-in-a-lane).
+
 The `plans:` line follows `setup:`. In repo mode it names `plans/` in the project's home. In home
 mode it names the workspace's `plans/`, the same folder for every clone. The planning skills
 read it instead of building the path.
