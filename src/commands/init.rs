@@ -17,6 +17,12 @@ struct Answers {
     /// one reads it off its own pipelines unless a flag answers it — see
     /// [`Answers::examples`].
     examples: bool,
+    /// Whether the prompt the `blocked` step names is restored although the
+    /// examples are not placed. True on a repeat run that declines them: every
+    /// pipeline's `blocked` step needs that prompt, and a project that wrote
+    /// its own pipelines never had it, so `doctor`'s advice to repeat the
+    /// setup would otherwise change nothing.
+    blocked_prompt_only: bool,
     /// The tracker `[issue_tracking]` names — `Tracker::None` when the
     /// config is staying as it is, because there is nothing to land it in.
     tracker: Tracker,
@@ -63,6 +69,7 @@ impl Answers {
 
         let provider = Self::provider(root, args, established)?;
         let examples = Self::examples(root, args, fresh)?;
+        let blocked_prompt_only = !fresh && !examples;
 
         // Tracker and project key are asked, or answered outright, for a
         // project with no config of its own, and for an established one
@@ -88,6 +95,7 @@ impl Answers {
             return Ok(Self {
                 provider,
                 examples,
+                blocked_prompt_only,
                 tracker: Tracker::None,
                 project_key: String::new(),
                 tracker_touched: false,
@@ -98,6 +106,7 @@ impl Answers {
             Some((tracker, project_key)) => Ok(Self {
                 provider,
                 examples,
+                blocked_prompt_only,
                 tracker,
                 project_key,
                 tracker_touched: true,
@@ -116,6 +125,7 @@ impl Answers {
                 Ok(Self {
                     provider,
                     examples,
+                    blocked_prompt_only,
                     tracker: Tracker::None,
                     project_key: String::new(),
                     tracker_touched: false,
@@ -171,6 +181,7 @@ impl Answers {
             // did.
             provider: Self::provider(root, args, true)?,
             examples: false,
+            blocked_prompt_only: false,
             tracker: Tracker::None,
             project_key: String::new(),
             tracker_touched: false,
@@ -248,7 +259,9 @@ impl Answers {
     /// whatever of them went missing — the documented way back from a
     /// deleted `pipelines/` folder, which leaves the prompts behind. One
     /// with neither declined them, and a repeat run, say to add another
-    /// agent's skills, must not drop the examples in now.
+    /// agent's skills, must not drop the examples in now. It does restore
+    /// the one prompt the `blocked` step names; see
+    /// [`Answers::blocked_prompt_only`].
     fn examples(root: &Path, args: &InitArgs, fresh: bool) -> Result<bool> {
         if args.examples {
             return Ok(true);
@@ -957,6 +970,29 @@ impl Placer {
     }
 }
 
+/// One shipped prompt and its belongings, each handed to [`Placer::file`].
+/// Whether anything was actually written.
+fn place_prompt(
+    root: &Path,
+    state: &Path,
+    prompt: &assets::Prompt,
+    placer: &mut Placer,
+) -> Result<bool> {
+    let dir = state.join("prompts").join(prompt.name);
+    let path = dir.join(assets::PROMPT_FILE);
+    let rel = shown(root, &path);
+    let mut wrote = placer.file(path, &rel, prompt.body.as_bytes(), false)?;
+    // A prompt's belongings follow its prose: written once, never updated,
+    // and the project's to restyle from here on. No setting names them —
+    // the prompt that fills them is the only thing that reads them.
+    for (name, body) in prompt.assets {
+        let path = dir.join(assets::PROMPT_ASSETS).join(name);
+        let rel = shown(root, &path);
+        wrote |= placer.file(path, &rel, body.as_bytes(), false)?;
+    }
+    Ok(wrote)
+}
+
 /// The example setup: the shipped pipelines, prompts, task templates and
 /// ticket templates, each handed to [`Placer::file`] so it reports `wrote` or
 /// `kept` in call order — except a pipeline whose name a private pipeline
@@ -1008,18 +1044,7 @@ fn place_examples(
     // the moment `init` finishes: no sync rewrites one, so nothing here has to
     // be a shape a later binary can still find its way around in.
     for prompt in assets::PROMPTS {
-        let dir = state.join("prompts").join(prompt.name);
-        let path = dir.join(assets::PROMPT_FILE);
-        let rel = shown(root, &path);
-        wrote |= placer.file(path, &rel, prompt.body.as_bytes(), false)?;
-        // A prompt's belongings follow its prose: written once, never updated,
-        // and the project's to restyle from here on. No setting names them —
-        // the prompt that fills them is the only thing that reads them.
-        for (name, body) in prompt.assets {
-            let path = dir.join(assets::PROMPT_ASSETS).join(name);
-            let rel = shown(root, &path);
-            wrote |= placer.file(path, &rel, body.as_bytes(), false)?;
-        }
+        wrote |= place_prompt(root, state, prompt, placer)?;
     }
     // One task skeleton per shipped pipeline, named for the pipeline that takes
     // it. A project adds a pipeline's shape by writing a file beside these, and
@@ -1070,6 +1095,19 @@ fn place_setup(
         ] {
             let rel = format!("{}/", shown(root, &dir));
             wrote_any |= placer.dir(&dir, &rel)?;
+        }
+        // Every pipeline's `blocked` step runs this prompt, so a project
+        // that declined the examples still needs it, or each block fails
+        // three launches and parks for a person. Only the one prompt: a
+        // project that declined has no use for the others. A name `init`
+        // does not ship is the project's own to write, and is left alone.
+        if answers.blocked_prompt_only {
+            let name = Config::load(root)
+                .map(|existing| existing.unattended.blocked_prompt)
+                .unwrap_or_else(|_| config.unattended.blocked_prompt.clone());
+            if let Some(prompt) = assets::prompt(&name) {
+                wrote_any |= place_prompt(root, state, prompt, placer)?;
+            }
         }
     }
     // The hook scripts, every one of them, but only for a project with a

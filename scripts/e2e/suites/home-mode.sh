@@ -751,4 +751,21 @@ refuses "sync will not write a setup into the worktree" "no \`.spoolway/\` on it
 if [ -e "$LIVE/bare-wt/.spoolway" ]; then bad "the refused sync wrote nothing"; else ok "the refused sync wrote nothing"; fi
 cd "$LIVE" || exit 2
 
+# A project set up without the examples has no `unblocker` prompt, and every
+# pipeline's `blocked` step runs it. The repeat setup doctor names writes that
+# one prompt, and still installs no example pipeline.
+NOEX="$LIVE/no-examples"
+mkdir -p "$NOEX"
+must "a project to set up without the examples" git -C "$NOEX" init -q -b main
+cd "$NOEX" || exit 2
+must "the project is set up without the examples" "$SPOOLWAY" init --setup repo --provider claude \
+  --no-examples --tracker none --yes </dev/null
+if [ -e .spoolway/prompts/unblocker/PROMPT.md ]; then bad "a declined setup starts without the unblocker prompt"
+else ok "a declined setup starts without the unblocker prompt"; fi
+says "a repeat setup reports the restored prompt" "wrote" "$SPOOLWAY" init --setup repo --yes </dev/null
+has "the repeat setup wrote the unblocker prompt" "" .spoolway/prompts/unblocker/PROMPT.md
+if [ -z "$(ls -A .spoolway/pipelines)" ]; then ok "the repeat setup installs no example pipeline"
+else bad "the repeat setup installs no example pipeline"; ls .spoolway/pipelines | sed 's/^/        /'; fi
+cd "$LIVE" || exit 2
+
 finish
