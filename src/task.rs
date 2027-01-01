@@ -34,6 +34,18 @@ use serde::{Deserialize, Serialize};
 /// for to avoid adding a second.
 const BLOCKER_CLEARED: &str = "- Cleared";
 
+/// A `loop:` limit that turned a failed step's move aside, as
+/// [`Frontmatter::loop_spent`] keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopSpent {
+    /// The step that failed.
+    pub failed: String,
+    /// The step whose `loop:` was reached.
+    pub step: String,
+    /// That step's `loop:` limit.
+    pub limit: u32,
+}
+
 /// What one lane said on its way out, kept until the dispatcher banks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastReport {
@@ -287,6 +299,20 @@ pub struct Frontmatter {
     /// `blocked`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub escalated: bool,
+
+    /// The `loop:` limit that sent this task to `blocked`, with the step
+    /// whose fail was turned aside by it.
+    ///
+    /// Written by `apply_loop_budget` in `src/commands/report.rs` in the same
+    /// move that logs the refusal, and read by the unblocker's brief, which
+    /// cannot tell a limit's stop from any other from the route alone: every
+    /// fail with no `on_fail` of its own lands on `blocked` too. Cleared by
+    /// [`Task::set_stage`] the moment the task moves anywhere but `blocked`
+    /// (and when it leaves it), so it only ever describes the stop the task
+    /// is on. A task file written by an older spoolway has none, and its
+    /// brief keeps the wording it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_spent: Option<LoopSpent>,
 
     /// Whether this task was parked by the dispatch tab's stop popup — its
     /// `interrupt them now`, which interrupts every running step as
@@ -1333,6 +1359,11 @@ impl Task {
         // the task would read on the board as another escalation.
         if from == crate::pipeline::BLOCKED {
             self.front.escalated = false;
+        }
+        // `apply_loop_budget` records the limit before the move to `blocked`,
+        // so only a move elsewhere, or out of `blocked`, ends it.
+        if stage != crate::pipeline::BLOCKED || from == crate::pipeline::BLOCKED {
+            self.front.loop_spent = None;
         }
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;

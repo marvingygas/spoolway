@@ -12667,6 +12667,7 @@ mod tests {
             blocked_from: None,
             parked_from: None,
             escalated: false,
+            loop_spent: None,
             parked_by_stop: false,
             person_resumed: false,
             resume: None,
@@ -36721,6 +36722,70 @@ mod tests {
         );
         assert!(prompt.contains("demo · handover.log"), "{prompt}");
         assert!(!prompt.contains("failed this task back"), "{prompt}");
+    }
+
+    /// A fail a `loop:` limit turned aside is told to the unblocker as one
+    /// sentence: the step that failed, the step whose limit was reached, and
+    /// that this is an escalation. The two differ here — `handover` failed
+    /// and `implement`, its fixer, had used its rounds — and the brief must
+    /// not name the fixer as the step that failed, nor offer the old choice
+    /// of two causes. It would fail on the old wording, which says `handover`
+    /// "stopped the task here: it failed, or the step it routes to has spent".
+    #[test]
+    fn a_command_failing_into_a_spent_fixer_is_briefed_as_an_escalation() {
+        let (repo, _root_guard) = fixture("prompt-blocked-loop-spent-command");
+        let pipelines = Pipelines::builtin();
+        let pipeline = pipelines.get("default").unwrap();
+        let step = pipeline.step("blocked").unwrap();
+
+        let mut task = reload(&add_task(&repo, "demo", "handover"));
+        task.front.arrived_from = Some("document".to_string());
+        task.front.loop_spent = Some(crate::task::LoopSpent {
+            failed: "handover".into(),
+            step: "implement".into(),
+            limit: 2,
+        });
+        let prompt = sent(&repo, &task, pipeline, step);
+        assert!(
+            prompt.contains(
+                "`handover` failed, and `implement` has had its `loop: 2` rounds. This is \
+                 escalated to you. Its last run's whole output is at"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains("demo · handover.log"), "{prompt}");
+        assert!(!prompt.contains("stopped the task here"), "{prompt}");
+    }
+
+    /// The same sentence for an agent step's `--fail`, which has no command
+    /// log: it points at the `## Handoff` the step wrote instead. The failing
+    /// step and the step over its limit are different again, so the sentence
+    /// has to name each. It would fail on the old wording, which says only
+    /// that `review` "is where this task stopped".
+    #[test]
+    fn an_agent_failing_into_a_spent_fixer_is_briefed_as_an_escalation() {
+        let (repo, _root_guard) = fixture("prompt-blocked-loop-spent-agent");
+        let pipelines = Pipelines::builtin();
+        let pipeline = pipelines.get("default").unwrap();
+        let step = pipeline.step("blocked").unwrap();
+
+        let mut task = reload(&add_task(&repo, "demo", "review"));
+        task.front.arrived_from = Some("review".to_string());
+        task.front.loop_spent = Some(crate::task::LoopSpent {
+            failed: "review".into(),
+            step: "implement".into(),
+            limit: 2,
+        });
+        let prompt = sent(&repo, &task, pipeline, step);
+        assert!(
+            prompt.contains(
+                "`review` failed, and `implement` has had its `loop: 2` rounds. This is \
+                 escalated to you. Its findings are in"
+            ),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`## Handoff`"), "{prompt}");
+        assert!(!prompt.contains("is where this task stopped"), "{prompt}");
     }
 
     /// A command with no `on_fail` of its own fails to `blocked`, so its fail

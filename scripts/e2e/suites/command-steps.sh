@@ -390,7 +390,7 @@ counter "the round the loop bounds is what actually stopped it, not a guess" \
 # aside, and it is `gate`'s next failure that finds its route leading back to
 # a step past its limit.
 has "and it was gate's own loop: 1 that turned the second failure aside" \
-  "\`gate\` may not send this to \`e2e\` — its route leads back to \`gate\`, which is past its \`loop: 1\`" \
+  "\`gate\` failed, and its route leads back to \`gate\`, which is past its \`loop: 1\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated.md
 
 # The same shape with `gate`'s own `loop: 2` rather than `1` — every shipped
@@ -441,7 +441,7 @@ fi
 counter "and the counter agrees: two laps banked, not one" \
   rounds "gate->e2e" 2 $SPOOLWAY_PROJECT_HOME/queue/gated-twice.md
 has "and it was gate's own loop: 2 that turned the third failure aside" \
-  "\`gate\` may not send this to \`e2e\` — its route leads back to \`gate\`, which is past its \`loop: 2\`" \
+  "\`gate\` failed, and its route leads back to \`gate\`, which is past its \`loop: 2\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-twice.md
 
 # ------------------------------------------ a check that fails twice and then passes
@@ -490,7 +490,7 @@ $(arrivals $SPOOLWAY_PROJECT_HOME/archive/flaky.md check) time(s), wanted 3)"
 fi
 lacks "and no unblocker was started" "→ \`blocked\`" \
   $SPOOLWAY_PROJECT_HOME/archive/flaky.md
-lacks "and nothing was turned aside for a loop limit" "may not send this" \
+lacks "and nothing was turned aside for a loop limit" "carrying on to" \
   $SPOOLWAY_PROJECT_HOME/archive/flaky.md
 
 forget gated gated-twice

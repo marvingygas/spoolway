@@ -1293,21 +1293,47 @@ pub fn apply_loop_budget(
         return destination;
     };
     let exit = &refusal.exit;
-    let sentence = match refusal.cause {
-        // The move it is not making, counted the way a reader counts: the
-        // budget is spent, so the one being refused is the next arrival
-        // after it.
-        Cause::Spent { limit, count } => format!(
+    let step = &refusal.step;
+    let limit = match refusal.cause {
+        Cause::Spent { limit, .. } | Cause::Over { limit } => limit,
+    };
+    let sentence = match (kind, refusal.cause) {
+        // A fail names the step that failed and the limit it reached, which
+        // the unblocker's brief repeats from `Frontmatter::loop_spent`. The
+        // round is counted the way a reader counts: the budget is spent, so
+        // the one being refused is the next arrival after it.
+        (Move::Fail { .. }, Cause::Spent { count, .. }) if current == step => format!(
+            "`{current}` failed on its {} round — `{step}` has `loop: {limit}`; carrying on \
+             to `{exit}`",
+            ordinal(count + 1)
+        ),
+        (Move::Fail { .. }, Cause::Spent { .. }) => format!(
+            "`{current}` failed, and `{step}` has had its `loop: {limit}` rounds; carrying on \
+             to `{exit}`"
+        ),
+        (Move::Fail { .. }, Cause::Over { .. }) => format!(
+            "`{current}` failed, and its route leads back to `{step}`, which is past its \
+             `loop: {limit}`; carrying on to `{exit}`"
+        ),
+        // No round failed: the lane never ran, so there is no failed step to
+        // name and nothing for the brief to record.
+        (Move::Start, Cause::Spent { count, .. }) => format!(
             "`{current}` may not send this to `{destination}` a {} time — `{destination}` \
              has `loop: {limit}`; carrying on to `{exit}`",
             ordinal(count + 1)
         ),
-        Cause::Over { limit } => format!(
+        (Move::Start, Cause::Over { .. }) => format!(
             "`{current}` may not send this to `{destination}` — its route leads back to \
-             `{step}`, which is past its `loop: {limit}`; carrying on to `{exit}`",
-            step = refusal.step
+             `{step}`, which is past its `loop: {limit}`; carrying on to `{exit}`"
         ),
     };
+    if matches!(kind, Move::Fail { .. }) {
+        task.front.loop_spent = Some(crate::task::LoopSpent {
+            failed: current.to_string(),
+            step: step.clone(),
+            limit,
+        });
+    }
     task.log_status(&sentence);
     spent.push(loop_spent_problem(task.id(), &refusal.step, exit, sentence));
     refusal.exit
@@ -8446,8 +8472,8 @@ mod tests {
         let log = task.section("## Status Log").unwrap_or_default();
         assert!(
             log.contains(
-                "`review` may not send this to `implement` a 3rd time — `implement` has \
-                 `loop: 2`; carrying on to `blocked`"
+                "`review` failed, and `implement` has had its `loop: 2` rounds; carrying on \
+                 to `blocked`"
             ),
             "{log}"
         );
@@ -8646,8 +8672,8 @@ mod tests {
         );
         assert!(
             task.section("## Status Log").unwrap_or_default().contains(
-                "`work` may not send this to `retry` a 2nd time — `retry` has `loop: 1`; \
-                 carrying on to `blocked`"
+                "`work` failed, and `retry` has had its `loop: 1` rounds; carrying on to \
+                 `blocked`"
             ),
             "the move it refused, and what carried it on, have to travel with it"
         );
@@ -8731,8 +8757,8 @@ mod tests {
         assert_eq!(task.front.blocked_from.as_deref(), Some("review"));
         assert!(
             task.section("## Status Log").unwrap_or_default().contains(
-                "`review` may not send this to `fix` — its route leads back to `review`, \
-                 which is past its `loop: 2`; carrying on to `blocked`"
+                "`review` failed, and its route leads back to `review`, which is past its \
+                 `loop: 2`; carrying on to `blocked`"
             ),
             "{}",
             task.body
@@ -12429,6 +12455,53 @@ mod tests {
         assert_eq!(task.front.blocked_from, None);
     }
 
+    /// A fail a limit turns aside leaves the failed step and the limit it
+    /// reached on the task, for the unblocker's brief; a failed start, where
+    /// no round failed, leaves nothing; and the record ends with the stop.
+    /// It would fail before this change, which kept no such record.
+    #[test]
+    fn a_fail_turned_aside_records_the_step_and_its_limit_until_it_moves_on() {
+        let pipeline = walk_past_pipeline("");
+        let (repo, _root_guard) = fixture("route-loop-spent-record");
+        add(&repo, "demo", &[]);
+        let mut task = queued(&repo, "demo");
+        task.set_stage("work", None);
+        task.front.arrivals.insert("after".into(), 1);
+        let mut spent = Vec::new();
+
+        apply_loop_budget(
+            &pipeline,
+            &mut task,
+            "work",
+            "after".into(),
+            Move::Start,
+            &mut spent,
+        );
+        assert_eq!(task.front.loop_spent, None, "no round failed");
+
+        apply_loop_budget(
+            &pipeline,
+            &mut task,
+            "work",
+            "after".into(),
+            Move::Fail { walked: &[] },
+            &mut spent,
+        );
+        assert_eq!(
+            task.front.loop_spent,
+            Some(crate::task::LoopSpent {
+                failed: "work".into(),
+                step: "after".into(),
+                limit: 1,
+            })
+        );
+
+        task.set_stage(crate::pipeline::BLOCKED, None);
+        assert!(task.front.loop_spent.is_some(), "the stop it describes");
+        task.set_stage("work", None);
+        assert_eq!(task.front.loop_spent, None, "spent when the task leaves");
+    }
+
     /// A fail onto a step that has used its `loop:` budget goes to its loop
     /// exit, and says so as a `route.loop-spent` problem naming the task, the
     /// spent step and where the task went. A move with budget left adds none.
@@ -12461,7 +12534,7 @@ mod tests {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         assert_eq!(fields, ["task=demo", "step=after", "to=blocked"], "{line}");
-        assert!(spent[0].contains("`work` may not send this to `after` a 2nd time"));
+        assert!(spent[0].contains("`work` failed, and `after` has had its `loop: 1` rounds"));
 
         let mut fresh = task.clone();
         fresh.front.arrivals.clear();
