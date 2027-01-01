@@ -608,8 +608,8 @@ fn arrived_by_fail<'a>(task: &Task, pipeline: &'a Pipeline, step: &Step) -> Opti
 fn failed_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     // On `blocked` the route cannot say what the exit code was: a command
     // with no `on_fail` of its own fails to `blocked`, but it may as well have
-    // passed into a step whose `loop:` is spent. Only [`stopped_command`]
-    // words that both ways.
+    // failed back towards a step whose `loop:` is spent. Only
+    // [`stopped_command`] words that both ways.
     if step.id == crate::pipeline::BLOCKED {
         return stopped_command(repo, task, pipeline, step);
     }
@@ -633,8 +633,8 @@ fn failed_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) ->
 /// The paragraph the `blocked` lane gets when the task arrived from a command
 /// step. Whatever that command's routes are, the sentence cannot say how it
 /// ended: a gate that failed back to an agent step whose `loop:` is spent is
-/// redirected to `blocked`, a pass into such a step is too, and a command with
-/// no `on_fail` fails there directly. [`arrived_by_fail`] reads the route
+/// redirected to `blocked`, and a command with no `on_fail` fails there
+/// directly. [`arrived_by_fail`] reads the route
 /// alone and cannot tell these apart, and the exit code is gone by now, so the
 /// sentence names both outcomes and points at the entry that says which.
 fn stopped_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {

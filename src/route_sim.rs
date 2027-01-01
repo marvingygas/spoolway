@@ -552,7 +552,8 @@ mod tests {
 
     /// The moves the dispatcher makes on a task sitting on `current` that no
     /// lane reported, each with the destination it proposes before the
-    /// `loop:` check, and the [`crate::commands::Move`] it is checked as.
+    /// `loop:` check, and the [`crate::commands::Move`] it is checked as, or
+    /// `None` for a move that is never checked.
     /// `on_pass` is where a walk-past goes, and a pass is never turned aside;
     /// `on_fail`, or `blocked` when there is none, is where a command step's
     /// own failed start or a busy pane that never cleared goes. An agent
@@ -561,20 +562,20 @@ mod tests {
     fn dispatcher_moves(
         pipeline: &Pipeline,
         current: &str,
-    ) -> Vec<(&'static str, String, crate::commands::Move)> {
+    ) -> Vec<(&'static str, String, Option<crate::commands::Move<'static>>)> {
         let Some(step) = pipeline.step(current) else {
             return Vec::new();
         };
         let mut moves = Vec::new();
         if let Some(on_pass) = &step.on_pass {
-            moves.push(("walk-past", on_pass.clone(), crate::commands::Move::Pass));
+            moves.push(("walk-past", on_pass.clone(), None));
         }
         moves.push((
             "launch failure",
             step.on_fail
                 .clone()
                 .unwrap_or_else(|| crate::pipeline::BLOCKED.to_string()),
-            crate::commands::Move::Start,
+            Some(crate::commands::Move::Start),
         ));
         moves
     }
@@ -588,19 +589,22 @@ mod tests {
         current: &str,
         label: &str,
         proposed: String,
-        kind: crate::commands::Move,
+        kind: Option<crate::commands::Move<'_>>,
         path: &mut Vec<String>,
     ) -> Result<(Task, String), String> {
         let mut branch = task.clone();
         let arrivals_before = branch.front.arrivals.clone();
-        let destination = crate::commands::apply_loop_budget(
-            ctx.pipeline,
-            &mut branch,
-            current,
-            proposed,
-            kind,
-            &mut Vec::new(),
-        );
+        let destination = match kind {
+            Some(kind) => crate::commands::apply_loop_budget(
+                ctx.pipeline,
+                &mut branch,
+                current,
+                proposed,
+                kind,
+                &mut Vec::new(),
+            ),
+            None => proposed,
+        };
         branch.set_stage(&destination, None);
         path.push(format!("{current} --{label}--> {destination}"));
 

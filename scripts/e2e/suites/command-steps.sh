@@ -2018,9 +2018,9 @@ counter "three laps were handed back to the gate, not a fourth" \
 # The shape of "a gate that never turns green" above, with nobody at the board:
 # `gate` fails back to the agent step `e2e` (`on_fail`), and its `loop: 1`
 # sends the task to `blocked` from `gate`, whose second failure finds its route
-# leading back to a step past its limit. The unblocker's pass is carried past
-# `e2e` onto `gate` again. The bound has to count the landing, not the step
-# stopped at, and keep the count across `e2e`.
+# leading back to a step past its limit. `gate` is a command step, so the
+# unblocker's pass hands the task straight back to `gate` rather than carrying
+# it past. The bound has to count those laps on `gate` itself.
 forget redgate
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 {

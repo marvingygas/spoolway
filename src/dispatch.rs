@@ -2513,19 +2513,9 @@ impl<'a> Dispatcher<'a> {
                     }
                     FallThrough::Stuck => continue 'tasks,
                     FallThrough::To { destination, why } => {
-                        // The walk-past lands on `destination`, so it is that
-                        // step's `loop:` it spends, not the skipped step's.
-                        let destination = crate::commands::apply_loop_budget(
-                            &pipeline,
-                            &mut tasks[index],
-                            &this_step.id,
-                            destination,
-                            crate::commands::Move::Pass,
-                            &mut report.problems,
-                        );
-                        if destination == crate::pipeline::BLOCKED {
-                            crate::commands::set_blocked_from(&mut tasks[index], &this_step.id);
-                        }
+                        // A walk-past is a pass: it lands on `destination`
+                        // whatever that step's `loop:`, and `set_stage`
+                        // counts the arrival.
                         report.actions.push(format!(
                             "{}: `{}` does not run for this task ({why}) — moving to \
                              `{destination}`",
@@ -2788,19 +2778,25 @@ impl<'a> Dispatcher<'a> {
                     // back to the step behind it — so that move is bound by
                     // this step's own `loop:` exactly as an agent's report
                     // would be, or a gate that never turns green never stops.
+                    //
+                    // A command's exit 0 is a pass, and a pass is never
+                    // turned aside, so only a failure asks.
                     let kind = match (launch_failed, outcome) {
-                        (true, _) => crate::commands::Move::Start,
-                        (false, crate::pipeline::Outcome::Pass) => crate::commands::Move::Pass,
-                        (false, _) => crate::commands::Move::Fail,
+                        (true, _) => Some(crate::commands::Move::Start),
+                        (false, crate::pipeline::Outcome::Pass) => None,
+                        (false, _) => Some(crate::commands::Move::Fail { walked: &to_bank }),
                     };
-                    let destination = crate::commands::apply_loop_budget(
-                        &pipeline,
-                        &mut tasks[index],
-                        &step.id,
-                        destination,
-                        kind,
-                        &mut report.problems,
-                    );
+                    let destination = match kind {
+                        Some(kind) => crate::commands::apply_loop_budget(
+                            &pipeline,
+                            &mut tasks[index],
+                            &step.id,
+                            destination,
+                            kind,
+                            &mut report.problems,
+                        ),
+                        None => destination,
+                    };
 
                     // Banked once the destination is final: a spent `loop:`
                     // above can turn an `on_fail` into `blocked`, and the
@@ -3363,20 +3359,7 @@ impl<'a> Dispatcher<'a> {
                 let landing =
                     land_past_hidden(pipeline, task, pipeline.entry().to_string(), dependents);
                 let walked_past = landing.note();
-                let mut next = landing.destination;
-                if walked_past.is_some() {
-                    next = crate::commands::apply_loop_budget(
-                        pipeline,
-                        task,
-                        crate::pipeline::QUEUED,
-                        next,
-                        crate::commands::Move::Pass,
-                        &mut report.problems,
-                    );
-                    if next == crate::pipeline::BLOCKED {
-                        crate::commands::set_blocked_from(task, crate::pipeline::QUEUED);
-                    }
-                }
+                let next = landing.destination;
                 // The same two shapes the Command arm routes into, and
                 // for the same reason: only a step that runs an agent
                 // has to queue for a slot. Everything else is a stage
@@ -14569,6 +14552,11 @@ mod tests {
             "the task kept lapping a cycle bounded only on a skipped step: {:?}",
             task.front.arrivals
         );
+        // `a` allows two arrivals, so the third failure is the one turned
+        // aside: the same count as an agent `b` in this shape, which the
+        // report road pins in `a_fail_into_a_skipped_step_escalates_on_its_third_round`.
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("`b` exited 1").count(), 3, "{log}");
     }
 
     /// A walked-past `loop:` arrival is counted when the lane actually starts,
@@ -36680,11 +36668,11 @@ mod tests {
         );
     }
 
-    /// A pass that left the task on `blocked` because the next step had spent
-    /// its `loop:` is where the `Some(_)` arm lands.
+    /// A pass that left the task on `blocked` because its worktree could not
+    /// be committed is where the `Some(_)` arm lands.
     #[test]
-    fn a_pass_stopped_by_a_spent_loop_says_where_the_task_stopped() {
-        let (repo, _root_guard) = fixture("prompt-blocked-spent-loop-pass");
+    fn a_pass_held_by_an_uncommittable_worktree_says_where_the_task_stopped() {
+        let (repo, _root_guard) = fixture("prompt-blocked-uncommitted-pass");
         let pipelines = Pipelines::builtin();
         let pipeline = pipelines.get("default").unwrap();
         let step = pipeline.step("blocked").unwrap();

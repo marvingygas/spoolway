@@ -6868,7 +6868,9 @@ fn rows_on(
                             .on_fail
                             .clone()
                             .unwrap_or_else(|| crate::pipeline::BLOCKED.to_string());
-                        let to = landed(pipeline, task, to, dependents);
+                        let landing =
+                            crate::dispatch::land_past_hidden(pipeline, task, to, dependents);
+                        let walked = crate::commands::walked_past_budgets(pipeline, &landing);
                         // The dispatcher turns a fail aside to `blocked`
                         // when its destination's `loop:` is spent or its
                         // route leads back to a step past its own. A pass
@@ -6877,8 +6879,8 @@ fn rows_on(
                         let to = crate::commands::budgeted_destination(
                             pipeline,
                             task,
-                            to,
-                            crate::commands::Move::Fail,
+                            landing.destination,
+                            crate::commands::Move::Fail { walked: &walked },
                         );
                         format!("→ {to}")
                     }
@@ -16209,6 +16211,43 @@ mod tests {
         let rows = rows(&repo, &pipelines).unwrap();
         let row = rows.iter().find(|r| r.id == "login").unwrap();
         assert!(row.next.ends_with("→ implement"), "{}", row.next);
+    }
+
+    /// A failed command whose `on_fail` step is not spent, but whose route
+    /// leads back to a step past its `loop:`, is drawn going to `blocked`, as
+    /// the dispatcher sends it.
+    #[test]
+    fn a_failed_command_row_follows_a_route_back_to_a_step_over_its_loop() {
+        let (repo, _root_guard) = fixture("row-failed-command-over-loop");
+        let mut pipelines = Pipelines::builtin();
+        let default = pipelines.pipelines.get_mut("default").unwrap();
+        default
+            .steps
+            .iter_mut()
+            .find(|s| s.id == "handover")
+            .unwrap()
+            .on_fail = Some("review".into());
+        add_to(&repo, "login", &[], Some("handover"), Some("login"));
+        let mut task = repo.task("login").unwrap();
+        // `review` has no `loop:`, so it is not spent, but it fails back to
+        // `implement`, which carries `loop: 2` and has had three arrivals.
+        task.front.arrivals.insert("implement".into(), 3);
+        task.save().unwrap();
+        let runs = crate::command_step::Runs::new(&repo.commands_dir());
+        let key = crate::command_step::Runs::key("handover", "login");
+        runs.start(&key, "exit 1", &repo.root, &BTreeMap::new())
+            .unwrap();
+        let started = Instant::now();
+        while !matches!(runs.state(&key), crate::command_step::RunState::Exited(1)) {
+            assert!(started.elapsed() < Duration::from_secs(10), "never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let rows = rows(&repo, &pipelines).unwrap();
+        let row = rows.iter().find(|r| r.id == "login").unwrap();
+        assert!(row.next.ends_with("→ blocked"), "{}", row.next);
+
+        runs.stop(&key);
     }
 
     /// An `r` the dispatcher's copy refuses after the row was read — it

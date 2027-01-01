@@ -506,8 +506,9 @@ pub struct Step {
     pub on_fail: Option<String>,
 
     /// Most times this step may arrive with a task — by any route in,
-    /// counting the first — before the next arrival is escalated instead of
-    /// landing here again.
+    /// counting the first — before a fail that would send the task here again
+    /// is escalated instead. A pass is never turned aside, so the arrival
+    /// that follows a pass can go past the limit.
     ///
     /// An arrival is a lap, not a conversation. Counting conversations charged
     /// for the expensive event, a cold start, but a loop that keeps its session
@@ -1068,8 +1069,9 @@ impl Step {
         self.prompt.as_deref().unwrap_or(&self.id)
     }
 
-    /// How many times a task may arrive here, by any route, before the next
-    /// arrival escalates instead — or `None` if this step is unbounded.
+    /// How many times a task may arrive here, by any route, before a fail that
+    /// would send it here again escalates instead — or `None` if this step is
+    /// unbounded. A pass still lands here once the limit is used.
     /// Counted against [`crate::task::Task::rounds_at`] for this step's own
     /// id, which is where `set_stage` banks an arrival the moment it is made
     /// — the same count the board draws as `↻`.
@@ -2034,8 +2036,11 @@ impl Pipeline {
     /// the bill.
     ///
     /// A cycle terminates if any one of its steps carries a `loop:` of its
-    /// own: an arrival there past the limit escalates to [`Step::loop_exit`],
-    /// which is `blocked` and so leaves every cycle there is. So the check is
+    /// own. A pass still lands on that step past the limit, but every cycle
+    /// holds an `on_fail:` route (see [`Pipeline::check_pass_only_loops`]), and
+    /// a fail that would lead back to a step past its limit escalates to
+    /// [`Step::loop_exit`], which is `blocked` and so leaves every cycle there
+    /// is. So the check is
     /// not "enumerate the cycles", which is exponential, but the same
     /// statement inside out: drop every edge that arrives at a bounded step
     /// from the graph, and what is left must be acyclic.
@@ -2056,11 +2061,11 @@ impl Pipeline {
         let mut path: Vec<&str> = Vec::new();
 
         // An edge into a bounded step is not walked at all: once `next` has
-        // taken its own limit of arrivals, the one after escalates to
-        // `blocked` instead of landing there again — so the edge cannot be
-        // what holds a loop open, and `next` is never reached by way of it a
-        // second time. Colouring it would mark a step visited on a route
-        // nothing takes past its limit.
+        // taken its own limit of arrivals, a pass may still land there, but
+        // the next fail on the cycle finds `next` past its limit and
+        // escalates to `blocked` — so the edge cannot be what holds a loop
+        // open. Colouring it would mark a step visited on a route nothing
+        // takes past its limit.
         //
         // `blocked` is walked like any other destination, and harmlessly: it
         // has no [`Pipeline::destinations`] of its own, so the walk turns
@@ -2078,8 +2083,8 @@ impl Pipeline {
             {
                 bail!(
                     "steps {} form a loop nothing bounds — no step along it carries a `loop:`, \
-                     so a task could go round it forever. give one of them a `loop: <n>`: the \
-                     arrival past it parks on `blocked`.",
+                     so a task could go round it forever. give one of them a `loop: <n>`: a \
+                     fail past it parks on `blocked`.",
                     cycle
                         .iter()
                         .map(|id| format!("`{id}`"))

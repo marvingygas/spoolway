@@ -61,9 +61,10 @@ pub struct LastReport {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub at_ms: i64,
     /// Whether this report left the task on `blocked`, whatever the lane
-    /// said: a `--block` does, and so does a pass or fail whose next step has
-    /// spent its `loop:`, a `--fail` from a step that declares no `on_fail`,
-    /// or a pass whose worktree could not be committed. The
+    /// said: a `--block` does, and so does a fail whose next step has spent
+    /// its `loop:` or whose route leads back to a step past its own, a
+    /// `--fail` from a step that declares no `on_fail`, or a pass whose
+    /// worktree could not be committed. The
     /// outcome alone cannot say so — it stays `pass` or `fail`, which is what
     /// the pass rate reads — so `spoolway eval` counts blocks from this.
     ///
