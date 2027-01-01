@@ -1994,8 +1994,8 @@ impl Pipeline {
     ///
     /// A `loop:` limit is meant to be spent by fails: it is the point where a
     /// failing round is handed to the unblocker. A cycle no `on_fail:` runs
-    /// along has no fail to spend it, so a task could go round it by passing
-    /// alone and the limit would never be what escalates it. This runs before
+    /// along has no fail to spend it, so whatever limit it carries could only
+    /// ever be spent by passes. This runs before
     /// [`Pipeline::check_bounded_loops`], so such a cycle is named for what is
     /// wrong with it rather than told to take a `loop:` it would still be
     /// refused with.
@@ -4701,9 +4701,9 @@ mod tests {
     /// `build` was the shape that refusal existed for. A spent budget parks on
     /// `blocked` now, which leaves every cycle from wherever it is spent, so
     /// a file of that shape, with the route back an `on_fail:`, is a bounded
-    /// loop the check accepts — the bound living on `build`, the step the cycle's edge arrives at, rather than on
-    /// `fix`, the step that sends it. One route of the cycle is an `on_fail:`,
-    /// because a cycle of passes alone is refused however it is bounded.
+    /// loop the check accepts: the bound lives on `build`, the step the
+    /// cycle's edge arrives at, rather than on `fix`, the step that sends it.
+    /// A cycle of passes alone would be refused however it is bounded.
     #[test]
     fn a_bounded_route_breaks_its_cycle_wherever_the_bound_sits() {
         parse(

@@ -1807,8 +1807,6 @@ forget ledgered
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 
 # ---------------------------------------------------- a process left behind
-# `pipeline check` is not run on these two pipelines.
-#
 # A blocking step whose line backgrounds a process and returns: the step passes
 # at once, its exit is routed and its run files are forgotten, and the process
 # is still running in the task's worktree. Cleanup has to find it without those
