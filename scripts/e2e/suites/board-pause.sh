@@ -1403,6 +1403,46 @@ else
   bad "the cursor reaches the fold group's first row"
 fi
 
+# ------------- a stale save of a started task keeps its step, run and lane
+#
+# A person's editor saves back the copy of a task it opened before the
+# dispatcher started it. The dispatcher has to keep the running lane, the step
+# and the run, and not start the step a second time on a worktree it would
+# then take for a borrowed one. The copy is taken before any dispatcher runs,
+# so it is what an editor opened, not the started file with keys cut out.
+# Run on a plain dispatcher with the board stopped, and the board comes back
+# for the section after it, which stops it again.
+_front_of() { sed -n "s/^$2: *//p" "$SPOOLWAY_PROJECT_HOME/queue/$1.md" | head -1; }
+_put_back() { grep -q 'they were put back' "$SPOOLWAY_PROJECT_HOME/queue/$1.md"; }
+board_stop
+STALE_FILE="$SPOOLWAY_PROJECT_HOME/queue/stale-save.md"
+queue_hang stale-save
+cp "$STALE_FILE" "$LIVE/stale-save.before-start.md"
+dispatcher_start
+stage_reaches "a task with a hanging lane starts" stale-save implement 30
+STALE_RUN=$(_front_of stale-save run)
+STALE_FROM=$(_front_of stale-save starts_from)
+if [ -n "$STALE_RUN" ]; then ok "the started task has a run"
+else bad "the started task has a run"; fi
+cp "$LIVE/stale-save.before-start.md" "$STALE_FILE"
+if poll_until 30 _put_back stale-save; then
+  ok "the dispatcher says it put the records back"
+else bad "the dispatcher says it put the records back"; fi
+if [ "$(stage_of stale-save)" = implement ]; then
+  ok "a stale save back to queued leaves the task on its step"
+else bad "a stale save back to queued leaves the task on its step (at \`$(stage_of stale-save)\`)"; fi
+if [ "$(_front_of stale-save run)" = "$STALE_RUN" ]; then
+  ok "and keeps the run it had"
+else bad "and keeps the run it had (now \`$(_front_of stale-save run)\`)"; fi
+if [ "$(_front_of stale-save starts_from)" = "$STALE_FROM" ]; then
+  ok "and the branch its cut started from"
+else bad "and the branch its cut started from (now \`$(_front_of stale-save starts_from)\`)"; fi
+if [ "$(_front_of stale-save borrowed)" != true ]; then
+  ok "and does not take spoolway's own worktree for a borrowed one"
+else bad "and does not take spoolway's own worktree for a borrowed one"; fi
+dispatcher_stop
+board_start
+
 # ------------------------------ `k` skips a failed hook, behind its panel
 # A task held on `hook_failed` by its `done` hook offers `[k] skip hook`, and
 # `k` opens a panel rather than skipping: `esc` there leaves the task held,

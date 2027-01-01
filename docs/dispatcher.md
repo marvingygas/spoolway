@@ -219,8 +219,12 @@ archive. With sharing off, the dispatcher never publishes.
 The publish runs on a thread of its own, so a slow mount or a slow `git push` never holds up a
 pass. A publish that is still running when the next interval comes is not joined by a second one.
 
-When the dispatcher stops, it waits up to 30 seconds for a publish that is still running, so the
-last publish of a run is not cut off. A publish that has not finished by then is left behind.
+When the dispatcher stops, it publishes once more if the ledger or the finished task files changed
+since the last publish started. This covers the empty-queue stop, the ctrl-c stop and the spend
+ceiling stop, so a run shorter than `publish_every` still reaches the team's share. With sharing
+off, or with nothing new, the stop publishes nothing. The stop waits up to 30 seconds for a publish
+that is still running, including this last one, so the last publish of a run is not cut off. A
+publish that has not finished by then is left behind.
 
 A failed publish does not stop or slow the dispatcher. The dispatcher tries again at the next
 interval, and not on every pass, so an unreachable folder is asked once per interval. Each publish
@@ -920,6 +924,26 @@ A refusal shows in a popup titled `open task`. The popup holds the whole error, 
 and closes with `enter` alone. It appears on the board and on the queue screen's tasks and routines
 panes, and the text is the same on each. The board keeps redrawing
 and the dispatcher keeps running while the popup is open.
+
+### Saving an old copy of a started task
+
+An editor may save a copy of a task file that it opened before the task started. That copy says
+`stage: queued` and has none of the keys the start wrote.
+
+When such a save lands while the task's lane is running, the dispatcher puts the task back on the
+lane's step and writes the start's keys back into the file. The lane keeps running and the step
+does not start again. The text you saved stays as you saved it.
+
+| Put back | Keys |
+|---|---|
+| The run and its checkout | `run`, `base_commit`, `worktree_path`, `branch`, `base`, `borrowed`, `starts_from` |
+| The lane's pane | `workspace_id`, `pane_id`, `tab_id`, `spare_pane`, `launched_at` |
+| The counters | `steps`, `rounds`, `arrivals`, `arrived_from`, `attempts`, `unblock_laps` |
+
+The dispatcher adds one line to the task's Status Log, ending `they were put back`.
+
+A save that lands while a command step runs, or in the gap between two steps after a lane has
+finished, is not put back. The task starts again from its first step.
 
 ### Resume picker
 

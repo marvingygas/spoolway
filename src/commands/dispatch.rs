@@ -404,8 +404,8 @@ fn run_dispatch(
     // What the multiplexer was last asked, carried across the dispatchers
     // built one per pass — see `crate::dispatch::PassMemory`.
     let mut pass_memory = crate::dispatch::PassMemory::default();
-    // Publishes this host's CSV and finished task files for the team every `[shared] publish_every`;
-    // see `crate::dispatch::PublishTimer`. A failure is written to the
+    // Publishes this host's CSV and finished task files for the team every
+    // `[shared] publish_every` and once more as the run stops; see `crate::dispatch::PublishTimer`. A failure is written to the
     // publish record for `spoolway doctor` and never stops the run.
     let mut publish_timer = crate::dispatch::PublishTimer::default();
     // The start sweep trimmed the problem log once for this process; a run
@@ -560,6 +560,9 @@ fn run_dispatch(
         // picks them up from exactly there.
         if let Some(ceiling) = spent_out {
             stop(&live, &live_pipelines, mux.as_ref())?;
+            publish_timer.finish(&live, |repo| {
+                let _ = crate::publish::publish_recorded(&repo);
+            });
             // The screen shows stderr as the reason its dispatcher stopped,
             // and prints nothing of stdout at all.
             if args.screen {
@@ -584,6 +587,9 @@ fn run_dispatch(
         // in the handler, which may do nothing but set the flag.
         if crate::platform::stop::asked() {
             stop(&live, &live_pipelines, mux.as_ref())?;
+            publish_timer.finish(&live, |repo| {
+                let _ = crate::publish::publish_recorded(&repo);
+            });
             if let Some(line) = ctrl_c_line(args.screen) {
                 crate::problem_log::append(repo, &line);
             }
@@ -601,6 +607,9 @@ fn run_dispatch(
                 // on the queue read before the loop.
                 if idle_may_end(repo) && !args.screen {
                     stop(&live, &live_pipelines, mux.as_ref())?;
+                    publish_timer.finish(&live, |repo| {
+                        let _ = crate::publish::publish_recorded(&repo);
+                    });
                     crate::problem_log::append(
                         repo,
                         &stop_line("stopped on an empty queue", "every task is done"),
@@ -1880,10 +1889,10 @@ fn close_unfetched_bases(repo: &Repo) {
 
 /// Settle the books on what the run was holding.
 ///
-/// Both ways a dispatcher ends come through here — the queue emptying, and a
-/// person asking it to stop — because they leave the same things behind and
-/// differ only in how much of it there is. Nothing is torn down either way:
-/// see [`crate::dispatch::Dispatcher::sweep_on_stop`].
+/// Every way a dispatcher ends on purpose comes through here — the queue
+/// emptying, a person asking it to stop, and a spend ceiling — because they
+/// leave the same things behind and differ only in how much of it there is.
+/// Nothing is torn down in any of them: see [`crate::dispatch::Dispatcher::sweep_on_stop`].
 ///
 /// A settle that fails is reported and not raised: the run is over either
 /// way, and an unbanked lane is something to catch up by hand, not a reason

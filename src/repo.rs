@@ -1700,12 +1700,20 @@ impl Repo {
     /// the branch where the chain finally landed. The walk stops at `base`
     /// when the caller knows it, since nothing merges "into" it further, and
     /// at 16 steps, so a cycle in hand-edited state cannot loop.
+    ///
+    /// Every branch asked about is first checked by
+    /// [`Repo::forget_answer_for_deleted_branch`]: a merge deletes the head
+    /// branch, so a kept "not merged" answer for a branch `origin` no longer
+    /// has is out of date, whichever hop of the walk it is, and whether the
+    /// caller is a retarget or a first cut.
     fn merged_landing(&self, gh: &str, branch: &str, base: Option<&str>) -> Option<String> {
+        self.forget_answer_for_deleted_branch(gh, branch);
         let mut landed = self.pull_request_facts(gh, branch, false)?.merged_into?;
         for _ in 0..16 {
             if base == Some(landed.as_str()) {
                 break;
             }
+            self.forget_answer_for_deleted_branch(gh, &landed);
             match self
                 .pull_request_facts(gh, &landed, false)
                 .and_then(|facts| facts.merged_into)
@@ -1717,6 +1725,59 @@ impl Repo {
         Some(landed)
     }
 
+    /// The key [`Repo::pull_request_facts`] keeps its answer for `branch` under.
+    fn asked_key(&self, gh: &str, branch: &str) -> String {
+        format!("{gh}\0{}\0{branch}", self.root.display())
+    }
+
+    /// Drops the kept answer for `branch` when it says no pull request of it
+    /// merged and `origin` no longer has the branch, so the next ask goes to
+    /// `gh`.
+    ///
+    /// GitHub deletes a pull request's head branch when it merges. An answer
+    /// kept from before the merge still says "open" for up to a minute, and
+    /// a dependent cut from that branch would be left on a branch that is
+    /// gone. `origin` is asked only while such an answer would still be
+    /// served: an older one is asked about again anyway, so the question
+    /// could change nothing. A branch `origin` was seen to have, or could
+    /// not be asked about, is not asked about again for [`ORIGIN_RECHECK`],
+    /// since one step launch reaches this three times and each would be a
+    /// round trip, up to [`REMOTE_ASK_TIMEOUT`] long when `origin` hangs.
+    /// Only `origin` answering that the branch is gone drops the answer.
+    fn forget_answer_for_deleted_branch(&self, gh: &str, branch: &str) {
+        use std::time::Instant;
+        let key = self.asked_key(gh, branch);
+        let serving = asked_pull_requests().lock().ok().is_some_and(|asked| {
+            asked.get(&key).is_some_and(|(answer, at)| {
+                at.elapsed() < PULL_REQUEST_KEPT_FOR
+                    && answer.as_ref().is_some_and(|f| f.merged_into.is_none())
+            })
+        });
+        if !serving {
+            return;
+        }
+        let recent = origin_recently_asked();
+        if let Ok(recent) = recent.lock()
+            && recent
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < ORIGIN_RECHECK)
+        {
+            return;
+        }
+        match self.remote_branch_answer(branch) {
+            Some(false) => {
+                if let Ok(mut asked) = asked_pull_requests().lock() {
+                    asked.remove(&key);
+                }
+            }
+            Some(true) | None => {
+                if let Ok(mut recent) = recent.lock() {
+                    recent.insert(key, Instant::now());
+                }
+            }
+        }
+    }
+
     /// What GitHub knows of the pull requests with `branch` for their head.
     /// `None` when `gh` could not be asked, or when the project has no
     /// `origin` for it to ask about.
@@ -1725,27 +1786,24 @@ impl Repo {
     /// life of the process. So is any listed pull request when `any_is_final`
     /// is set, for a caller that only asks whether one exists. Anything else
     /// is only right until a person opens or merges one, and a dispatcher can
-    /// run for weeks, so it and a failed ask are kept for a minute: the board
-    /// asks on every redraw, and this bounds that to one ask a minute per
-    /// branch.
+    /// run for weeks, so it and a failed ask are kept for a minute, or until
+    /// [`Repo::forget_answer_for_deleted_branch`] finds the branch of an
+    /// unmerged answer gone from `origin`: the board asks on every redraw, and
+    /// this bounds that to one ask a minute per branch.
     fn pull_request_facts(
         &self,
         gh: &str,
         branch: &str,
         any_is_final: bool,
     ) -> Option<PullRequestFacts> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        use std::time::{Duration, Instant};
-        type Asked = HashMap<String, (Option<PullRequestFacts>, Instant)>;
-        static ASKED: OnceLock<Mutex<Asked>> = OnceLock::new();
-        let key = format!("{gh}\0{}\0{branch}", self.root.display());
-        let asked = ASKED.get_or_init(Default::default);
+        use std::time::Instant;
+        let key = self.asked_key(gh, branch);
+        let asked = asked_pull_requests();
         if let Some((answer, at)) = asked.lock().ok()?.get(&key)
             && (answer
                 .as_ref()
                 .is_some_and(|f| f.merged_into.is_some() || (any_is_final && f.any))
-                || at.elapsed() < Duration::from_secs(60))
+                || at.elapsed() < PULL_REQUEST_KEPT_FOR)
         {
             return answer.clone();
         }
@@ -5422,6 +5480,35 @@ struct PullRequestFacts {
     merged_into: Option<String>,
 }
 
+/// The answers [`Repo::pull_request_facts`] keeps, by [`Repo::asked_key`],
+/// with the moment each was given.
+type Asked = std::collections::HashMap<String, (Option<PullRequestFacts>, std::time::Instant)>;
+
+/// How long [`Repo::pull_request_facts`] serves an answer that is not final.
+const PULL_REQUEST_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long [`Repo::forget_answer_for_deleted_branch`] trusts having seen a
+/// branch on `origin`, or having failed to ask. It is short: a merge can
+/// delete the branch any moment, and only the three asks of one step launch,
+/// a moment apart, are to share one round trip.
+const ORIGIN_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When `origin` was last asked about each branch of [`Repo::asked_key`] and
+/// either had it or did not answer. A branch it answered is gone is not kept:
+/// its answer is dropped instead.
+fn origin_recently_asked()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    RECENT.get_or_init(Default::default)
+}
+
+fn asked_pull_requests() -> &'static std::sync::Mutex<Asked> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<Asked>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default)
+}
+
 impl PullRequestFacts {
     fn from_list(list: &[serde_json::Value]) -> Self {
         let state = |pr: &serde_json::Value| pr["state"].as_str().map(str::to_ascii_uppercase);
@@ -7033,6 +7120,135 @@ mod tests {
         assert_eq!(repo.dependency_start("empty").unwrap(), "main");
     }
 
+    /// A dependent already cut from its parent's branch is moved to where the
+    /// parent's pull request merged as soon as that branch is gone from
+    /// `origin`, even when GitHub was asked about the parent a moment before,
+    /// while its pull request was still open. GitHub deletes the head branch
+    /// on merge, so a dependent left on it would open its pull request
+    /// against a branch that no longer exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_dependent_is_moved_off_a_parent_branch_deleted_right_after_its_merge() {
+        let (origin, work, _base_guard) = fixture("merged-parent-quick-merge");
+        let (repo, _home) = discover_registered(&work).unwrap();
+        archive_done(&repo, "a", 2, "starts_from: main\n");
+        git(&work, &["branch", "task/a"]);
+        git(&work, &["push", "-q", "origin", "task/a"]);
+        let merged = work.join("a-merged");
+        let gh = stub_gh(
+            &work,
+            "quick-merge",
+            &format!(
+                "if [ -e '{}' ]; then\n\
+                 echo '[{{\"number\":1,\"state\":\"MERGED\",\"baseRefName\":\"main\"}}]'\n\
+                 else\n\
+                 echo '[{{\"number\":1,\"state\":\"OPEN\",\"baseRefName\":\"main\"}}]'\n\
+                 fi",
+                merged.display()
+            ),
+        );
+        let _gh = crate::platform::GhOverride::new(&gh);
+        let cut = Task::parse(
+            PathBuf::from("cut.md"),
+            "---\nid: cut\nstage: handover\ndepends_on: [a]\n\
+             starts_from: task/a\n---\n## Goal\nok\n",
+        )
+        .unwrap();
+
+        // While the pull request is open and the branch exists, the dependent
+        // stays where it is.
+        assert_eq!(repo.retarget_cut_start(&cut, "task/a", true), None);
+
+        // The pull request merges and GitHub deletes its head branch.
+        std::fs::write(&merged, "").unwrap();
+        git(&origin, &["branch", "-q", "-D", "task/a"]);
+        git(&work, &["branch", "-q", "-D", "task/a"]);
+
+        assert_eq!(
+            repo.retarget_cut_start(&cut, "task/a", true).as_deref(),
+            Some("main")
+        );
+    }
+
+    /// The walk along a chain of merged pull requests drops a kept "open"
+    /// answer for every branch it meets that `origin` no longer has, not only
+    /// for the first. `a` merged into `task/p`, and `p` merged into `main`
+    /// with its head branch deleted, after an ask that found `p` open: the
+    /// landing is `main`, not the deleted `task/p`.
+    #[cfg(unix)]
+    #[test]
+    fn a_landing_walk_passes_a_deleted_branch_kept_as_open() {
+        let (origin, work, _base_guard) = fixture("merged-parent-walk");
+        let (repo, _home) = discover_registered(&work).unwrap();
+        git(&work, &["branch", "task/p"]);
+        git(&work, &["push", "-q", "origin", "task/p"]);
+        let merged = work.join("p-merged");
+        let gh = stub_gh(
+            &work,
+            "walk",
+            &format!(
+                "case \"$4\" in\n\
+                 task/a) echo '[{{\"number\":1,\"state\":\"MERGED\",\"baseRefName\":\"task/p\"}}]';;\n\
+                 *) if [ -e '{}' ]; then\n\
+                 echo '[{{\"number\":2,\"state\":\"MERGED\",\"baseRefName\":\"main\"}}]'\n\
+                 else\n\
+                 echo '[{{\"number\":2,\"state\":\"OPEN\",\"baseRefName\":\"main\"}}]'\n\
+                 fi;;\n\
+                 esac",
+                merged.display()
+            ),
+        );
+
+        assert_eq!(
+            repo.merged_landing(&gh, "task/a", None).as_deref(),
+            Some("task/p")
+        );
+
+        std::fs::write(&merged, "").unwrap();
+        git(&origin, &["branch", "-q", "-D", "task/p"]);
+
+        assert_eq!(
+            repo.merged_landing(&gh, "task/a", None).as_deref(),
+            Some("main")
+        );
+    }
+
+    /// A kept "open" answer is not asked again while the parent's branch is
+    /// still on `origin`, however often the retarget is asked: the check for a
+    /// deleted branch must cost a `git ls-remote`, never a `gh` call.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_open_answer_is_kept_while_the_parent_branch_is_on_origin() {
+        let (_origin, work, _base_guard) = fixture("merged-parent-kept");
+        let (repo, _home) = discover_registered(&work).unwrap();
+        archive_done(&repo, "a", 2, "starts_from: main\n");
+        git(&work, &["branch", "task/a"]);
+        git(&work, &["push", "-q", "origin", "task/a"]);
+        let asked = work.join("gh-asked");
+        let gh = stub_gh(
+            &work,
+            "counting",
+            &format!(
+                "echo asked >> '{}'\n\
+                 echo '[{{\"number\":1,\"state\":\"OPEN\",\"baseRefName\":\"main\"}}]'",
+                asked.display()
+            ),
+        );
+        let _gh = crate::platform::GhOverride::new(&gh);
+        let cut = Task::parse(
+            PathBuf::from("cut.md"),
+            "---\nid: cut\nstage: handover\ndepends_on: [a]\n\
+             starts_from: task/a\n---\n## Goal\nok\n",
+        )
+        .unwrap();
+
+        for _ in 0..5 {
+            assert_eq!(repo.retarget_cut_start(&cut, "task/a", true), None);
+        }
+
+        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1);
+    }
+
     /// In a chain `a -> b -> c` where `b` closes with nothing to hand over,
     /// `c` is cut from where `b` stood, which is `a`'s branch: `a`'s work is
     /// not on `main` yet. It records the chain's base, which is where `a`
@@ -7047,6 +7263,10 @@ mod tests {
         archive_done(&repo, "b", 0, "depends_on: [a]\nstarts_from: main\n");
         archive_done(&repo, "b-uncut", 0, "depends_on: [a]\n");
         let none = stub_gh(&work, "none", "echo '[]'");
+        // `closed_dependency_base` and the retargets below ask the `gh` the
+        // environment names. Held, so a test that stands its own stub in for
+        // it cannot answer for this one.
+        let _gh = crate::platform::GhOverride::new(&none);
 
         assert_eq!(repo.closed_dependency_base("a"), None);
         for id in ["b", "b-uncut"] {

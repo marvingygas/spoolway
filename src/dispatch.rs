@@ -296,6 +296,97 @@ pub struct Report {
     pub moved: bool,
 }
 
+/// The frontmatter a started task's run owns, copied onto the lane's record so
+/// a stale copy of the task file can be put right from it.
+///
+/// A person's editor can save back a copy of the task taken before it started.
+/// That copy says `stage: queued` and carries none of these keys, and the task
+/// file is the only other place they live. Written beside the lane, they
+/// survive it.
+///
+/// Also holds what the cut and the run write that a copy from before the start
+/// lacks: `starts_from` and its given value, which the cut stamps with the
+/// branch it cut from and which a dependent's pull request is opened against;
+/// and the counters `steps`, `rounds`, `arrivals`, `arrived_from`, `attempts`
+/// and `unblock_laps`, which the loop budget, the unblocker's lap bound and
+/// the retry-then-escalate rule read. The task's `last_report` is not held.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RunFrame {
+    run: Option<String>,
+    base_commit: Option<String>,
+    worktree_path: Option<PathBuf>,
+    branch: Option<String>,
+    base: Option<String>,
+    borrowed: bool,
+    workspace_id: Option<String>,
+    pane_id: Option<String>,
+    tab_id: Option<String>,
+    spare_pane: Option<String>,
+    launched_at: Option<i64>,
+    starts_from: Option<String>,
+    starts_from_given: Option<String>,
+    steps: BTreeMap<String, u32>,
+    rounds: BTreeMap<String, u32>,
+    arrivals: BTreeMap<String, u32>,
+    unblock_laps: BTreeMap<String, u32>,
+    arrived_from: Option<String>,
+    attempts: u32,
+}
+
+impl RunFrame {
+    /// The keys `task` holds now, or `None` for a task with no run yet: a
+    /// frame without a run would restore nothing worth having.
+    fn of(task: &Task) -> Option<RunFrame> {
+        let front = &task.front;
+        front.run.as_ref()?;
+        Some(RunFrame {
+            run: front.run.clone(),
+            base_commit: front.base_commit.clone(),
+            worktree_path: front.worktree_path.clone(),
+            branch: front.branch.clone(),
+            base: front.base.clone(),
+            borrowed: front.borrowed,
+            workspace_id: front.workspace_id.clone(),
+            pane_id: front.pane_id.clone(),
+            tab_id: front.tab_id.clone(),
+            spare_pane: front.spare_pane.clone(),
+            launched_at: front.launched_at,
+            starts_from: front.starts_from.clone(),
+            starts_from_given: front.starts_from_given.clone(),
+            steps: front.steps.clone(),
+            rounds: front.rounds.clone(),
+            arrivals: front.arrivals.clone(),
+            unblock_laps: front.unblock_laps.clone(),
+            arrived_from: front.arrived_from.clone(),
+            attempts: front.attempts,
+        })
+    }
+
+    /// Writes the frame's keys onto `task`.
+    fn restore(&self, task: &mut Task) {
+        let front = &mut task.front;
+        front.run = self.run.clone();
+        front.base_commit = self.base_commit.clone();
+        front.worktree_path = self.worktree_path.clone();
+        front.branch = self.branch.clone();
+        front.base = self.base.clone();
+        front.borrowed = self.borrowed;
+        front.workspace_id = self.workspace_id.clone();
+        front.pane_id = self.pane_id.clone();
+        front.tab_id = self.tab_id.clone();
+        front.spare_pane = self.spare_pane.clone();
+        front.launched_at = self.launched_at;
+        front.starts_from = self.starts_from.clone();
+        front.starts_from_given = self.starts_from_given.clone();
+        front.steps = self.steps.clone();
+        front.rounds = self.rounds.clone();
+        front.arrivals = self.arrivals.clone();
+        front.unblock_laps = self.unblock_laps.clone();
+        front.arrived_from = self.arrived_from.clone();
+        front.attempts = self.attempts;
+    }
+}
+
 /// Per-lane bookkeeping the multiplexer does not keep for us: when a lane
 /// started, when its output last changed, and how much of its time was
 /// actually spent working. `last_progress` is what the reminder loop reads;
@@ -535,6 +626,11 @@ pub(crate) struct LaneRecord {
     /// question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     untrusted: Option<PathBuf>,
+    /// The run's own frontmatter as this lane last saw it on the task, kept
+    /// for [`Dispatcher::repair_stale_saves`]. `None` for a lane adopted, or
+    /// started by an older spoolway, until a pass finds its task with a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<RunFrame>,
 }
 
 impl LaneRecord {
@@ -653,6 +749,7 @@ impl LaneRecord {
             verdict: None,
             task: String::new(),
             untrusted: None,
+            frame: None,
         }
     }
 
@@ -806,7 +903,11 @@ impl PassMemory {
 ///
 /// A try counts from when it starts, and a failed one is not tried again
 /// early, so a folder that stays unreachable is asked once per interval and
-/// not once per pass.
+/// not once per pass. A stop is the one exception, see
+/// [`PublishTimer::finish`].
+///
+/// A stop starts one last publish through [`PublishTimer::finish`], so the
+/// share holds what the run finished and not only what it had when it began.
 ///
 /// The thread is not detached for good: dropping the timer, which every way
 /// out of the dispatcher's loop does, waits for a running publish for up to
@@ -821,8 +922,52 @@ pub struct PublishTimer {
     /// The last try, so a hung publish is not joined by a second one that
     /// would wait on its lock.
     running: Option<crate::publish::Background>,
-    /// How long dropping the timer waits for a running publish.
+    /// What the ledger and the archive held when the last try started, so a
+    /// stop can tell whether anything finished since; see
+    /// [`PublishTimer::finish`].
+    published: Option<WorkStamp>,
+    /// When a stop began waiting, plus the exit wait: the one moment by which
+    /// the stop is over, whether it waited in [`PublishTimer::finish`] or in
+    /// dropping the timer. `None` until [`PublishTimer::finish`] runs.
+    stop_deadline: Option<Instant>,
+    /// How long a stop waits in all for a running publish, in
+    /// [`PublishTimer::finish`] and in dropping the timer together.
     exit_wait: Duration,
+}
+
+/// What a publish would carry out of a project: the ledger's size, and the
+/// number and newest write time of the archived task files. Two equal stamps
+/// mean nothing was banked or archived in between, which is all a stop
+/// publishes for. The problem log is left out on purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkStamp {
+    ledger_len: u64,
+    archived: usize,
+    newest: Option<std::time::SystemTime>,
+}
+
+impl WorkStamp {
+    fn of(repo: &Repo) -> Self {
+        let ledger_len = std::fs::metadata(repo.usage_file()).map_or(0, |m| m.len());
+        let mut archived = 0;
+        let mut newest = None;
+        // An archive that cannot be read counts as empty: the stamp only
+        // decides whether to publish, and the publish reports its own error.
+        for entry in std::fs::read_dir(repo.archive_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            archived += 1;
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            newest = newest.max(modified);
+        }
+        Self {
+            ledger_len,
+            archived,
+            newest,
+        }
+    }
 }
 
 impl Default for PublishTimer {
@@ -830,6 +975,8 @@ impl Default for PublishTimer {
         Self {
             tried_at: None,
             running: None,
+            published: None,
+            stop_deadline: None,
             exit_wait: Self::EXIT_WAIT,
         }
     }
@@ -838,7 +985,9 @@ impl Default for PublishTimer {
 impl Drop for PublishTimer {
     fn drop(&mut self) {
         if let Some(running) = &self.running {
-            running.wait(self.exit_wait);
+            // A stop that already waited in `finish` has only what is left of
+            // its one wait, so a hung share holds it for `exit_wait` in all.
+            running.wait(self.exit_wait_left(Instant::now()));
         }
     }
 }
@@ -846,6 +995,15 @@ impl Drop for PublishTimer {
 impl PublishTimer {
     /// How long the dispatcher waits at its exit for a publish still running.
     const EXIT_WAIT: Duration = crate::publish::EXIT_WAIT;
+
+    /// What is left at `now` of the wait a stop may spend on a publish: all of
+    /// it before [`PublishTimer::finish`] has run, and the rest of its one
+    /// deadline after.
+    fn exit_wait_left(&self, now: Instant) -> Duration {
+        self.stop_deadline.map_or(self.exit_wait, |deadline| {
+            deadline.saturating_duration_since(now)
+        })
+    }
 
     /// Start `publish` on its own thread when one is due, and say whether it
     /// did. The first try comes with the first tick, so a freshly started
@@ -877,6 +1035,18 @@ impl PublishTimer {
             return false;
         }
         self.tried_at = Some(now);
+        self.start(repo, WorkStamp::of(repo), publish)
+    }
+
+    /// Run `publish` on a thread of its own and note `stamp` as what it
+    /// carries. `false` when the system gave no thread, and nothing ran.
+    fn start(
+        &mut self,
+        repo: &Repo,
+        stamp: WorkStamp,
+        publish: impl FnOnce(Repo) + Send + 'static,
+    ) -> bool {
+        self.published = Some(stamp);
         let repo = repo.clone();
         match crate::publish::spawn(move || publish(repo)) {
             Ok(running) => {
@@ -889,6 +1059,39 @@ impl PublishTimer {
                 false
             }
         }
+    }
+
+    /// Start one last publish as the dispatcher stops, and say whether it
+    /// did. Each stop path calls it, because the timer alone publishes at the
+    /// first tick and then once an interval: a run shorter than that would
+    /// leave the share without anything it finished.
+    ///
+    /// It publishes only when sharing is on and the ledger or the archive
+    /// changed since the last try started, so a run that banked nothing adds
+    /// no commit to a clone. A publish still running is waited for first, for
+    /// up to the exit wait, because it may have read the ledger and the
+    /// archive before the last work landed, and a second publish would only
+    /// wait on its lock; one that is still stuck after that is left alone
+    /// rather than joined by a second. The new publish is then waited for by
+    /// dropping the timer, which waits only for what is left of the same
+    /// deadline, so a hung share holds the stop for the exit wait in all and
+    /// not once in each place.
+    pub fn finish(&mut self, repo: &Repo, publish: impl FnOnce(Repo) + Send + 'static) -> bool {
+        if !crate::publish::sharing_on(repo) {
+            return false;
+        }
+        let deadline = Instant::now() + self.exit_wait;
+        self.stop_deadline = Some(deadline);
+        if let Some(running) = &self.running
+            && !running.wait(self.exit_wait)
+        {
+            return false;
+        }
+        let stamp = WorkStamp::of(repo);
+        if self.published.as_ref() == Some(&stamp) {
+            return false;
+        }
+        self.start(repo, stamp, publish)
     }
 }
 
@@ -1829,14 +2032,6 @@ impl<'a> Dispatcher<'a> {
             }
         }
 
-        // Every task's own stage, before this pass moves anything — compared
-        // against the same tasks' stages once the pass is done, to answer
-        // `Report::moved` below. `tasks` keeps its length and order for the
-        // rest of this pass — nothing here removes, inserts or reorders it —
-        // so a plain zip against the post-pass slice lines each task back up
-        // with its own before, with no id map needed.
-        let stage_before: Vec<String> = tasks.iter().map(|t| t.stage().to_string()).collect();
-
         // What each task's file fingerprints as right now, so a `persist`
         // later this pass can tell any mid-pass write — a `spoolway report`,
         // a board keypress — from the pass's own stale copy. See
@@ -1845,6 +2040,19 @@ impl<'a> Dispatcher<'a> {
             .iter()
             .map(|task| (task.id().to_string(), file_fingerprint(task)))
             .collect();
+        // Before `mine` and `owned` are built from the tasks, and before any
+        // stage is read: a stale save would otherwise read as the task having
+        // gone back to `queued`, and hide its lane from `owned`.
+        self.repair_stale_saves(&all_lanes, &step_ids, &mut tasks)?;
+
+        // Every task's own stage, before this pass moves anything — compared
+        // against the same tasks' stages once the pass is done, to answer
+        // `Report::moved` below. `tasks` keeps its length and order for the
+        // rest of this pass — nothing here removes, inserts or reorders it —
+        // so a plain zip against the post-pass slice lines each task back up
+        // with its own before, with no id map needed.
+        let stage_before: Vec<String> = tasks.iter().map(|t| t.stage().to_string()).collect();
+
         // A queue file that will not parse no longer fails the pass — it is
         // skipped and named here, so a person sees which file to fix rather
         // than a board that has silently stopped moving. See
@@ -3704,6 +3912,76 @@ impl<'a> Dispatcher<'a> {
     /// [`LaneRecord::kept`].
     fn is_kept(&self, lane: &str) -> bool {
         self.lanes.get(lane).is_some_and(|record| record.kept)
+    }
+
+    /// Puts right a task file that a stale save sent back to `queued` under a
+    /// lane that is still running it.
+    ///
+    /// The save writes the copy an editor opened before the task started, so
+    /// the file loses its run, its worktree and its step. Left alone, the
+    /// pass frees the running lane, starts the step again, and takes the
+    /// worktree it cut for a borrowed one that cleanup never removes. Here
+    /// the step and the run's keys come back from the lane's record, and the
+    /// person's text is kept as saved. Any other task is not touched, except
+    /// that a running lane's record keeps the run's keys current.
+    ///
+    /// Runs before `owned` is built, and reads every listed lane rather than
+    /// the owned ones: a lane is owned by the worktree its task records, and
+    /// the stale file records none, so the lane would be dropped before this
+    /// could see it.
+    ///
+    /// Only a task with a running lane is put right. The frame lives on the
+    /// lane's record, so a stale save while a command step runs, or in the
+    /// wait between two steps on a backend that frees a lane at once, is not
+    /// seen here and the task restarts as it would have before.
+    ///
+    /// A write that a mid-pass save beat is kept in memory all the same: this
+    /// pass must not see the stale copy, and the next reads the file again.
+    /// A write that fails fails the pass, like every other save in it.
+    fn repair_stale_saves(
+        &mut self,
+        lanes: &[Lane],
+        step_ids: &[&str],
+        tasks: &mut [Task],
+    ) -> Result<()> {
+        let found: Vec<(String, String, String)> = lanes
+            .iter()
+            .filter_map(|lane| {
+                parse_lane(&lane.name, step_ids, tasks).map(|(step, task)| {
+                    (lane.name.clone(), step.to_string(), task.id().to_string())
+                })
+            })
+            .collect();
+        for (lane_name, step_id, task_id) in found {
+            let Some(task) = tasks.iter_mut().find(|t| t.id() == task_id) else {
+                continue;
+            };
+            // `is_of`: copies of one routine share a lane name, and an earlier
+            // copy's record must not lend its run to the next.
+            let Some(record) = self
+                .lanes
+                .get_mut(&lane_name)
+                .filter(|r| !r.kept && r.is_of(&lane_name, &task_id))
+            else {
+                continue;
+            };
+            if task.stage() != crate::pipeline::QUEUED {
+                if task.stage() == step_id {
+                    record.frame = RunFrame::of(task).or_else(|| record.frame.take());
+                }
+                continue;
+            }
+            let Some(frame) = record.frame.clone() else {
+                continue;
+            };
+            task.front.stage = step_id.clone();
+            frame.restore(task);
+            task.log_status(&format!(
+                "`{step_id}`: the file was saved from a copy taken before the task started, with its step and run records gone; they were put back"
+            ));
+            self.persist(task)?;
+        }
+        Ok(())
     }
 
     /// End the lanes whose work is done, and leave their panes open.
@@ -6024,6 +6302,7 @@ impl<'a> Dispatcher<'a> {
                             verdict: None,
                             task: task.id().to_string(),
                             untrusted: pending[i].boot.untrusted.clone(),
+                            frame: RunFrame::of(task),
                         },
                     );
                     // Written now, not left for the end of the pass: the unsent
@@ -37594,6 +37873,166 @@ exit 0"#,
         assert!(!lines[0].blocked);
     }
 
+    /// A person's editor can write back a copy of a task file taken before
+    /// the task started. That copy says `stage: queued` and carries none of
+    /// the run's own records. The task keeps its step, its run and its own
+    /// worktree, and the lane running it is left alone, so the step does not
+    /// run twice and the worktree is never taken for a borrowed one.
+    #[test]
+    fn a_stale_save_of_a_started_task_keeps_its_step_its_run_and_its_lane() {
+        const SESSION: &str = "stale-save-session";
+        let (mut repo, _root_guard) = fixture("stale-save-keeps-step");
+        priced(&mut repo, "priced-model");
+        let worktree = cut_own_worktree(&repo, "demo");
+        let path = add_task_with(&repo, "demo", "implement", |f| {
+            f.branch = Some("task/demo".into());
+            f.base = Some("work".into());
+            f.worktree_path = Some(worktree.clone());
+            f.run = Some("rb-stale-save".into());
+            f.starts_from = Some("work".into());
+            f.arrivals.insert("implement".into(), 1);
+            f.steps.insert("queued->implement".into(), 1);
+            f.rounds.insert("queued->implement".into(), 1);
+            f.unblock_laps.insert("implement".into(), 2);
+            f.arrived_from = Some("queued".into());
+            f.base_commit = Some(repo.git(&["rev-parse", "work"]).unwrap().trim().to_string());
+        });
+        let started_at = now_secs() - 120;
+        let mut records = HashMap::new();
+        records.insert(
+            "demo · implement".to_string(),
+            LaneRecord {
+                started_at,
+                last_progress: started_at,
+                session: SESSION.into(),
+                kind: local_kind(&repo),
+                agent: "pi".into(),
+                model: "priced-model".into(),
+                frame: RunFrame::of(&reload(&path)),
+                ..LaneRecord::adopted(started_at)
+            },
+        );
+        save_lane_records(&repo, &records).unwrap();
+        let home = pi_home_with(SESSION, 6_000);
+
+        // The editor writes back the copy it opened before the task started:
+        // the same body, queued, and none of the run's records.
+        let mut task = reload(&path);
+        task.front.stage = crate::pipeline::QUEUED.into();
+        task.front.run = None;
+        task.front.base_commit = None;
+        task.front.worktree_path = None;
+        task.front.branch = None;
+        task.front.base = None;
+        task.front.starts_from = None;
+        task.front.arrivals.clear();
+        task.front.steps.clear();
+        task.front.rounds.clear();
+        task.front.unblock_laps.clear();
+        task.front.arrived_from = None;
+        task.save().unwrap();
+
+        let mux = FakeMux::new(vec![lane_at(
+            &worktree,
+            "demo · implement",
+            LaneStatus::Working,
+        )])
+        .detached();
+        with_home(&home, || {
+            run_pass(&repo, &mux);
+        });
+
+        let after = reload(&path);
+        assert_eq!(after.front.stage, "implement", "the task keeps its step");
+        assert_eq!(
+            after.front.run.as_deref(),
+            Some("rb-stale-save"),
+            "the run is not minted again"
+        );
+        assert!(
+            !after.front.borrowed,
+            "spoolway's own worktree is not borrowed"
+        );
+        assert_eq!(
+            after.front.worktree_path.as_deref(),
+            Some(worktree.as_path())
+        );
+        assert_eq!(
+            after.front.starts_from.as_deref(),
+            Some("work"),
+            "the branch the cut started from is stamped again"
+        );
+        assert_eq!(
+            after.front.arrivals.get("implement"),
+            Some(&1),
+            "the step's arrival is counted again"
+        );
+        assert_eq!(
+            (
+                after.front.steps.get("queued->implement"),
+                after.front.rounds.get("queued->implement"),
+                after.front.unblock_laps.get("implement"),
+                after.front.arrived_from.as_deref(),
+            ),
+            (Some(&1), Some(&1), Some(&2), Some("queued")),
+            "the run's counters come back"
+        );
+        assert!(
+            after.body.contains("put back"),
+            "the repair is written in the Status Log: {}",
+            after.body
+        );
+        assert!(
+            mux.did("stop demo").is_empty(),
+            "the running lane is not stopped: {:?}",
+            mux.calls()
+        );
+        assert!(
+            mux.did("create_workspace").is_empty(),
+            "the step is not started a second time: {:?}",
+            mux.calls()
+        );
+    }
+
+    /// Copies of one routine share a lane name, so a lane record saved for an
+    /// earlier copy carries that copy's run. A queued copy the record is not
+    /// of is left queued, and is never given the earlier copy's run.
+    #[test]
+    fn a_lane_record_of_another_task_does_not_repair_a_queued_one() {
+        let (mut repo, _root_guard) = fixture("stale-save-other-record");
+        priced(&mut repo, "priced-model");
+        let worktree = cut_own_worktree(&repo, "demo");
+        let path = add_task_with(&repo, "demo", "queued", |_| {});
+        let mut earlier = reload(&path);
+        earlier.front.run = Some("rb-earlier-copy".into());
+        earlier.front.worktree_path = Some(worktree.clone());
+        let mut records = HashMap::new();
+        records.insert(
+            "demo · implement".to_string(),
+            LaneRecord {
+                task: "demo-earlier".into(),
+                frame: Some(RunFrame::of(&earlier).unwrap()),
+                ..LaneRecord::adopted(now_secs() - 60)
+            },
+        );
+        save_lane_records(&repo, &records).unwrap();
+
+        let mux = FakeMux::new(vec![lane_at(
+            &worktree,
+            "demo · implement",
+            LaneStatus::Working,
+        )])
+        .detached();
+        run_pass(&repo, &mux);
+
+        let after = reload(&path);
+        assert_ne!(
+            after.front.run.as_deref(),
+            Some("rb-earlier-copy"),
+            "the earlier copy's run is not lent to this one"
+        );
+    }
+
     /// A report an earlier lane left on the same step is not the verdict of
     /// the lane that runs there next. A task resumed to a step after a block
     /// keeps that block as its report, so a headless lane started after it
@@ -37712,6 +38151,41 @@ exit 0"#,
             }
         }
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A stop publishes once more only when sharing is on and the ledger
+    /// changed since the last try started.
+    ///
+    /// Fails before `PublishTimer::finish`: a stop never published.
+    #[test]
+    fn a_stop_publishes_once_more_only_for_work_since_the_last_try() {
+        let (repo, _guard) = sharing_project("timer-stop", Duration::from_secs(3600));
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = |tries: &std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            let tries = tries.clone();
+            move |_: Repo| {
+                tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let mut timer = PublishTimer::default();
+        assert!(timer.tick(&repo, Instant::now(), count(&tries)));
+        wait_for_publish(&timer);
+
+        // Nothing finished since the first try: no second publish.
+        assert!(!timer.finish(&repo, count(&tries)));
+
+        // A row banked after it: the stop publishes.
+        std::fs::write(repo.usage_file(), "{}\n").unwrap();
+        assert!(timer.finish(&repo, count(&tries)));
+        wait_for_publish(&timer);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Sharing off: the stop publishes nothing, whatever changed.
+        let mut off = repo.clone();
+        off.config.shared.enabled = false;
+        std::fs::write(repo.usage_file(), "{}\n{}\n").unwrap();
+        assert!(!timer.finish(&off, count(&tries)));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A publish that fails is tried again at the next interval and not
@@ -37865,6 +38339,26 @@ exit 0"#,
             finished.load(std::sync::atomic::Ordering::SeqCst),
             "the timer was dropped under a running publish"
         );
+    }
+
+    /// A stop over a publish that never ends spends the exit wait once: after
+    /// `finish` has waited it out, dropping the timer has none left.
+    ///
+    /// Fails before the shared deadline: the drop was left the whole exit
+    /// wait again, so the stop took twice as long.
+    #[test]
+    fn a_stop_over_a_hung_publish_waits_the_exit_wait_once() {
+        let (repo, _guard) = sharing_project("timer-stop-hung", Duration::from_secs(60));
+        let mut timer = PublishTimer::default();
+        timer.exit_wait = Duration::from_millis(50);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(timer.tick(&repo, Instant::now(), move |_| {
+            let _ = held.recv();
+        }));
+        assert_eq!(timer.exit_wait_left(Instant::now()), timer.exit_wait);
+        assert!(!timer.finish(&repo, |_| {}));
+        assert_eq!(timer.exit_wait_left(Instant::now()), Duration::ZERO);
+        drop(release);
     }
 
     /// A publish that never ends does not hold the dispatcher at its exit
