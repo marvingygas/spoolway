@@ -512,7 +512,7 @@ An empty board draws no task panel, whether a dispatcher is running or not, beca
 | OUT | Output tokens this step has produced. |
 | COST | What this step has cost. |
 | TIME | How long the lane's pane has been busy on this step. A paused or blocked row's TIME does not grow. |
-| NEXT | For a running or starting task, the step it goes to on pass. For one with a scheduled pause, `→ paused after <step>`. For a queued task, what it waits on, the issue hook it is running, such as `` `started` hook running 2m (stopped at 10m)``, the worktree cut it is waiting on, such as `cutting worktree 24s (stopped at 10m)`, or that a dependency it names is not a task. Under `dispatch.priority = "reserve"`, a task that a held slot keeps out reads `<cap> slot held for group <group>`, where `<cap>` is the agent profile or, for a model's own `slots`, the model. A task that waits because the cap is full reads `waiting for a worker slot to free up`. A queued task whose first dependency was closed without a pull request reads `` based on `main`: `a-noop` closed without a pull request `` once nothing else holds it. On a stopped dispatch tab, with no dispatcher running, a queued task that would read any of those three lines reads `dispatcher is not running` instead. `spoolway queue list` never reads it. For a command step that has exited non-zero, the destination of its failure: the step's `on_fail`, or `blocked` when it names none, or the exit of its destination's spent `loop:`. For a paused task, the outcome the pause caught and where a resume sends it, key first: `[r] review failed → implement`; a caught pass reads `[r] → e2e`. A task parked before it ever started reads `→ queued — [r] resumes it`. A queued task, or one parked before it started, whose `gate_at:` names a step its pipeline does not define reads ``<queued or live> task `<id>` has `gate_at: <step>`, which pipeline `<pipeline>` does not define. change `gate_at:` in the task to a step `<pipeline>` has.`` One whose `gate_at:` names a command step reads ``<queued or live> task `<id>` has `gate_at: <step>`, which runs a command in pipeline `<pipeline>` — only an agent step can be held for a person. its exit is not held. change `gate_at:` in the task to an agent step, or delete it.`` A task the dispatch tab's stop popup parked reads `→ <step> — resumes when dispatching starts`. A paused task held or parked on a step its pipeline no longer defines reads ``stopped at `<step>`, which `<pipeline>` no longer defines``. A paused task whose resume has no other step to name reads `[r] resume`, or `no step named` while a dependency or its own lane is busy. A `hook_failed` task reads `[r] rerun hook  [k] skip hook`. A blocked task waiting for a person reads `[r] → <step>`, naming the step a resume sends it back to. When that step is not in the pipeline, it reads ``[r] pick a step — `<step>` is gone``. A task that cleanup held for a worktree off its branch reads `[r]` and the reason instead, such as ``[r] worktree on a detached HEAD, not `task/cart-totals` ``. Any other cleanup hold reads `[r] → done`. While a dependency or the task's own lane is busy, the row reads `→ <step>` with no key. For a lane holding a permission prompt, `press a key in pane \`<task> · <step>\``. For a Claude lane held on its trust dialog, ``trust <folder>: press Yes in pane `<task> · <step>` `` — see the `prompt` state below. NEXT never names a step the task walks past. When a pass or a resume leads onto one, NEXT names the first step after it that the task runs. |
+| NEXT | For a running or starting task, the step it goes to on pass. For one with a scheduled pause, `→ paused after <step>`. For a queued task, what it waits on, the issue hook it is running, such as `` `started` hook running 2m (stopped at 10m)``, the worktree cut it is waiting on, such as `cutting worktree 24s (stopped at 10m)`, or that a dependency it names is not a task. Under `dispatch.priority = "reserve"`, a task that a held slot keeps out reads `<cap> slot held for group <group>`, where `<cap>` is the agent profile or, for a model's own `slots`, the model. A task that waits because the cap is full reads `waiting for a worker slot to free up`. A queued task whose first dependency was closed without a pull request reads `` based on `main`: `a-noop` closed without a pull request `` once nothing else holds it. On a stopped dispatch tab, with no dispatcher running, a queued task that would read any of those three lines reads `dispatcher is not running` instead. `spoolway queue list` never reads it. For a command step that has exited non-zero, the destination of its failure: the step's `on_fail`, or `blocked` when it names none, or the exit of its destination's spent `loop:`. For a paused task, the outcome the pause caught and where a resume sends it, key first: `[r] review failed → implement`; a caught pass reads `[r] → e2e`. A task parked before it ever started reads `→ queued — [r] resumes it`. A queued task, or one parked before it started, whose `gate_at:` names a step its pipeline does not define reads ``<queued or live> task `<id>` has `gate_at: <step>`, which pipeline `<pipeline>` does not define. change `gate_at:` in the task to a step `<pipeline>` has.`` One whose `gate_at:` names a command step reads ``<queued or live> task `<id>` has `gate_at: <step>`, which runs a command in pipeline `<pipeline>` — only an agent step can be held for a person. its exit is not held. change `gate_at:` in the task to an agent step, or delete it.`` A task the dispatch tab's stop popup parked reads `→ <step> — resumes when dispatching starts`. A paused task held or parked on a step its pipeline no longer defines reads ``stopped at `<step>`, which `<pipeline>` no longer defines``. A paused task whose resume has no other step to name reads `[r] resume`, or `no step named` while a dependency or its own lane is busy. A `hook_failed` task reads `[r] rerun hook  [k] skip hook`. A blocked task waiting for a person reads `[r] → <step>`, naming the step a resume sends it back to. When that step is not in the pipeline, it reads ``[r] pick a step — `<step>` is gone``. A task that cleanup held for a worktree off its branch reads `[r]` and the reason instead, such as ``[r] worktree on a detached HEAD, not `task/cart-totals`, holding commit 3f9a1c2: put the work back on `task/cart-totals` (merge or fast-forward it to 3f9a1c2) ``. Any other cleanup hold reads `[r] → done`. While a dependency or the task's own lane is busy, the row reads `→ <step>` with no key. For a lane holding a permission prompt, `press a key in pane \`<task> · <step>\``. For a Claude lane held on its trust dialog, ``trust <folder>: press Yes in pane `<task> · <step>` `` — see the `prompt` state below. NEXT never names a step the task walks past. When a pass or a resume leads onto one, NEXT names the first step after it that the task runs. |
 
 `spoolway eval --by task` gives the task's whole bill.
 
@@ -2401,8 +2401,8 @@ on `blocked` and commits and removes nothing when the worktree is in one of thes
 | A merge is under way | `merge in progress in the worktree` |
 | A revert is under way | `revert in progress in the worktree` |
 | A cherry-pick is under way | `cherry-pick in progress in the worktree` |
-| Another branch is checked out | ``worktree on `<branch>`, not `task/<id>` `` |
-| HEAD is detached | ``worktree on a detached HEAD, not `task/<id>` `` |
+| Another branch is checked out | ``worktree on `<branch>`, not `task/<id>`, holding commit <7sha>: put the work back on `task/<id>` (merge or fast-forward it to <7sha>)`` |
+| HEAD is detached | ``worktree on a detached HEAD, not `task/<id>`, holding commit <7sha>: put the work back on `task/<id>` (merge or fast-forward it to <7sha>)`` |
 
 A task that depends on the held one stays queued until the held task is archived. The board
 reads `blocked` in STEP and `[r]` with the reason in NEXT. The dispatcher prints the reason and
@@ -2410,21 +2410,46 @@ the command that resumes the task:
 
 ```
 ! <task>: the worktree is on a detached HEAD, not `task/<task>` — held on `blocked`.
-    nothing was committed or removed. put the work back on `task/<task>` in <path>, then: spoolway resume <task>
+    nothing was committed or removed. put the work back on `task/<task>` (merge or fast-forward it to <7sha>) in <path>, then: spoolway resume <task>
 ```
+
+### A held commit
+
+A worktree on another branch or on a detached HEAD holds commits that `task/<id>` does not have.
+The hold records the commit HEAD stands on in the task's `held_tip` key and names it in `## Blocker`.
+The unblocker's briefing names the same commit and says that `task/<id>` must reach it.
+
+Checking out `task/<id>` does not carry the commit there. Cleanup checks that `task/<id>` contains
+the recorded commit before it commits or removes anything. When it does not, cleanup holds the task
+again with this reason, and the worktree stays:
+
+```
+commit <7sha> is not on `task/<task>`: merge it into `task/<task>`, or resume with --stage done if the work is to be dropped
+```
+
+A copy of the changes made by `git cherry-pick` or a rebase has a new commit id and does not count.
+
+| Way out | Effect |
+|---|---|
+| Merge or fast-forward `task/<id>` to the commit, then `spoolway resume <task>` | Cleanup runs again and archives the task. |
+| `spoolway resume <task> --stage done` | The work is dropped. The record is cleared and the task is archived. |
+| `spoolway resume <task> --stage <step>` | The record is cleared and the task runs from that step. |
+
+A plain `spoolway resume <task>` keeps the record. `spoolway queue add` clears it.
 
 ### A cleanup hold met a second time
 
 The first cleanup hold sends the task to an unblocker. Cleanup runs
 again when the unblocker passes. If it meets the same hold, the task parks on `paused` and no
 second unblocker starts. This applies to the off-branch hold, the hold for work that cannot be
-committed, and the same hold when a step reports it.
+committed, and the same hold when a step reports it. It applies to a
+[held commit](#a-held-commit) that `task/<id>` does not reach after the unblocker's pass.
 
 The park writes one entry to the `## Status Log`, with the advice on a second line:
 
 ```
-- 2026-12-17 23:41 <task>: parked at `paused` — worktree on a detached HEAD, not `task/<task>`
-  put the work back on `task/<task>` in <path>, then: spoolway resume <task>
+- 2026-12-17 23:41 <task>: parked at `paused` — worktree on a detached HEAD, not `task/<task>`, holding commit <7sha>: put the work back on `task/<task>` (merge or fast-forward it to <7sha>)
+  put the work back on `task/<task>` (merge or fast-forward it to <7sha>) in <path>, then: spoolway resume <task>
 ```
 
 The dispatcher's printed line for the hold ends `held on paused, the unblocker having already
