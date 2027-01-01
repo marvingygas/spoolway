@@ -191,9 +191,9 @@ else bad "the second step's lane has a record"; fi
 screen_start "$LIVE/board.out"
 screen_board
 # `kept` is the only row, so the cursor is already on it. A running agent
-# row's key line draws `[f] focus` between `[enter]` and `[o] options`, and
-# the options menu no longer lists `focus`.
-if poll_until 10 board_shows "[f] focus   [o] options"; then
+# row's key line draws `[f] focus` between `[enter]` and `[o] task options`,
+# and the options menu no longer lists `focus`.
+if poll_until 10 board_shows "[f] focus   [o] task options"; then
   ok "a running agent row's key line draws [f] focus"
 else
   bad "a running agent row's key line draws [f] focus"; board_now | sed 's/^/        /'
@@ -245,7 +245,7 @@ else bad "esc closes the menu"; board_now | sed 's/^/        /'; fi
 # key line draws `[f] focus` again, so the lane is still found when `f` looks
 # its pane up: what fails is the zoom alone, as when herdr closes the pane
 # after `pane get` found it and before the zoom ran.
-if poll_until 10 board_shows "[f] focus   [o] options"; then
+if poll_until 10 board_shows "[f] focus   [o] task options"; then
   ok "the key line draws [f] focus again"
 else
   bad "the key line draws [f] focus again"; board_now | sed 's/^/        /'
@@ -272,14 +272,14 @@ rm -f "$HSTATE/zoom.refused"
 # A parked task keeps its panes: pausing interrupts the lane but closes
 # nothing, so `kept` stands on `paused` with the first step's kept lane and the
 # second step's lane both open. Its key line draws `[f] focus` between
-# `[r] resume` and `[o] options`, and `f` zooms the pane that started last,
-# the second step's, not the kept first one. `zoomed.index` is emptied first,
+# `[r] resume` and `[o] task options`, and `f` zooms the pane that started
+# last, the second step's, not the kept first one. `zoomed.index` is emptied first,
 # since the running row's zoom above wrote the same pane into it.
 must "the task is parked" "$SPOOLWAY" queue pause kept
 if poll_until 10 board_shows "paused"; then ok "the board shows the parked row"
 else bad "the board shows the parked row"; board_now | sed 's/^/        /'; fi
 : >"$HSTATE/zoomed.index"
-if poll_until 10 board_shows "[r] resume   [f] focus   [o] options"; then
+if poll_until 10 board_shows "[r] resume   [f] focus   [o] task options"; then
   ok "a parked row with panes open draws [f] focus after [r] resume"
 else
   bad "a parked row with panes open draws [f] focus after [r] resume"; board_now | sed 's/^/        /'

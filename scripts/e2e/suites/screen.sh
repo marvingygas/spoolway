@@ -173,7 +173,7 @@ lacks "which is no longer the dispatch tab" "dispatcher" "$LAST"
 # A key is named only while it would act: with nothing selected `enter`
 # queues nothing, so the line leaves it out until `space` ticks the group.
 has "with nothing selected the key line names space and o" \
-  "[space] select   [o] options   [f] search   [h] show done tasks" "$LAST"
+  "[space] select   [o] group options   [f] search   [h] show done tasks" "$LAST"
 lacks "and no enter, which would queue nothing" "[enter] queue" "$LAST"
 
 # A 60-column pty leaves the strip 58 columns, too few for every label on
@@ -204,7 +204,7 @@ awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' 
   sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
 has "space ticks the group" "> [x] cart" "$LAST"
 has "and the key line names enter once something is selected" \
-  "[space] select   [enter] queue   [o] options   [f] search" "$LAST"
+  "[space] select   [enter] queue   [o] group options   [f] search" "$LAST"
 
 # Back on the dispatch tab after another one, the board draws the reading it
 # last had at once and does not wait for a new one. `herdr` here is a wrapper
@@ -251,8 +251,8 @@ awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' 
   sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
 has "→ brackets the tasks pane's title" "─ [tasks] ─" "$LAST"
 has "and leaves the groups pane's plain" "─ groups ─" "$LAST"
-has "the key line is the same over the tasks pane" \
-  "[space] select   [o] options   [f] search" "$LAST"
+has "the key line names the task's options over the tasks pane" \
+  "[space] select   [o] task options   [f] search" "$LAST"
 lacks "and names no tab" "[tab]" "$LAST"
 works "→ then ← on the queue tab ends when its keys run out" \
   script -qec "printf '2\\033[C\\033[D\\t' | '$SPOOLWAY'" "$FOCUS"
@@ -678,7 +678,7 @@ has "3 reaches the routines tab" "$(lit '[3] ROUTINES')" "$LAST.raw"
 has "titled routines, bracketed while the list has focus" "─ [routines] ─" "$LAST"
 has "listing the routine" "> [ ] nightly" "$LAST"
 has "under its own key line, naming no enter with nothing ticked" \
-  "[space] select   [o] options   [q] quit" "$LAST"
+  "[space] select   [o] routine options   [q] quit" "$LAST"
 
 # A full board in a short pane scrolls its task table rather than cutting the
 # frame off at the bottom. Thirty queued tasks in six groups are more than a
@@ -700,7 +700,7 @@ awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' 
 has "the full board is under the strip" "[1] DISPATCH        [2] QUEUE" "$LAST"
 has "its cursor's row is drawn" "▸ " "$LAST"
 has "its last table row counts the tasks out of view" "tasks below" "$LAST"
-has "the key line is still drawn under it" "[o] options" "$LAST"
+has "the key line is still drawn under it" "[o] task options" "$LAST"
 ends_on_a_tip "full" "$LAST"
 
 # `dispatch.tips = false` takes the row away. The frame goes to a file of its

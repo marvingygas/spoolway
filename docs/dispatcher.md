@@ -437,7 +437,7 @@ every row.
 
 | Key | On a collapsed row |
 |---|---|
-| `o` | Opens the group's own [options menu](#options-menu), when any of its tasks sets `plan:`. Does nothing otherwise, and `[o] options` is left off the key line. |
+| `o` | Opens the group's own [options menu](#options-menu), when any of its tasks sets `plan:`. Does nothing otherwise, and `[o] group options` is left off the key line. |
 | `r` and `k` | Act on the lead task, wherever its NEXT names `[r]` or `[k]`. `[r] resume` shows only where `r` would act. |
 | `f` | Does nothing, and `[f] focus` is left off the key line. |
 
@@ -681,15 +681,17 @@ line names the `commands/` path. `retention_days` deletes copies older than that
 
 ### Keys
 
-The key line under the board reads `[enter] start dispatching   [o] options   [q] quit`. It
+The key line under the board reads `[enter] start dispatching   [o] task options   [q] quit`. It
 reads `stop dispatching` while the dispatcher is running, and `q` shows only inside the dispatch
-tab. `[r] resume` joins it, between the `enter` pair and `[o] options`, only while the `▸`
-cursor sits on a row it can resume. `[f] focus` follows it, between `[r] resume` and `[o] options`,
-only while the cursor's row has a pane `f` can bring forward. `[o] options` is left off while the
-cursor is on a collapsed group none of whose tasks sets `plan:`. `[c] collapse all` follows
-`[o] options` while the board has a named group, and reads `[c] expand all` while every named
-group is collapsed. `[d] hide details` follows the `c` pair while the board has a task, and
-reads `[d] show details` while the details are hidden. An empty board leaves it off.
+tab. The `o` pair names the row its menu acts on. It reads `[o] task options` on a task row and
+`[o] group options` on a collapsed group's row. `[r] resume` joins the line, between the `enter`
+pair and the `o` pair, only while the `▸` cursor sits on a row it can resume. `[f] focus` follows
+it, between `[r] resume` and the `o` pair, only while the cursor's row has a pane `f` can bring
+forward. `[o] group options` is left off while the cursor is on a collapsed group none of whose
+tasks sets `plan:`. `[c] collapse all` follows the `o` pair while the board has a named group,
+and reads `[c] expand all` while every named group is collapsed. `[d] hide details` follows the
+`c` pair while the board has a task, and reads `[d] show details` while the details are hidden.
+An empty board leaves it off.
 `[u] update config` joins the line, after those and before `[q] quit`, only while a dispatcher
 holds the lock and the `config changed` line is up. On an empty board it sits between `enter` and
 `q`. It is drawn in normal text, and every other pair on the line is dim.
