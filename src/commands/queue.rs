@@ -33137,6 +33137,83 @@ body\n";
             );
         }
 
+        /// A group's planned `base:`, its `labels:` and its `group_description:`
+        /// are the author's own keys, so reusing the task keeps all three —
+        /// for a routine saved from the queue screen and for a trial arm
+        /// alike. The base is the group's, not whichever branch the checkout
+        /// has out.
+        #[test]
+        fn reusing_a_task_keeps_its_base_labels_and_group_description() {
+            let doc = task_text(
+                "planned",
+                "group: feat\nbase: plan/feat\nlabels:\n- backend\n- urgent\n\
+                 group_description: Ship the feature\nstage: done\n",
+                BODY,
+            );
+            let reset = reset_for_reuse("planned.md", &doc).unwrap();
+            for kept in [
+                "base: plan/feat",
+                "labels:",
+                "- backend",
+                "- urgent",
+                "group_description: Ship the feature",
+            ] {
+                assert!(reset.contains(kept), "missing `{kept}`:\n{reset}");
+            }
+            assert!(!reset.contains("stage:"), "`stage:` survived:\n{reset}");
+        }
+
+        /// A trial arm is cut from its source group's `base:`, and keeps the
+        /// group's `labels:` and `group_description:`; the checkout's branch
+        /// (`main` here) is used only when the source sets no `base:`.
+        #[test]
+        fn a_trial_arm_is_cut_from_its_source_groups_base() {
+            let pipelines = Pipelines::builtin();
+            let pipeline = pipelines.get("default").unwrap();
+            let stamp = TrialStamp {
+                trial: "t1",
+                source_group: "feat",
+                group: "feat-default",
+            };
+            let skip = Default::default();
+
+            let planned = task_text(
+                "planned",
+                "group: feat\nbase: plan/feat\nlabels:\n- backend\n\
+                 group_description: Ship the feature\nstage: done\n",
+                BODY,
+            );
+            let arm = build_trial_arm(
+                "planned.md",
+                &planned,
+                "main",
+                "planned-1",
+                &stamp,
+                pipeline,
+                &skip,
+            )
+            .unwrap();
+            assert_eq!(arm.front.base.as_deref(), Some("plan/feat"));
+            assert_eq!(arm.front.labels, vec!["backend".to_string()]);
+            assert_eq!(
+                arm.front.group_description.as_deref(),
+                Some("Ship the feature")
+            );
+
+            let unplanned = task_text("plain", "group: feat\nstage: done\n", BODY);
+            let arm = build_trial_arm(
+                "plain.md",
+                &unplanned,
+                "main",
+                "plain-1",
+                &stamp,
+                pipeline,
+                &skip,
+            )
+            .unwrap();
+            assert_eq!(arm.front.base.as_deref(), Some("main"));
+        }
+
         /// A task already free of every stamped key — the shape a
         /// producer actually writes — reads back unchanged: nothing here has
         /// anything to drop, and re-serialising a mapping that lost no keys
