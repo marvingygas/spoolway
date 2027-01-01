@@ -963,8 +963,14 @@ pub fn route(
         // unblocker keeps sending it back onto a command step that keeps
         // failing.
         task.reset_loop_counts();
-        let routed_target =
-            apply_loop_budget(pipeline, task, current, target.clone(), &mut loop_spent);
+        let routed_target = apply_loop_budget(
+            pipeline,
+            task,
+            current,
+            target.clone(),
+            Move::Pass,
+            &mut loop_spent,
+        );
         // `gate_at: blocked` is about to hold this pass, and the resume that
         // lets it go finds the step the task stopped at through
         // `blocked_from`. Clearing it here would leave that resume nothing to
@@ -1026,7 +1032,7 @@ pub fn route(
         task.front.paused_at = Some(origin);
         crate::pipeline::PAUSED.to_string()
     } else {
-        let mut landing = crate::dispatch::land_past_hidden(
+        let landing = crate::dispatch::land_past_hidden(
             pipeline,
             task,
             step.destination(outcome)
@@ -1034,12 +1040,16 @@ pub fn route(
                 .to_string(),
             dependents,
         );
-        spend_walked_past(pipeline, task, &mut landing, current, &mut loop_spent);
+        spend_walked_past(pipeline, task, &landing);
         walked_past = landing.note();
         landing.destination
     };
 
-    destination = apply_loop_budget(pipeline, task, current, destination, &mut loop_spent);
+    let kind = match outcome {
+        crate::pipeline::Outcome::Pass => Move::Pass,
+        _ => Move::Fail,
+    };
+    destination = apply_loop_budget(pipeline, task, current, destination, kind, &mut loop_spent);
 
     // Record the step it stopped on, exactly as the dispatcher's own escalation
     // does, whatever put it there — an explicit `--block`, an `on_fail` that
@@ -1194,16 +1204,40 @@ pub fn route(
     })
 }
 
+/// What kind of move is asking [`apply_loop_budget`], since a `loop:` limit
+/// is the trigger that hands a *failing* round to the unblocker and nothing
+/// else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// An agent's `--pass`, a command's exit 0, or a walk-past. It always
+    /// goes through: a fixer that passes back into a review that has had its
+    /// rounds leaves nothing for the unblocker to fix, and parking it there
+    /// only hides the round's real failure. The arrival is still counted, so
+    /// the next fail in that round finds the step over its limit.
+    Pass,
+    /// A fail: the lane's `--fail`, or a command's non-zero exit. It escalates
+    /// when its destination has used its `loop:`, and also when its route
+    /// leads back to a step already *over* its `loop:` (more arrivals than the
+    /// limit, which only a pass can make). A route that cannot reach one is
+    /// left alone, so a later, unrelated round is not parked for an earlier
+    /// step's count.
+    Fail,
+    /// A lane that could not be started, or whose pane never came free. It
+    /// answers only to the destination's own `loop:`: no round failed, so
+    /// there is no escalation to carry forward.
+    Start,
+}
+
 /// An arrival that would spend a step's `loop:` past its limit escalates
 /// instead of landing there, rather than a task landing on `destination`
 /// unconditionally. Counting is what makes this a lookup rather than a
-/// judgement call about whether progress is being made — and any lane's move
-/// counts, a pass included, so a lane cannot read its way past a limit by
-/// reporting the outcome that was never refused before.
+/// judgement call about whether progress is being made. Which moves it turns
+/// aside is [`Move`]'s: a pass never, a fail when it lands on, or leads back
+/// to, a step out of rounds.
 ///
 /// The budget belongs to the step arrived at, not the one sending the task
-/// there: `loop: 2` on `fix` is read here as "`fix` may arrive at most twice,
-/// by any route" — the same count [`Task::rounds_at`] banks and the board
+/// there: `loop: 2` on `fix` is read here as "`fix` may arrive at most twice
+/// by a fail" — the same count [`Task::rounds_at`] banks and the board
 /// draws as `↻`. Bounding the sender's own route instead — which is what this
 /// did — let a step reached from more than one place run once per sender
 /// times its own limit, and let a hand `spoolway resume --stage` reach a
@@ -1248,21 +1282,34 @@ pub fn apply_loop_budget(
     task: &mut Task,
     current: &str,
     destination: String,
+    kind: Move,
     spent: &mut Vec<crate::problem_log::Problem>,
 ) -> String {
-    let Some((exit, limit, count)) = spent_loop_exit(pipeline, task, &destination) else {
+    let Some(refusal) = loop_refusal(pipeline, task, &destination, kind) else {
         return destination;
     };
-
-    // The move it is not making, counted the way a reader counts: the budget
-    // is spent, so the one being refused is the next arrival after it.
-    let sentence = format!(
-        "`{current}` may not send this to `{destination}` a {} time — `{destination}` has \
-         `loop: {limit}`; carrying on to `{exit}`",
-        ordinal(count + 1)
-    );
+    let exit = refusal.exit;
+    let sentence = match refusal.cause {
+        // The move it is not making, counted the way a reader counts: the
+        // budget is spent, so the one being refused is the next arrival
+        // after it.
+        Cause::Spent { limit, count } => format!(
+            "`{current}` may not send this to `{destination}` a {} time — `{destination}` \
+             has `loop: {limit}`; carrying on to `{exit}`",
+            ordinal(count + 1)
+        ),
+        Cause::Over { step, limit } => format!(
+            "`{current}` may not send this to `{destination}` — its route leads back to \
+             `{step}`, which is past its `loop: {limit}`; carrying on to `{exit}`"
+        ),
+    };
     task.log_status(&sentence);
-    spent.push(loop_spent_problem(task.id(), &destination, &exit, sentence));
+    spent.push(loop_spent_problem(
+        task.id(),
+        &refusal.step,
+        &exit,
+        sentence,
+    ));
     exit
 }
 
@@ -1284,30 +1331,78 @@ fn loop_spent_problem(
 }
 
 /// Where a move to `destination` really goes: its [`Step::loop_exit`] when
-/// that step's `loop:` is spent, `destination` itself otherwise. The same
+/// its `loop:` turns the move aside, `destination` itself otherwise. The same
 /// answer [`apply_loop_budget`] acts on, with nothing written to the task, for
 /// a reader — the board's NEXT column — that only names the step.
 pub(crate) fn budgeted_destination(
     pipeline: &Pipeline,
     task: &Task,
     destination: String,
+    kind: Move,
 ) -> String {
-    match spent_loop_exit(pipeline, task, &destination) {
-        Some((exit, ..)) => exit,
+    match loop_refusal(pipeline, task, &destination, kind) {
+        Some(refusal) => refusal.exit,
         None => destination,
     }
 }
 
-/// The exit, limit and arrival count of `destination`'s spent `loop:`, or
-/// `None` when it names no step, has no budget, or has room left.
-fn spent_loop_exit(
+/// Why a move is turned aside.
+enum Cause {
+    /// The destination has used its `loop:`.
+    Spent { limit: u32, count: u32 },
+    /// A fail's route leads back to `step`, which is past its `loop:`.
+    Over { step: String, limit: u32 },
+}
+
+/// A move turned aside: the step whose budget did it, why, and where the task
+/// goes instead.
+struct Refusal {
+    step: String,
+    cause: Cause,
+    exit: String,
+}
+
+/// Whether `kind`'s move to `destination` is turned aside, and why. `None`
+/// when `destination` names no step, a pass is asked, or nothing in the way
+/// is out of rounds.
+fn loop_refusal(
     pipeline: &Pipeline,
     task: &Task,
     destination: &str,
-) -> Option<(String, u32, u32)> {
-    let dest_step = pipeline.step(destination)?;
-    let (limit, count) = spent_budget(pipeline, task, dest_step)?;
-    Some((dest_step.loop_exit().to_string(), limit, count))
+    kind: Move,
+) -> Option<Refusal> {
+    if kind == Move::Pass {
+        return None;
+    }
+    if let Some(dest_step) = pipeline.step(destination)
+        && let Some((limit, count)) = spent_budget(pipeline, task, dest_step)
+    {
+        return Some(Refusal {
+            step: destination.to_string(),
+            cause: Cause::Spent { limit, count },
+            exit: dest_step.loop_exit().to_string(),
+        });
+    }
+    if kind != Move::Fail || !pipeline.blocked_is_staffed() {
+        return None;
+    }
+    // Steps in pipeline order, so the one named is the same on every run.
+    let reachable = pipeline.reachable_from(destination);
+    pipeline
+        .steps
+        .iter()
+        .filter(|step| reachable.contains(&step.id))
+        .find_map(|step| {
+            let limit = step.arrival_limit()?;
+            (task.rounds_at(&step.id) > limit).then(|| Refusal {
+                step: step.id.clone(),
+                cause: Cause::Over {
+                    step: step.id.clone(),
+                    limit,
+                },
+                exit: step.loop_exit().to_string(),
+            })
+        })
 }
 
 /// The `loop:` limit and arrival count of `step` when its budget is spent,
@@ -1322,16 +1417,16 @@ fn spent_budget(pipeline: &Pipeline, task: &Task, step: &Step) -> Option<(u32, u
     (count >= limit).then_some((limit, count))
 }
 
-/// Cut a move short at the first step it walked past whose `loop:` is spent,
-/// and answer the steps it still passes that carry a `loop:` — the arrivals
+/// The steps a move walked past that carry a `loop:` — the arrivals
 /// [`bank_walked_past`] must count once the move is actually written.
 ///
 /// [`apply_loop_budget`] only ever sees the step a move lands on. A cycle
 /// whose one `loop:` sits on a step the task walks past (`skip:`, `first:`,
-/// `last:`) then has no counter anywhere: the task never arrives at the
-/// bounded step, so nothing stops it going round for ever, one full lane per
-/// lap. A pass over such a step stands in for the arrival it never made, and
-/// the pass past a spent one lands on its [`Step::loop_exit`] instead.
+/// `last:`) would otherwise have no counter anywhere: the task never arrives
+/// at the bounded step, so a fail could never find it over its limit. A pass
+/// over such a step stands in for the arrival it never made. The walk itself
+/// is never refused, for the reason a pass never is (see [`Move::Pass`]): the
+/// next fail that can reach the step escalates instead.
 ///
 /// This counts no arrival: that is [`bank_walked_past`]'s, because a
 /// move onto an agent step is not written until its lane starts, and a start
@@ -1342,38 +1437,21 @@ fn spent_budget(pipeline: &Pipeline, task: &Task, step: &Step) -> Option<(u32, u
 /// no arrival on a step that has no budget to spend.
 pub(crate) fn walked_past_budgets(
     pipeline: &Pipeline,
-    task: &mut Task,
-    landing: &mut crate::dispatch::Landing,
-    current: &str,
-    spent: &mut Vec<crate::problem_log::Problem>,
+    landing: &crate::dispatch::Landing,
 ) -> Vec<String> {
-    let mut banked = Vec::new();
-    for index in 0..landing.passed.len() {
-        let id = landing.passed[index].0.clone();
-        let Some(step) = pipeline.step(&id) else {
-            continue;
-        };
-        if step.arrival_limit().is_none() {
-            continue;
-        }
-        if let Some((limit, count)) = spent_budget(pipeline, task, step) {
-            let exit = step.loop_exit().to_string();
-            let sentence = format!(
-                "`{current}` may not send this past `{id}` a {} time — `{id}` has \
-                 `loop: {limit}`; carrying on to `{exit}`",
-                ordinal(count + 1)
-            );
-            task.log_status(&sentence);
-            spent.push(loop_spent_problem(task.id(), &id, &exit, sentence));
-            landing.passed.truncate(index);
-            landing.destination = exit;
-            return banked;
-        }
-        if pipeline.blocked_is_staffed() {
-            banked.push(id);
-        }
+    if !pipeline.blocked_is_staffed() {
+        return Vec::new();
     }
-    banked
+    landing
+        .passed
+        .iter()
+        .filter(|(id, _)| {
+            pipeline
+                .step(id)
+                .is_some_and(|step| step.arrival_limit().is_some())
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Count one arrival on each of `ids`, in the map [`apply_loop_budget`]
@@ -1389,12 +1467,9 @@ pub(crate) fn bank_walked_past(task: &mut Task, ids: &[String]) {
 pub(crate) fn spend_walked_past(
     pipeline: &Pipeline,
     task: &mut Task,
-    landing: &mut crate::dispatch::Landing,
-    current: &str,
-    spent: &mut Vec<crate::problem_log::Problem>,
+    landing: &crate::dispatch::Landing,
 ) {
-    let ids = walked_past_budgets(pipeline, task, landing, current, spent);
-    bank_walked_past(task, &ids);
+    bank_walked_past(task, &walked_past_budgets(pipeline, landing));
 }
 
 /// `3` → `3rd`, for the one sentence that counts the move a spent budget is
@@ -3152,15 +3227,22 @@ fn land_resume(
     pipeline: &Pipeline,
     task: &mut Task,
     from: &str,
-    mut landing: crate::dispatch::Landing,
+    landing: crate::dispatch::Landing,
 ) -> (String, Option<String>, Vec<crate::problem_log::Problem>) {
     if landing.passed.is_empty() {
         return (landing.destination, None, Vec::new());
     }
     let mut spent = Vec::new();
-    spend_walked_past(pipeline, task, &mut landing, from, &mut spent);
+    spend_walked_past(pipeline, task, &landing);
     let note = landing.note();
-    let destination = apply_loop_budget(pipeline, task, from, landing.destination, &mut spent);
+    let destination = apply_loop_budget(
+        pipeline,
+        task,
+        from,
+        landing.destination,
+        Move::Pass,
+        &mut spent,
+    );
     if destination == crate::pipeline::BLOCKED {
         set_blocked_from(task, from);
     }
@@ -8604,6 +8686,105 @@ mod tests {
         );
     }
 
+    /// A review and its fixer, and a test and its own fixer in a later round
+    /// that can never come back to the review. The review's `loop: 2` is what
+    /// the tests below push past.
+    fn review_and_test_pipelines() -> Pipelines {
+        let yaml = "steps:\n  \
+             - id: review\n    agent: pi\n    loop: 2\n    \
+             on_pass: test\n    on_fail: fix\n  \
+             - id: fix\n    agent: pi\n    on_pass: review\n  \
+             - id: test\n    agent: pi\n    on_pass: done\n    on_fail: e2e\n  \
+             - id: e2e\n    agent: pi\n    loop: 2\n    on_pass: test\n";
+        let mut pipelines = Pipelines::builtin();
+        pipelines.pipelines.insert(
+            "default".into(),
+            crate::pipeline::Pipeline::parse("default", yaml).unwrap(),
+        );
+        staffed(pipelines)
+    }
+
+    /// A task on `stage` that has arrived at `review` `reviews` times.
+    fn after_reviews(repo: &Repo, id: &str, stage: &str, reviews: u32) {
+        add(repo, id, &[]);
+        let mut task = queued(repo, id);
+        task.set_stage(stage, None);
+        task.front.arrivals.insert("review".into(), reviews);
+        task.save().unwrap();
+    }
+
+    /// A fixer that passes back into a review that has had its `loop: 2`
+    /// rounds still reaches it, and the arrival is counted: the third round is
+    /// the one the next failure escalates on.
+    #[test]
+    fn a_pass_onto_a_review_with_its_loop_spent_goes_through() {
+        let (repo, _root_guard) = fixture("pass-spent-review");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "fix", 2);
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Pass);
+
+        let task = queued(&repo, "round");
+        assert_eq!(task.stage(), "review");
+        assert_eq!(task.rounds_at("review"), 3, "{:?}", task.front.arrivals);
+        assert!(
+            !task
+                .section("## Status Log")
+                .unwrap_or_default()
+                .contains("may not send"),
+            "a pass is never turned aside"
+        );
+    }
+
+    /// A review that fails with rounds to spare sends the task to its fixer,
+    /// even though its route leads back to a review on its last allowed round.
+    #[test]
+    fn a_review_failing_within_its_limit_goes_to_the_fixer() {
+        let (repo, _root_guard) = fixture("fail-within-limit");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "review", 2);
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Fail);
+
+        assert_eq!(queued(&repo, "round").stage(), "fix");
+    }
+
+    /// A review that fails on a third round, past its `loop: 2`, escalates:
+    /// its route leads back to itself, and it is over its limit.
+    #[test]
+    fn a_review_failing_past_its_limit_parks_the_task_on_blocked() {
+        let (repo, _root_guard) = fixture("fail-past-limit");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "review", 3);
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Fail);
+
+        let task = queued(&repo, "round");
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert_eq!(task.front.blocked_from.as_deref(), Some("review"));
+        assert!(
+            task.section("## Status Log").unwrap_or_default().contains(
+                "`review` may not send this to `fix` — its route leads back to `review`, \
+                 which is past its `loop: 2`; carrying on to `blocked`"
+            ),
+            "{}",
+            task.body
+        );
+    }
+
+    /// A fail in a later round is not parked for an earlier step's count:
+    /// `test` failing back to `e2e` cannot reach the review that went over.
+    #[test]
+    fn a_fail_that_cannot_reach_the_step_over_its_limit_is_routed_as_usual() {
+        let (repo, _root_guard) = fixture("fail-unrelated-round");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "test", 3);
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Fail);
+
+        assert_eq!(queued(&repo, "round").stage(), "e2e");
+    }
+
     /// A resumed lane is still a prompt, but sending the task back is what a
     /// lap costs now — so a loop on a `session:` step is bounded by how many
     /// times it sends work back, not by how many of the lanes that did so
@@ -12230,25 +12411,27 @@ mod tests {
         assert!(!task.body.contains("→ `mid`"), "{}", task.body);
     }
 
-    /// The step landed on spends the `loop:`, so one already spent sends the
-    /// task to `blocked` — and the walked-past step is named all the same.
+    /// The step landed on has used its `loop:`, and a pass goes onto it all
+    /// the same: a pass never parks a task on a limit. The walked-past step is
+    /// named as well.
     #[test]
-    fn a_landing_step_with_its_loop_spent_sends_the_task_to_blocked() {
+    fn a_pass_lands_on_a_step_with_its_loop_spent() {
         let (task, routed) = pass_from_work("route-spent", &walk_past_pipeline(""), 0, |t| {
             t.front.skip = vec!["mid".into()];
             t.front.arrivals.insert("after".into(), 1);
         });
-        assert_eq!(routed.destination, crate::pipeline::BLOCKED);
+        assert_eq!(routed.destination, "after");
         assert_eq!(
             routed.walked_past.as_deref(),
             Some("walked past `mid` (skip)")
         );
-        assert_eq!(task.front.blocked_from.as_deref(), Some("work"));
+        assert_eq!(task.front.blocked_from, None);
     }
 
-    /// A step that has used its `loop:` budget sends the task to its loop
+    /// A fail onto a step that has used its `loop:` budget goes to its loop
     /// exit, and says so as a `route.loop-spent` problem naming the task, the
-    /// spent step and where the task went. A move with budget left adds none.
+    /// spent step and where the task went. A move with budget left adds none,
+    /// and nor does a pass onto the spent step.
     #[test]
     fn a_spent_loop_budget_adds_a_route_loop_spent_problem() {
         let pipeline = walk_past_pipeline("");
@@ -12259,7 +12442,14 @@ mod tests {
         task.front.arrivals.insert("after".into(), 1);
         let mut spent = Vec::new();
 
-        let exit = apply_loop_budget(&pipeline, &mut task, "work", "after".into(), &mut spent);
+        let exit = apply_loop_budget(
+            &pipeline,
+            &mut task,
+            "work",
+            "after".into(),
+            Move::Fail,
+            &mut spent,
+        );
 
         assert_eq!(exit, crate::pipeline::BLOCKED);
         assert_eq!(spent.len(), 1, "{spent:?}");
@@ -12276,8 +12466,27 @@ mod tests {
         let mut fresh = task.clone();
         fresh.front.arrivals.clear();
         let mut none = Vec::new();
-        let kept = apply_loop_budget(&pipeline, &mut fresh, "work", "after".into(), &mut none);
+        let kept = apply_loop_budget(
+            &pipeline,
+            &mut fresh,
+            "work",
+            "after".into(),
+            Move::Fail,
+            &mut none,
+        );
         assert_eq!(kept, "after");
+        assert!(none.is_empty(), "{none:?}");
+
+        let mut passing = task.clone();
+        let through = apply_loop_budget(
+            &pipeline,
+            &mut passing,
+            "work",
+            "after".into(),
+            Move::Pass,
+            &mut none,
+        );
+        assert_eq!(through, "after");
         assert!(none.is_empty(), "{none:?}");
     }
 
@@ -12463,11 +12672,10 @@ mod tests {
         assert!(!task.body.contains("→ `mid`"), "{}", task.body);
     }
 
-    /// A gate answered by a resume that walks past a hidden step answers to
-    /// the landing step's `loop:`: with that spent, the task goes to
-    /// `blocked` rather than onto the step again.
+    /// A gate answered by a resume that walks past a hidden step is a pass:
+    /// with the landing step's `loop:` spent, the task still goes onto it.
     #[test]
-    fn a_gate_resume_onto_a_landing_step_with_its_loop_spent_blocks() {
+    fn a_gate_resume_onto_a_landing_step_with_its_loop_spent_goes_through() {
         let (repo, _root_guard) = fixture("resume-gate-spent");
         let mut pipelines = Pipelines::builtin();
         pipelines
@@ -12497,7 +12705,7 @@ mod tests {
         .unwrap();
 
         let task = queued(&repo, "demo");
-        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert_eq!(task.stage(), "after");
         assert!(
             task.body.contains("walked past `mid` (skip)"),
             "{}",
@@ -12506,9 +12714,10 @@ mod tests {
     }
 
     /// A gate resume that walks past a hidden step whose own `loop:` is spent
-    /// goes to `blocked`, and says it was the passed step that refused.
+    /// still lands on the step after it, and the walked-past step's arrival
+    /// is counted.
     #[test]
-    fn a_gate_resume_past_a_hidden_step_with_its_loop_spent_blocks() {
+    fn a_gate_resume_past_a_hidden_step_with_its_loop_spent_goes_through() {
         let (repo, _root_guard) = fixture("resume-gate-hidden-spent");
         let mut pipelines = Pipelines::builtin();
         pipelines
@@ -12538,22 +12747,17 @@ mod tests {
         .unwrap();
 
         let task = queued(&repo, "demo");
-        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
-        assert!(
-            task.body
-                .contains("may not send this past `mid` a 2nd time"),
-            "{}",
-            task.body
-        );
+        assert_eq!(task.stage(), "after");
+        assert_eq!(task.rounds_at("mid"), 2, "{:?}", task.front.arrivals);
+        assert!(!task.body.contains("may not send this"), "{}", task.body);
     }
 
-    /// A resume that is refused for a spent `loop:` writes `route.loop-spent`
-    /// once the task is saved, and writes nothing when the save fails: the
-    /// task did not move, so a line saying it was turned aside would be false.
+    /// A resume that walks past a step with its `loop:` spent writes no
+    /// `route.loop-spent` line: a pass is never turned aside, so there is no
+    /// refusal to record.
     #[test]
-    fn a_resume_logs_a_spent_loop_only_once_the_task_is_saved() {
-        use std::os::unix::fs::PermissionsExt;
-        let (repo, _root_guard) = fixture("resume-spent-after-save");
+    fn a_resume_past_a_spent_step_logs_no_loop_spent_line() {
+        let (repo, _root_guard) = fixture("resume-spent-no-line");
         let mut pipelines = Pipelines::builtin();
         pipelines
             .pipelines
@@ -12573,34 +12777,12 @@ mod tests {
             message: None,
             skip_hook: false,
         };
-        let loop_spent_lines = || {
-            std::fs::read_to_string(crate::problem_log::path(&repo))
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.contains("  route.loop-spent  "))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-
-        let queue = repo.queue_dir();
-        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let refused = resume(&repo, &pipelines, &args, None);
-        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if refused.is_ok() {
-            // A caller that can write through a read-only folder, such as
-            // root, cannot make the save fail; the check below still holds.
-            return;
-        }
-        assert!(loop_spent_lines().is_empty(), "{:?}", loop_spent_lines());
 
         resume(&repo, &pipelines, &args, None).unwrap();
-        let lines = loop_spent_lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("task=demo") && lines[0].contains("step=mid"),
-            "{}",
-            lines[0]
-        );
+
+        assert_eq!(queued(&repo, "demo").stage(), "after");
+        let lines = std::fs::read_to_string(crate::problem_log::path(&repo)).unwrap_or_default();
+        assert!(!lines.contains("  route.loop-spent  "), "{lines}");
     }
 
     /// Checking the budgets of the steps a move passes counts nothing: the
@@ -12614,10 +12796,10 @@ mod tests {
             "---\nid: demo\nstage: work\nskip:\n- mid\n---\n",
         )
         .unwrap();
-        let mut landing = crate::dispatch::land_past_hidden(&pipeline, &task, "mid".into(), 0);
+        let landing = crate::dispatch::land_past_hidden(&pipeline, &task, "mid".into(), 0);
         assert_eq!(landing.destination, "after");
 
-        let ids = walked_past_budgets(&pipeline, &mut task, &mut landing, "work", &mut Vec::new());
+        let ids = walked_past_budgets(&pipeline, &landing);
 
         assert_eq!(ids, vec!["mid".to_string()]);
         assert_eq!(task.rounds_at("mid"), 0);

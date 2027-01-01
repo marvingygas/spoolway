@@ -2176,6 +2176,24 @@ impl Pipeline {
         self.step(BLOCKED).is_some()
     }
 
+    /// Every step a task starting at `from` can come to by `on_pass` and
+    /// `on_fail` routes, `from` included. `blocked` is not walked through: a
+    /// task parked there waits for the unblocker, whose route out is its own
+    /// choice, so it is no road back round a loop.
+    pub(crate) fn reachable_from(&self, from: &str) -> HashSet<String> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![from.to_string()];
+        while let Some(id) = stack.pop() {
+            if id == BLOCKED || !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(step) = self.step(&id) {
+                stack.extend(step.on_pass.iter().chain(step.on_fail.iter()).cloned());
+            }
+        }
+        seen
+    }
+
     fn reaches_terminal(&self, from: &str, terminals: &HashSet<&str>) -> bool {
         let mut visited = HashSet::new();
         let mut stack = vec![from.to_string()];

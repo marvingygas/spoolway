@@ -2520,6 +2520,7 @@ impl<'a> Dispatcher<'a> {
                             &mut tasks[index],
                             &this_step.id,
                             destination,
+                            crate::commands::Move::Pass,
                             &mut report.problems,
                         );
                         if destination == crate::pipeline::BLOCKED {
@@ -2763,10 +2764,10 @@ impl<'a> Dispatcher<'a> {
                     // follows `on_pass` to the first step it runs, so the
                     // task is never written onto the hidden one — see
                     // [`land_past_hidden`]. Its `loop:` below is then the
-                    // landing step's; a hidden step's own `loop:` is spent
-                    // by [`crate::commands::walked_past_budgets`], counted when the stage is
-                    // written.
-                    let mut landing = land_past_hidden(
+                    // landing step's; a hidden step's own `loop:` is counted
+                    // by [`crate::commands::walked_past_budgets`] when the
+                    // stage is written, and never turns the move aside.
+                    let landing = land_past_hidden(
                         &pipeline,
                         &tasks[index],
                         destination,
@@ -2778,13 +2779,7 @@ impl<'a> Dispatcher<'a> {
                             &tasks[index],
                         ),
                     );
-                    let to_bank = crate::commands::walked_past_budgets(
-                        &pipeline,
-                        &mut tasks[index],
-                        &mut landing,
-                        &step.id,
-                        &mut report.problems,
-                    );
+                    let to_bank = crate::commands::walked_past_budgets(&pipeline, &landing);
                     let walked_past = landing.note();
                     let destination = landing.destination;
 
@@ -2793,11 +2788,17 @@ impl<'a> Dispatcher<'a> {
                     // back to the step behind it — so that move is bound by
                     // this step's own `loop:` exactly as an agent's report
                     // would be, or a gate that never turns green never stops.
+                    let kind = match (launch_failed, outcome) {
+                        (true, _) => crate::commands::Move::Start,
+                        (false, crate::pipeline::Outcome::Pass) => crate::commands::Move::Pass,
+                        (false, _) => crate::commands::Move::Fail,
+                    };
                     let destination = crate::commands::apply_loop_budget(
                         &pipeline,
                         &mut tasks[index],
                         &step.id,
                         destination,
+                        kind,
                         &mut report.problems,
                     );
 
@@ -3369,6 +3370,7 @@ impl<'a> Dispatcher<'a> {
                         task,
                         crate::pipeline::QUEUED,
                         next,
+                        crate::commands::Move::Pass,
                         &mut report.problems,
                     );
                     if next == crate::pipeline::BLOCKED {
@@ -6449,6 +6451,7 @@ impl<'a> Dispatcher<'a> {
                     task,
                     &step.id,
                     destination,
+                    crate::commands::Move::Start,
                     &mut report.problems,
                 ),
                 Err(err) => {
@@ -14494,19 +14497,18 @@ mod tests {
         assert_eq!(task.stage(), "document");
     }
 
-    /// Walking past a step is a move between steps like a lane's report, so
-    /// the step it lands on answers to its `loop:`. Two steps that both
-    /// `skip:` names and that pass to each other would otherwise trade the
-    /// task back and forth for as many passes as anyone cared to run.
+    /// Walking past a step is a pass, so the step it lands on does not turn
+    /// it aside for its `loop:`: the task goes on and the arrival is counted.
+    /// The cycle here is only ever left by its fail route, which the
+    /// pipeline check requires, so `b`'s pass back to `a` is wired after
+    /// parsing to keep the walk going.
     #[test]
-    fn a_walk_past_lands_on_blocked_once_the_step_it_reaches_is_spent() {
+    fn a_walk_past_lands_on_a_step_whose_loop_is_spent() {
         let (repo, _root_guard) = fixture("skip-loop-limit");
         let yaml = "steps:\n  \
              - id: a\n    run: true\n    loop: 2\n    on_pass: b\n  \
              - id: b\n    run: true\n    on_pass: done\n    on_fail: z\n  \
              - id: z\n    run: x\n    on_pass: done\n";
-        // A pipeline refuses to parse a cycle of passes alone, so the pass
-        // from `b` back to `a` is wired after parsing.
         let mut pipeline = crate::pipeline::Pipeline::parse("default", yaml).unwrap();
         pipeline.steps[1].on_pass = Some("a".into());
         let mut pipelines = Pipelines::builtin();
@@ -14523,14 +14525,10 @@ mod tests {
         }
 
         let task = reload(&path);
-        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
-        assert_eq!(task.rounds_at("a"), 2, "{:?}", task.front.arrivals);
-        assert_eq!(task.front.blocked_from.as_deref(), Some("b"));
+        assert_ne!(task.stage(), crate::pipeline::BLOCKED);
+        assert!(task.rounds_at("a") > 2, "{:?}", task.front.arrivals);
         let log = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            log.contains("`b` may not send this to `a` a 3rd time — `a` has `loop: 2`"),
-            "{log}"
-        );
+        assert!(!log.contains("may not send this"), "{log}");
     }
 
     /// A cycle whose only `loop:` sits on a step the task walks past still
@@ -36521,8 +36519,9 @@ mod tests {
     /// exit was the round cap. The paragraph names the step and its log.
     ///
     /// On `blocked` the paragraph cannot claim the command failed, because a
-    /// command without `on_fail` reaches `blocked` on a pass into a spent
-    /// `loop:` as well; it says the command stopped the task instead.
+    /// command reaches `blocked` for a spent `loop:` as well, when its fail
+    /// route leads back to a step past its limit; it says the command stopped
+    /// the task instead.
     #[test]
     fn a_lane_a_command_step_failed_into_is_told_which_one_and_where_to_read_it() {
         let (repo, _root_guard) = fixture("prompt-command-fail");

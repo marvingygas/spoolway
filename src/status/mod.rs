@@ -6869,10 +6869,17 @@ fn rows_on(
                             .clone()
                             .unwrap_or_else(|| crate::pipeline::BLOCKED.to_string());
                         let to = landed(pipeline, task, to, dependents);
-                        // The dispatcher bounds this move by the
-                        // destination's `loop:` too, and lands on its exit
-                        // when that is spent.
-                        let to = crate::commands::budgeted_destination(pipeline, task, to);
+                        // The dispatcher turns a fail aside to `blocked`
+                        // when its destination's `loop:` is spent or its
+                        // route leads back to a step past its own. A pass
+                        // is never turned aside, so `onward` below asks
+                        // nothing.
+                        let to = crate::commands::budgeted_destination(
+                            pipeline,
+                            task,
+                            to,
+                            crate::commands::Move::Fail,
+                        );
                         format!("→ {to}")
                     }
                     _ => onward(task, pipeline, &step.id, dependents),
@@ -16177,6 +16184,31 @@ mod tests {
         assert!(row.next.ends_with("→ blocked"), "{}", row.next);
 
         runs.stop(&key);
+    }
+
+    /// A task on a step whose `on_pass` names a step that has used its `loop:`
+    /// is drawn going there: a pass is never turned aside, so the row does not
+    /// say `blocked`.
+    #[test]
+    fn a_pass_row_onto_a_spent_step_names_the_real_destination() {
+        let (repo, _root_guard) = fixture("row-pass-spent-loop");
+        let mut pipelines = Pipelines::builtin();
+        let default = pipelines.pipelines.get_mut("default").unwrap();
+        default
+            .steps
+            .iter_mut()
+            .find(|s| s.id == "handover")
+            .unwrap()
+            .on_pass = Some("implement".into());
+        add_to(&repo, "login", &[], Some("handover"), Some("login"));
+        let mut task = repo.task("login").unwrap();
+        // `implement` carries `loop: 2`.
+        task.front.arrivals.insert("implement".into(), 2);
+        task.save().unwrap();
+
+        let rows = rows(&repo, &pipelines).unwrap();
+        let row = rows.iter().find(|r| r.id == "login").unwrap();
+        assert!(row.next.ends_with("→ implement"), "{}", row.next);
     }
 
     /// An `r` the dispatcher's copy refuses after the row was read — it

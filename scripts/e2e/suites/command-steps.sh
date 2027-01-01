@@ -385,18 +385,19 @@ lacks "and never reached the step the gate guards" "→ \`document\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated.md
 counter "the round the loop bounds is what actually stopped it, not a guess" \
   rounds "gate->e2e" 1 $SPOOLWAY_PROJECT_HOME/queue/gated.md
-# And the refusal is `gate`'s own limit, read off its arrivals: `e2e`'s pass is
-# what would have carried the task there a second time, and a pass into a
-# spent step is refused the same as a fail.
-has "and it was gate's own loop: 1 that refused the second arrival" \
-  "\`e2e\` may not send this to \`gate\` a 2nd time — \`gate\` has \`loop: 1\`" \
+# And the refusal is `gate`'s own limit, read off its arrivals: `e2e`'s pass
+# carries the task onto `gate` a second time, because a pass is never turned
+# aside, and it is `gate`'s next failure that finds its route leading back to
+# a step past its limit.
+has "and it was gate's own loop: 1 that turned the second failure aside" \
+  "\`gate\` may not send this to \`e2e\` — its route leads back to \`gate\`, which is past its \`loop: 1\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated.md
 
 # The same shape with `gate`'s own `loop: 2` rather than `1` — every shipped
 # pipeline now carries 2, not 1, so a route bounded at 2 is what a reviewer's
 # fix actually gets: seen once before the budget is spent, not zero times. The
-# exit is taken on the third arrival rather than the second — two allowed
-# laps banked, and only the third attempt diverted.
+# exit is taken on the third failure rather than the second — two allowed
+# laps banked, and only the third failure diverted.
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 {
   printf '\n  - id: e2e\n'
@@ -425,11 +426,11 @@ else
 fi
 # `arrivals` counts every line naming `→ \`e2e\``, and this log carries three
 # of them: the entry from `review`, and the two laps `gate` sent back. The
-# note `apply_loop_budget` writes on the third attempt is *not* among them —
-# it reads "`e2e` may not send this to `gate` a 3rd time", naming the move it
-# is refusing rather than one it made, so it no longer answers a grep for
-# arrivals. The two real laps are what the `rounds` counter below proves; this
-# only checks that the third attempt left no further arrival behind it.
+# note `apply_loop_budget` writes on the third failure is *not* among them —
+# it names the move it is refusing rather than one it made, so it no longer
+# answers a grep for arrivals. The two real laps are what the `rounds` counter
+# below proves; this only checks that the third failure left no further
+# arrival behind it.
 if [ "$(arrivals $SPOOLWAY_PROJECT_HOME/queue/gated-twice.md e2e)" -eq 3 ]; then
   ok "the third attempt spent the budget rather than arriving at e2e again"
 else
@@ -439,9 +440,58 @@ time(s), wanted 3)"
 fi
 counter "and the counter agrees: two laps banked, not one" \
   rounds "gate->e2e" 2 $SPOOLWAY_PROJECT_HOME/queue/gated-twice.md
-has "and it was gate's own loop: 2 that refused the third arrival" \
-  "\`e2e\` may not send this to \`gate\` a 3rd time — \`gate\` has \`loop: 2\`" \
+has "and it was gate's own loop: 2 that turned the third failure aside" \
+  "\`gate\` may not send this to \`e2e\` — its route leads back to \`gate\`, which is past its \`loop: 2\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-twice.md
+
+# ------------------------------------------ a check that fails twice and then passes
+# The same shape as the gate above, with a command that turns green on its
+# third run. A pass is never turned aside by a `loop:`, so the agent step's
+# pass carries the task back onto a check that has used its two rounds, and the
+# check's own pass finishes the task. Only a failure escalates, and this one
+# never fails a third time, so no unblocker is started.
+forget gated gated-twice
+cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
+FLAKY="$LIVE/flaky.sh"
+printf '%s\n' \
+  "n=\$(cat '$LIVE/flaky.n' 2>/dev/null || echo 0)" \
+  "echo \$((n + 1)) > '$LIVE/flaky.n'" \
+  '[ "$n" -ge 2 ]' > "$FLAKY"
+rm -f "$LIVE/flaky.n"
+{
+  printf '\n  - id: repair\n'
+  printf "    description: A stand-in for the agent step that fixes what the check found.\n"
+  printf '    agent: pi\n    prompt: implementer\n    model: fake-local\n'
+  printf '    on_pass: check\n    on_fail: blocked\n'
+  printf '\n  - id: check\n'
+  printf '    description: Red twice, then green.\n'
+  printf '    run: bash %s\n' "$FLAKY"
+  printf '    loop: 2\n'
+  printf '    on_pass: document\n    on_fail: repair\n'
+} >> .spoolway/pipelines/default.yml
+sed -i "0,/^    on_pass: document\$/s//    on_pass: check/" .spoolway/pipelines/default.yml
+works "a pipeline whose check loops back to a repair step checks out" \
+  "$SPOOLWAY" pipeline check
+
+task_doc "$LIVE/flaky.md" flaky "$BODY" "group: flaky"
+must "a task whose check fails twice and then passes" \
+  "$SPOOLWAY" queue add --from "$LIVE/flaky.md"
+if drive flaky gone 240; then
+  ok "a check that passes on its third run carries the task to the end"
+else
+  bad "a check that passes on its third run carries the task to the end \
+(at \`$(stage_of flaky)\`)"
+fi
+if [ "$(arrivals $SPOOLWAY_PROJECT_HOME/archive/flaky.md check)" -eq 3 ]; then
+  ok "the check ran three times, the third past its loop: 2"
+else
+  bad "the check ran three times, the third past its loop: 2 (arrived at \`check\` \
+$(arrivals $SPOOLWAY_PROJECT_HOME/archive/flaky.md check) time(s), wanted 3)"
+fi
+lacks "and no unblocker was started" "→ \`blocked\`" \
+  $SPOOLWAY_PROJECT_HOME/archive/flaky.md
+lacks "and nothing was turned aside for a loop limit" "may not send this" \
+  $SPOOLWAY_PROJECT_HOME/archive/flaky.md
 
 forget gated gated-twice
 
