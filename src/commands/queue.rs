@@ -33270,6 +33270,40 @@ body\n";
             assert_eq!(arm.front.base.as_deref(), Some("main"));
         }
 
+        /// A reused task starts a fresh run, so it carries none of the earlier
+        /// run's `## Status Log`, `## Handoff`, `## Blocker` or `## Hook error`
+        /// sections. Every other section, the person's own included, travels
+        /// byte for byte.
+        #[test]
+        fn reusing_a_task_drops_the_earlier_runs_sections_and_keeps_the_rest() {
+            let body = "## Context\n\nWhy.\n\n\
+                        ## Status Log\n- 2026-12-31 10:00 → `implement`\n- 2026-12-31 10:05 `create-pr` — opened the PR\n\n\
+                        ## Handoff\n- the PR is open\n\n\
+                        ## Notes\n\nMine, kept.\n\n\
+                        ## Blocker\nwaiting on review\n\n\
+                        ## Hook error\nhook exited 1\n";
+            let doc = task_text("done-task", "group: g\nstage: done\n", body);
+            let reset = reset_for_reuse("done-task.md", &doc).unwrap();
+            for dropped in [
+                "## Status Log",
+                "## Handoff",
+                "## Blocker",
+                "## Hook error",
+                "opened the PR",
+                "the PR is open",
+                "waiting on review",
+                "hook exited 1",
+            ] {
+                assert!(!reset.contains(dropped), "`{dropped}` survived:\n{reset}");
+            }
+            assert!(
+                reset
+                    .trim_end()
+                    .ends_with("## Context\n\nWhy.\n\n## Notes\n\nMine, kept."),
+                "every other section must travel byte for byte:\n{reset}"
+            );
+        }
+
         /// A task already free of every stamped key — the shape a
         /// producer actually writes — reads back unchanged: nothing here has
         /// anything to drop, and re-serialising a mapping that lost no keys
