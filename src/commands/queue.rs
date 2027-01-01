@@ -16807,6 +16807,36 @@ mod tests {
         assert!(msg.contains("trial"), "{msg}");
     }
 
+    /// One file is one task. A file whose body holds a second
+    /// `---`-separated task is refused, naming the second task's `id` and
+    /// pointing at `--from -` or one file per task, rather than queuing the
+    /// first task with the second folded into its body.
+    #[test]
+    fn a_file_holding_a_second_task_is_refused_naming_its_id() {
+        let text = format!(
+            "{}\n{}",
+            task_text("first-one", "group: demo\n", BODY),
+            task_text("second-one", "group: demo\n", BODY),
+        );
+        let err = parse_submission("two.md", &text, Some("plan/demo"))
+            .expect_err("a file that holds two tasks must be refused, not queued as one");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("second-one"), "{msg}");
+        assert!(msg.contains("--from -"), "{msg}");
+        assert!(msg.contains("one file per task"), "{msg}");
+    }
+
+    /// A plain `---` rule in a task's body is prose, not a second task, so
+    /// the task is accepted and the rule stays in its body.
+    #[test]
+    fn a_body_with_a_plain_horizontal_rule_is_still_one_task() {
+        let body = "## Goal\n\nBefore.\n\n---\n\nAfter the rule.\n";
+        let text = task_text("demo", "group: demo\n", body);
+        let task = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("a plain rule in the body is not a second task");
+        assert!(task.body.contains("After the rule."));
+    }
+
     /// `base:` is a task's to set, and what it sets is kept — a branch
     /// this repository really has is checked for by `validate_batch`, not
     /// here. A task that leaves it out, or writes it blank, takes the
