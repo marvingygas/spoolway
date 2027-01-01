@@ -181,7 +181,13 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
   than the limit. Only a pass can make that happen. So a review with `loop: 2` gets a third
   round after its fixer passes, and a third failure is what escalates. A fail whose route
   cannot reach a step past its limit is routed as usual.
-- The arrival count is written to `## Status Log` when a fail is turned aside.
+- `## Status Log` names the failed step and the limit when a fail is turned aside, and the unblocker's brief says the same. The line reads one of these ways:
+
+  | Situation | Status Log line |
+  |---|---|
+  | The step that failed is also the step past its limit | `` `review` failed on its 3rd round — `review` has `loop: 2`; carrying on to `blocked` `` |
+  | The fail's destination has used its limit | `` `review` failed, and `implement` has had its `loop: 2` rounds; carrying on to `blocked` `` |
+  | The fail's route leads back to a step past its limit | `` `review` failed, and its route leads back to `fix`, which is past its `loop: 2`; carrying on to `blocked` `` |
 - Every way a task reaches a step counts as an arrival: a lane's report, a command's exit code,
   a walk-past by `skip:`, `first:` or `last:`, a lane that cannot start or whose pane stays
   busy. A walk-past counts one arrival at the step it lands on. It also counts one arrival at

@@ -91,6 +91,7 @@ Paragraphs sent only when they apply:
 | The previous step failed the task back. Work from its `## Handoff`. | the previous step routes `on_fail` here. On `blocked`, only when that step reported `--fail` and its `on_fail` is `blocked` |
 | A command step failed into this one, and where its log is. | the previous step is a command step whose `on_fail` is here |
 | A command step stopped the task here, why, and where its log is. | the step is `blocked` and the task came from a command step |
+| A `loop:` limit sent the task here: which step failed, which step's limit was reached, and that this is an escalation. It gives the failed command step's log, or points at the failed agent step's `## Handoff`. It is sent in place of the paragraph that says how the task reached `blocked`. | the step is `blocked` and the task file records a `loop:` limit as the cause |
 | How the task reached `blocked`, and where the reason is written: the latest `## Status Log` entry that contains `→ blocked` and the entries just above it. Also `## Blocker` when the dispatcher stopped the lane. The paragraph says whether the step reported `--block`, the dispatcher stopped its lane, or the step did not report and the dispatcher sent the task here. | the step is `blocked` and the task came from an agent step |
 | The task blocked and nobody is coming. Clear the obstacle. | the lane runs in an [unattended run](pipelines.md#unattended-runs) |
 | `spoolway queue list`, `spoolway queue show`, `spoolway lane`, `spoolway prompt show <name>` and `spoolway resume`. | the step is `blocked` |
