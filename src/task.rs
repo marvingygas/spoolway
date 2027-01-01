@@ -1756,6 +1756,27 @@ pub fn split_fence(raw: &str) -> Result<(&str, &str)> {
     Ok((&rest[..yaml_end], &rest[body_start..]))
 }
 
+/// The `id:` of a second task hiding in a task's body, if there is one.
+///
+/// `split_fence` stops at the first closing fence, so a file holding several
+/// `---`-separated tasks reads as one task whose body ends with the rest.
+/// A `---` line is only taken for the start of another task when a block
+/// closed by a second `---` line follows it and sets a top-level `id:`. A
+/// plain horizontal rule never does, and neither does a `---` inside a code
+/// fence, where a task may quote an example of the format.
+pub fn second_task_id(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let (inside, _) = fenced(&lines);
+    let is_rule = |i: usize| !inside[i] && lines[i].trim_end() == "---";
+    (0..lines.len()).filter(|&i| is_rule(i)).find_map(|open| {
+        let close = (open + 1..lines.len()).find(|&j| is_rule(j))?;
+        lines[open + 1..close].iter().find_map(|line| {
+            let id = line.strip_prefix("id:")?.trim().trim_matches(['"', '\'']);
+            (!id.is_empty()).then(|| id.to_string())
+        })
+    })
+}
+
 /// How many `#` a line starts with, which is how `find_section` tells
 /// where one section ends and the next begins.
 fn heading_level(line: &str) -> usize {

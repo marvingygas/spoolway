@@ -1273,6 +1273,18 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     let (yaml, body) =
         crate::task::split_fence(raw).with_context(|| format!("{name}: not a task"))?;
 
+    // One file is one task. `split_fence` hands everything after the first
+    // closing fence over as the body, so a second `---`-separated task would
+    // otherwise be queued inside the first one's body and its lane asked to
+    // do both.
+    if let Some(second) = crate::task::second_task_id(body) {
+        bail!(
+            "{name} holds a second task, `{second}`, after the first — a file is one \
+             task. pipe the tasks to `--from -` together, or put each task in a file \
+             of its own (one file per task)."
+        );
+    }
+
     let value: serde_norway::Value = serde_norway::from_str(yaml)
         .with_context(|| format!("{name}: frontmatter is not valid YAML"))?;
     let mapping = value
@@ -16835,6 +16847,16 @@ mod tests {
         let task = parse_submission("mine.md", &text, Some("plan/demo"))
             .expect("a plain rule in the body is not a second task");
         assert!(task.body.contains("After the rule."));
+    }
+
+    /// A task that quotes another task inside a code fence is still one
+    /// task: the fenced `---` lines are an example, not a second task.
+    #[test]
+    fn a_body_quoting_a_task_in_a_code_fence_is_still_one_task() {
+        let body = "## Goal\n\n```\n---\nid: example\n---\nbody\n```\n";
+        let text = task_text("demo", "group: demo\n", body);
+        parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("a task quoted in a code fence is not a second task");
     }
 
     /// `base:` is a task's to set, and what it sets is kept — a branch
