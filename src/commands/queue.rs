@@ -16849,6 +16849,33 @@ mod tests {
         assert!(task.body.contains("After the rule."));
     }
 
+    /// A second task whose opening fence carries a byte order mark, as when a
+    /// file saved by a Windows editor is joined on with `cat`, is still
+    /// refused rather than folded into the first task's body.
+    #[test]
+    fn a_second_task_behind_a_byte_order_mark_is_still_refused() {
+        let text = format!(
+            "{}\n\u{feff}{}",
+            task_text("first-one", "group: demo\n", BODY),
+            task_text("second-one", "group: demo\n", BODY),
+        );
+        let err = parse_submission("two.md", &text, Some("plan/demo"))
+            .expect_err("a BOM must not hide the second task");
+        assert!(format!("{err:#}").contains("second-one"), "{err:#}");
+    }
+
+    /// Two plain `---` rules with prose between them frame a section, not a
+    /// second task, because no `id:` sits between them. Both rules stay in
+    /// the body.
+    #[test]
+    fn two_plain_rules_around_prose_are_still_one_task() {
+        let body = "## Goal\n\n---\n\nFramed prose.\n\n---\n\nAfter.\n";
+        let text = task_text("demo", "group: demo\n", body);
+        let task = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect("two plain rules are not a second task");
+        assert_eq!(task.body.matches("\n---\n").count(), 2, "{}", task.body);
+    }
+
     /// A task that quotes another task inside a code fence is still one
     /// task: the fenced `---` lines are an example, not a second task.
     #[test]

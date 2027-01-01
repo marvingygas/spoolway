@@ -1764,10 +1764,15 @@ pub fn split_fence(raw: &str) -> Result<(&str, &str)> {
 /// closed by a second `---` line follows it and sets a top-level `id:`. A
 /// plain horizontal rule never does, and neither does a `---` inside a code
 /// fence, where a task may quote an example of the format.
+///
+/// A byte order mark in front of a `---` line is not part of the line, as in
+/// `split_fence`. A file made with `cat a.md b.md` carries one in front of the
+/// second task when that task was saved by a Windows editor, and left in, its
+/// opening fence would go unseen and the second task would be queued anyway.
 pub fn second_task_id(body: &str) -> Option<String> {
     let lines: Vec<&str> = body.lines().collect();
     let (inside, _) = fenced(&lines);
-    let is_rule = |i: usize| !inside[i] && lines[i].trim_end() == "---";
+    let is_rule = |i: usize| !inside[i] && without_bom(lines[i]).trim_end() == "---";
     (0..lines.len()).filter(|&i| is_rule(i)).find_map(|open| {
         let close = (open + 1..lines.len()).find(|&j| is_rule(j))?;
         lines[open + 1..close].iter().find_map(|line| {
