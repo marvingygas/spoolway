@@ -1756,9 +1756,9 @@ impl Repo {
         if !serving {
             return;
         }
-        let seen = origin_recently_asked();
-        if let Ok(seen) = seen.lock()
-            && seen
+        let recent = origin_recently_asked();
+        if let Ok(recent) = recent.lock()
+            && recent
                 .get(&key)
                 .is_some_and(|at| at.elapsed() < ORIGIN_RECHECK)
         {
@@ -1771,8 +1771,8 @@ impl Repo {
                 }
             }
             Some(true) | None => {
-                if let Ok(mut seen) = seen.lock() {
-                    seen.insert(key, Instant::now());
+                if let Ok(mut recent) = recent.lock() {
+                    recent.insert(key, Instant::now());
                 }
             }
         }
@@ -5488,9 +5488,9 @@ type Asked = std::collections::HashMap<String, (Option<PullRequestFacts>, std::t
 const PULL_REQUEST_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long [`Repo::forget_answer_for_deleted_branch`] trusts having seen a
-/// branch on `origin`, or having failed to ask. It is short: a merge can delete the branch any moment,
-/// and only the three asks of one step launch, a moment apart, are to share
-/// one round trip.
+/// branch on `origin`, or having failed to ask. It is short: a merge can
+/// delete the branch any moment, and only the three asks of one step launch,
+/// a moment apart, are to share one round trip.
 const ORIGIN_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// When `origin` was last asked about each branch of [`Repo::asked_key`] and
@@ -5498,10 +5498,10 @@ const ORIGIN_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 /// its answer is dropped instead.
 fn origin_recently_asked()
 -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
-    static SEEN: std::sync::OnceLock<
+    static RECENT: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     > = std::sync::OnceLock::new();
-    SEEN.get_or_init(Default::default)
+    RECENT.get_or_init(Default::default)
 }
 
 fn asked_pull_requests() -> &'static std::sync::Mutex<Asked> {
@@ -7263,6 +7263,10 @@ mod tests {
         archive_done(&repo, "b", 0, "depends_on: [a]\nstarts_from: main\n");
         archive_done(&repo, "b-uncut", 0, "depends_on: [a]\n");
         let none = stub_gh(&work, "none", "echo '[]'");
+        // `closed_dependency_base` and the retargets below ask the `gh` the
+        // environment names. Held, so a test that stands its own stub in for
+        // it cannot answer for this one.
+        let _gh = crate::platform::GhOverride::new(&none);
 
         assert_eq!(repo.closed_dependency_base("a"), None);
         for id in ["b", "b-uncut"] {
