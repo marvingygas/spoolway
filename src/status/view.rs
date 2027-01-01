@@ -882,8 +882,8 @@ struct Spend {
 /// not it has anything live right now — its slots are worth reading empty.
 /// A profile with no cap at all appears once it has a live lane, and not
 /// before: `codex` ships for the sake of being pointed at, and a board
-/// nothing has been started on should not carry an idle figure about it. No
-/// profile worth a figure draws no slots row.
+/// nothing has been started on should not carry an idle figure about it.
+/// With no profile worth a figure, no slots row is drawn.
 ///
 /// `jobs` is `crate::jobs::active_jobs_cached`'s own answer, and the jobs
 /// row is [`jobs_row`]'s, under the slots row: the slot figures answer "what
@@ -2322,8 +2322,9 @@ pub(super) fn greeting_screen(
     // narrow for the lockup has no jobs row either: were the row to stand
     // without it, a pane a row under the full group's height would drop the
     // row, then bring it back once the lockup went, and a person resizing
-    // the pane would watch it flicker in and out.
-    let jobs = jobs.filter(|_| with_logo && room > GREETING_BLOCK_ROWS + 1);
+    // the pane would watch it flicker in and out. It takes two rows: its own
+    // and the blank row above it.
+    let jobs = jobs.filter(|_| with_logo && room >= GREETING_BLOCK_ROWS + 2);
 
     let mut group = String::new();
     if with_logo {

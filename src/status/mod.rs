@@ -5857,8 +5857,8 @@ fn slots_used<'a>(
     // whose model carries its own `slots` is then a pool the footer can show
     // as soon as some task's pipeline routes onto it, rather than only once a
     // lane is actually open — see the footer section of `docs/dispatcher.md`
-    // for what a slots figure means. A model a live lane above already named is
-    // skipped rather than pushed again — the live lane is the truth about
+    // for what a slots figure means. A model a live lane above already named
+    // is skipped rather than pushed again — the live lane is the truth about
     // what is actually running, already first in the list, and a step that
     // has since moved the model on must not un-count it or duplicate its
     // figure.

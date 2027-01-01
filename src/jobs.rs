@@ -1418,10 +1418,10 @@ pub fn keeps_dispatcher_up(repo: &Repo) -> bool {
 /// Every enabled job across both stores, ordered by next firing — what the
 /// dispatcher board's jobs row reads, on every frame of a busy board, and
 /// of an empty one while a dispatcher holds the lock. A job whose schedule
-/// will never come round sorts last, carrying `next: None`, rather than
-/// being dropped, so [`staying_up`] can tell "no job enabled" from "none
-/// will ever fire"; the jobs row leaves it off. A store that will not load draws no rows here; the dispatcher stays up on it
-/// all the same and names the parse error each pass (see
+/// will never come round sorts last, carrying `next: None`. The jobs row
+/// leaves it off, and `spoolway doctor`'s "schedule fires" check names it. A
+/// store that will not load draws no rows here; the dispatcher stays up on
+/// it all the same and names the parse error each pass (see
 /// [`keeps_dispatcher_up`]).
 pub fn active_jobs(repo: &Repo) -> Vec<ActiveJob> {
     let Ok(jobs) = load(repo) else {
