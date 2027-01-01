@@ -2017,10 +2017,10 @@ counter "three laps were handed back to the gate, not a fourth" \
 # ---------------------------- an unblocker that keeps passing a gate that never turns green
 # The shape of "a gate that never turns green" above, with nobody at the board:
 # `gate` fails back to the agent step `e2e` (`on_fail`), and its `loop: 1`
-# sends the task to `blocked` from `e2e`, not from `gate`. The unblocker's
-# pass is carried past `e2e` onto `gate` again, so `gate` is never the step the
-# task stopped at. The bound has to count the landing, not the step stopped
-# at, and keep the count across `e2e`.
+# sends the task to `blocked` from `gate`, whose second failure finds its route
+# leading back to a step past its limit. The unblocker's pass is carried past
+# `e2e` onto `gate` again. The bound has to count the landing, not the step
+# stopped at, and keep the count across `e2e`.
 forget redgate
 cp "$LIVE/default.yml.bak" .spoolway/pipelines/default.yml
 {
@@ -2050,7 +2050,7 @@ fi
 has "the Status Log names the gate and the laps" \
   "\`gate\` still fails after 3 unblocker laps — parked on \`paused\`" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-unattended.md
-has "and the task keeps the agent step it stopped at to hand back to" "paused_at: e2e" \
+has "and the task keeps the step it stopped at to hand back to" "paused_at: gate" \
   $SPOOLWAY_PROJECT_HOME/queue/gated-unattended.md
 counter "three laps were handed back to the gate, not a fourth" \
   steps "blocked->gate" 3 $SPOOLWAY_PROJECT_HOME/queue/gated-unattended.md
