@@ -24886,6 +24886,50 @@ mod tests {
         assert!(!sent.contains("a person has cleared it"), "{sent}");
     }
 
+    /// A lane a person sends back with `spoolway resume`, with or without a
+    /// note, is told that a person cleared its block and that the last
+    /// `## Status Log` entry is theirs. It is never told an unblocker lane
+    /// has since run: an unblocker lane's work is not what sits there.
+    #[test]
+    fn a_lane_resumed_by_a_person_is_told_a_person_cleared_it() {
+        for message in [Some("Decision from me: update the test"), None] {
+            let (repo, _root_guard) = fixture("resume-person-prompt");
+            let path = add_task_with(&repo, "demo", "blocked", |f| {
+                f.blocked_from = Some("fix".into());
+            });
+            let kind = local_kind(&repo);
+            record_lane(&repo, "demo · fix", "blocked-session", &kind);
+            crate::commands::resume(
+                &repo,
+                &session_pipelines(),
+                &crate::cli::ResumeArgs {
+                    task: "demo".into(),
+                    stage: None,
+                    message: message.map(str::to_string),
+                    skip_hook: false,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(reload(&path).front.resume.as_deref(), Some("fix"));
+            let mux = FakeMux::new(vec![]);
+
+            Dispatcher::new(&repo, &session_pipelines(), &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let sent = mux.read("demo · fix", 9999).unwrap();
+            assert!(
+                sent.contains("a person has cleared it"),
+                "resumed with note {message:?}: {sent}"
+            );
+            assert!(
+                !sent.contains("an unblocker lane has since run"),
+                "resumed with note {message:?}: {sent}"
+            );
+        }
+    }
+
     /// The park road onto the same kind of step: a fresh conversation with
     /// the opening prompt rather than `park_prompt`, and both one-shot keys
     /// spent.
