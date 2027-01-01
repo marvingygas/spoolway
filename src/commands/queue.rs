@@ -1259,7 +1259,7 @@ fn read_stdin() -> Result<String> {
     Ok(body)
 }
 
-/// Parse one task into a task, refusing the four keys spoolway owns and
+/// Parse one task into a task, refusing the [`RESERVED_KEYS`] spoolway owns and
 /// stamping in the ones a task may not set at all.
 ///
 /// Reuses [`crate::task::Frontmatter`]'s own `Deserialize` rather than a
@@ -1285,10 +1285,9 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
             // says what to write instead; the others are plain spoolway state.
             if *key == "skip" {
                 bail!(
-                    "{name} sets `skip:`, which only the trial picker writes — a hand-written \
-                     one would be dropped and every step would run. to stop the task short of \
-                     a step, set `gate_at:` to that step, or pick the steps to skip in the \
-                     trial picker."
+                    "{name} sets `skip:`, which only the trial picker writes, onto a trial \
+                     arm. remove it from the task. to stop the task short of a step, set \
+                     `gate_at:` to that step, or pick the steps to skip in the trial picker."
                 );
             }
             bail!(
@@ -12341,8 +12340,8 @@ struct TrialStamp<'a> {
 /// `parse_submission` refuses a task that sets `skip:` and leaves
 /// `front.skip` empty, since a task may not set it itself (see that
 /// function's own comment); this is the one caller allowed to put it back,
-/// because here it is spoolway naming the task, not the task. `front.trial` and `front.trial_group` are reserved the same
-/// way. `front.branch` is recomputed too, after the id changes —
+/// because here it is spoolway naming the task, not the task. `front.trial`
+/// and `front.trial_group` are reserved the same way. `front.branch` is recomputed too, after the id changes —
 /// `parse_submission` already built one, but off the task's own bare
 /// id, before this ever had a minted one to use.
 ///
@@ -33425,6 +33424,33 @@ body\n";
         assert!(text.contains("id: login"), "{text}");
 
         // And it is a task again: the same path in queues it back.
+        queue_add(
+            &repo,
+            &Pipelines::builtin(),
+            &from_args(&[pending.to_str().unwrap()]),
+            &repo.root,
+            false,
+        )
+        .unwrap();
+        assert!(repo.queue_dir().join("login.md").exists());
+    }
+
+    /// A trial arm carries `skip:`, and `skip:` is refused on input, so
+    /// unqueueing must drop it or the pending copy could never be queued
+    /// again. Nothing else pins that `skip` is among the keys unqueue strips.
+    #[test]
+    fn unqueueing_a_task_that_carries_skip_lets_it_be_queued_again() {
+        let (repo, _root_guard) = fixture("queue-unqueue-skip");
+        add(&repo, "login", &[]);
+        let mut task = queued(&repo, "login");
+        task.front.skip = vec!["handover".to_string()];
+        task.save().unwrap();
+
+        queue_unqueue(&repo, &Pipelines::builtin(), &unqueue_args("login")).unwrap();
+
+        let pending = repo.pending_dir().join("login.md");
+        let text = std::fs::read_to_string(&pending).unwrap();
+        assert!(!text.contains("skip:"), "{text}");
         queue_add(
             &repo,
             &Pipelines::builtin(),
