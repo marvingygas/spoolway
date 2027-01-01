@@ -3210,6 +3210,16 @@ fn refuse_if_claimed(repo: &Repo, task: &Task) -> Result<()> {
 /// `--stage` naming the step it blocked on: a bare resume of that park puts it
 /// back on `blocked` under a second unblocker.
 ///
+/// A task cleanup holds is the exception. The step it stopped on already
+/// passed, so naming it would run that step a second time, and a resume of the
+/// hold goes to `done` anyway. It is told to close with `--stage done`, which
+/// [`resume`] lets past this refusal and whose close stops the unblocker.
+///
+/// A task cleanup holds is the exception. The step it stopped on already
+/// passed, so naming it would run that step a second time, and a resume of the
+/// hold goes to `done` anyway. It is told to close with `--stage done`, which
+/// [`resume`] lets past this refusal and whose close stops the unblocker.
+///
 /// A task the dispatcher has claimed is refused as well. The claim is written
 /// before the unblocker's lane exists, and a resume in that gap would move the
 /// task off `blocked` just as the dispatcher boots a lane for it. The lane
@@ -3227,6 +3237,26 @@ fn refuse_if_unblocker_live(repo: &Repo, pipelines: &Pipelines, task: &Task) -> 
     if crate::claim::live(repo).contains_key(task.id())
         || crate::status::live_agent_lane_tasks(repo, &tasks, pipelines, &lanes).contains(&idx)
     {
+        if task.front.cleanup_hold {
+            bail!(
+                "task `{id}` is held at cleanup and has a live unblocker lane — resuming it \
+                 now would start a second lane in the same worktree and lose the unblocker's \
+                 verdict. to take it from the unblocker, run \
+                 `spoolway resume {id} --stage done`: the work already passed every step, so \
+                 the close stops the unblocker and finishes the task.",
+                id = task.front.id
+            );
+        }
+        if task.front.cleanup_hold {
+            bail!(
+                "task `{id}` is held at cleanup and has a live unblocker lane — resuming it \
+                 now would start a second lane in the same worktree and lose the unblocker's \
+                 verdict. to take it from the unblocker, run \
+                 `spoolway resume {id} --stage done`: the work already passed every step, so \
+                 the close stops the unblocker and finishes the task.",
+                id = task.front.id
+            );
+        }
         let step = pipelines
             .for_task(task)
             .map(|pipeline| resume_target(task, pipeline))
@@ -3555,8 +3585,11 @@ fn task_lanes(
 /// it: a park's `parked_from`, a gate's `paused_at`, otherwise
 /// [`resume_target`]. A task that never started has no step to start over,
 /// and neither has one held by a hook, whose stop is on `queued` or `done`.
-/// A step that runs a command is found like any other: it holds no
-/// conversation, but it can be stopped and run again.
+/// A task held at cleanup has none either: every step passed, and a resume
+/// sends it to `done`.
+/// A task held at cleanup has none either: every step passed, and a resume
+/// sends it to `done`. A step that runs a command is found like any other:
+/// it holds no conversation, but it can be stopped and run again.
 ///
 /// `pub(crate)` for the board's `restart`, which opens its panel only where
 /// this finds a step, so the panel never offers a restart this would refuse.
@@ -3573,6 +3606,22 @@ pub(crate) fn restart_step(task: &Task, pipeline: &Pipeline) -> Result<String> {
         bail!(
             "task `{id}` is held by a hook, not on a step — run `spoolway resume {id}` to \
              forget the hook run."
+        );
+    }
+    // Cleanup held the task after every step passed, so no step is left to run
+    // again, and the step `resume_target` would name is one that already did.
+    if task.front.cleanup_hold {
+        bail!(
+            "task `{id}` is held at cleanup, after every step passed, so a restart has no \
+             step to start over. run `spoolway resume {id}` to finish it."
+        );
+    }
+    // Cleanup held the task after every step passed, so no step is left to run
+    // again, and the step `resume_target` would name is one that already did.
+    if task.front.cleanup_hold {
+        bail!(
+            "task `{id}` is held at cleanup, after every step passed, so a restart has no \
+             step to start over. run `spoolway resume {id}` to finish it."
         );
     }
     // `resume_target` answers a stopped step the pipeline dropped with its

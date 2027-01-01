@@ -1252,7 +1252,7 @@ These tasks are refused, each with a message that names the reason and what to d
 |---|---|---|
 | On `queued` | Always | It starts on its own, so there is nothing to resume |
 | On a step an agent or command is running | Always | Run `spoolway queue pause <task>` to stop it where it is |
-| On `blocked` while its unblocker lane is live or starting | Always, except `--stage done` with a live lane, which stops the lane | Run `spoolway queue pause <task>` to take the task from the unblocker, then `spoolway resume <task> --stage <step>` with the step it blocked on. A resume without `--stage` puts the task back on `blocked` |
+| On `blocked` while its unblocker lane is live or starting | Always, except `--stage done` with a live lane, which stops the lane | Run `spoolway queue pause <task>` to take the task from the unblocker, then `spoolway resume <task> --stage <step>` with the step it blocked on. A resume without `--stage` puts the task back on `blocked`. For a task cleanup holds, run `spoolway resume <task> --stage done` instead, because every step already passed |
 | Archived | Always, with or without `--stage` | There is nothing to resume. Run `spoolway queue add` to queue a new task |
 | On `blocked`, resumed by its own lane | Always | Only a person resumes it |
 | Depends on a task that is not `done` | With `--stage` | Resume that task first if it is `blocked`, `paused` or `hook_failed`, otherwise wait for it to finish |
@@ -1329,6 +1329,7 @@ A `paused` task restarts the step it was parked or gated on. A task parked from 
 |---|---|
 | On `queued` | It starts on its own. Run `spoolway queue pause <task>` to hold it back |
 | On `hook_failed` | Run `spoolway resume <task>` |
+| Held by cleanup, on `blocked` or `paused` | Every step already passed. Run `spoolway resume <task>` to finish it |
 | On `done` | A finished task cannot run again. Run `spoolway queue add` to queue a new task |
 | On a step the pipeline does not define | Run `spoolway resume <task> --stage <step>` |
 | Blocked or paused at a step the pipeline no longer defines | Run `spoolway resume <task> --stage <step>`. The message ends with that command on its own line |
