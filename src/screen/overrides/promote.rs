@@ -363,6 +363,7 @@ impl Promotion {
                         checkout: repo.root.clone(),
                         borrowed: true,
                         started_in_lane: false,
+                        lane_env: false,
                         ..repo.clone()
                     };
                     borrowed
@@ -735,6 +736,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: scratch.join("home"),
             checkout: root.clone(),
             root,
@@ -1464,6 +1466,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: scratch.join("home"),
             checkout: root.clone(),
             root,

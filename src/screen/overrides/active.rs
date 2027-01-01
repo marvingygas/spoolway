@@ -963,6 +963,7 @@ fn main_checkout(repo: &Repo) -> Repo {
         checkout: repo.root.clone(),
         borrowed: false,
         started_in_lane: false,
+        lane_env: false,
         ..repo.clone()
     }
 }

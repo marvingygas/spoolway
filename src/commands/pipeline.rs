@@ -2796,6 +2796,7 @@ mod tests {
             Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config,
@@ -4594,6 +4595,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config: Config::default(),
@@ -4801,6 +4803,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config: Config::default(),
@@ -4855,6 +4858,7 @@ mod tests {
             Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config: Config::default(),
@@ -5053,6 +5057,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config: Config::default(),
@@ -5110,6 +5115,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config,
@@ -5147,6 +5153,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5180,6 +5187,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5229,6 +5237,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5277,6 +5286,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5324,6 +5334,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5474,6 +5485,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5511,6 +5523,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5555,6 +5568,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5597,6 +5611,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config,
@@ -5635,6 +5650,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5690,6 +5706,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5731,6 +5748,7 @@ mod tests {
         let main = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5794,6 +5812,7 @@ mod tests {
         let person = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -5801,6 +5820,7 @@ mod tests {
         };
         let lane = Repo {
             started_in_lane: true,
+            lane_env: false,
             ..person.clone()
         };
         assert!(lane.in_lane_worktree());
@@ -5845,6 +5865,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -6070,6 +6091,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             home: root.join(".home"),
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
@@ -6147,6 +6169,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config,

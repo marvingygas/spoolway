@@ -183,6 +183,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config,
@@ -204,6 +205,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             home: root.join(".home"),
             root: root.to_path_buf(),
@@ -231,6 +233,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             home: root.join(".home"),
             root: root.to_path_buf(),
@@ -270,6 +273,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             home: root.join(".home"),
             root: root.to_path_buf(),
@@ -309,6 +313,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             home: root.join(".home"),
             root: root.to_path_buf(),
@@ -359,6 +364,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             home: root.join(".home"),
             root: root.to_path_buf(),

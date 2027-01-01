@@ -222,7 +222,27 @@ fn shadow_note(
 /// Takes the working directory, not a `Repo`: a `Repo` cannot be discovered
 /// while the source is missing or holds no `.spoolway/`, and that refusal is
 /// what sends a person to this command.
-pub fn config_source(cwd: &Path, folder: Option<&Path>) -> Result<()> {
+pub fn config_source(cwd: &Path, folder: Option<&Path>, in_lane: bool) -> Result<()> {
+    // A lane that changed into the main checkout is outside every lane
+    // worktree, which is all `change_source` looks at. `in_lane` is read from
+    // `SPOOLWAY_TASK` at the CLI boundary. The project is read leniently for
+    // the problem log, and the refusal stands where it cannot be read.
+    if in_lane {
+        if let Ok((repo, _, _)) = Repo::discover_lenient(cwd) {
+            crate::commands::note_lane_refused(
+                &repo,
+                &crate::commands::refusal::CONFIG_SOURCE.spoken(),
+                "the source is the project's setup, not this worktree's",
+                None,
+                None,
+            );
+        }
+        bail!(
+            "the source is the project's setup, not this worktree's.\n  a lane does not change \
+             the project's setup. write the change you wanted into your report, and a person \
+             will make the change."
+        );
+    }
     match crate::repo::change_source(cwd, folder, &crate::commands::refusal::CONFIG_SOURCE)? {
         crate::repo::SourceChange::Set(folder) => println!(
             "  spoolway uses {} as its setup",
@@ -785,6 +805,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.to_path_buf(),
                 root: root.to_path_buf(),
                 config: Config::default(),
@@ -1229,6 +1250,7 @@ mod tests {
             let repo = Repo {
                 borrowed: false,
                 started_in_lane: false,
+                lane_env: false,
                 checkout: root.clone(),
                 root: root.clone(),
                 config: Config::load(&root).unwrap(),
@@ -1460,6 +1482,7 @@ mod tests {
                 let repo = Repo {
                     borrowed: false,
                     started_in_lane: false,
+                    lane_env: false,
                     checkout: root.to_path_buf(),
                     root: root.to_path_buf(),
                     config: Config::load(root).unwrap(),

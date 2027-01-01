@@ -15021,6 +15021,7 @@ mod tests {
         let repo_off = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             config: off,
             ..repo.clone()
         };

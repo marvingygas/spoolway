@@ -525,12 +525,21 @@ refuses "a lane in the main checkout cannot set a config key" \
 refuses "a lane in the main checkout cannot drop a key from the person's layer" \
   "into your report" \
   env SPOOLWAY_TASK=gate "$SPOOLWAY" override drop config.toml dispatch.lane_quiet
+refuses "a lane in the main checkout cannot patch a pipeline" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" pipeline override default --set implement.model=fake-opus
+refuses "a lane in the main checkout cannot fork a prompt" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" prompt override implementer
+refuses "a lane in the main checkout cannot change the source" \
+  "into your report" \
+  env SPOOLWAY_TASK=gate "$SPOOLWAY" config source "$PWD"
 works "the tracked config is untouched by the lane" \
   cmp "$TRACKED_CONFIG" "$LIVE/config.beforelane"
 works "and so is the person's layer" \
   cmp "$CONFIG_LAYER" "$LIVE/layer.beforelane"
 lane_refused_after=$(grep -c "lane.refused-command" "$LANE_LOG" 2>/dev/null || true)
-if [ "$((${lane_refused_after:-0} - ${lane_refused_before:-0}))" -eq 3 ]; then
+if [ "$((${lane_refused_after:-0} - ${lane_refused_before:-0}))" -eq 6 ]; then
   ok "each refusal is logged as lane.refused-command"
 else
   bad "each refusal is logged as lane.refused-command (before ${lane_refused_before:-0}, after ${lane_refused_after:-0})"

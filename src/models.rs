@@ -1427,6 +1427,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             root: checkout.to_path_buf(),
             checkout: checkout.to_path_buf(),
             config: Default::default(),
@@ -1464,6 +1465,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             root: checkout.to_path_buf(),
             checkout: checkout.to_path_buf(),
             config: Default::default(),
@@ -1493,6 +1495,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             root: checkout.to_path_buf(),
             checkout: checkout.to_path_buf(),
             config: Default::default(),

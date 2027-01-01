@@ -12331,6 +12331,7 @@ mod tests {
         let repo = Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             checkout: root.to_path_buf(),
             root: root.to_path_buf(),
             config,

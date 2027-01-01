@@ -359,6 +359,7 @@ mod tests {
         Repo {
             borrowed: false,
             started_in_lane: false,
+            lane_env: false,
             root: base.clone(),
             checkout: base.clone(),
             config: Config::default(),
