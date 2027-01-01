@@ -936,11 +936,16 @@ impl Board {
     }
 
     /// `d`: hide the task panel, the slots row and the jobs row, or show
-    /// them again, through [`crate::board_view::update`], which reads the
-    /// file again first, so the press flips what the file holds now rather
-    /// than this board's older copy. A file that cannot be written changes
-    /// nothing, as every new reading reloads it. A no-op on the empty board,
-    /// which draws none of the three and no `d` pair.
+    /// them again — whichever the key line offered, since it was drawn from
+    /// this board's own [`Board::hide_details`]. The press sets that value in
+    /// the file rather than flipping what the file holds: a change the other
+    /// board made since this one last read would otherwise be undone, and
+    /// `[d] hide details` would show the details. Written through
+    /// [`crate::board_view::update`], which reads the file again first, so a
+    /// press that asks for what the file already holds writes nothing. A
+    /// file that cannot be written changes nothing, as every new reading
+    /// reloads it. A no-op on the empty board, which draws none of the three
+    /// and no `d` pair.
     fn toggle_details(&mut self, repo: &Repo) {
         if self
             .current
@@ -949,8 +954,9 @@ impl Board {
         {
             return;
         }
-        let flip = |view: &mut crate::board_view::BoardView| view.hide_details = !view.hide_details;
-        if let Ok(view) = crate::board_view::update(repo, flip) {
+        let hide = !self.hide_details;
+        let set = |view: &mut crate::board_view::BoardView| view.hide_details = hide;
+        if let Ok(view) = crate::board_view::update(repo, set) {
             self.hide_details = view.hide_details;
         }
     }
@@ -5553,13 +5559,13 @@ fn paint_at(
             .saturating_sub(2)
             .saturating_sub(usize::from(last.is_some()))
     });
-    // Only the table scrolls: the lockup, the slots and the jobs keep their
-    // rows while the details show, and only a pane too short for them alone
-    // loses any, to `clamp_rows` below. The task panel keeps its rows too, and the table
-    // gives up its own and scrolls under the cursor instead. The panel goes
-    // only once the rows it leaves are too few for the cursor's row and the
-    // marker under it, and then it goes whole, never cut short, and the
-    // table takes every row back.
+    // Only the table scrolls: the lockup keeps its rows, and so do the slots
+    // and the jobs while the details show. Only a pane too short for them
+    // alone loses any, to `clamp_rows` below. The task panel keeps its rows
+    // too, and the table gives up its own and scrolls under the cursor
+    // instead. The panel goes only once the rows it leaves are too few for
+    // the cursor's row and the marker under it, and then it goes whole,
+    // never cut short, and the table takes every row back.
     //
     // No cursor row, no panel: a board whose cursor names no row on it has
     // no task to describe, and an empty bracket would say nothing. On a
@@ -13206,6 +13212,31 @@ mod tests {
         let again = frame(&mut fresh);
         assert!(again.contains(panel), "{again}");
         assert!(again.contains("[d] hide details"), "{again}");
+    }
+
+    /// `d` does what the key line offered, not the opposite of what the file
+    /// holds: a board that drew `[d] hide details` still hides the details
+    /// when the other board hid them first and this one has not read the file
+    /// since. Fails before the change: the press flipped the file's `true`
+    /// back to `false` and showed the details in both boards.
+    #[test]
+    fn d_does_what_its_pair_offered_after_the_other_board_changed_the_file() {
+        use crate::screen::Key;
+        let (repo, _root_guard) = fixture("details-toggle-race");
+        let pipelines = Pipelines::builtin();
+        let watching = Phase::Watching {
+            holder: None,
+            dispatching: false,
+        };
+        add_to(&repo, "login", &[], Some("implement"), Some("auth"));
+        let mut board = Board::for_test();
+        let shown = strip(&board.frame(&repo, &pipelines, watching).unwrap());
+        assert!(shown.contains("[d] hide details"), "{shown}");
+
+        crate::board_view::update(&repo, |view| view.hide_details = true).unwrap();
+        board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
+        assert!(board.hide_details);
+        assert!(crate::board_view::load(&repo).hide_details);
     }
 
     /// `d` does nothing where `c` does nothing of its own: on the empty
