@@ -1737,21 +1737,44 @@ impl Repo {
     /// GitHub deletes a pull request's head branch when it merges. An answer
     /// kept from before the merge still says "open" for up to a minute, and
     /// a dependent cut from that branch would be left on a branch that is
-    /// gone. `origin` is asked only while such an answer is kept, so a
-    /// branch nobody asked `gh` about costs nothing, and `gh` is asked again
-    /// only for a branch that has really gone.
+    /// gone. `origin` is asked only while such an answer would still be
+    /// served: an older one is asked about again anyway, so the question
+    /// could change nothing. A branch `origin` was seen to have is not
+    /// asked about again for [`ORIGIN_RECHECK`], since one step launch
+    /// reaches this three times and each would be a round trip, up to
+    /// [`REMOTE_ASK_TIMEOUT`] long when `origin` hangs.
     fn forget_answer_for_deleted_branch(&self, gh: &str, branch: &str) {
+        use std::time::Instant;
         let key = self.asked_key(gh, branch);
-        let unmerged = asked_pull_requests().lock().ok().is_some_and(|asked| {
-            asked
-                .get(&key)
-                .is_some_and(|(answer, _)| answer.as_ref().is_some_and(|f| f.merged_into.is_none()))
+        let serving = asked_pull_requests().lock().ok().is_some_and(|asked| {
+            asked.get(&key).is_some_and(|(answer, at)| {
+                at.elapsed() < PULL_REQUEST_KEPT_FOR
+                    && answer.as_ref().is_some_and(|f| f.merged_into.is_none())
+            })
         });
-        if unmerged
-            && self.remote_branch_answer(branch) == Some(false)
-            && let Ok(mut asked) = asked_pull_requests().lock()
+        if !serving {
+            return;
+        }
+        let seen = origin_has_branch_seen();
+        if let Ok(seen) = seen.lock()
+            && seen
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < ORIGIN_RECHECK)
         {
-            asked.remove(&key);
+            return;
+        }
+        match self.remote_branch_answer(branch) {
+            Some(false) => {
+                if let Ok(mut asked) = asked_pull_requests().lock() {
+                    asked.remove(&key);
+                }
+            }
+            Some(true) => {
+                if let Ok(mut seen) = seen.lock() {
+                    seen.insert(key, Instant::now());
+                }
+            }
+            None => {}
         }
     }
 
@@ -1773,14 +1796,14 @@ impl Repo {
         branch: &str,
         any_is_final: bool,
     ) -> Option<PullRequestFacts> {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let key = self.asked_key(gh, branch);
         let asked = asked_pull_requests();
         if let Some((answer, at)) = asked.lock().ok()?.get(&key)
             && (answer
                 .as_ref()
                 .is_some_and(|f| f.merged_into.is_some() || (any_is_final && f.any))
-                || at.elapsed() < Duration::from_secs(60))
+                || at.elapsed() < PULL_REQUEST_KEPT_FOR)
         {
             return answer.clone();
         }
@@ -5460,6 +5483,24 @@ struct PullRequestFacts {
 /// The answers [`Repo::pull_request_facts`] keeps, by [`Repo::asked_key`],
 /// with the moment each was given.
 type Asked = std::collections::HashMap<String, (Option<PullRequestFacts>, std::time::Instant)>;
+
+/// How long [`Repo::pull_request_facts`] serves an answer that is not final.
+const PULL_REQUEST_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long [`Repo::forget_answer_for_deleted_branch`] trusts having seen a
+/// branch on `origin`. It is short: a merge can delete the branch any moment,
+/// and only the three asks of one step launch, a moment apart, are to share
+/// one round trip.
+const ORIGIN_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When each branch of [`Repo::asked_key`] was last seen on `origin`.
+fn origin_has_branch_seen()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static SEEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
 
 fn asked_pull_requests() -> &'static std::sync::Mutex<Asked> {
     static ASKED: std::sync::OnceLock<std::sync::Mutex<Asked>> = std::sync::OnceLock::new();
