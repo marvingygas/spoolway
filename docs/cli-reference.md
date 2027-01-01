@@ -2250,7 +2250,12 @@ configured provider, restores any example file that went missing, and otherwise 
 nothing: with no `--provider`, it keeps the provider already configured rather than falling
 back to `claude`, and a `--tracker` with no `--project-key` keeps the project's existing key
 instead of blanking it. Hook scripts are written only when a tracker is chosen, whichever one,
-so switching trackers later is a `spoolway config set issue_tracking.hook` away. See
+so switching trackers later is a `spoolway config set issue_tracking.hook` away.
+
+In a project set up with `--no-examples`, a repeat run writes one prompt: the one named by
+`unattended.blocked_prompt` in `config.toml`, `unblocker` by default. It writes it only when no
+prompt of that name exists yet, whether tracked, in the old flat form or private. It installs no
+pipeline, no other prompt and no template. `--examples` installs them all. See
 [Installation and setup](installation.md#scaffolding-a-project).
 
 ### `spoolway install <provider>`
