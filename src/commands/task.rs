@@ -68,6 +68,7 @@ const IGNORED_KEYS: &[&str] = &[
     "parked_from",
     "escalated",
     "parked_by_stop",
+    "person_resumed",
     "resume",
     "restart",
     "patch",
