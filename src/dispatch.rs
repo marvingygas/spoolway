@@ -9392,6 +9392,14 @@ fn lane_tabs(repo: &Repo, task: &Task) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Whether a carried `step` is the unblocker coming back after a person's
+/// `spoolway resume` of the task. Only `blocked` is told: `person_resumed`
+/// stays set after the resumed lane has launched, so any other carried step
+/// would read a resume that is long behind it.
+fn person_between(task: &Task, step: &Step) -> bool {
+    step.id == crate::pipeline::BLOCKED && task.front.person_resumed
+}
+
 fn prepare_boot(
     repo: &Repo,
     pipeline: &Pipeline,
@@ -9935,7 +9943,11 @@ fn prepare_boot(
     // change the answer to.
     let prompts = match (previous.is_some(), via_session, parked) {
         (true, _, true) => vec![crate::compose::park_prompt(task, pipeline, escalated)],
-        (true, true, false) => vec![crate::compose::carry_prompt(task, pipeline)],
+        (true, true, false) => vec![crate::compose::carry_prompt(
+            task,
+            pipeline,
+            person_between(task, step),
+        )],
         (true, false, false) => {
             // `resume` is set by an unblocker's pass and by a person's
             // `spoolway resume` alike; `person_resumed` says which.
@@ -24971,9 +24983,77 @@ mod tests {
         assert!(!task.front.person_resumed, "an unblocker's pass spends it");
     }
 
+    /// The task's own scenario: an unblocker paused the task — `paused_at`
+    /// and `blocked_from` both name the step — and a person resumes it with
+    /// or without a note. That is the gate road, not the one off `blocked`,
+    /// and the lane is still told a person cleared it. The mark survives the
+    /// launch for a later carried unblocker.
+    #[test]
+    fn a_person_resuming_an_unblockers_pause_is_told_a_person_cleared_it() {
+        for message in [Some("Decision from me: update the test"), None] {
+            let (repo, _root_guard) = fixture("resume-paused-prompt");
+            let path = add_task_with(&repo, "demo", "paused", |f| {
+                f.paused_at = Some("fix".into());
+                f.blocked_from = Some("fix".into());
+            });
+            let kind = local_kind(&repo);
+            record_lane(&repo, "demo · fix", "blocked-session", &kind);
+            crate::commands::resume(
+                &repo,
+                &session_pipelines(),
+                &crate::cli::ResumeArgs {
+                    task: "demo".into(),
+                    stage: None,
+                    message: message.map(str::to_string),
+                    skip_hook: false,
+                },
+                None,
+            )
+            .unwrap();
+            assert!(reload(&path).front.person_resumed, "{message:?}");
+            let mux = FakeMux::new(vec![]);
+
+            Dispatcher::new(&repo, &session_pipelines(), &mux)
+                .pass(&mut || {})
+                .unwrap();
+
+            let sent = mux.read("demo · fix", 9999).unwrap();
+            assert!(
+                sent.contains("a person has cleared it"),
+                "resumed with note {message:?}: {sent}"
+            );
+            assert!(
+                reload(&path).front.person_resumed,
+                "kept for a later carried unblocker"
+            );
+        }
+    }
+
+    /// The mark stays set after the resumed lane has launched, and a carried
+    /// step other than the unblocker must not read it: its next visit has
+    /// nobody in between, however long ago a person resumed the task.
+    #[test]
+    fn only_the_blocked_step_is_told_a_person_resumed_in_between() {
+        let (repo, _root_guard) = fixture("carry-person-mark");
+        let mut task = reload(&add_task(&repo, "demo", "fix"));
+        let pipelines = session_pipelines();
+        let pipeline = pipelines.get("default").unwrap();
+        let blocked = crate::pipeline::Step {
+            id: crate::pipeline::BLOCKED.to_string(),
+            ..pipeline.step("fix").unwrap().clone()
+        };
+        let fix = pipeline.step("fix").unwrap();
+
+        task.front.person_resumed = true;
+        assert!(person_between(&task, &blocked));
+        assert!(!person_between(&task, fix));
+        task.front.person_resumed = false;
+        assert!(!person_between(&task, &blocked));
+    }
+
     /// An unblocker carried back after a person resumed the task in between
-    /// is not told nobody was; the launch of the `blocked` step spends the
-    /// mark so the visit after that reads as any other.
+    /// is not told nobody was. The caller passes `true` for the `blocked`
+    /// step alone.
     #[test]
     fn a_carried_unblocker_is_told_a_person_resumed_in_between() {
         let (repo, _root_guard) = fixture("carry-person-prompt");
@@ -24982,7 +25062,7 @@ mod tests {
         let pipeline = pipelines.get("default").unwrap();
         task.front.person_resumed = true;
 
-        let carried = crate::compose::carry_prompt(&task, pipeline);
+        let carried = crate::compose::carry_prompt(&task, pipeline, true);
 
         assert!(!carried.contains("nobody in between"), "{carried}");
         assert!(
@@ -25171,7 +25251,7 @@ mod tests {
         let pipelines = session_pipelines();
         let pipeline = pipelines.get("default").unwrap();
 
-        let carried = crate::compose::carry_prompt(&task, pipeline);
+        let carried = crate::compose::carry_prompt(&task, pipeline, false);
         let unblocked = crate::compose::resume_prompt(&task, pipeline, false);
 
         assert!(carried.contains("nobody in between"), "{carried}");
@@ -25215,7 +25295,7 @@ mod tests {
         for prompt in [
             crate::compose::resume_prompt(&task, pipeline, false),
             crate::compose::resume_prompt(&task, pipeline, true),
-            crate::compose::carry_prompt(&task, pipeline),
+            crate::compose::carry_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, false),
             crate::compose::park_prompt(&task, pipeline, true),
         ] {
@@ -25249,7 +25329,7 @@ mod tests {
             parked,
             crate::compose::resume_prompt(&task, pipeline, false)
         );
-        assert_ne!(parked, crate::compose::carry_prompt(&task, pipeline));
+        assert_ne!(parked, crate::compose::carry_prompt(&task, pipeline, false));
     }
 
     /// `park_prompt(.., true)` — a lane `escalate_clock` gave up on — must
@@ -36065,7 +36145,7 @@ mod tests {
         let system_prompt =
             crate::compose::system_prompt(&repo, &task, pipeline, step, "[the project's prompt]")
                 .unwrap();
-        let typed = crate::compose::carry_prompt(&task, pipeline);
+        let typed = crate::compose::carry_prompt(&task, pipeline, false);
 
         assert!(system_prompt.contains("Fix pass"), "{system_prompt}");
         for claim in ["has been done", "asked for, or left"] {

@@ -1142,10 +1142,11 @@ pub(crate) fn resume_prompt(task: &Task, _pipeline: &Pipeline, unattended: bool)
 /// A `session:` step's prompt simply comes back for its next visit — a fix
 /// after a review, a second review after the fix — with nobody in between and
 /// nothing to explain except what changed. The exception is an unblocker
-/// that a person resumed a task from in between: `person_resumed` still
-/// stands when it is carried back, and saying "nobody" then would be false.
-pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline) -> String {
-    let between = match task.front.person_resumed {
+/// that a person resumed a task from in between: `person_between` is then
+/// true, and saying "nobody" would be false. The caller sets it only for the
+/// `blocked` step, since a person's resume is not news to any other step.
+pub(crate) fn carry_prompt(task: &Task, _pipeline: &Pipeline, person_between: bool) -> String {
+    let between = match person_between {
         true => "a person resumed the task in between",
         false => "with nobody in between",
     };
@@ -1217,7 +1218,7 @@ pub(crate) fn lane_prompt_for_state(
         "restart" => opening_messages(task, pipeline, step, true),
         "resume" => vec![resume_prompt(task, pipeline, false)],
         "resume-unattended" => vec![resume_prompt(task, pipeline, true)],
-        "carry" => vec![carry_prompt(task, pipeline)],
+        "carry" => vec![carry_prompt(task, pipeline, false)],
         "park" => vec![park_prompt(task, pipeline, false)],
         "park-escalated" => vec![park_prompt(task, pipeline, true)],
         "reminder" => vec![reminder_prompt(task, pipeline, step)],

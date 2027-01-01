@@ -3977,6 +3977,10 @@ fn past_the_gate(
     // standing, it would read as a caught block at that step's next gate.
     if cleared_block || held_unblocker_pass(&task, gated) {
         resume_at(&mut task, &destination);
+        // An unblocker's pause leaves the task on this road, so it is the one
+        // a person's answer to a paused block almost always takes. After
+        // `resume_at`, which clears the mark.
+        task.front.person_resumed = true;
     }
     // A person answering the gate is stepping in, so the unblocker laps start
     // from zero. `route` counts a pass before `gate_at: blocked` holds it,
