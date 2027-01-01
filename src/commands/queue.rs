@@ -2462,18 +2462,19 @@ fn check_task_base_with(
     }
 }
 
-/// Warns on standard error, once per distinct base, about a base of `tasks`
-/// that this checkout has but `origin` lacks. Nothing is refused: a base that
-/// never hands over is valid, and pushing it is the person's call. But the
-/// pull request a task ends on cannot open against a branch `origin` lacks,
-/// so without this the task spends all its lanes before `create-pr` blocks.
+/// The distinct bases of `tasks` that this checkout has but `origin` lacks,
+/// in the order the tasks name them. Nothing is refused over one: a base that
+/// never hands over is valid, and pushing it is the person's call. But a pull
+/// request cannot open against a branch `origin` lacks, so without a warning a
+/// task spends all its lanes before `create-pr` blocks.
 ///
-/// Only `queue add` and its dry run call this. The board draws over standard
-/// error, so its submits stay silent. The answer comes from `asks`, which the
-/// base check already filled, so no further question reaches `origin`. An
-/// `origin` that could not be asked warns of nothing.
-fn warn_local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) {
+/// The answer comes from `asks`, which the leftover-branch check has already
+/// filled for every new task, so no further question reaches `origin`; where
+/// nothing filled it, the first base asks once for the whole submission. An
+/// `origin` that could not be asked names nothing.
+fn local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) -> Vec<String> {
     let mut seen = BTreeSet::new();
+    let mut only_here = Vec::new();
     for task in tasks {
         let Some(base) = task.front.base.as_deref() else {
             continue;
@@ -2481,14 +2482,25 @@ fn warn_local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) {
         if !seen.insert(base.to_string()) {
             continue;
         }
-        let local = check_task_base_locally(repo, task.id(), base).unwrap_or(false);
-        if local && asks.has_branch(repo, base) == Some(false) {
-            eprintln!(
-                "warning: `base: {base}` is not on `origin`, so the pull request cannot open \
-                 against it and the handover will fail until it is pushed — run \
-                 `git push origin {base}` before the task reaches `create-pr`"
-            );
+        if ref_exists(repo, base) && asks.has_branch(repo, base) == Some(false) {
+            only_here.push(base.to_string());
         }
+    }
+    only_here
+}
+
+/// Warns on standard error about each base [`local_only_bases`] names.
+///
+/// `queue add`, its dry run and `task contract --from` call this, so the
+/// check that proves a set reports what `queue add` would. The board draws
+/// over standard error, so its submits stay silent.
+pub(crate) fn warn_local_only_bases(repo: &Repo, tasks: &[Task], asks: &mut OriginAsks) {
+    for base in local_only_bases(repo, tasks, asks) {
+        eprintln!(
+            "warning: `base: {base}` is not on `origin`, so a pull request cannot open \
+             against it until it is pushed — run `git push origin {base}` before the \
+             task hands over"
+        );
     }
 }
 
@@ -14755,6 +14767,57 @@ mod tests {
 
         assert!(format!("{err:#}").contains("nosuch"), "{err:#}");
         assert_eq!(origin_calls(&calls), 0);
+    }
+
+    /// A base this checkout has and `origin` lacks is named once, however
+    /// many tasks sit on it. A base `origin` has, and one the checkout does
+    /// not have at all, are not named.
+    #[test]
+    fn local_only_bases_names_each_base_only_here_once() {
+        let (repo, _root_guard) = fixture("local-only-bases");
+        crate::repo::run(&repo.root, "git", &["branch", "release-0.2"]).unwrap();
+        let tasks: Vec<Task> = [
+            ("a", "release-0.2"),
+            ("b", "release-0.2"),
+            ("c", "plan/demo"),
+        ]
+        .iter()
+        .map(|(id, base)| {
+            parse_submission(
+                &format!("{id}.md"),
+                &task_text(id, &format!("group: g{id}\n"), BODY),
+                Some(base),
+            )
+            .unwrap()
+        })
+        .collect();
+        let mut asks = OriginAsks {
+            answer: Some(Some(BTreeSet::from(["plan/demo".to_string()]))),
+        };
+
+        assert_eq!(
+            local_only_bases(&repo, &tasks, &mut asks),
+            vec!["release-0.2".to_string()]
+        );
+    }
+
+    /// An `origin` that could not be asked says nothing about a base, so
+    /// nothing is warned of.
+    #[test]
+    fn local_only_bases_names_nothing_when_origin_cannot_be_asked() {
+        let (repo, _root_guard) = fixture("local-only-bases-silent");
+        crate::repo::run(&repo.root, "git", &["branch", "release-0.2"]).unwrap();
+        let tasks = vec![
+            parse_submission(
+                "a.md",
+                &task_text("a", "group: ga\n", BODY),
+                Some("release-0.2"),
+            )
+            .unwrap(),
+        ];
+        let mut asks = OriginAsks { answer: Some(None) };
+
+        assert!(local_only_bases(&repo, &tasks, &mut asks).is_empty());
     }
 
     /// An `origin` that cannot be asked fails the one call for every check

@@ -253,16 +253,32 @@ task_doc "$LIVE/local-only.md" local-only "$BODY" "group: local-only" \
 task_doc "$LIVE/on-origin.md" on-origin "$BODY" "group: on-origin" \
   "base: plan/live"
 warnings_of() { "$SPOOLWAY" queue add --from "$1" 2>&1 >/dev/null; }
+warnings_of_dry() { "$SPOOLWAY" queue add --dry-run --from "$1" 2>&1 >/dev/null; }
+says "a dry run warns too, and writes nothing" \
+  "$LOCAL_ONLY" warnings_of_dry "$LIVE/local-only.md"
+works "the dry run queued nothing" \
+  test ! -e "$SPOOLWAY_PROJECT_HOME/queue/local-only.md"
 says "queue add warns that a local-only base is not on origin, naming it" \
   "$LOCAL_ONLY" warnings_of "$LIVE/local-only.md"
 works "and the task is still queued" \
   test -e "$SPOOLWAY_PROJECT_HOME/queue/local-only.md"
 works "and nothing was pushed for it" \
   test -z "$(git ls-remote --heads origin "$LOCAL_ONLY")"
+for n in 2 3; do
+  task_doc "$LIVE/local-only-$n.md" "local-only-$n" "$BODY" \
+    "group: local-only-$n" "base: $LOCAL_ONLY"
+done
+pair_warnings=$("$SPOOLWAY" queue add --from "$LIVE/local-only-2.md" \
+  --from "$LIVE/local-only-3.md" 2>&1 >/dev/null)
+works "two tasks on one local-only base warn once" \
+  test "$(grep -c "$LOCAL_ONLY" <<<"$pair_warnings")" = 1
+works "and both of them are queued" \
+  test -e "$SPOOLWAY_PROJECT_HOME/queue/local-only-2.md" -a \
+       -e "$SPOOLWAY_PROJECT_HOME/queue/local-only-3.md"
 silent_about "a base origin has is not warned about" "not on \`origin\`" \
   warnings_of "$LIVE/on-origin.md"
 # Taken out again so the dispatcher below has only the tasks it is about.
-for id in local-only on-origin; do
+for id in local-only local-only-2 local-only-3 on-origin; do
   must "$id is unqueued" "$SPOOLWAY" queue unqueue "$id"
 done
 

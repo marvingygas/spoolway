@@ -575,6 +575,8 @@ pub fn task_contract(
         &[],
         &mut asks,
     )?;
+    // A warning, not a refusal, as in `queue add`: the contract still holds.
+    super::queue::warn_local_only_bases(repo, &tasks, &mut asks);
     print_check_report(&tasks, pipelines)
 }
 
