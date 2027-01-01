@@ -1248,8 +1248,8 @@ impl Board {
     /// with the group, holding `open plan` alone, while any of its tasks
     /// names a plan — see [`group_plans`], read off the task files now. A
     /// group whose tasks name none opens nothing, as its key line draws no
-    /// `[o] options`. Whether the cursor was on a collapsed row at all, so
-    /// [`Board::open_options`] knows to leave the key there either way.
+    /// `[o] group options`. Whether the cursor was on a collapsed row at all,
+    /// so [`Board::open_options`] knows to leave the key there either way.
     fn open_group_options(&mut self, repo: &Repo) -> bool {
         let (Some(snapshot), Some(id)) = (self.current.as_ref(), self.cursor.as_deref()) else {
             return false;
@@ -5245,10 +5245,10 @@ fn build_now(repo: &Repo, pipelines: &Pipelines, memory: &mut Memory) -> Option<
 /// table describes. `collapsed` is the board's collapsed groups, live for the
 /// same reason — see [`Board::collapsed`]. A cursor on a collapsed group's
 /// row selects no task of its own: the panel and `[r] resume` then go by the
-/// task the row speaks for, `[f] focus` is never drawn, and `[o] options`
-/// only while the group's tasks name a plan. `details` is whether the task
-/// panel, the slots row and the jobs row are drawn, live for the same reason
-/// as `collapsed` — see [`Board::hide_details`]. `takes_enter` is whether
+/// task the row speaks for, `[f] focus` is never drawn, and `[o] group
+/// options` only while the group's tasks name a plan. `details` is whether
+/// the task panel, the slots row and the jobs row are drawn, live for the
+/// same reason as `collapsed` — see [`Board::hide_details`]. `takes_enter` is whether
 /// `enter` would reach the tab and start or stop dispatching — see
 /// [`Board::takes_enter`] — and the key line names it only then. `tip` is
 /// the one the board's deck has up, drawn on the box's last row inside the
@@ -5451,14 +5451,14 @@ fn paint_at(
     let hosted = crate::screen::shell::hosted().is_some();
     let last = last_row(&snapshot.waiting, tip, hosted);
     // The key hint, last of all. Every row action but resume and focus sits
-    // behind `[o] options`, drawn whenever the board has a row: the menu
-    // itself lists what that row can do. On a collapsed group's row it is
-    // drawn only while one of the group's tasks names a plan, since the
-    // group's menu holds `open plan` alone. `[r] resume` is drawn only while
-    // the row `r` acts on is `resumable`, the same flag `r` checks before it
-    // acts, so it shows exactly where the key would do something: the
-    // cursor's own row, or on a collapsed group's row the task that row
-    // speaks for. `[f] focus` is drawn only while the cursor's row is in
+    // behind `[o] task options`, drawn whenever the board has a row: the
+    // menu itself lists what that row can do. On a collapsed group's row it
+    // reads `[o] group options` and is drawn only while one of the group's
+    // tasks names a plan, since the group's menu holds `open plan` alone.
+    // `[r] resume` is drawn only while the row `r` acts on is `resumable`,
+    // the same flag `r` checks before it acts, so it shows exactly where the
+    // key would do something: the cursor's own row, or on a collapsed
+    // group's row the task that row speaks for. `[f] focus` is drawn only while the cursor's row is in
     // [`Snapshot::focusable`], the reading's answer to the check `f` makes
     // again before it acts, and never on a collapsed group's row, where `f`
     // does nothing. A board with no row drops all three in `paint_empty`.
@@ -5476,7 +5476,7 @@ fn paint_at(
     // the one place it starts or stops dispatching, and only while pressing
     // it would: not under a menu or popup that reads keys, nor once a stop
     // has been asked — see [`enter_hint`]. `[c] collapse all`, or `[c]
-    // expand all` once every named group is collapsed, follows `[o] options`
+    // expand all` once every named group is collapsed, follows the `o` pair
     // while the board has a named group to fold — see [`groups_folded`].
     // `[d] hide details`, or `[d] show details` once they are hidden,
     // follows it on every board with a row — see [`Board::toggle_details`].
@@ -5505,16 +5505,19 @@ fn paint_at(
     };
     // A collapsed group's menu holds `open plan` alone, so its `[o]` goes
     // with whether any of the group's tasks names a plan — the reading's
-    // answer to the check `o` makes again before it opens the menu.
+    // answer to the check `o` makes again before it opens the menu. The pair
+    // names the row the menu acts on, since `o` opens a task's menu on a
+    // task row and the group's own on a collapsed group's row.
     let offers_options = match &folded {
         Some((_, members)) => members
             .iter()
             .any(|row| snapshot.details.get(&row.id).is_some_and(|d| d.planned)),
         None => true,
     };
-    let options: &[(&str, &str)] = match offers_options {
-        true => &[("o", "options")],
-        false => &[],
+    let options: &[(&str, &str)] = match (offers_options, on_collapsed) {
+        (false, _) => &[],
+        (true, false) => &[("o", "task options")],
+        (true, true) => &[("o", "group options")],
     };
     let fold: &[(&str, &str)] = match groups_folded(&snapshot.rows, collapsed) {
         None => &[],
@@ -9401,7 +9404,7 @@ mod tests {
         assert!(!frame.contains("slots"), "{frame}");
         assert!(!frame.contains("────"), "{frame}");
         assert!(frame.contains("[enter] start dispatching"), "{frame}");
-        assert!(!frame.contains("[o] options"), "{frame}");
+        assert!(!frame.contains("[o] "), "{frame}");
 
         // A file that would not parse stays off an empty board too, and an
         // edited pipeline is named only by its kind, never by its file.
@@ -9678,8 +9681,8 @@ mod tests {
     }
 
     /// A board with a row on it keeps only the keys that act on the whole
-    /// screen, plus `[o] options` for the cursor's row. `[r] resume` joins
-    /// it, between the `enter` pair and `[o] options`, only while the
+    /// screen, plus `[o] task options` for the cursor's row. `[r] resume`
+    /// joins it, between the `enter` pair and the `o` pair, only while the
     /// cursor sits on a resumable row, and leaves again as soon as the
     /// cursor moves off it. An empty board has no row for `o` to act on, so
     /// its key line keeps only `enter`.
@@ -9706,7 +9709,7 @@ mod tests {
         let empty = frame(&mut board);
         assert!(empty.contains("[enter] start dispatching"), "{empty}");
         assert!(
-            !empty.contains("[o] options"),
+            !empty.contains("[o] "),
             "an empty queue's frame has no row for `o` — {empty}"
         );
 
@@ -9721,7 +9724,7 @@ mod tests {
         let running = frame(&mut board);
         let keys = running.lines().last().unwrap().trim();
         assert_eq!(
-            keys, "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details",
+            keys, "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details",
             "{running}"
         );
 
@@ -9737,7 +9740,7 @@ mod tests {
         let keys = held.lines().last().unwrap().trim();
         assert_eq!(
             keys,
-            "[enter] start dispatching   [r] resume   [o] options   [c] collapse all   [d] hide details",
+            "[enter] start dispatching   [r] resume   [o] task options   [c] collapse all   [d] hide details",
             "{held}"
         );
         assert!(
@@ -9747,7 +9750,7 @@ mod tests {
     }
 
     /// `[u] update config` is offered while a dispatcher holds the lock and
-    /// a reload has something to load, after `[o] options` and `[c] collapse
+    /// a reload has something to load, after the `o` pair and `[c] collapse
     /// all` and before `[q] quit`, on a board with rows and on an empty one alike. It goes
     /// once nothing holds the lock, and is never drawn while nothing waits.
     /// Fails before the change: a held lock alone drew the pair.
@@ -9792,19 +9795,19 @@ mod tests {
         board.cursor = Some("login".to_string());
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   [q] quit"
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details   [q] quit"
         );
 
         crate::status::testutil::edit_a_pipeline_since_start(&repo);
         assert_eq!(
             keys(&mut board, Some(4242)),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   \
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details   \
              [u] update config   [q] quit"
         );
         assert!(board.offers_update());
         assert_eq!(
             keys(&mut board, None),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details   [q] quit"
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details   [q] quit"
         );
         assert!(!board.offers_update());
         let task = repo.task("login").unwrap();
@@ -10120,7 +10123,7 @@ mod tests {
             "{with}"
         );
         assert!(
-            with.lines().last().unwrap().contains("[o] options"),
+            with.lines().last().unwrap().contains("[o] task options"),
             "{with}"
         );
     }
@@ -10223,7 +10226,7 @@ mod tests {
         let busy = board.frame(&repo, &pipelines, watching).unwrap();
         assert!(
             busy.contains(&format!(
-                "{DIM} [enter] start dispatching{GUTTER}[o] options{GUTTER}\
+                "{DIM} [enter] start dispatching{GUTTER}[o] task options{GUTTER}\
                  [c] collapse all{GUTTER}[d] hide details{GUTTER}{lit}{RESET}"
             )),
             "{busy:?}"
@@ -12994,7 +12997,7 @@ mod tests {
     /// `o` on a collapsed group's row opens a menu titled with the group,
     /// holding `open plan` alone, and picking it opens every distinct page
     /// the group's tasks name, once each, in the group's own order. The
-    /// key line offers `[o] options` there.
+    /// key line offers `[o] group options` there.
     #[test]
     fn o_on_a_collapsed_row_opens_every_plan_its_tasks_name() {
         use crate::screen::Key;
@@ -13020,7 +13023,7 @@ mod tests {
         let mut board = board_after(&repo, &pipelines, &[Key::Left]);
         let frame = strip(&board.frame(&repo, &pipelines, watching).unwrap());
         let keys = frame.lines().last().unwrap();
-        assert!(keys.contains("[o] options"), "{keys}");
+        assert!(keys.contains("[o] group options"), "{keys}");
 
         board.on_key(&repo, &pipelines, Key::Char('o')).unwrap();
         let BoardMode::Options(menu) = &board.mode else {
@@ -13111,7 +13114,7 @@ mod tests {
         assert!(!board.collapsed.contains(NO_GROUP));
     }
 
-    /// The key line offers `[c] collapse all` right after `[o] options`
+    /// The key line offers `[c] collapse all` right after the `o` pair
     /// while any named group is open, and `[c] expand all` once every one is
     /// collapsed, a cursor on a collapsed row drawing it with no `[o]`
     /// before it. A board whose every task is in the unnamed block has
@@ -13136,7 +13139,7 @@ mod tests {
         board.cursor = Some("loose".to_string());
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options   [d] hide details",
+            "[enter] start dispatching   [o] task options   [d] hide details",
             "no named group, nothing to fold"
         );
 
@@ -13144,7 +13147,7 @@ mod tests {
         add_to(&repo, "charge", &[], Some("implement"), Some("billing"));
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details"
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details"
         );
         board.cursor = Some("login".to_string());
         board.on_key(&repo, &pipelines, Key::Left).unwrap();
@@ -13161,7 +13164,7 @@ mod tests {
         board.cursor = Some("loose".to_string());
         assert_eq!(
             keys(&mut board),
-            "[enter] start dispatching   [o] options   [c] expand all   [d] hide details"
+            "[enter] start dispatching   [o] task options   [c] expand all   [d] hide details"
         );
     }
 
@@ -13189,7 +13192,7 @@ mod tests {
         assert!(shown.contains(panel), "{shown}");
         assert_eq!(
             shown.lines().last().unwrap().trim(),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] hide details"
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] hide details"
         );
 
         board.on_key(&repo, &pipelines, Key::Char('d')).unwrap();
@@ -13199,7 +13202,7 @@ mod tests {
         assert!(hidden.contains("────"), "the rule stays: {hidden}");
         assert_eq!(
             hidden.lines().last().unwrap().trim(),
-            "[enter] start dispatching   [o] options   [c] collapse all   [d] show details"
+            "[enter] start dispatching   [o] task options   [c] collapse all   [d] show details"
         );
 
         let mut fresh = Board::for_test();
@@ -14253,8 +14256,8 @@ mod tests {
         assert!(matches!(board.mode, BoardMode::Browsing));
     }
 
-    /// `[f] focus` is drawn between `[r] resume` and `[o] options` while the
-    /// cursor's row is in the reading's `focusable` set, and never with no
+    /// `[f] focus` is drawn between `[r] resume` and `[o] task options` while
+    /// the cursor's row is in the reading's `focusable` set, and never with no
     /// cursor or on a row outside it. Painting reads that stored answer and
     /// asks no multiplexer: the repo here is headless, which cannot focus
     /// anything and would never have answered yes. Fails before the change:
@@ -14287,7 +14290,7 @@ mod tests {
 
         let focus = keys(Some(&id));
         assert!(
-            focus.contains("[f] focus   [o] options"),
+            focus.contains("[f] focus   [o] task options"),
             "focus sits just before options: {focus}"
         );
         assert!(!keys(Some(&other)).contains("[f] focus"));
@@ -14298,9 +14301,10 @@ mod tests {
     /// not its first: the key line draws `[r] resume` for a paused lead
     /// though the first task cannot resume, and the task panel describes the
     /// lead and names it in its title. `[f] focus` is never drawn there, even
-    /// with the first task focusable, and `[o] options` only once one of the
-    /// group's tasks names a plan. With the group open, the same cursor on the
-    /// first task draws that task's own keys and panel again.
+    /// with the first task focusable, and `[o] group options` only once one
+    /// of the group's tasks names a plan. With the group open, the same cursor
+    /// on the first task draws that task's own keys and panel again, with
+    /// `[o] task options`.
     #[test]
     fn a_collapsed_row_draws_its_lead_tasks_resume_and_panel_and_no_focus() {
         let (repo, _root_guard) = fixture("collapsed-row-keys");
@@ -14340,7 +14344,7 @@ mod tests {
         );
         let keys = folded.lines().last().unwrap();
         assert!(keys.contains("[r] resume"), "the lead resumes: {keys}");
-        for pair in ["[f] focus", "[o] options"] {
+        for pair in ["[f] focus", "[o] "] {
             assert!(!keys.contains(pair), "{pair} on a collapsed row: {keys}");
         }
         assert!(
@@ -14349,7 +14353,7 @@ mod tests {
         );
 
         // A plan on any of the group's tasks, here neither its first nor
-        // its lead, brings back `[o] options` for the group's menu.
+        // its lead, brings back the `o` pair, named for the group's menu.
         let mut planned = full_board();
         planned.rows[1].state = State::Paused;
         planned.details.insert(
@@ -14365,12 +14369,12 @@ mod tests {
         );
         let keys = frame(&planned, &folded_group);
         let keys = keys.lines().last().unwrap();
-        assert!(keys.contains("[o] options"), "{keys}");
+        assert!(keys.contains("[o] group options"), "{keys}");
 
         let open = frame(&snapshot, &BTreeSet::new());
         let keys = open.lines().last().unwrap();
         assert!(!keys.contains("[r] resume"), "{keys}");
-        for pair in ["[f] focus", "[o] options"] {
+        for pair in ["[f] focus", "[o] task options"] {
             assert!(keys.contains(pair), "{pair} on a task row: {keys}");
         }
         assert!(
@@ -15167,7 +15171,7 @@ mod tests {
                 popup != Some(true),
                 "{frame}"
             );
-            assert!(lines[bottom + 1].contains("[o] options"), "{frame}");
+            assert!(lines[bottom + 1].contains("[o] task options"), "{frame}");
             if popup.is_some() {
                 assert!(frame.contains("over it"), "{frame}");
             }
@@ -20363,7 +20367,7 @@ mod tests {
             );
             assert_eq!(frame.len(), height - 1, "fills the pane: {frame:#?}");
             assert!(
-                frame.last().unwrap().contains("[o] options"),
+                frame.last().unwrap().contains("[o] task options"),
                 "the key line stays last: {frame:#?}"
             );
             assert!(
@@ -20570,7 +20574,7 @@ mod tests {
         assert!(rows.contains(&"▸ search-ranking".to_string()), "{rows:#?}");
         assert!(rows.last().unwrap().starts_with('↑'), "{rows:#?}");
         assert!(
-            dropped.last().unwrap().contains("[o] options"),
+            dropped.last().unwrap().contains("[o] task options"),
             "{dropped:#?}"
         );
     }
@@ -20637,7 +20641,7 @@ mod tests {
             );
         }
         let frame = full_frame(&repo, "cart-empty-state", 15);
-        assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
+        assert!(frame.last().unwrap().contains("[o] task options"), "{frame:#?}");
     }
 
     /// The screen's own path through the greeting: a first call returns at
@@ -20997,7 +21001,7 @@ mod tests {
         let height = 24;
         let frame = full_frame(&repo, "search-ranking", height);
         assert_eq!(frame.len(), height + 1, "{frame:#?}");
-        assert!(frame.last().unwrap().contains("[o] options"), "{frame:#?}");
+        assert!(frame.last().unwrap().contains("[o] task options"), "{frame:#?}");
         assert!(
             frame[frame.len() - 2].starts_with(BOTTOM_LEFT),
             "{frame:#?}"

@@ -2643,8 +2643,8 @@ pub(super) struct TaskDetails {
     pub complexity: Option<u32>,
     /// Whether the task sets a `plan:`. The panel draws no line for it: it
     /// is read where the cursor sits on a collapsed group's row, whose key
-    /// line offers `[o] options` only while one of the group's tasks names
-    /// a plan for the group menu's `open plan` to open.
+    /// line offers `[o] group options` only while one of the group's tasks
+    /// names a plan for the group menu's `open plan` to open.
     pub planned: bool,
 }
 
