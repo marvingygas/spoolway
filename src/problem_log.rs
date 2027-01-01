@@ -161,7 +161,7 @@ kinds! {
     LaneTrustDialog => "lane.trust-dialog", Condition,
         "A lane is waiting on the agent's trust dialog.";
     RouteLoopSpent => "route.loop-spent", Event,
-        "A step used its whole `loop:` budget, so the task went to its loop exit. Carries `step=` and `to=`.";
+        "A fail was turned aside because its destination used its `loop:`, or its route leads back to a step past its `loop:`. The task went to `blocked`. Carries `step=` and `to=`.";
     RouteSentBack => "route.sent-back", Event,
         "An unattended run had no one on `blocked`, so the task went back to its step.";
     RouteCycling => "route.cycling", Condition,
