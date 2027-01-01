@@ -52,7 +52,7 @@ as JSON.
 | `pipeline` | you | The pipeline this task runs on. Required, and must name a pipeline that exists. |
 | `depends_on` | you | Task ids that must finish (reach `done`, be cleaned up and be archived) before this one starts. See [Expressing order](#expressing-order). |
 | `gate_at` | you | An agent step id, or `blocked`. The task pauses after that step reports, once, whatever it reports. See [Paused is the other one, and it is not a block](#paused-is-the-other-one-and-it-is-not-a-block). |
-| `base` | `spoolway-tasks`, or you | The branch the group lands in. `spoolway-tasks` writes it from `spoolway task contract`'s own `base`, the branch your checkout has out. Otherwise required, here or with `spoolway queue add --base`. Must exist locally or on `origin`. |
+| `base` | `spoolway-tasks`, or you | The branch the group lands in. `spoolway-tasks` writes it from `spoolway task contract`'s own `base`, the branch your checkout has out. Otherwise required, here or with `spoolway queue add --base`. Must exist locally or on `origin`. A base only your checkout has is queued with a warning to push it. See [`queue add`](cli-reference.md#spoolway-queue-add). |
 | `source` | you | The URL of the tracker item the task came from: an issue, a pull request or a Jira item. Never parsed. |
 | `plan` | you | The plan page's absolute path, whenever a page exists, with or without an issue. The `o` menu's `open plan` opens it in your default browser, on a board row and on a queue screen group. Never parsed. |
 | `group_description` | you | The group's own words for its tracker issue. See [Issue tracking](configuration.md#open--a-fifth-event-run-by-queue-add-itself). |

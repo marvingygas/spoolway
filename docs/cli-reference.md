@@ -444,6 +444,16 @@ written. A `base:` that exists only on `origin` is accepted; the worktree is cut
 `origin/<base>` later, with no local branch made for it. A base on neither is refused, naming
 both places.
 
+A `base:` that exists locally but not on `origin` is accepted and queued. `queue add`, its
+`--dry-run` and `spoolway task contract --from` print one warning on standard error for each
+such base, however many tasks name it. The warning names the branch and says to run
+`git push origin <base>`. Nothing is pushed. No warning is printed when `origin` cannot be
+reached. The queue screen prints no warning.
+
+```
+warning: `base: release-0.2` is not on `origin`, so a pull request cannot open against it until it is pushed — run `git push origin release-0.2` before the task hands over
+```
+
 A task whose id is already in the queue or the archive refuses the whole batch and writes
 nothing. A queue file holds an id under any name, so `dd1 - Copy.md` holds `dd1` as much as
 `dd1.md` does:
