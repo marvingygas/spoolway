@@ -1584,8 +1584,12 @@ impl Repo {
         follow_merged: bool,
     ) -> Option<String> {
         let dep = task.front.depends_on.first()?;
+        let gh = gh_program();
+        if follow_merged && self.dependency_own_branch(dep).ok().as_deref() == Some(from) {
+            self.forget_answer_for_deleted_branch(&gh, from);
+        }
         let start = self
-            .dependency_start_asking(dep, &gh_program(), follow_merged, 0)
+            .dependency_start_asking(dep, &gh, follow_merged, 0)
             .ok()?;
         (start != from && self.dependency_own_branch(dep).ok().as_deref() == Some(from))
             .then_some(start)
@@ -1717,6 +1721,36 @@ impl Repo {
         Some(landed)
     }
 
+    /// The key [`Repo::pull_request_facts`] keeps its answer for `branch` under.
+    fn asked_key(&self, gh: &str, branch: &str) -> String {
+        format!("{gh}\0{}\0{branch}", self.root.display())
+    }
+
+    /// Drops the kept answer for `branch` when it says no pull request of it
+    /// merged and `origin` no longer has the branch, so the next ask goes to
+    /// `gh`.
+    ///
+    /// GitHub deletes a pull request's head branch when it merges. An answer
+    /// kept from before the merge still says "open" for up to a minute, and
+    /// a dependent cut from that branch would be left on a branch that is
+    /// gone. `origin` is asked only while such an answer is kept, so a
+    /// branch nobody asked `gh` about costs nothing, and `gh` is asked again
+    /// only for a branch that has really gone.
+    fn forget_answer_for_deleted_branch(&self, gh: &str, branch: &str) {
+        let key = self.asked_key(gh, branch);
+        let unmerged = asked_pull_requests().lock().ok().is_some_and(|asked| {
+            asked
+                .get(&key)
+                .is_some_and(|(answer, _)| answer.as_ref().is_some_and(|f| f.merged_into.is_none()))
+        });
+        if unmerged
+            && self.remote_branch_answer(branch) == Some(false)
+            && let Ok(mut asked) = asked_pull_requests().lock()
+        {
+            asked.remove(&key);
+        }
+    }
+
     /// What GitHub knows of the pull requests with `branch` for their head.
     /// `None` when `gh` could not be asked, or when the project has no
     /// `origin` for it to ask about.
@@ -1734,13 +1768,9 @@ impl Repo {
         branch: &str,
         any_is_final: bool,
     ) -> Option<PullRequestFacts> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
         use std::time::{Duration, Instant};
-        type Asked = HashMap<String, (Option<PullRequestFacts>, Instant)>;
-        static ASKED: OnceLock<Mutex<Asked>> = OnceLock::new();
-        let key = format!("{gh}\0{}\0{branch}", self.root.display());
-        let asked = ASKED.get_or_init(Default::default);
+        let key = self.asked_key(gh, branch);
+        let asked = asked_pull_requests();
         if let Some((answer, at)) = asked.lock().ok()?.get(&key)
             && (answer
                 .as_ref()
@@ -5420,6 +5450,15 @@ struct PullRequestFacts {
     /// The base of the merged pull request, when one merged and none is still
     /// open. An open one wins: the branch is being stacked on, not landed.
     merged_into: Option<String>,
+}
+
+/// The answers [`Repo::pull_request_facts`] keeps, by [`Repo::asked_key`],
+/// with the moment each was given.
+type Asked = std::collections::HashMap<String, (Option<PullRequestFacts>, std::time::Instant)>;
+
+fn asked_pull_requests() -> &'static std::sync::Mutex<Asked> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<Asked>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(Default::default)
 }
 
 impl PullRequestFacts {
