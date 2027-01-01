@@ -1558,7 +1558,7 @@ each such name is an entry of a `clashes` array with `name`, `tracked`, `private
 Patch one step's key in the [overrides layer](configuration.md#the-overrides-layer). The
 tracked file is not touched.
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 ```
 $ spoolway pipeline override impl --set implement.model=claude-opus-5
@@ -1603,7 +1603,7 @@ $ spoolway pipeline override strict --set implement.model=x
 
 Copy a pipeline into the private layer, along with a task skeleton to read from.
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 ```
 $ spoolway pipeline copy impl impl-strict
@@ -1633,7 +1633,7 @@ pipelines](pipelines.md#private-pipelines).
 Rename a private pipeline, and move everything that names it onto the new name. This is how a
 name clash with a tracked pipeline is settled.
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 ```
 $ spoolway pipeline rename hotfix hotfix-mine
@@ -1717,7 +1717,7 @@ not touched. After the `moved` lines it prints which branch carries the files:
 
 The main checkout runs without the pipeline until that branch merges.
 
-Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane's worktree and on a
+Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane and on a
 detached HEAD. The message names the command to run in the main checkout instead, where it
 applies. Refused against a clash with any tracked file, naming it. In a worktree, the check
 covers the worktree's tracked files and the main checkout's. Refused if a step names a prompt,
@@ -1789,7 +1789,7 @@ Print one prompt file.
 Copy the tracked prompt into `overrides/prompts/<name>/PROMPT.md` to edit there. An override
 replaces the whole file. See the [overrides layer](configuration.md#the-overrides-layer).
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 `<name>` may also be a private prompt. The fork is written the same way, but it only starts
 applying once the pipeline that runs it is promoted. See [Private
@@ -1799,7 +1799,7 @@ prompts](prompts.md#private-prompts).
 
 Copy a prompt into the private layer, along with any assets it uses.
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 ```
 $ spoolway prompt copy reviewer reviewer-strict
@@ -1917,7 +1917,7 @@ spoolway config edit
 | `list` | Print every scalar setting as `key = value`. `--json` prints `[{"key","value"}, …]` |
 | `path` | Print every place this project's setup lives: the setup folder, the plans folder, the private `local/` folder (repo mode only), the overrides folder, the routines folder and both job stores. Also prints this checkout's own workspace and every workspace on the machine. `--json` prints `{"mode","setup","plans","local","overrides","routines","jobs":{"user","project"},"workspace","workspaces"}`, with `local` `null` in home mode |
 | `get <key>` | Print one value |
-| `set <key> <value>` | Write one value into the project's file. In a linked worktree that has its own `.spoolway/`, it writes that worktree's file and prints which branch carries it. In a main checkout that reads a [source folder](configuration.md#the-source-folder), it writes the source folder's file and prints `  spoolway uses <folder> as its setup`. Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane's worktree and on a detached HEAD. Refused when the source is not a checkout or worktree of this repository. Parallel calls run one after another. Refuses a value that can never be right, such as a negative `unattended.max_cost_usd`. Saves a value that names something not set up yet and warns that `doctor` fails until it is. Edits the tracked file against tracked values, and prints a note when the overrides layer still decides the value in effect. See [Configuration](configuration.md#what-config-set-checks) and [With an active overrides layer](configuration.md#with-an-active-overrides-layer) |
+| `set <key> <value>` | Write one value into the project's file. In a linked worktree that has its own `.spoolway/`, it writes that worktree's file and prints which branch carries it. In a main checkout that reads a [source folder](configuration.md#the-source-folder), it writes the source folder's file and prints `  spoolway uses <folder> as its setup`. Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane and on a detached HEAD. Refused when the source is not a checkout or worktree of this repository. Parallel calls run one after another. Refuses a value that can never be right, such as a negative `unattended.max_cost_usd`. Saves a value that names something not set up yet and warns that `doctor` fails until it is. Edits the tracked file against tracked values, and prints a note when the overrides layer still decides the value in effect. See [Configuration](configuration.md#what-config-set-checks) and [With an active overrides layer](configuration.md#with-an-active-overrides-layer) |
 | `edit` | Open the file in `$VISUAL`, else `$EDITOR`, else `vim`, and validate it on save. Fails when the file does not load, and when it holds a value `doctor` fails, such as a `session_blocked_ctx` at or below `session_reuse_ctx`. See [Wrong values written by hand](configuration.md#wrong-values-written-by-hand) |
 
 The `plans:` line follows `setup:`. In repo mode it names `plans/` in the project's home. In home
@@ -1953,7 +1953,7 @@ $ spoolway config source --clear
 The command refuses when the main checkout has a `.spoolway/` of its own, when the folder does not
 exist or holds no `.spoolway/`, when the folder is not a checkout or worktree of this
 repository, when the folder is a worktree spoolway made for a task, and in a workspace clone. It
-is refused in a dispatcher lane's worktree. It has no
+is refused in a dispatcher lane. It has no
 `--json` form. Parallel calls run one after another.
 
 ### `spoolway config override [--set <key>=<value>]`
@@ -1974,7 +1974,7 @@ $ spoolway config override --set dispatch.lane_quiet=5m
   a running dispatcher uses it on its next pass. `spoolway override drop config.toml dispatch.lane_quiet` to clear it.
 ```
 
-Refused in a dispatcher lane's worktree. See [Commands in a lane](configuration.md#commands-in-a-lane).
+Refused in a dispatcher lane. See [Commands in a lane](configuration.md#commands-in-a-lane).
 
 ### `spoolway override contract`
 
@@ -2003,9 +2003,9 @@ and why. `--json` carries the same list under `ignored`.
 | Subcommand | What it does |
 |---|---|
 | `list` | One line per patched artifact, plus one `ignored` line per stale entry. `--json` prints an array |
-| `promote <target>` | Write the patched values into the tracked file and keep the entry in the layer. In a linked worktree that has its own `.spoolway/`, it writes that worktree's file and prints which branch carries it. In a main checkout that reads a [source folder](configuration.md#the-source-folder), it writes the source folder's file and prints `  spoolway uses <folder> as its setup`. Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane's worktree and on a detached HEAD. Refused when the source is not a checkout or worktree of this repository. `promote config.toml` writes every key or none. A pipeline patch that sets `headless:` on a step is refused and nothing is written |
-| `drop [<target>]` | Remove one entry, or the whole layer when none is named. Works on a layer file that does not parse. Refused in a dispatcher lane's worktree |
-| `drop <target> <key>` | Remove one key from the target's patch and print `cleared <key> from <file>`. The key is written the way `list` prints it: `<step>.<key>`, `description`, `task_template` or `add_dirs` for a pipeline, a dotted key for `config.toml`. A file left with no key is removed from the layer. Refused on a prompt, because a prompt override has no keys. Refused in a dispatcher lane's worktree |
+| `promote <target>` | Write the patched values into the tracked file and keep the entry in the layer. In a linked worktree that has its own `.spoolway/`, it writes that worktree's file and prints which branch carries it. In a main checkout that reads a [source folder](configuration.md#the-source-folder), it writes the source folder's file and prints `  spoolway uses <folder> as its setup`. Refused in a worktree with no `.spoolway/` of its own, in a dispatcher lane and on a detached HEAD. Refused when the source is not a checkout or worktree of this repository. `promote config.toml` writes every key or none. A pipeline patch that sets `headless:` on a step is refused and nothing is written |
+| `drop [<target>]` | Remove one entry, or the whole layer when none is named. Works on a layer file that does not parse. Refused in a dispatcher lane |
+| `drop <target> <key>` | Remove one key from the target's patch and print `cleared <key> from <file>`. The key is written the way `list` prints it: `<step>.<key>`, `description`, `task_template` or `add_dirs` for a pipeline, a dotted key for `config.toml`. A file left with no key is removed from the layer. Refused on a prompt, because a prompt override has no keys. Refused in a dispatcher lane |
 
 A target is a bare pipeline name, or the form `list` prints: `pipelines/<name>.yml`,
 `prompts/<name>`, `config.toml`.

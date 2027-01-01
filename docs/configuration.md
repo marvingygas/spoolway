@@ -74,6 +74,8 @@ change.
 | A worktree the dispatcher made for a task | The dispatcher reads the project's config, not this worktree's. A lane does not change the project's setup, so it writes the setting into its report. |
 | A worktree on a detached HEAD | The change would have no branch to be committed on. Check a branch out first. |
 
+A lane is refused in the main checkout too. See [Commands in a lane](#commands-in-a-lane).
+
 ### What `config set` checks
 
 `config set` checks the value's type. It also runs the checks of `spoolway doctor` that read only
@@ -444,7 +446,7 @@ overridden values until you remove the entry with `spoolway override drop`. In a
 that has its own `.spoolway/`, it writes that worktree's pipeline file, prompt or `config.toml`.
 The layer belongs to the whole project, so the entry stays there for every checkout. The main
 checkout's files stay as they were until the branch merges. A worktree with no `.spoolway/` of
-its own, a dispatcher lane's worktree and a worktree on a detached HEAD refuse, as `config set`
+its own, a dispatcher lane and a worktree on a detached HEAD refuse, as `config set`
 does.
 
 The overrides tab's active section promotes whole files onto a branch you pick, in the checkout
@@ -471,16 +473,17 @@ of a pipeline or config patch. A file left with no key is removed from the layer
 
 ### Commands in a lane
 
-A dispatcher lane does not write the layer. In a task's worktree, these commands exit 1 and
-write nothing. This holds in repo mode and in home mode, where a lane's worktree sits under the
-dispatcher folder's `worktrees/`. `spoolway config set` refuses there too.
-A lane is refused them wherever it runs them, its worktree or the main checkout. It is told apart by
-its `SPOOLWAY_TASK` variable, which the dispatcher sets on every lane. Each refusal is logged as
-`lane.refused-command`.
-Run from your own checkout, without that variable, the same commands work.
+A dispatcher lane does not change the project's setup. These commands exit 1 and write nothing,
+wherever the lane runs them: in its own worktree or in the main checkout. The dispatcher sets
+`SPOOLWAY_TASK` on every lane, and the commands read it to tell a lane from a person. Each refusal is
+logged as `lane.refused-command`. Run from your own checkout, without that variable, the same
+commands work. The rule holds in repo mode and in home mode, where a lane's worktree sits under
+the dispatcher folder's `worktrees/`.
 
 | Command | What it would write |
 |---|---|
+| `spoolway config set` | The project's `config.toml`. |
+| `spoolway config source` | The `source` line of the project's `project.toml`. |
 | `spoolway override drop` | Removes the layer, one entry of it, or one key of an entry. |
 | `spoolway pipeline override` | `overrides/pipelines/<name>.yml` |
 | `spoolway prompt override` | `overrides/prompts/<name>/PROMPT.md` |
