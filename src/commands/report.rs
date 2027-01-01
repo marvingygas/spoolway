@@ -3211,14 +3211,11 @@ fn refuse_if_claimed(repo: &Repo, task: &Task) -> Result<()> {
 /// back on `blocked` under a second unblocker.
 ///
 /// A task cleanup holds is the exception. The step it stopped on already
-/// passed, so naming it would run that step a second time, and a resume of the
-/// hold goes to `done` anyway. It is told to close with `--stage done`, which
-/// [`resume`] lets past this refusal and whose close stops the unblocker.
-///
-/// A task cleanup holds is the exception. The step it stopped on already
-/// passed, so naming it would run that step a second time, and a resume of the
-/// hold goes to `done` anyway. It is told to close with `--stage done`, which
-/// [`resume`] lets past this refusal and whose close stops the unblocker.
+/// passed, so naming it would run that step a second time. Two roads lead to
+/// `done`. A pause, then a plain resume, keeps the held commit, and teardown
+/// still checks that `task/<id>` reaches it. `--stage done` drops the held
+/// work, so it is the road only when that is what the person wants; [`resume`]
+/// lets it past this refusal and its close stops the unblocker.
 ///
 /// A task the dispatcher has claimed is refused as well. The claim is written
 /// before the unblocker's lane exists, and a resume in that gap would move the
@@ -3241,19 +3238,10 @@ fn refuse_if_unblocker_live(repo: &Repo, pipelines: &Pipelines, task: &Task) -> 
             bail!(
                 "task `{id}` is held at cleanup and has a live unblocker lane — resuming it \
                  now would start a second lane in the same worktree and lose the unblocker's \
-                 verdict. to take it from the unblocker, run \
-                 `spoolway resume {id} --stage done`: the work already passed every step, so \
-                 the close stops the unblocker and finishes the task.",
-                id = task.front.id
-            );
-        }
-        if task.front.cleanup_hold {
-            bail!(
-                "task `{id}` is held at cleanup and has a live unblocker lane — resuming it \
-                 now would start a second lane in the same worktree and lose the unblocker's \
-                 verdict. to take it from the unblocker, run \
-                 `spoolway resume {id} --stage done`: the work already passed every step, so \
-                 the close stops the unblocker and finishes the task.",
+                 verdict. to keep the held work and finish, run `spoolway queue pause {id}`, \
+                 then `spoolway resume {id}` once the work is back on its task branch. to \
+                 drop the held work instead, run `spoolway resume {id} --stage done`: that \
+                 stops the unblocker and closes the task without the held commit.",
                 id = task.front.id
             );
         }
@@ -3586,8 +3574,6 @@ fn task_lanes(
 /// [`resume_target`]. A task that never started has no step to start over,
 /// and neither has one held by a hook, whose stop is on `queued` or `done`.
 /// A task held at cleanup has none either: every step passed, and a resume
-/// sends it to `done`.
-/// A task held at cleanup has none either: every step passed, and a resume
 /// sends it to `done`. A step that runs a command is found like any other:
 /// it holds no conversation, but it can be stopped and run again.
 ///
@@ -3606,14 +3592,6 @@ pub(crate) fn restart_step(task: &Task, pipeline: &Pipeline) -> Result<String> {
         bail!(
             "task `{id}` is held by a hook, not on a step — run `spoolway resume {id}` to \
              forget the hook run."
-        );
-    }
-    // Cleanup held the task after every step passed, so no step is left to run
-    // again, and the step `resume_target` would name is one that already did.
-    if task.front.cleanup_hold {
-        bail!(
-            "task `{id}` is held at cleanup, after every step passed, so a restart has no \
-             step to start over. run `spoolway resume {id}` to finish it."
         );
     }
     // Cleanup held the task after every step passed, so no step is left to run
@@ -11668,6 +11646,11 @@ mod tests {
         assert!(
             message.contains("`spoolway resume held --stage done`"),
             "{message}"
+        );
+        assert!(
+            message.contains("`spoolway queue pause held`")
+                && message.contains("then `spoolway resume held`"),
+            "the road that keeps the held work is named: {message}"
         );
         assert!(
             !message.contains("back on `blocked`"),

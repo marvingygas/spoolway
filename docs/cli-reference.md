@@ -1252,7 +1252,7 @@ These tasks are refused, each with a message that names the reason and what to d
 |---|---|---|
 | On `queued` | Always | It starts on its own, so there is nothing to resume |
 | On a step an agent or command is running | Always | Run `spoolway queue pause <task>` to stop it where it is |
-| On `blocked` while its unblocker lane is live or starting | Always, except `--stage done` with a live lane, which stops the lane | Run `spoolway queue pause <task>` to take the task from the unblocker, then `spoolway resume <task> --stage <step>` with the step it blocked on. A resume without `--stage` puts the task back on `blocked`. For a task cleanup holds, run `spoolway resume <task> --stage done` instead, because every step already passed |
+| On `blocked` while its unblocker lane is live or starting | Always, except `--stage done` with a live lane, which stops the lane | Run `spoolway queue pause <task>` to take the task from the unblocker, then `spoolway resume <task> --stage <step>` with the step it blocked on. A resume without `--stage` puts the task back on `blocked`. For a task cleanup holds, every step already passed: run `spoolway queue pause <task>`, then a plain `spoolway resume <task>` once the work is back on its task branch, which keeps the held commit. `spoolway resume <task> --stage done` drops the held commit |
 | Archived | Always, with or without `--stage` | There is nothing to resume. Run `spoolway queue add` to queue a new task |
 | On `blocked`, resumed by its own lane | Always | Only a person resumes it |
 | Depends on a task that is not `done` | With `--stage` | Resume that task first if it is `blocked`, `paused` or `hook_failed`, otherwise wait for it to finish |
