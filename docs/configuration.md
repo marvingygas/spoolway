@@ -208,7 +208,7 @@ The binding is two files that must agree: the stamp at `.git/spoolway-id`, and t
 |---|---|
 | The home already records this checkout | The command runs. |
 | The checkout has no stamp and no home records it | It stamps itself and writes the record. A fresh clone needs no `init` first. Commands started together in a fresh clone agree on one home. |
-| The record names a checkout that is gone, one without the id, or a linked worktree of this clone | The record is rewritten to name this checkout. One line says so. A moved checkout, or a moved superproject, finds its queue this way. |
+| The record names a checkout that is gone, one without the id, or a linked worktree of this clone | The record is rewritten to name this checkout. One line says so. A moved checkout, or a moved superproject, finds its queue this way. The command then runs `git worktree repair` on the task worktrees under the home, so git works in them again. When that repair fails, a note on stderr names the `git worktree repair` command to run by hand. |
 | `.git/spoolway-label` is missing, and a home's `project.toml` records this id | The label is read from that home and written back. |
 | `.git/spoolway-label` is missing, and no home records this id | The command refuses, names `.git/spoolway-id` and tells you to delete it and run `spoolway init`. |
 | Anything else | The command refuses, naming both files by absolute path. |
