@@ -465,6 +465,8 @@ fn rules() -> Vec<&'static str> {
         "the file name is the pipeline's name, and a task starts on the first step",
         "every cycle carries a `loop`, wherever along it the bound sits — a spent budget \
          parks on `blocked`",
+        "a cycle made only of `on_pass` routes is refused, whatever `loop` it carries — make one \
+         route along it an `on_fail`",
         "`blocked` may be declared to staff it; `queued`, `done`, `paused` never",
         "a step is what it carries — `agent:` or `run:`",
         "prefer a script the repo already holds over a multi-command `run:` — a chain more \
