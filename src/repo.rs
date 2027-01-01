@@ -8366,6 +8366,58 @@ mod tests {
         });
     }
 
+    /// A task worktree lives in the project home, which does not move with
+    /// the checkout. Rebinding a moved checkout leaves git working inside
+    /// every such worktree, so a task parked in one resumes without a manual
+    /// `git worktree repair`.
+    #[test]
+    fn rebinding_a_moved_checkout_leaves_git_working_in_its_task_worktrees() {
+        let work = bind_fixture("moved-worktrees");
+        let (home, _home_guard) = scratch_home("moved-worktrees");
+        crate::platform::test_home::with_home(&home, || {
+            std::fs::write(work.join("seed"), "seed\n").unwrap();
+            run(&work, "git", &["add", "seed"]).unwrap();
+            run(&work, "git", &["commit", "-qm", "seed"]).unwrap();
+            let bound = bind(&work).unwrap();
+            let worktree = bound.join(crate::mux::WORKTREES_DIR).join("task-a2");
+            std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+            run(
+                &work,
+                "git",
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "task/a2",
+                    &worktree.display().to_string(),
+                ],
+            )
+            .unwrap();
+
+            let moved = work.with_file_name(format!(
+                "{}-moved",
+                work.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::rename(&*work, &moved).unwrap();
+            let moved = moved.canonical().unwrap();
+
+            bind(&moved).unwrap();
+            let status = run(&worktree, "git", &["status", "--porcelain"]);
+            let listed = run(&moved, "git", &["worktree", "list"]).unwrap();
+            std::fs::rename(&moved, &*work).unwrap();
+
+            assert!(
+                status.is_ok(),
+                "git works in the task worktree after the rebind; got {status:?}"
+            );
+            assert!(
+                slashed(&listed).contains(&slashed(worktree.display().to_string())),
+                "the moved checkout still lists its task worktree; got:\n{listed}"
+            );
+        });
+    }
+
     /// A missing `.git/spoolway-label` is written back from the home whose
     /// own record holds this clone's id, so the next command finds the same
     /// home with nothing recovered by hand.
