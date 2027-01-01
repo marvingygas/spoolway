@@ -30503,6 +30503,9 @@ mod tests {
     /// end the record of the tip.
     #[test]
     fn a_resume_with_a_stage_drops_the_held_tip() {
+        // `--stage done` lists the task's lanes through the backend, and the
+        // real one is `herdr`, which a CI runner does not have.
+        crate::mux::force_headless_for_test();
         for stage in ["done", "publish"] {
             let held = held_at_done("cleanup-hold-tip-stage", PUBLISH_STEPS, "publish");
             let mut task = reload(&held.path);
