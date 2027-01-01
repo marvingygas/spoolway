@@ -921,6 +921,26 @@ and closes with `enter` alone. It appears on the board and on the queue screen's
 panes, and the text is the same on each. The board keeps redrawing
 and the dispatcher keeps running while the popup is open.
 
+### Saving an old copy of a started task
+
+An editor may save a copy of a task file that it opened before the task started. That copy says
+`stage: queued` and has none of the keys the start wrote.
+
+When such a save lands while the task's lane is running, the dispatcher puts the task back on the
+lane's step and writes the start's keys back into the file. The lane keeps running and the step
+does not start again. The text you saved stays as you saved it.
+
+| Put back | Keys |
+|---|---|
+| The run and its checkout | `run`, `base_commit`, `worktree_path`, `branch`, `base`, `borrowed`, `starts_from` |
+| The lane's pane | `workspace_id`, `pane_id`, `tab_id`, `spare_pane`, `launched_at` |
+| The counters | `steps`, `rounds`, `arrivals`, `arrived_from`, `attempts`, `unblock_laps` |
+
+The dispatcher adds one line to the task's Status Log, ending `they were put back`.
+
+A save that lands while a command step runs, or in the gap between two steps after a lane has
+finished, is not put back. The task starts again from its first step.
+
 ### Resume picker
 
 `r` on a held row opens a picker titled `resume <task>`. It lists the steps of the task's pipeline in pipeline order, except `blocked` and `done`. The line above the list says where the task stopped. A blocked or paused task ends the list with a `done` row.
