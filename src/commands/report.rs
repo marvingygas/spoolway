@@ -1301,11 +1301,11 @@ pub fn apply_loop_budget(
         // A fail names the step that failed and the limit it reached, which
         // the unblocker's brief repeats from `Frontmatter::loop_spent`.
         //
-        // A step that fails onto itself is never `Spent`, since a step may not
-        // name itself as its own `on_fail`; it is a fail leading back round to
-        // it, past its limit, and is counted the way the step itself has: by
-        // its own arrivals.
-        (Move::Fail { .. }, Cause::Over { .. }) if current == step => format!(
+        // A step can fail back onto itself: its fixer is skipped or walked
+        // past, so `land_past_hidden` follows the fixer's `on_pass` back round
+        // to it. That is `Spent` when it used its limit and `Over` when it is
+        // past it. Both are worded by the step's own arrivals.
+        (Move::Fail { .. }, _) if current == step => format!(
             "`{current}` failed on its {} round — `{step}` has `loop: {limit}`; carrying on \
              to `{exit}`",
             ordinal(task.rounds_at(step))
@@ -8730,6 +8730,13 @@ mod tests {
                 .contains("may not send"),
             "a pass is never turned aside"
         );
+        assert!(
+            !task
+                .section("## Status Log")
+                .unwrap_or_default()
+                .contains("carrying on to"),
+            "a pass is never turned aside"
+        );
     }
 
     /// A review that fails with rounds to spare sends the task to its fixer,
@@ -8790,6 +8797,60 @@ mod tests {
             ),
             "{brief}"
         );
+    }
+
+    /// A review whose fixer is skipped fails back onto the review itself, and
+    /// that is worded as the review's own round, not as a fail into a fixer.
+    /// It would fail on a `Spent` arm that names the step twice.
+    #[test]
+    fn a_review_failing_onto_itself_past_a_skipped_fixer_is_worded_as_its_own_round() {
+        let (repo, _root_guard) = fixture("fail-skipped-fixer");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "review", 2);
+        let mut task = queued(&repo, "round");
+        task.front.skip = vec!["fix".into()];
+        task.save().unwrap();
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Fail);
+
+        let task = queued(&repo, "round");
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        assert!(
+            task.section("## Status Log").unwrap_or_default().contains(
+                "`review` failed on its 2nd round — `review` has `loop: 2`; carrying on to \
+                 `blocked`"
+            ),
+            "{}",
+            task.body
+        );
+    }
+
+    /// A limit-parked task a person restarts carries no record of that stop
+    /// into the next one: a later `--block` is briefed as a `--block`.
+    #[test]
+    fn a_block_after_a_restart_off_a_limit_stop_is_not_briefed_as_the_limit() {
+        let (repo, _root_guard) = fixture("restart-then-block");
+        let pipelines = review_and_test_pipelines();
+        after_reviews(&repo, "round", "review", 3);
+        report_outcome(&repo, &pipelines, "round", Outcome::Fail);
+        let mut task = queued(&repo, "round");
+        assert!(task.front.loop_spent.is_some());
+        task.set_stage_unbanked("review", "restarted");
+        task.save().unwrap();
+
+        report_outcome(&repo, &pipelines, "round", Outcome::Block);
+
+        let task = queued(&repo, "round");
+        assert_eq!(task.stage(), crate::pipeline::BLOCKED);
+        let pipeline = pipelines.get("default").unwrap();
+        let brief = crate::compose::policy(
+            &repo,
+            &task,
+            pipeline,
+            pipeline.step(crate::pipeline::BLOCKED).unwrap(),
+        );
+        assert!(brief.contains("`review` reported `--block`"), "{brief}");
+        assert!(!brief.contains("escalated to you"), "{brief}");
     }
 
     /// A fail that falls back onto a step the task skips counts that step's

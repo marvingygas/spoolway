@@ -307,7 +307,8 @@ pub struct Frontmatter {
     /// move that logs the refusal, and read by the unblocker's brief, which
     /// cannot tell a limit's stop from any other from the route alone: every
     /// fail with no `on_fail` of its own lands on `blocked` too. Cleared by
-    /// [`Task::set_stage`] the moment the task moves onto a step (`blocked` and
+    /// [`Task::set_stage`] and [`Task::set_stage_unbanked`] the moment the task
+    /// moves onto a step (`blocked` and
     /// `paused` keep it, so a paused stop resumes with its cause), so it only
     /// ever describes the stop the task is on. A task file written by an older
     /// spoolway has none, and its brief keeps the wording it had.
@@ -1406,7 +1407,11 @@ impl Task {
     /// Clearing a run is not counting an arrival: `rounds` stays as it was.
     pub fn set_stage_unbanked(&mut self, stage: &str, message: &str) {
         self.front.stage = stage.to_string();
+        // A restart or an unpark puts a limit-parked task back on a step by
+        // this road: left set, the record would name the limit for whatever
+        // stops the task next.
         if !is_hold_stage(stage) {
+            self.front.loop_spent = None;
             self.front.cleanup_hold = false;
         }
         self.front.attempts = 0;
