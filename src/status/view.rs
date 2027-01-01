@@ -2610,6 +2610,17 @@ const PANEL_GAP: usize = 3;
 /// paused 0×` is 22 characters, and two-digit counts make it 24.
 const PANEL_VALUE_ROOM: usize = 24;
 
+/// The column the left column's names are padded to in two columns: those
+/// of the first three [`PANEL_FIELDS`]. The destructure in
+/// [`panel_two_columns`] splits the fields the same way, and the threshold
+/// and the drawn layout read this one split so they cannot measure
+/// different columns.
+const PANEL_LEFT_NAMES: usize = names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]]);
+
+/// The column the right column's names are padded to in two columns: those
+/// of the last two [`PANEL_FIELDS`]. See [`PANEL_LEFT_NAMES`].
+const PANEL_RIGHT_NAMES: usize = names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]]);
+
 /// The narrowest pane the panel sets its fields in two columns on: the
 /// rail, both columns' names, the gap, and [`PANEL_VALUE_ROOM`] for each
 /// column's values. Narrower, the panel draws one field to a line.
@@ -2619,10 +2630,10 @@ const PANEL_VALUE_ROOM: usize = 24;
 /// with a long command, and the table above it would jump. A value too long
 /// for its column ends in `…` instead.
 const PANEL_TWO_COLUMNS: usize = PANEL_RAIL
-    + names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]])
+    + PANEL_LEFT_NAMES
     + PANEL_VALUE_ROOM
     + PANEL_GAP
-    + names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]])
+    + PANEL_RIGHT_NAMES
     + PANEL_VALUE_ROOM;
 
 /// The column a set of the panel's names is padded to: the longest and two
@@ -2763,8 +2774,7 @@ fn panel_one_column(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<Str
 /// `skills` has nothing to its right, so its value runs to the pane.
 fn panel_two_columns(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<String> {
     let [pipeline, model, skills, stops, complexity] = fields;
-    let left = names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]]);
-    let right = names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]]);
+    let (left, right) = (PANEL_LEFT_NAMES, PANEL_RIGHT_NAMES);
     let widest = [&pipeline, &model]
         .iter()
         .map(|(_, value)| value.as_deref().unwrap_or(NOTHING).chars().count())
