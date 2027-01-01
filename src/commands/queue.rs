@@ -16775,6 +16775,22 @@ mod tests {
         }
     }
 
+    /// A task's `skip:` is written by the trial picker, never by hand, so a
+    /// task that sets it is refused rather than having the key dropped and
+    /// every step run anyway. The refusal names the task and the key, and
+    /// points at `gate_at:` and the trial picker as the way forward.
+    #[test]
+    fn a_hand_written_skip_is_refused_by_name_and_points_at_the_way_forward() {
+        let text = task_text("demo", "group: demo\nskip: [review, create-pr]\n", BODY);
+        let err = parse_submission("mine.md", &text, Some("plan/demo"))
+            .expect_err("a task that sets `skip:` must be refused, not have it dropped");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mine.md"), "{msg}");
+        assert!(msg.contains("skip"), "{msg}");
+        assert!(msg.contains("gate_at"), "{msg}");
+        assert!(msg.contains("trial"), "{msg}");
+    }
+
     /// `base:` is a task's to set, and what it sets is kept — a branch
     /// this repository really has is checked for by `validate_batch`, not
     /// here. A task that leaves it out, or writes it blank, takes the
