@@ -32,7 +32,7 @@ the alternative, then plan whichever they pick.
 
 **The person is in the room now, and will not be later.** Every question is asked in chat
 output, never written onto the page. **Do not write the page until every question is settled
-out loud.**
+out loud.** A comparison is the one exception, below.
 
 **pi has no dialog tool, so a question is printed and the turn ends there.** Number the
 questions, letter the options under each, and give every option its own consequence line.
@@ -65,6 +65,13 @@ assumed answer.
   with the options revised if the explanation changed them. Answers picked for the other questions
   in that batch stand. A free-text statement that is not a question gets one line saying how you
   read it and what it changes.
+- **Only when the person asks to compare several scenarios or mockups, the page comes first.** Write
+  it before you ask, with every scenario drawn from the blocks the page already has, laid out
+  however fits. Open it and say step 6's line. Print the questions and the pick, then end the turn,
+  in place of step 6's question. Step 3's *Write the plan page?* is not asked. The pick is a
+  revision, so it goes through step 5. Step 6's question returns once the pick is applied. Once the
+  pick is confirmed, nothing is moved or deleted. Tag each scenario figure's bar `picked` or `not
+  picked`, and say the same in its heading in the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 
