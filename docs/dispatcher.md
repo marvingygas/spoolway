@@ -580,6 +580,9 @@ The panel opens on a label line with the task's name in bold. A rail runs down i
 a short corner closes it. The bracket and the label are dim. The right side is left open, so the
 panel does not look like one of the board's popups, which are full boxes.
 
+The task's name is pastel blue in the panel's label and in the cursor's row, so you can see which
+row the panel describes. On a done row under the cursor the name is pastel blue too, not dim.
+
 The fields sit in two columns, so the panel takes five lines and leaves the rest to the table.
 `stops` and `complexity` sit in the right column, beside `pipeline` and `model`. A value too long
 for its column ends in `…`.
