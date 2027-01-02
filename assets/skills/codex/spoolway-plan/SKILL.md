@@ -32,7 +32,7 @@ the alternative, then plan whichever they pick.
 
 **The person is in the room now, and will not be later.** Every question is asked through
 **request_user_input**, never written onto the page. **Do not write the page until every question
-is settled out loud.**
+is settled out loud.** A comparison is the one exception, below.
 
 - **Nothing is deferred silently.** Raise every topic you would leave aside, and get a clear
   decision on it. The page never says something will be done later: a thing is decided, or
@@ -51,23 +51,21 @@ is settled out loud.**
 - **2–3 concrete options per question**, each a real route with its own consequence — "What do
   you think?" is a delay, not a question. **Ask in batches**, up to four per call.
 - **A choice between two shapes gets drawn**, in the option previews.
-- **A free-text answer that asks or doubts is not a pick.** When a person types a question, or
-  shows uncertainty, instead of choosing an option, never read it as a choice and never jump to a
-  conclusion. Write a clear, concise explanation of the topic they questioned, and end the turn on
-  that text with no dialog, because a dialog covers text printed in the same turn. The same holds
-  for any turn with text the person must read, answer or do. Close on this line, word for word:
-  "Reply with your pick, or ask more. The open questions come back as a dialog after that." A reply
-  that settles the point counts as the pick, and the remaining questions come back as a dialog,
-  with the options revised if the explanation changed them. A reply that asks more gets another
-  explanation, and the turn ends again. Answers picked for the other questions in that batch
-  stand. A free-text statement that is not a question gets one line saying how you read it and
-  what it changes.
-- **Only when the person asks for several scenarios or mockups to compare, the page comes first.**
-  Write the page before you ask. Draw every scenario with the blocks the page already has, laid
-  out however fits. Then ask the questions and the pick with **request_user_input** after the page. Step 3's *Write the plan page?* is not asked. The pick is a
-  revision, so it goes through step 5. Once the pick is confirmed, nothing is moved or deleted.
-  Tag each scenario figure's bar `picked` or `not picked`, and say the same in its heading in
-  the plan block.
+- **A free-text answer that asks or doubts is not a pick.** Never read a typed question, or a sign
+  of uncertainty, as a choice. Explain it clearly, and end the turn on that text with no dialog,
+  because a dialog covers text printed in the same turn. Every turn with text the person must read,
+  answer or do ends this way. Close on this line, word for word: "Reply with your pick, or ask more.
+  The open questions come back as a dialog after that." A reply that settles the point counts as the
+  pick, and the remaining questions come back as a dialog. A reply that asks more gets another
+  explanation, and the turn ends again. Other answers in the batch stand. A free-text statement that
+  is not a question gets one line saying how you read it and what it changes.
+- **Only when the person asks to compare several scenarios or mockups, the page comes first.** Write
+  it before you ask, with every scenario drawn from the blocks the page already has, laid out
+  however fits. Open it and say step 6's line. Then ask the questions and the pick with
+  **request_user_input**, in place of step 6's question. Step 3's *Write the plan page?* is not
+  asked. The pick is a revision, so it goes through step 5, and step 6's question returns once it
+  lands. Once the pick is confirmed, nothing is moved or deleted. Tag each scenario figure's bar
+  `picked` or `not picked`, and say the same in its heading in the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 
