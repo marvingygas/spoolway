@@ -72,7 +72,7 @@
 
 # 1.1: one review split into `review-spec` and `review-code`, each with its own fixer.
 # 1.2: `fix-spec-review` and `fix-code-review` at high effort.
-# 1.3: `e2e` on claude-sonnet-5-5, as impl_ui runs it.
+# 1.3: `e2e` on claude-sonnet-5-6, as impl_ui runs it.
 version: 1.3
 
 description: >-
@@ -88,7 +88,7 @@ steps:
     description: Write the code to satisfy the task's acceptance criteria.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 2
@@ -105,7 +105,7 @@ steps:
     description: Check the change against the task — every acceptance criterion, the mockup, the non-goals.
     agent: claude
     prompt: spec-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -116,7 +116,7 @@ steps:
     description: Clear every finding the spec review raised.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -126,7 +126,7 @@ steps:
     description: "Review how the change is built: correctness, design, tests and the prose in the source."
     agent: claude
     prompt: code-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -137,7 +137,7 @@ steps:
     description: Clear every finding the code review raised.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -149,7 +149,7 @@ steps:
       while the suites are still cheap to read and fix.
     agent: claude
     prompt: e2e
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     loop: 2
     on_pass: test
@@ -173,7 +173,7 @@ steps:
     description: File the screenshots e2e captured into docs/screenshots/test/, one current image per screen.
     agent: claude
     prompt: screenshots
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     on_pass: document
 
@@ -181,7 +181,7 @@ steps:
     description: Bring the domain documents in line with what this task changed.
     agent: claude
     prompt: archivist
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     on_pass: create-pr
 

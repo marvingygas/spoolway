@@ -82,7 +82,7 @@ steps:
     description: Change the shipped skill in every provider's copy, then refresh the installed copies.
     agent: claude
     prompt: skill-editor
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 2
@@ -92,7 +92,7 @@ steps:
     description: Check the change against the task — every acceptance criterion, the mockup, the non-goals.
     agent: claude
     prompt: spec-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -103,7 +103,7 @@ steps:
     description: Clear every finding the spec review raised.
     agent: claude
     prompt: skill-editor
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -113,7 +113,7 @@ steps:
     description: Hold every added or changed line to plain English, and every copy to the same meaning.
     agent: claude
     prompt: prose-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -124,7 +124,7 @@ steps:
     description: Clear every finding the prose review raised.
     agent: claude
     prompt: skill-editor
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -149,7 +149,7 @@ steps:
     description: Clear what failed the check.
     agent: claude
     prompt: skill-editor
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 2

@@ -88,7 +88,7 @@ steps:
       a failure to loop on.
     agent: claude
     prompt: reproducer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     on_pass: fix
@@ -97,7 +97,7 @@ steps:
     description: Make the repro pass without breaking anything else.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 2
@@ -114,7 +114,7 @@ steps:
     description: Check the change against the task — every acceptance criterion, the mockup, the non-goals.
     agent: claude
     prompt: spec-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -125,7 +125,7 @@ steps:
     description: Clear every finding the spec review raised.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -135,7 +135,7 @@ steps:
     description: "Review how the fix is built. It should be no larger than the bug: flag a rewrite where a repair would do."
     agent: claude
     prompt: code-reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     loop: 4
@@ -146,7 +146,7 @@ steps:
     description: Clear every finding the code review raised.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     session: true
     loop: 2
@@ -158,7 +158,7 @@ steps:
       Pass when it passes: the bug is gone. Fail when it still reproduces.
     agent: claude
     prompt: reproducer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 4
@@ -189,7 +189,7 @@ steps:
     description: Clear what failed the gate or the end-to-end suites.
     agent: claude
     prompt: implementer
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: medium
     session: true
     loop: 2
@@ -199,7 +199,7 @@ steps:
     description: Bring the domain documents in line with what this fix changed.
     agent: claude
     prompt: archivist
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     effort: high
     on_pass: create-pr
 
