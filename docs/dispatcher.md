@@ -558,7 +558,7 @@ stateDiagram-v2
 | `blocked` | A step reported a block, a launch failed, a fail ran into a spent `loop:`, or the dispatcher stopped a lane that ended without reporting or crossed a ceiling. Read the latest `## Status Log` entry that contains `→ blocked`, and the entries just above it, for the reason. A failed launch or a fail turned aside by a `loop:` logs its reason on the entry above. `## Blocker` holds a stop the dispatcher made. Entries above a `Cleared` line belong to a stop that is over. Cleanup also holds a task here when its worktree is off its branch or its work cannot be committed. See [A worktree that is off its branch](#a-worktree-that-is-off-its-branch). A task cut without the commits of a dependency that opened no pull request stops here before its next step. See [A task cut without its parent's commits](#a-task-cut-without-its-parents-commits). |
 | `unknown` | The task file's `stage:` names a step the task's pipeline does not have. `spoolway resume <task> --stage <step>` puts it on a step the pipeline has, and the refusal says so. Or correct `stage:` in the task file. A task whose `pipeline:` is missing also reads `unknown`. NEXT says so, and the other rows are drawn as usual. The dispatcher does not start such a task. A task that names a pipeline that does not exist reads `held` instead. See `held` below. |
 | `held` | The dispatcher starts nothing for the task, and other tasks run as usual. Drawn `○ held`. Two causes. The task's pipeline name belongs to both a tracked and a private pipeline, and NEXT reads ``private `<name>` clashes with the tracked one: spoolway pipeline rename <name> <new-name>``. Or the task's `pipeline:` names a pipeline that does not exist, and NEXT reads ``<name> is gone: set `pipeline:` in the task file (board: open task) to one that exists, then resume it. Branch and commits kept``. A task that is not paused or blocked ends ``it then carries on by itself`` instead, because `resume` refuses a task that is not stopped. See [`pipeline rename`](cli-reference.md#spoolway-pipeline-rename-old-new). |
-| `done` | Finished and archived. The row stays, dimmed, until the whole group is done. A group with a live copy of a routine draws no `done` rows. |
+| `done` | Finished and archived. The row stays, dimmed, until the whole group is done. Under the cursor, its name is pastel blue. A group with a live copy of a routine draws no `done` rows. |
 | `finished` | Only on a stopped dispatch tab: a step whose lane has settled, or whose command run has exited, with nothing up to move it on. TIME stops where the board first saw it settle. NEXT reads `moves on when dispatching starts`. The same step reads `running` while a dispatcher is up, since it moves on within the pass that settles it. An open, idle lane left from an earlier visit to the step does not make a row `finished`. |
 
 ### The task panel
@@ -580,7 +580,7 @@ The panel opens on a label line with the task's name in bold. A rail runs down i
 a short corner closes it. The bracket and the label are dim. The right side is left open, so the
 panel does not look like one of the board's popups, which are full boxes.
 
-The task's name is pastel blue in the panel's label and in the cursor's row, so you can see which
+The task's name is pastel blue in the panel's label and in the cursor's task row, so you can see which
 row the panel describes. On a done row under the cursor the name is pastel blue too, not dim.
 
 The fields sit in two columns, so the panel takes five lines and leaves the rest to the table.
