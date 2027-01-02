@@ -53,14 +53,14 @@ is settled out loud.** A comparison is the one exception, below.
 - **Every option that produces something shows it in its preview**: the figure, page section,
   file or output it leads to. A question about the session's own next step, such as *Write the
   plan page?*, carries none. Never set `multiSelect`.
-- **A free-text answer that asks or doubts is not a pick.** Never read a typed question, or a sign
-  of uncertainty, as a choice. Explain it clearly, and end the turn on that text with no dialog,
-  because a dialog covers text printed in the same turn. Every turn with text the person must read,
-  answer or do ends this way. Close on this line, word for word: "Reply with your pick, or ask more.
-  The open questions come back as a dialog after that." A reply that settles the point counts as the
-  pick, and the remaining questions come back as a dialog. A reply that asks more gets another
-  explanation, and the turn ends again. Other answers in the batch stand. A free-text statement that
-  is not a question gets one line saying how you read it and what it changes.
+- **A free-text answer that asks or doubts is not a pick.** Never read a typed question or a doubt
+  as a choice. Explain it, and end the turn on that text with no dialog, because a dialog covers
+  text printed in the same turn. Any turn with text to read, answer or do ends this way. Close on
+  this line, word for word: "Reply with your pick, or ask more. The open questions come back as a
+  dialog after that." A reply that settles the point counts as the pick, and the remaining questions
+  come back as a dialog, with the options revised if the explanation changed them. A reply that asks
+  more gets another explanation, and the turn ends again. Other answers in the batch stand. A
+  free-text statement that is not a question gets one line on how you read it and what it changes.
 - **Only when the person asks to compare several scenarios or mockups, the page comes first.** Write
   it before you ask, with every scenario drawn from the blocks the page already has, laid out
   however fits. Open it and say step 6's line. Then ask the questions and the pick with

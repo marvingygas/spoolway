@@ -480,6 +480,7 @@ skill claude/spoolway-plan/SKILL.md 55bc7c4b
 skill claude/spoolway-plan/SKILL.md b81c7627
 skill claude/spoolway-plan/SKILL.md fb47b4d1
 skill claude/spoolway-plan/SKILL.md 7beba3aa
+skill claude/spoolway-plan/SKILL.md b8e8d132
 skill codex/spoolway-plan/SKILL.md 56e423eb
 skill codex/spoolway-plan/SKILL.md c988c730
 skill codex/spoolway-plan/SKILL.md 42d7a192
@@ -491,6 +492,7 @@ skill codex/spoolway-plan/SKILL.md f62da55f
 skill codex/spoolway-plan/SKILL.md 0159b410
 skill codex/spoolway-plan/SKILL.md 7444f44f
 skill codex/spoolway-plan/SKILL.md 0dfb4f92
+skill codex/spoolway-plan/SKILL.md c17bfd4c
 skill pi/spoolway-plan/SKILL.md b19277cf
 skill pi/spoolway-plan/SKILL.md 0dae9e81
 skill pi/spoolway-plan/SKILL.md 26fb5b03
