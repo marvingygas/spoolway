@@ -399,8 +399,8 @@ const FIELD_SENTENCES: &[(&str, &str)] = &[
     (
         "loop",
         "Most arrivals this step may take, by any route in — the same number \
-         the board draws as `↻`. The next arrival past it parks the task on \
-         `blocked` for a person. Absent means unbounded. Three is the ceiling \
+         the board draws as `↻`. A fail past it parks the task on \
+         `blocked` for a person; a pass is never parked. Absent means unbounded. Three is the ceiling \
          worth reaching for; a flow that needs more is welcome to say so, and \
          nothing refuses it.",
     ),
@@ -463,8 +463,10 @@ const FIELD_SENTENCES: &[(&str, &str)] = &[
 fn rules() -> Vec<&'static str> {
     vec![
         "the file name is the pipeline's name, and a task starts on the first step",
-        "every cycle carries a `loop`, wherever along it the bound sits — a spent budget \
-         parks on `blocked`",
+        "every cycle carries a `loop`, wherever along it the bound sits — a fail past a \
+         spent budget parks on `blocked`",
+        "a cycle made only of `on_pass` routes is refused, whatever `loop` it carries — make one \
+         route along it an `on_fail`",
         "`blocked` may be declared to staff it; `queued`, `done`, `paused` never",
         "a step is what it carries — `agent:` or `run:`",
         "prefer a script the repo already holds over a multi-command `run:` — a chain more \

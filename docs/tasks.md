@@ -377,10 +377,10 @@ The board reads a stacked group's line as `after <group>`. See [Rows are grouped
 
 ## When a task needs a person
 
-A task moves to `blocked` when a step reports `block`, when a step spends its `loop` budget
+A task moves to `blocked` when a step reports `block`, when a fail runs into a spent `loop`
 and routes to `blocked`, or when a lane fails to start three times. The reason a lane gives with
 `report --block -m …` is written to the `→ blocked` entry of `## Status Log`, not to `## Blocker`.
-The reason for a lane that fails to start, or for a spent `loop:`, is the `## Status Log` entry just
+The reason for a lane that fails to start, or for a fail turned aside by a `loop:`, is the `## Status Log` entry just
 above that one. The dispatcher writes `## Blocker` when it
 escalates a task, whether it stopped a lane or a launch failed, and, when it stopped a
 lane, adds that lane's last output. A lane may add its own notes there. Putting the task back adds the

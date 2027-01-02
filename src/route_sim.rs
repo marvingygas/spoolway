@@ -429,9 +429,9 @@ mod tests {
             path.pop();
         }
 
-        for (label, destination) in dispatcher_moves(ctx.pipeline, current) {
+        for (label, destination, kind) in dispatcher_moves(ctx.pipeline, current) {
             let (branch, destination) =
-                step_dispatched(ctx, task, current, label, destination, path)?;
+                step_dispatched(ctx, task, current, label, destination, kind, path)?;
 
             if is_resting(&destination) {
                 path.pop();
@@ -552,24 +552,30 @@ mod tests {
 
     /// The moves the dispatcher makes on a task sitting on `current` that no
     /// lane reported, each with the destination it proposes before the
-    /// `loop:` check. `on_pass` is where a walk-past goes; `on_fail`, or
-    /// `blocked` when there is none, is where a command step's own failed
-    /// start or a busy pane that never cleared goes. An agent lane's failed
-    /// start goes to `blocked`, or to `paused` for the unblocker, both resting
-    /// states, so no move is proposed for it.
-    fn dispatcher_moves(pipeline: &Pipeline, current: &str) -> Vec<(&'static str, String)> {
+    /// `loop:` check, and the [`crate::commands::Move`] it is checked as, or
+    /// `None` for a move that is never checked.
+    /// `on_pass` is where a walk-past goes, and a pass is never turned aside;
+    /// `on_fail`, or `blocked` when there is none, is where a command step's
+    /// own failed start or a busy pane that never cleared goes. An agent
+    /// lane's failed start goes to `blocked`, or to `paused` for the
+    /// unblocker, both resting states, so no move is proposed for it.
+    fn dispatcher_moves(
+        pipeline: &Pipeline,
+        current: &str,
+    ) -> Vec<(&'static str, String, Option<crate::commands::Move<'static>>)> {
         let Some(step) = pipeline.step(current) else {
             return Vec::new();
         };
         let mut moves = Vec::new();
         if let Some(on_pass) = &step.on_pass {
-            moves.push(("walk-past", on_pass.clone()));
+            moves.push(("walk-past", on_pass.clone(), None));
         }
         moves.push((
             "launch failure",
             step.on_fail
                 .clone()
                 .unwrap_or_else(|| crate::pipeline::BLOCKED.to_string()),
+            Some(crate::commands::Move::Start),
         ));
         moves
     }
@@ -583,17 +589,22 @@ mod tests {
         current: &str,
         label: &str,
         proposed: String,
+        kind: Option<crate::commands::Move<'_>>,
         path: &mut Vec<String>,
     ) -> Result<(Task, String), String> {
         let mut branch = task.clone();
         let arrivals_before = branch.front.arrivals.clone();
-        let destination = crate::commands::apply_loop_budget(
-            ctx.pipeline,
-            &mut branch,
-            current,
-            proposed,
-            &mut Vec::new(),
-        );
+        let destination = match kind {
+            Some(kind) => crate::commands::apply_loop_budget(
+                ctx.pipeline,
+                &mut branch,
+                current,
+                proposed,
+                kind,
+                &mut Vec::new(),
+            ),
+            None => proposed,
+        };
         branch.set_stage(&destination, None);
         path.push(format!("{current} --{label}--> {destination}"));
 

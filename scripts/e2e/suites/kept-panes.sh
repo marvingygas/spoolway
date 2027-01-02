@@ -119,8 +119,8 @@ works "the two-step pipeline checks out" "$SPOOLWAY" pipeline check
 
 # The lane a task's agent would be, reporting for itself: a lane reports on the
 # step it was started for, from the task it belongs to.
-report_as() { # task step
-  SPOOLWAY_TASK=$1 SPOOLWAY_STEP=$2 "$SPOOLWAY" report --pass -m "done with $2" --handoff "done with $2"
+report_as() { # task step [--pass|--fail]
+  SPOOLWAY_TASK=$1 SPOOLWAY_STEP=$2 "$SPOOLWAY" report "${3:---pass}" -m "done with $2" --handoff "done with $2"
 }
 
 lane_listed() { "$SPOOLWAY" lane 2>&1 | grep -qF "$1"; }
@@ -407,7 +407,8 @@ steps:
     agent: pi
     prompt: builder
     model: $MODEL
-    on_pass: second
+    on_pass: done
+    on_fail: second
 
   - id: second
     description: Gated, so its pass waits for a person.
@@ -424,7 +425,8 @@ must "a task queued on the gated pipeline" "$SPOOLWAY" queue add --from "$LIVE/g
 if drive gatedpair first 60 && poll_until 60 lane_listed "gatedpair · first"; then
   ok "the gated task's first step starts"
 else bad "the gated task's first step starts"; fi
-must "the first step reports" report_as gatedpair first
+# `first` fails onto `second`: a cycle of passes alone does not load.
+must "the first step reports" report_as gatedpair first --fail
 if drive gatedpair second 60 && poll_until 60 lane_listed "gatedpair · second"; then
   ok "the gated task moves on to the second step"
 else bad "the gated task moves on to the second step"; fi

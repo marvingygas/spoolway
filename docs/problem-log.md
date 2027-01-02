@@ -38,7 +38,7 @@ The fields are:
 | The task | `task=` |
 | The dependency | `dep=` |
 | The step | `step=` |
-| The step a task went to after a spent `loop:` | `to=` |
+| The step a task went to after a fail turned aside by a `loop:` | `to=` |
 | The base branch a fetch was for | `base=` |
 | The task branch that could not be deleted | `branch=` |
 | The process | `pid=` |
@@ -176,7 +176,7 @@ line when it starts and a `cleared` line when it ends.
 | `pipeline.unresolved` | condition | No pipeline could be found for a task. |
 | `route.fall-through` | condition | Skipped steps did not settle on a step, so the pipeline's `on_pass` wiring likely cycles. |
 | `route.loop-unchecked` | event | A step's loop limit could not be checked because its pipeline went missing mid-pass. |
-| `route.loop-spent` | event | A step used its whole `loop:` budget, so the task went to its loop exit. Carries `step=` and `to=`. |
+| `route.loop-spent` | event | A fail was turned aside because its destination used its `loop:`, or its route leads back to a step past its `loop:`. The task went to `blocked`. Carries `step=` and `to=`. |
 | `route.sent-back` | event | An unattended run had no one on `blocked`, so the task went back to its step. |
 | `route.cycling` | condition | Passes kept moving tasks without the queue settling. |
 | `task.held` | condition | `gh` could not say whether a parent's work landed, so the task waits. |

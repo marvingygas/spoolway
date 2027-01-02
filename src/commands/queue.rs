@@ -1451,6 +1451,7 @@ pub(crate) fn parse_submission(name: &str, raw: &str, base: Option<&str>) -> Res
     front.blocked_from = None;
     front.parked_from = None;
     front.escalated = false;
+    front.loop_spent = None;
     front.parked_by_stop = false;
     // Both are a dispatcher's record of why it paused a task. Left on a
     // submitted document, `hook_paused: done` would send the task's first

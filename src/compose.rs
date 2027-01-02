@@ -441,7 +441,7 @@ fn toolbox() -> String {
 pub(crate) fn policy(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     let paragraphs: Vec<String> = [
         stands_in_for_paragraph(task, pipeline, step),
-        arrived_by_fail_paragraph(task, pipeline, step),
+        arrived_by_fail_paragraph(repo, task, pipeline, step),
         failed_command(repo, task, pipeline, step),
     ]
     .into_iter()
@@ -608,8 +608,8 @@ fn arrived_by_fail<'a>(task: &Task, pipeline: &'a Pipeline, step: &Step) -> Opti
 fn failed_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     // On `blocked` the route cannot say what the exit code was: a command
     // with no `on_fail` of its own fails to `blocked`, but it may as well have
-    // passed into a step whose `loop:` is spent. Only [`stopped_command`]
-    // words that both ways.
+    // failed back towards a step whose `loop:` is spent. Only
+    // [`stopped_command`] words that both ways.
     if step.id == crate::pipeline::BLOCKED {
         return stopped_command(repo, task, pipeline, step);
     }
@@ -633,10 +633,12 @@ fn failed_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) ->
 /// The paragraph the `blocked` lane gets when the task arrived from a command
 /// step. Whatever that command's routes are, the sentence cannot say how it
 /// ended: a gate that failed back to an agent step whose `loop:` is spent is
-/// redirected to `blocked`, a pass into such a step is too, and a command with
-/// no `on_fail` fails there directly. [`arrived_by_fail`] reads the route
-/// alone and cannot tell these apart, and the exit code is gone by now, so the
-/// sentence names both outcomes and points at the entry that says which.
+/// redirected to `blocked`, and a command with no `on_fail` fails there
+/// directly. [`arrived_by_fail`] reads the route
+/// alone and cannot tell these apart, and the exit code is gone by now. When
+/// the task file records a `loop:` limit, [`loop_spent_paragraph`] says which;
+/// without one — a stop no limit caused, or a file an older spoolway wrote —
+/// the sentence names both outcomes and points at the entry that says which.
 fn stopped_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     if step.id != crate::pipeline::BLOCKED {
         return String::new();
@@ -647,6 +649,9 @@ fn stopped_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -
     else {
         return String::new();
     };
+    if let Some(paragraph) = loop_spent_paragraph(repo, task, pipeline) {
+        return paragraph;
+    }
 
     let from = previous.id.as_str();
     let runs = crate::command_step::Runs::new(&repo.commands_dir());
@@ -669,9 +674,9 @@ fn stopped_command(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -
 ///
 /// [`failed_command`]'s own case, not this one: a command step reports
 /// nothing, so there is no verdict here for it to name.
-fn arrived_by_fail_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> String {
+fn arrived_by_fail_paragraph(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     if step.id == crate::pipeline::BLOCKED {
-        return blocked_cause_paragraph(task, pipeline, step);
+        return blocked_cause_paragraph(repo, task, pipeline, step);
     }
     let Some(previous) = arrived_by_fail(task, pipeline, step) else {
         return String::new();
@@ -690,6 +695,42 @@ fn fix_pass(task: &Task, previous: &Step) -> String {
         from = previous.id,
         task_file = task.path.display(),
     )
+}
+
+/// The paragraph the `blocked` lane gets when a `loop:` limit sent the task
+/// here after a step failed: one sentence naming the step that failed, the
+/// step whose limit was reached and that this is an escalation, then where
+/// to read what went wrong. A command step's is its log, which the
+/// dispatcher keeps; an agent step's is the `## Handoff` it wrote.
+///
+/// `None` when the task file records no such limit, which is every stop a
+/// limit did not cause and every task file an older spoolway wrote, and also
+/// when the step that failed is no longer in the pipeline. Each keeps the
+/// wording it always had, since the route cannot say that a limit did it.
+fn loop_spent_paragraph(repo: &Repo, task: &Task, pipeline: &Pipeline) -> Option<String> {
+    let spent = task.front.loop_spent.as_ref()?;
+    let failed = pipeline.step(&spent.failed)?;
+    let sentence = format!(
+        "`{failed}` failed, and `{step}` has had its `loop: {limit}` rounds. This is escalated \
+         to you.",
+        failed = failed.id,
+        step = spent.step,
+        limit = spent.limit,
+    );
+    Some(match failed.run.is_some() {
+        true => {
+            let runs = crate::command_step::Runs::new(&repo.commands_dir());
+            let log = runs.log_path(&crate::command_step::Runs::key(&failed.id, task.id()));
+            format!(
+                "{sentence} Its last run's whole output is at\n\n    {}",
+                log.display()
+            )
+        }
+        false => format!(
+            "{sentence} Its findings are in {}'s `## Handoff`.",
+            task.path.display()
+        ),
+    })
 }
 
 /// The paragraph the `blocked` step's lane gets about how the task reached it.
@@ -712,12 +753,15 @@ fn fix_pass(task: &Task, previous: &Step) -> String {
 /// below. A lane may have left `## Handoff` entries whatever it reported, so
 /// none is claimed or denied. A command step is [`stopped_command`]'s to
 /// describe, so it gets nothing here.
-fn blocked_cause_paragraph(task: &Task, pipeline: &Pipeline, step: &Step) -> String {
+fn blocked_cause_paragraph(repo: &Repo, task: &Task, pipeline: &Pipeline, step: &Step) -> String {
     let Some(previous) = arrived_from(task, step).and_then(|from| pipeline.step(from)) else {
         return String::new();
     };
     if previous.run.is_some() {
         return String::new();
+    }
+    if let Some(paragraph) = loop_spent_paragraph(repo, task, pipeline) {
+        return paragraph;
     }
     let from = previous.id.as_str();
     let task_file = task.path.display();

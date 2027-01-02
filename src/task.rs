@@ -34,6 +34,18 @@ use serde::{Deserialize, Serialize};
 /// for to avoid adding a second.
 const BLOCKER_CLEARED: &str = "- Cleared";
 
+/// A `loop:` limit that turned a failed step's move aside, as
+/// [`Frontmatter::loop_spent`] keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopSpent {
+    /// The step that failed.
+    pub failed: String,
+    /// The step whose `loop:` was reached.
+    pub step: String,
+    /// That step's `loop:` limit.
+    pub limit: u32,
+}
+
 /// What one lane said on its way out, kept until the dispatcher banks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastReport {
@@ -61,9 +73,10 @@ pub struct LastReport {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub at_ms: i64,
     /// Whether this report left the task on `blocked`, whatever the lane
-    /// said: a `--block` does, and so does a pass or fail whose next step has
-    /// spent its `loop:`, a `--fail` from a step that declares no `on_fail`,
-    /// or a pass whose worktree could not be committed. The
+    /// said: a `--block` does, and so does a fail whose next step has spent
+    /// its `loop:` or whose route leads back to a step past its own, a
+    /// `--fail` from a step that declares no `on_fail`, or a pass whose
+    /// worktree could not be committed. The
     /// outcome alone cannot say so — it stays `pass` or `fail`, which is what
     /// the pass rate reads — so `spoolway eval` counts blocks from this.
     ///
@@ -286,6 +299,21 @@ pub struct Frontmatter {
     /// `blocked`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub escalated: bool,
+
+    /// The `loop:` limit that sent this task to `blocked`, with the step
+    /// whose fail was turned aside by it.
+    ///
+    /// Written by `apply_loop_budget` in `src/commands/report.rs` in the same
+    /// move that logs the refusal, and read by the unblocker's brief, which
+    /// cannot tell a limit's stop from any other from the route alone: every
+    /// fail with no `on_fail` of its own lands on `blocked` too. Cleared by
+    /// [`Task::set_stage`] and [`Task::set_stage_unbanked`] the moment the task
+    /// moves onto a step (`blocked` and
+    /// `paused` keep it, so a paused stop resumes with its cause), so it only
+    /// ever describes the stop the task is on. A task file written by an older
+    /// spoolway has none, and its brief keeps the wording it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_spent: Option<LoopSpent>,
 
     /// Whether this task was parked by the dispatch tab's stop popup — its
     /// `interrupt them now`, which interrupts every running step as
@@ -1333,6 +1361,12 @@ impl Task {
         if from == crate::pipeline::BLOCKED {
             self.front.escalated = false;
         }
+        // `apply_loop_budget` records the limit before the move to `blocked`,
+        // and a `pause` of that stop, then its resume, is still the same stop,
+        // so only a move onto a step ends it.
+        if !is_hold_stage(stage) {
+            self.front.loop_spent = None;
+        }
         if !is_hold_stage(stage) {
             self.front.cleanup_hold = false;
         }
@@ -1373,7 +1407,11 @@ impl Task {
     /// Clearing a run is not counting an arrival: `rounds` stays as it was.
     pub fn set_stage_unbanked(&mut self, stage: &str, message: &str) {
         self.front.stage = stage.to_string();
+        // A restart or an unpark puts a limit-parked task back on a step by
+        // this road: left set, the record would name the limit for whatever
+        // stops the task next.
         if !is_hold_stage(stage) {
+            self.front.loop_spent = None;
             self.front.cleanup_hold = false;
         }
         self.front.attempts = 0;

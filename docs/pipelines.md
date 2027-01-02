@@ -33,7 +33,7 @@ steps:
     prompt: implementer
     model: claude-opus-5
     session: true
-    loop: 2               # two arrivals at most, then blocked
+    loop: 2               # a fail after two arrivals goes to blocked
     on_pass: review
 
   - id: review
@@ -94,7 +94,7 @@ steps:
 | `gate` | none | `on_pass` holds the step's pass, `on_fail` holds its fail and `always` holds either, on `paused` until `spoolway resume`. Agent steps only. Absent holds nothing. See [Gates](#gates). |
 | `on_pass` | none | Where a pass goes. `done` finishes the task. Required on every step except `blocked`: `spoolway pipeline check` refuses an agent or command step without it, because a task reaching it would never leave. |
 | `on_fail` | `blocked` | Where a failure goes. Writing `blocked` outright is redundant; `spoolway pipeline check` warns and leaving the key absent does the same thing. |
-| `loop` | unbounded | The most times a task may arrive at this step by a lane's report, a command step's exit, a walk-past or a failed launch. The next such arrival parks on `blocked`. A resume that walks past no other step is not checked against it. A written value is 1 or more. |
+| `loop` | unbounded | The most times a task may arrive at this step by a lane's report, a command step's exit, a walk-past or a failed launch. A fail onto a step that has used it parks on `blocked`, and so does a fail whose route leads back to a step past it. A pass is never parked by it. A resume that walks past no other step is not checked against it. A written value is 1 or more. |
 | `timeout` | `30m` | Command steps only. How long the command may run before it is killed. Time while the dispatcher was not running does not count. |
 | `background` | `false` | Command steps only. `true` lets the task move on while the command runs. |
 | `hide` | `dispatch.hide_commands` | Command steps only. `true` runs the command detached with no pane. `false` gives it a pane of its own even while `dispatch.hide_commands` hides commands. Absent follows `dispatch.hide_commands`. The older `headless:` key no longer loads; `spoolway sync` renames `headless: true` to `hide: true` and deletes `headless: false`. See [Background and headless](#background-and-headless). |
@@ -167,16 +167,33 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
 ```yaml
   - id: implement
     session: true
-    loop: 3          # at most three arrivals here, then blocked
+    loop: 3          # a fail after three arrivals goes to blocked
 ```
 
-- A spent loop parks the task on `blocked`. The arrival count is written to `## Status Log`.
+- Every cycle needs a `loop:` on one of its steps, or the pipeline is refused. A cycle whose
+  every route is an `on_pass:` is refused too, whatever `loop:` it carries. The refusal names
+  the steps of the cycle. Make one route along it an `on_fail:`.
+- A pass never parks the task on `blocked`. An agent's `--pass`, a command's exit 0 and a
+  walk-past all go to the `on_pass` step, even when that step has used its `loop:`. Its arrival
+  is still counted.
+- A fail goes to `blocked` when its destination has used its `loop:`. It goes there too when
+  its route leads back to a step that is past its `loop:`, meaning it has had more arrivals
+  than the limit. Only a pass can make that happen. So a review with `loop: 2` gets a third
+  round after its fixer passes, and a third failure is what escalates. A fail whose route
+  cannot reach a step past its limit is routed as usual.
+- `## Status Log` names the failed step and the limit when a fail is turned aside, and the unblocker's brief says the same. The line reads one of these ways:
+
+  | Situation | Status Log line |
+  |---|---|
+  | The step that failed is also the step past its limit | `` `review` failed on its 3rd round — `review` has `loop: 2`; carrying on to `blocked` `` |
+  | The fail's destination has used its limit | `` `review` failed, and `implement` has had its `loop: 2` rounds; carrying on to `blocked` `` |
+  | The fail's route leads back to a step past its limit | `` `review` failed, and its route leads back to `fix`, which is past its `loop: 2`; carrying on to `blocked` `` |
 - Every way a task reaches a step counts as an arrival: a lane's report, a command's exit code,
   a walk-past by `skip:`, `first:` or `last:`, a lane that cannot start or whose pane stays
   busy. A walk-past counts one arrival at the step it lands on. It also counts one arrival at
   each step it skips that carries a `loop:`. A skipped step without a `loop:` counts none.
-- A walk-past over a step whose `loop:` is spent goes to that step's loop exit, which is
-  `blocked`. This stops a cycle whose only `loop:` is on a step the task skips.
+- A lane that cannot start or whose pane stays busy keeps the destination check alone. It is
+  turned aside only when its destination has used its `loop:`.
 - A task leaving `blocked` starts every step's count again from zero. This holds for every
   outcome the unblocker reports and for a person's `spoolway resume`.
 - That reset cannot stop a command step that fails every time while an unattended unblocker
@@ -207,15 +224,13 @@ that is sent back to. In the shipped pipeline `review` fails back to `implement`
   `--stage` to a step past the command.
 - `loop: 0` is refused, naming the step. A loop is 1 or more. A step with no `loop:` has no
   limit, so delete the line to keep the meaning 0.7 gave `loop: 0`. `loop: 1` is not the same:
-  it blocks the task on its second arrival. `spoolway sync` refuses a file carrying it, and
+  it turns a fail aside on its second arrival. `spoolway sync` refuses a file carrying it, and
   writes nothing to that file until it is fixed.
 - The map form, keyed by the step a failure is sent back from, is refused at parse. The
   refusal names the step that should carry the limit instead: delete the map and give that
   step a bare `loop:` of its own.
 - `on_loop_max:` is refused, naming the pipeline, the step and the key. A spent loop budget
   always parks on `blocked`, so the key chooses nothing; delete it.
-- Every cycle needs some step along it carrying a `loop:`. `spoolway pipeline check` refuses
-  the file otherwise.
 
 ### Proving the loops
 
@@ -526,8 +541,9 @@ first step the task runs as its stage: a lane's report, a command step's exit,
 many hops as the pipeline has steps. A hidden step with no `on_pass` is where the task lands.
 
 The step the task lands on spends one `loop:` arrival. Each hidden step that carries a `loop:`
-spends one as well, and a spent one sends the task to `blocked`. A task's start off `queued`
-spends none at the hidden steps. The task's `## Status Log` names each hidden step in order,
+spends one as well. A pass goes through whatever the counts are. A fail adds the arrival at each
+hidden step on its way to the counts it checks, as [Loops](#loops) describes. A task's start off
+`queued` spends none at the hidden steps. The task's `## Status Log` names each hidden step in order,
 with its rule, on the line for the step it landed on, after any message the move carries:
 
 ```
@@ -569,8 +585,8 @@ here, and an agent step that shares the id is never held. `serial:` is allowed o
 ### `skip:` — walking past a step
 
 A task's own `skip:` field walks the named steps to their `on_pass` without starting a lane.
-The step it lands on spends its `loop:` budget, and so does each named step that carries a
-`loop:`. A task over a limit lands on `blocked`.
+The step it lands on spends one `loop:` arrival, and so does each named step that carries a
+`loop:`. The move is a pass, so it is never parked by a limit.
 The queue screen's `trial` menu item writes it for the steps you tick to skip in a trial. See
 [Runs](eval.md#runs).
 
