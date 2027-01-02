@@ -156,6 +156,14 @@ pub(crate) const MINT: &str = "\x1b[38;5;151m";
 
 pub(crate) const PINK: &str = "\x1b[38;5;181m";
 
+// The selected task's name, in its row under the `▸` and in the task panel
+// under the table, 256-colour 153: the pastel blue beside `MINT` and `PINK`.
+// One colour in both places pairs the row with the panel that describes it,
+// which on a full board sit a dozen rows apart. Green, amber, orange and
+// `TEAL` already mean something on the board, so the pairing needs a colour
+// of its own. Faint on a light background, as the other pastels are.
+const PASTEL_BLUE: &str = "\x1b[38;5;153m";
+
 pub(super) const AMBER: &str = "\x1b[33m";
 
 // The colour of `Blocked`, and of `Unknown`, a task on a step its pipeline
@@ -1930,16 +1938,21 @@ pub(super) fn table_laid_out(
 
         let id_text = clip(style.task_name(row), id_w);
         let id_cell = pad(&id_text, &id_text, id_w, false);
-        let id_cell = match row.state == State::Done {
-            true => style.paint(DIM, &id_cell),
-            false => id_cell,
+        let on_cursor = cursor == Some(row.id.as_str());
+        // Painted after the padding, so the escapes never count towards the
+        // cell's width. The cursor's pastel blue wins over a done row's dim:
+        // the name has to match the task panel's, whatever its state.
+        let id_cell = match (on_cursor, row.state == State::Done) {
+            (true, _) => style.paint(PASTEL_BLUE, &id_cell),
+            (false, true) => style.paint(DIM, &id_cell),
+            (false, false) => id_cell,
         };
         // The cursor gutter carries the mark on the row it sits on and its
         // own blank everywhere else — see [`CURSOR_GUTTER_WIDTH`] — so a
         // highlighted row costs the rest of the line nothing: every column
         // still starts in the same place it would without a cursor on the
         // board at all.
-        let cursor_gutter = match cursor == Some(row.id.as_str()) {
+        let cursor_gutter = match on_cursor {
             true => CURSOR_MARK,
             false => NO_CURSOR,
         };
@@ -2687,7 +2700,8 @@ pub(super) enum Runs {
 /// a short closing corner, with the right side left open: the board's popups
 /// are full boxes — see [`boxed`] — and a panel drawn the same way would read
 /// as one of them. The bracket and the label are dim and only the name is
-/// bold, so the eye lands on which task it is.
+/// bold, so the eye lands on which task it is. The name is pastel blue too,
+/// the colour of the same name in the cursor's row — see [`PASTEL_BLUE`].
 ///
 /// The field lines read `details`. With none, every field reads a dash:
 /// only a snapshot a test builds by hand has a row with nothing read for it.
@@ -2706,7 +2720,7 @@ pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize)
     // Cut to the pane, less the one leading column and the opening before
     // it, so a long name ends in `…` rather than wrapping onto the rail.
     let name = clip(name, pane.saturating_sub(1 + opening.chars().count()));
-    let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{name}{RESET}\n");
+    let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{PASTEL_BLUE}{name}{RESET}\n");
     let fields = panel_fields(details);
     let lines = match pane >= PANEL_TWO_COLUMNS {
         true => panel_two_columns(fields, pane),
@@ -5421,6 +5435,52 @@ mod tests {
         assert_eq!(restored, without_cursor);
     }
 
+    /// The name on the cursor's row is pastel blue, the colour the task panel
+    /// names it in, and no other row's name is. On a done row the blue takes
+    /// the place of the dim, while a done row off the cursor stays dim.
+    /// Stripped, the board reads exactly as it does with no cursor at all.
+    #[test]
+    fn the_cursor_rows_name_is_pastel_blue_even_when_done() {
+        let mut done = row("shipped");
+        done.state = State::Done;
+        let rows = vec![row("first"), row("second"), done];
+        let board = |cursor| table(&rows, Style::board(200), &BTreeMap::new(), cursor);
+
+        let on_running = board(Some("second"));
+        assert!(
+            on_running.contains(&format!("{PASTEL_BLUE}second")),
+            "{on_running:?}"
+        );
+        assert_eq!(on_running.matches(PASTEL_BLUE).count(), 1, "{on_running:?}");
+        assert!(
+            on_running.contains(&format!("{DIM}shipped")),
+            "{on_running:?}"
+        );
+
+        let on_done = board(Some("shipped"));
+        assert!(
+            on_done.contains(&format!("{PASTEL_BLUE}shipped")),
+            "{on_done:?}"
+        );
+        assert!(!on_done.contains(&format!("{DIM}shipped")), "{on_done:?}");
+        assert_eq!(on_done.matches(PASTEL_BLUE).count(), 1, "{on_done:?}");
+
+        let without_cursor = strip(&board(None));
+        for cursor in [&on_running, &on_done] {
+            assert_eq!(strip(cursor).replace('▸', " "), without_cursor);
+        }
+    }
+
+    /// The plain table `queue list` prints carries no escape code for the
+    /// cursor's row either, so its output stays safe to pipe into `grep`.
+    #[test]
+    fn a_plain_table_paints_the_cursor_rows_name_in_nothing() {
+        let rows = vec![row("first"), row("second")];
+        let plain = table(&rows, Style::plain(), &BTreeMap::new(), Some("second"));
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert!(plain.contains("second"), "{plain}");
+    }
+
     /// The column `needle` starts in on `line`, counted in characters, so a
     /// `▌` or a `▹` before it counts as the one column it draws in.
     fn column_of(line: &str, needle: &str) -> usize {
@@ -6093,18 +6153,20 @@ mod tests {
     }
 
     /// The panel opens on a blank row and a dim label naming the task in
-    /// bold, runs a dim rail down the left of every field line, and closes
-    /// on a dim corner with the right side left open. A pane too narrow for
-    /// two columns draws one field to a line.
+    /// bold pastel blue, runs a dim rail down the left of every field line,
+    /// and closes on a dim corner with the right side left open. A pane too
+    /// narrow for two columns draws one field to a line.
     #[test]
-    fn the_task_panel_is_a_dim_open_bracket_around_a_bold_name() {
+    fn the_task_panel_is_a_dim_open_bracket_around_a_bold_pastel_blue_name() {
         let drawn = task_panel("cart-totals", None, NARROW);
         let lines: Vec<&str> = drawn.lines().collect();
         assert_eq!(lines.len(), 8, "{drawn}");
         assert_eq!(lines[0], "");
         assert_eq!(
             lines[1],
-            format!(" {DIM}╭─ details current selected task · {RESET}{BOLD}cart-totals{RESET}")
+            format!(
+                " {DIM}╭─ details current selected task · {RESET}{BOLD}{PASTEL_BLUE}cart-totals{RESET}"
+            )
         );
         for line in &lines[2..7] {
             assert!(line.starts_with(&format!(" {DIM}│{RESET}  ")), "{line:?}");
