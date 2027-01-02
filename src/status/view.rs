@@ -865,38 +865,44 @@ struct Spend {
     own: String,
     /// One `(model, figure)` pair per pooled model this profile's steps
     /// name, each counted against that model's own `slots` — drawn on the
-    /// same line as `own`, after it, in the order first seen. Empty for a
+    /// slots row after `own`, in the order first seen. Empty for a
     /// profile whose steps name no pooled model.
     pools: Vec<(String, String)>,
 }
 
-/// One line per agent profile, its worker slots and nothing else — then, when
-/// any job is enabled, the job ledger naming every one of them.
+/// The rows under the board's rule: a slots row, then a jobs row. Each is
+/// one row however many profiles or jobs it names, so the table keeps the
+/// rest of the pane.
 ///
-/// A line per profile rather than one summed line, because the two halves of a
-/// run are not comparable: a cloud slot and a local one are not the same kind
-/// of thing. A profile with a cap appears whether or not it has anything live
-/// right now — its slots are worth reading empty. A profile with no cap at
-/// all appears once it has a live lane, and not before: `codex` ships for the
-/// sake of being pointed at, and a board nothing has been started on should
-/// not carry an idle line about it.
+/// The slots row reads `slots  <profile> <live>/<cap>`, each pooled model's
+/// `<model> <live>/<cap>` after its profile's own figure, and ` · ` between
+/// profiles. One figure per profile rather than one summed figure, because
+/// the two halves of a run are not comparable: a cloud slot and a local one
+/// are not the same kind of thing. A profile with a cap appears whether or
+/// not it has anything live right now — its slots are worth reading empty.
+/// A profile with no cap at all appears once it has a live lane, and not
+/// before: `codex` ships for the sake of being pointed at, and a board
+/// nothing has been started on should not carry an idle figure about it.
+/// With no profile worth a figure, no slots row is drawn.
 ///
-/// `jobs` is `crate::jobs::active_jobs_cached`'s own answer, already ordered
-/// by next firing — every enabled job gets one row under the whole slots
-/// block, on every board with a row on it: the slot figures above answer
-/// "what is spoolway running right now", and the ledger answers "what would
-/// still bring it back to life" — the two things a person needs the
-/// dispatcher resident to keep asking. Empty wherever no job is enabled,
-/// which is when this draws nothing at all. An empty board draws no footer
-/// at all, only the same ledger under its greeting while a dispatcher holds
-/// the lock — see [`jobs_ledger`] and `paint_empty` in the parent module.
+/// `jobs` is `crate::jobs::active_jobs_cached`'s own answer, and the jobs
+/// row is [`jobs_row`]'s, under the slots row: the slot figures answer "what
+/// is spoolway running right now", and the jobs row answers "what would
+/// still bring it back to life". An empty board draws no footer at all, only
+/// the same jobs row under its greeting while a dispatcher holds the lock —
+/// see `paint_empty` in the parent module.
 ///
 /// `held` is how many slots `dispatch.priority = "reserve"` holds on each cap
 /// for a started group. A figure with a hold on its cap reads
-/// `<live>/<cap> · <n> held`, so a task waiting beside a free slot has its
+/// `<live>/<cap> (<n> held)`, so a task waiting beside a free slot has its
 /// reason on screen; a cap with none, and every cap under any other priority,
-/// reads as it always has. A model's hold is on its own row's cap, so it
+/// reads as it always has. A model's hold is on its own figure's cap, so it
 /// follows the model's figure and never the profile's.
+///
+/// `pane` is the pane's width. Each row is cut with `…` one column short of
+/// its right edge, after the one-column margin the board prints before it,
+/// as the header is: a row that wrapped would take two rows of a frame that
+/// counted it as one.
 ///
 /// Every argument is a distinct piece of state the reading took once —
 /// bundling them into a struct only to pass one reference would hide that.
@@ -909,14 +915,15 @@ pub(super) fn footer(
     agent_model: &BTreeMap<&str, Vec<&str>>,
     held: &BTreeMap<crate::dispatch::Cap, usize>,
     jobs: &[crate::jobs::ActiveJob],
+    pane: usize,
 ) -> Vec<String> {
     // Which profiles this project could actually start a lane on. Config
     // ships a profile per agent kind spoolway can drive, so a project that
     // has never named `codex` in a pipeline still carries an `[agents.codex]`
     // section — and a cap written there is a fact about an account, not a
-    // promise that anything here will ever use it. Reserving a slots line
-    // for it puts a permanently `0/1` row on the board of every project that
-    // does not run that kind.
+    // promise that anything here will ever use it. Reserving a slots figure
+    // for it puts a permanent `0/1` on the board of every project that does
+    // not run that kind.
     let runnable = pipelines.referenced_agents();
     let spends: Vec<Spend> = repo
         .config
@@ -926,15 +933,15 @@ pub(super) fn footer(
             // Every model this profile's steps name that carries its own
             // `slots`, one entry per pool — but two names that match the same
             // `[models."<row>"]` entry collapse to the one entry, since they
-            // are the same pool being rationed and must draw only one line.
+            // are the same pool being rationed and must draw only one figure.
             // `dispatch::slot_key` names the row `resolve` takes `slots` from
             // (through `models::row_setting`, the dispatcher's own key for
             // the pool), so comparing that row's *key* is comparing pool
             // identity as `resolve` sees it, even when a more literal row
             // sets other values: `ornith/Ornith-1.5-35B-A3B` and pi's own bare
             // `Ornith-1.5-35B-A3B` both key on `Ornith-1.5-35B-A3B` and
-            // collapse to one line, which a raw glob match would miss since
-            // it never takes the suffix fallback. The line is labelled by
+            // collapse to one figure, which a raw glob match would miss since
+            // it never takes the suffix fallback. The figure is labelled by
             // `pool_label`, the rule a queued row's NEXT names the pool by.
             let spellings: &[&str] = agent_model.get(name.as_str()).map_or(&[], Vec::as_slice);
             let mut pools: Vec<(&str, u32, String)> = Vec::new();
@@ -954,7 +961,7 @@ pub(super) fn footer(
                 pools.push((label, slots, key));
             }
             let live = used.get(name.as_str()).copied().unwrap_or(0);
-            // Which profiles are worth a line. A cap is: one the profile
+            // Which profiles are worth a figure. A cap is: one the profile
             // asserts, or one a model it names does. A profile with neither
             // is not hidden — it is only hidden when it also has nothing
             // live, which is what keeps the profiles that ship for the sake
@@ -965,7 +972,7 @@ pub(super) fn footer(
             // A cap on a profile no step names rations nothing. The line
             // would read `0/1` for the life of the run and never move,
             // because no pipeline here can put a lane on it. A live lane
-            // still earns a line whatever the pipelines say — a lane that
+            // still earns a figure whatever the pipelines say — a lane that
             // exists is one the board must account for, even if the step that
             // started it has since been edited away.
             if live == 0 && !runnable.contains_key(name.as_str()) {
@@ -979,12 +986,10 @@ pub(super) fn footer(
                 cap => format!("{live}/{cap}"),
             };
             let own = own + &held_suffix(held, &crate::dispatch::Cap::Profile(name.clone()));
-            // One line per profile, not one per pool: the un-pooled case
-            // the mockup in `gh-378` draws (`pi` running one pooled lane and
-            // one un-pooled one) needs both figures on the same row, or the
-            // profile's own count reads as belonging to nothing. This used
-            // to draw a separate line per pool instead, with the profile's
-            // own figure dropped outright once any pool existed.
+            // The profile's own figure and every pool's, side by side: the
+            // un-pooled case (`pi` running one pooled lane and one un-pooled
+            // one) needs both figures together, or the profile's own count
+            // reads as belonging to nothing.
             let pools = pools
                 .into_iter()
                 .map(|(model, slots, key)| {
@@ -1004,49 +1009,39 @@ pub(super) fn footer(
         })
         .collect();
 
-    let width = |of: &dyn Fn(&Spend) -> usize| spends.iter().map(of).max().unwrap_or(0);
-    // Widened to fit "jobs" too, but only when the ledger below actually
-    // draws: a board with no enabled job never prints that label, and must
-    // not pad every slot line for a column nothing here uses. When it does
-    // draw, "jobs" shares this same column with every profile name — the
-    // mockup's own alignment — so a project running only short names (`pi`,
-    // four columns short of "jobs") still lines its ledger up under them.
-    let name_w = {
-        let profiles_w = width(&|s| s.name.chars().count());
-        match jobs.is_empty() {
-            true => profiles_w,
-            false => profiles_w.max("jobs".chars().count()),
-        }
-    };
-
-    // One rendered line per profile — its own figure, then every pool it
-    // carries, model and figure, appended after it in the order first seen.
-    let mut lines: Vec<String> = spends
+    // One part per profile — its name and own figure, then every pool it
+    // carries, model and figure, in the order first seen.
+    let parts: Vec<String> = spends
         .iter()
         .map(|spend| {
             let pools: String = spend
                 .pools
                 .iter()
-                .map(|(model, slots)| format!("{GUTTER}{model}{GUTTER}{slots}"))
+                .map(|(model, slots)| format!(" {model} {slots}"))
                 .collect();
-            format!(
-                "{BOLD}{name:<name_w$}{RESET}{GUTTER}{DIM}slots{RESET} {own}{pools}",
-                name = spend.name,
-                own = spend.own,
-            )
+            format!("{} {}{pools}", spend.name, spend.own)
         })
         .collect();
 
-    // The job ledger, below the whole slots block: every enabled job, ordered
-    // by next firing, naming what would still bring the dispatcher back to
-    // life once nothing above it is running. Absent wherever no job is
-    // enabled. Uses the same `name_w` the slots lines above align to, so
-    // "jobs" and every profile name share one column.
-    if !jobs.is_empty() {
-        lines.push(String::new());
-        lines.extend(jobs_ledger(jobs, name_w));
+    let room = pane.saturating_sub(2);
+    let mut lines = Vec::new();
+    if !parts.is_empty() {
+        lines.push(under_rule_row("slots", &parts.join(" · "), room));
     }
+    lines.extend(jobs_row(jobs, room));
     lines
+}
+
+/// The columns the slots and jobs rows give their label: the longer label,
+/// `slots`, and a two-space gap, so both rows' text starts in one column.
+const UNDER_RULE_LABEL: usize = "slots".len() + 2;
+
+/// One row under the rule: `label` dim in its column, then `text` cut with
+/// `…` to fit `room` columns in all. `text` is plain, so the cut counts only
+/// the columns it takes.
+fn under_rule_row(label: &str, text: &str, room: usize) -> String {
+    let text = clip(text, room.saturating_sub(UNDER_RULE_LABEL));
+    format!("{DIM}{label:<UNDER_RULE_LABEL$}{RESET}{text}")
 }
 
 /// The board's `config changed:` line about `waiting`, or `None` when a
@@ -1095,7 +1090,7 @@ pub(super) fn tip_row(tip: crate::tips::Tip<'_>) -> String {
     format!(" {TEAL}tip: {label}{}{RESET}", tip.text)
 }
 
-/// The name a footer line gives the pool behind `[models]` row `key`: the
+/// The name the slots row gives the pool behind `[models]` row `key`: the
 /// first of a profile's `spellings` (its `agent_model` entry) whose model
 /// has its own `slots` and resolves to that row. Two spellings of one row,
 /// such as `qwen3` and `local/qwen3`, draw one figure, under whichever the
@@ -1116,61 +1111,48 @@ pub(super) fn pool_label<'m>(
     })
 }
 
-/// ` · <n> held` for a cap `reserve` holds `n` slots on, and nothing for one
-/// it holds none on.
+/// ` (<n> held)` for a cap `reserve` holds `n` slots on, and nothing for one
+/// it holds none on. Bracketed rather than set off by ` · `, because ` · `
+/// is what separates one profile from the next on the slots row.
 fn held_suffix(held: &BTreeMap<crate::dispatch::Cap, usize>, cap: &crate::dispatch::Cap) -> String {
     match held.get(cap).copied().unwrap_or(0) {
         0 => String::new(),
-        n => format!(" · {n} held"),
+        n => format!(" ({n} held)"),
     }
 }
 
-/// The job ledger: a `jobs   <n> active` line, then one
-/// `○ <name>   <next firing>   (<until>)` line per job in `jobs`, in the
-/// order given. Empty when `jobs` is.
+/// The jobs row, `jobs   next <name> <until> · <n> more active`, cut to
+/// `room` columns: the job in `jobs` that fires soonest, its countdown, and
+/// how many other jobs fire at all. The count is left off when there are
+/// none. `None` when no job fires, which is when no jobs row is drawn.
+///
+/// A job whose `next` is `None` never fires, so it is neither named nor
+/// counted: the row answers what would bring the dispatcher back to life,
+/// and such a job never will. `spoolway doctor`'s "schedule fires" check and
+/// `jobs list` still name it.
 ///
 /// One function for both boards that draw it — [`footer`] under the busy
-/// board's slots lines, and [`greeting_screen`] under an idle dispatcher's
-/// `nothing queued` — so the two cannot word or order the ledger apart.
-/// `name_w` is the column "jobs" is padded to, so the footer can line it up
-/// with its profile names; it never pads to less than "jobs" itself, so the
-/// empty board, which has no profile names, passes 0.
-pub(super) fn jobs_ledger(jobs: &[crate::jobs::ActiveJob], name_w: usize) -> Vec<String> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let name_w = name_w.max("jobs".chars().count());
-    let mut lines = vec![format!(
-        "{BOLD}{:<name_w$}{RESET}{GUTTER}{n} active",
-        "jobs",
-        n = jobs.len(),
-    )];
-    // Job names get their own column, separate from `name_w` above: a
-    // routine's name has no reason to share a width with an agent
-    // profile's, and the mockup this follows gives each block its own.
-    let job_name_w = jobs
+/// board's slots row, and [`greeting_screen`] under an idle dispatcher's
+/// `nothing queued` — so the two cannot word it apart.
+pub(super) fn jobs_row(jobs: &[crate::jobs::ActiveJob], room: usize) -> Option<String> {
+    let firing: Vec<(&str, &jiff::ZonedDateTime)> = jobs
         .iter()
-        .map(|j| j.name.chars().count())
-        .max()
-        .unwrap_or(0);
-    let indent = format!("{:name_w$}{GUTTER}", "");
-    let now = jiff::Timestamp::now();
-    for job in jobs {
-        let when = match &job.next {
-            Some(at) => format!(
-                "{}{GUTTER}({})",
-                at.strftime("%a %-d %b %H:%M"),
-                crate::jobs::until(at.timestamp().duration_since(now))
-            ),
-            // The same fact `doctor`'s own "schedule fires" check names —
-            // a job whose expression parses but never comes round — kept
-            // on the ledger rather than dropped, so a person still sees
-            // it is there and broken.
-            None => "will never fire — run `spoolway doctor`".to_string(),
-        };
-        lines.push(format!("{indent}○ {:<job_name_w$}{GUTTER}{when}", job.name,));
-    }
-    lines
+        .filter_map(|job| job.next.as_ref().map(|at| (job.name.as_str(), at)))
+        .collect();
+    // The soonest, taken by its own time rather than by `jobs`' order, so a
+    // caller that hands the jobs over unsorted still names the right one.
+    // On a tie the first given wins.
+    let (name, at) = firing.iter().min_by_key(|(_, at)| at.timestamp())?;
+    let until = crate::jobs::until(at.timestamp().duration_since(jiff::Timestamp::now()));
+    let more = match firing.len() - 1 {
+        0 => String::new(),
+        n => format!(" · {n} more active"),
+    };
+    Some(under_rule_row(
+        "jobs",
+        &format!("next {name} {until}{more}"),
+        room,
+    ))
 }
 
 /// How a table is dressed for whoever is reading it.
@@ -2309,14 +2291,13 @@ const GREETING_BLOCK_ROWS: usize = 5 + 1 + 2;
 
 /// The empty board under its header: the lockup on `frame`, a blank row,
 /// `greeting` in bold and `nothing queued` dim, each centred across a pane
-/// `pane` columns wide. Then, when `ledger` has lines, a blank row and the
-/// ledger — [`jobs_ledger`]'s lines, which the caller passes only while a
-/// dispatcher holds the lock — centred as one block, so its own columns
-/// stay lined up under each other.
+/// `pane` columns wide. Then, when `jobs` holds a row, a blank row and that
+/// row, centred too — [`jobs_row`]'s, which the caller passes only while a
+/// dispatcher holds the lock.
 ///
 /// The group is centred down `region`: the rows between the header and the
-/// key line. A pane too short for the whole group gives up the ledger first,
-/// whole, then the lockup: below [`GREETING_BLOCK_ROWS`] the two lines stay
+/// key line. A pane too short for the whole group gives up the jobs row
+/// first, then the lockup: below [`GREETING_BLOCK_ROWS`] the two lines stay
 /// alone. A pane too narrow for the lockup drops it too, as [`masthead`]
 /// does. `region` is `None` with no terminal to measure: the block then
 /// starts one blank row under the header, and one blank row closes it.
@@ -2327,7 +2308,7 @@ pub(super) fn greeting_screen(
     greeting: &str,
     pane: usize,
     region: Option<usize>,
-    ledger: &[String],
+    jobs: Option<&str>,
     frame: usize,
 ) -> String {
     let lockup = &LOCKUP[frame];
@@ -2337,15 +2318,13 @@ pub(super) fn greeting_screen(
     // right edge is one column from wrapping.
     let tall_enough = room >= GREETING_BLOCK_ROWS;
     let with_logo = lockup_width < pane && tall_enough;
-    // The ledger only ever draws under the lockup. A pane too short or too
-    // narrow for the lockup has no ledger either: were the ledger to stand
-    // without it, a pane a few rows under the full group's height would
-    // drop the ledger, then bring it back once the lockup went, and a
-    // person resizing the pane would watch it flicker in and out. Never a
-    // part of the ledger, either: half a list reads as jobs that do not
-    // exist.
-    let with_ledger =
-        !ledger.is_empty() && with_logo && room >= GREETING_BLOCK_ROWS + 1 + ledger.len();
+    // The jobs row only ever draws under the lockup. A pane too short or too
+    // narrow for the lockup has no jobs row either: were the row to stand
+    // without it, a pane a row under the full group's height would drop the
+    // row, then bring it back once the lockup went, and a person resizing
+    // the pane would watch it flicker in and out. It takes two rows: its own
+    // and the blank row above it.
+    let jobs = jobs.filter(|_| with_logo && room >= GREETING_BLOCK_ROWS + 2);
 
     let mut group = String::new();
     if with_logo {
@@ -2362,20 +2341,11 @@ pub(super) fn greeting_screen(
         let left = " ".repeat(pane.saturating_sub(text.chars().count()) / 2);
         group.push_str(&format!("{left}{paint}{text}{RESET}\n"));
     }
-    if with_ledger {
-        // One margin for every line, off the widest, rather than each line
-        // centred on its own: the job lines sit indented under `jobs` by
-        // design, and centring them one by one would undo that.
-        let width = ledger
-            .iter()
-            .map(|line| strip_ansi(line).chars().count())
-            .max()
-            .unwrap_or(0);
+    if let Some(jobs) = jobs {
+        let width = strip_ansi(jobs).chars().count();
         let left = " ".repeat(pane.saturating_sub(width) / 2);
         group.push('\n');
-        for line in ledger {
-            group.push_str(&format!("{left}{line}\n"));
-        }
+        group.push_str(&format!("{left}{jobs}\n"));
     }
 
     let Some(region) = region else {
@@ -2589,11 +2559,66 @@ fn clip(text: &str, room: usize) -> String {
 /// The words the panel's label line opens on, before the task's name.
 const PANEL_LABEL: &str = "details current selected task";
 
-/// The names of the panel's field lines, top to bottom. Padded to one
-/// column — the longest name and two spaces — so their values line up. A
-/// command step's second line reads `run` in place of `model`, which the
-/// same column holds.
+/// The names of the panel's field lines, top to bottom. In one column each
+/// takes a line, padded to the longest name and two spaces so their values
+/// line up. In two, the first three keep the left column and the last two
+/// move to a right column beside the first two, each column's names padded
+/// the same way on their own. A command step's second line reads `run` in
+/// place of `model`, which the same column holds.
 const PANEL_FIELDS: [&str; 5] = ["pipeline", "model", "skills", "stops", "complexity"];
+
+/// The columns ahead of a field line's name: the one leading column, the
+/// rail and its two spaces.
+const PANEL_RAIL: usize = 4;
+
+/// The spaces between the left column's longest value and the right
+/// column's names, in two columns.
+const PANEL_GAP: usize = 3;
+
+/// The room each column's values are given at least in two columns. The
+/// longest value the right column draws is the stops line: `blocked 1× ·
+/// paused 0×` is 22 characters, and two-digit counts make it 24.
+const PANEL_VALUE_ROOM: usize = 24;
+
+/// The column the left column's names are padded to in two columns: those
+/// of the first three [`PANEL_FIELDS`]. The destructure in
+/// [`panel_two_columns`] splits the fields the same way, and the threshold
+/// and the drawn layout read this one split so they cannot measure
+/// different columns.
+const PANEL_LEFT_NAMES: usize = names_width(&[PANEL_FIELDS[0], PANEL_FIELDS[1], PANEL_FIELDS[2]]);
+
+/// The column the right column's names are padded to in two columns: those
+/// of the last two [`PANEL_FIELDS`]. See [`PANEL_LEFT_NAMES`].
+const PANEL_RIGHT_NAMES: usize = names_width(&[PANEL_FIELDS[3], PANEL_FIELDS[4]]);
+
+/// The narrowest pane the panel sets its fields in two columns on: the
+/// rail, both columns' names, the gap, and [`PANEL_VALUE_ROOM`] for each
+/// column's values. Narrower, the panel draws one field to a line.
+///
+/// Decided by the pane alone, never by the values: a panel whose layout
+/// followed its values would change height as the cursor moved onto a task
+/// with a long command, and the table above it would jump. A value too long
+/// for its column ends in `…` instead.
+const PANEL_TWO_COLUMNS: usize = PANEL_RAIL
+    + PANEL_LEFT_NAMES
+    + PANEL_VALUE_ROOM
+    + PANEL_GAP
+    + PANEL_RIGHT_NAMES
+    + PANEL_VALUE_ROOM;
+
+/// The column a set of the panel's names is padded to: the longest and two
+/// spaces.
+const fn names_width(names: &[&str]) -> usize {
+    let mut widest = 0;
+    let mut at = 0;
+    while at < names.len() {
+        if names[at].len() > widest {
+            widest = names[at].len();
+        }
+        at += 1;
+    }
+    widest + 2
+}
 
 /// What the task panel says about one task, read once a reading by
 /// `task_details` in [`super`], so a frame draws it without opening a file.
@@ -2618,8 +2643,8 @@ pub(super) struct TaskDetails {
     pub complexity: Option<u32>,
     /// Whether the task sets a `plan:`. The panel draws no line for it: it
     /// is read where the cursor sits on a collapsed group's row, whose key
-    /// line offers `[o] options` only while one of the group's tasks names
-    /// a plan for the group menu's `open plan` to open.
+    /// line offers `[o] group options` only while one of the group's tasks
+    /// names a plan for the group menu's `open plan` to open.
     pub planned: bool,
 }
 
@@ -2666,30 +2691,95 @@ pub(super) enum Runs {
 ///
 /// The field lines read `details`. With none, every field reads a dash:
 /// only a snapshot a test builds by hand has a row with nothing read for it.
+/// On a pane of [`PANEL_TWO_COLUMNS`] or wider the fields sit in two columns
+/// on three lines, so the bracket is five lines; narrower, one field to a
+/// line, so seven.
+///
 /// Opens on a blank row, like the footer's rule, so the bracket does not
 /// sit flush on the table's last line. Drawn whole or not at all: the frame
 /// scrolls the table to keep every line of it, and leaves it off only when
 /// the rows left could no longer hold the cursor's row and the table's
-/// marker — see `paint_at` in [`super`].
+/// marker, or when `d` has hidden the details — see `paint_at` in
+/// [`super`].
 pub(super) fn task_panel(name: &str, details: Option<&TaskDetails>, pane: usize) -> String {
     let opening = format!("╭─ {PANEL_LABEL} · ");
     // Cut to the pane, less the one leading column and the opening before
     // it, so a long name ends in `…` rather than wrapping onto the rail.
     let name = clip(name, pane.saturating_sub(1 + opening.chars().count()));
-    let width = PANEL_FIELDS.iter().map(|f| f.len()).max().unwrap_or(0) + 2;
     let mut block = format!("\n {DIM}{opening}{RESET}{BOLD}{name}{RESET}\n");
-    // The same cut for a value, less the rail, its two spaces and the
-    // names' column: a long command line ends in `…` rather than wrapping.
-    let room = pane.saturating_sub(1 + 1 + 2 + width);
-    for (field, value) in panel_fields(details) {
-        let value = match value {
-            Some(value) => clip(&value, room),
-            None => format!("{DIM}{NOTHING}{RESET}"),
-        };
-        block.push_str(&format!(" {DIM}│{RESET}  {field:<width$}{value}\n"));
+    let fields = panel_fields(details);
+    let lines = match pane >= PANEL_TWO_COLUMNS {
+        true => panel_two_columns(fields, pane),
+        false => panel_one_column(fields, pane),
+    };
+    for line in lines {
+        block.push_str(&format!(" {DIM}│{RESET}  {line}\n"));
     }
     block.push_str(&format!(" {DIM}╰─{RESET}\n"));
     block
+}
+
+/// The panel's field lines one to a line, after the rail.
+fn panel_one_column(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<String> {
+    let width = names_width(&PANEL_FIELDS);
+    // Cut to the pane, less the rail and the names' column, so a long
+    // command line ends in `…` rather than wrapping.
+    let room = pane.saturating_sub(PANEL_RAIL + width);
+    fields
+        .into_iter()
+        .map(|(field, value)| {
+            let (value, _) = panel_value(value.as_deref(), room);
+            format!("{field:<width$}{value}")
+        })
+        .collect()
+}
+
+/// The panel's field lines in two columns, after the rail: `stops` and
+/// `complexity` to the right of `pipeline` and the model, and `skills`
+/// alone under them.
+///
+/// The left column is as wide as the longer of the two values beside the
+/// right column, so the right column's names sit [`PANEL_GAP`] spaces past
+/// it, but never so wide that the right column keeps less than
+/// [`PANEL_VALUE_ROOM`]: a long command is cut to the left column instead.
+/// `skills` has nothing to its right, so its value runs to the pane.
+fn panel_two_columns(fields: [(&str, Option<String>); 5], pane: usize) -> Vec<String> {
+    let [pipeline, model, skills, stops, complexity] = fields;
+    let (left, right) = (PANEL_LEFT_NAMES, PANEL_RIGHT_NAMES);
+    let widest = [&pipeline, &model]
+        .iter()
+        .map(|(_, value)| value.as_deref().unwrap_or(NOTHING).chars().count())
+        .max()
+        .unwrap_or(0);
+    let column =
+        widest.min(pane.saturating_sub(PANEL_RAIL + left + PANEL_GAP + right + PANEL_VALUE_ROOM));
+    let room = pane.saturating_sub(PANEL_RAIL + left + column + PANEL_GAP + right);
+    let gap = " ".repeat(PANEL_GAP);
+    let mut lines: Vec<String> = [(pipeline, stops), (model, complexity)]
+        .into_iter()
+        .map(|((name, value), (beside, further))| {
+            let (painted, plain) = panel_value(value.as_deref(), column);
+            let value = pad(&painted, &plain, column, false);
+            let (further, _) = panel_value(further.as_deref(), room);
+            format!("{name:<left$}{value}{gap}{beside:<right$}{further}")
+        })
+        .collect();
+    let (name, value) = skills;
+    let (value, _) = panel_value(value.as_deref(), pane.saturating_sub(PANEL_RAIL + left));
+    lines.push(format!("{name:<left$}{value}"));
+    lines
+}
+
+/// A field's value cut to `room`, painted and plain. A value the panel has
+/// none for is a dim dash.
+fn panel_value(value: Option<&str>, room: usize) -> (String, String) {
+    match value {
+        Some(value) => {
+            let value = clip(value, room);
+            (value.clone(), value)
+        }
+        None => (format!("{DIM}{NOTHING}{RESET}"), NOTHING.to_string()),
+    }
 }
 
 /// `command` on one line, for a field line that has one row to hold it.
@@ -4339,8 +4429,8 @@ mod tests {
     /// the other hand-drawn set, and frame 0 is the one that ships.
     #[test]
     fn an_empty_board_draws_the_lockup_frame_it_is_given() {
-        let held = greeting_screen("Good morning.", 96, Some(19), &[], 0);
-        let turned = greeting_screen("Good morning.", 96, Some(19), &[], 1);
+        let held = greeting_screen("Good morning.", 96, Some(19), None, 0);
+        let turned = greeting_screen("Good morning.", 96, Some(19), None, 1);
         assert!(held.contains(LOCKUP[0][1]), "{held}");
         assert!(!held.contains(LOCKUP[1][1]), "{held}");
         assert!(turned.contains(LOCKUP[1][1]), "{turned}");
@@ -4352,7 +4442,7 @@ mod tests {
     /// queued`, centred both ways, row for row as the mockup draws it.
     #[test]
     fn an_empty_board_centres_its_greeting_as_drawn() {
-        let block = greeting_screen("Good afternoon, Marvin.", 96, Some(19), &[], 0);
+        let block = greeting_screen("Good afternoon, Marvin.", 96, Some(19), None, 0);
         let mut expected = vec![String::new(); 5];
         expected.extend(
             [
@@ -4380,7 +4470,7 @@ mod tests {
     #[test]
     fn a_short_pane_gives_up_the_lockup() {
         for (region, top) in [(13, 2), (10, 1), (8, 0)] {
-            let block = greeting_screen("Good morning.", 96, Some(region), &[], 0);
+            let block = greeting_screen("Good morning.", 96, Some(region), None, 0);
             let rows = trimmed(&block);
             assert_eq!(rows.len(), region, "{block}");
             assert_eq!(rows[top].trim(), "█", "{block}");
@@ -4390,7 +4480,7 @@ mod tests {
 
         // One row short of the block: the art goes and the two lines stay.
         for region in [6, 7] {
-            let block = greeting_screen("Good morning.", 96, Some(region), &[], 0);
+            let block = greeting_screen("Good morning.", 96, Some(region), None, 0);
             let rows = trimmed(&block);
             assert!(!block.contains(LOCKUP[0][1]), "{block}");
             assert_eq!(rows.len(), region, "{block}");
@@ -4421,35 +4511,16 @@ mod tests {
     }
 
     /// An idle dispatcher's board inside the 70-column box, 14 rows under the
-    /// header: the greeting, then after one blank row the jobs ledger,
-    /// centred as one block with the job lines indented under `jobs`, row
-    /// for row as the mockup draws it.
+    /// header: the greeting, then after one blank row the jobs row, centred,
+    /// row for row as the mockup draws it. Fails before the change: the
+    /// board drew a `jobs   2 active` line and a line per job.
     #[test]
-    fn an_idle_dispatchers_board_draws_the_ledger_as_drawn() {
-        let jobs = two_jobs();
-        let ledger = jobs_ledger(&jobs, 0);
-        let block = greeting_screen("Good evening, Marvin.", 70, Some(14), &ledger, 0);
-        let at = |i: usize| {
-            jobs[i]
-                .next
-                .as_ref()
-                .unwrap()
-                .strftime("%a %-d %b %H:%M")
-                .to_string()
-        };
-        // The block's margin follows its widest line, and that line holds a
-        // date whose day of the month is one digit or two, depending on when
-        // the test runs. So the margin is taken from the ledger as rendered,
-        // and the job lines sit `jobs` and a gutter further in.
-        let widest = ledger
-            .iter()
-            .map(|line| strip_ansi(line).chars().count())
-            .max()
-            .unwrap();
-        let left = " ".repeat((70 - widest) / 2);
-        let indent = format!("{left}{:4}{GUTTER}", "");
-        let mut expected = vec![String::new()];
-        expected.extend([
+    fn an_idle_dispatchers_board_draws_the_jobs_row_as_drawn() {
+        let row = jobs_row(&two_jobs(), 68);
+        let block = greeting_screen("Good evening, Marvin.", 70, Some(14), row.as_deref(), 0);
+        let expected = vec![
+            String::new(),
+            String::new(),
             "                                        █".to_string(),
             "            ▀█▀██▀   ▄▄▄ ▄▄▄   ▄▄   ▄▄  █  ▄   ▄  ▄▄  ▄  ▄".to_string(),
             "             █▀▄█   ▀▄▄  █  █ █  █ █  █ █  █ ▄ █  ▄▄█ █  █".to_string(),
@@ -4459,47 +4530,39 @@ mod tests {
             "                        Good evening, Marvin.".to_string(),
             "                            nothing queued".to_string(),
             String::new(),
-            format!("{left}jobs   2 active"),
-            format!("{indent}○ nightly-audit   {}   (in 5h 12m)", at(0)),
-            format!("{indent}○ weekly-deps     {}   (in 1d 11h)", at(1)),
+            "         jobs   next nightly-audit in 5h 12m · 1 more active".to_string(),
             String::new(),
-        ]);
+            String::new(),
+        ];
         assert_eq!(trimmed(&block), expected, "{block}");
     }
 
-    /// Walking a pane from tall to short, every height draws the ledger whole
-    /// or not at all, and once it drops it never returns: it goes before the
-    /// lockup, and stays gone once the lockup has gone too.
+    /// Walking a pane from tall to short, every height draws the jobs row or
+    /// not, and once it drops it never returns: it goes before the lockup,
+    /// and stays gone once the lockup has gone too.
     #[test]
-    fn a_short_pane_gives_up_the_ledger_then_the_lockup() {
-        let ledger = jobs_ledger(&two_jobs(), 0);
-        let ledger_rows: Vec<String> = ledger
-            .iter()
-            .map(|line| strip_ansi(line).trim().to_string())
-            .collect();
+    fn a_short_pane_gives_up_the_jobs_row_then_the_lockup() {
+        let row = jobs_row(&two_jobs(), 94);
+        let text = strip_ansi(row.as_deref().unwrap());
         let mut dropped_at = None;
         let mut lockup_gone_at = None;
         for region in (0..=30).rev() {
-            let block = greeting_screen("Good morning.", 96, Some(region), &ledger, 0);
+            let block = greeting_screen("Good morning.", 96, Some(region), row.as_deref(), 0);
             let rows: Vec<String> = trimmed(&block)
                 .iter()
                 .map(|r| r.trim().to_string())
                 .collect();
-            let shown = ledger_rows
-                .iter()
-                .filter(|line| rows.contains(line))
-                .count();
-            assert!(
-                shown == 0 || shown == ledger_rows.len(),
-                "{shown} of the ledger's lines at {region} rows:\n{block}"
-            );
+            let shown = rows.contains(&text);
             let lockup = block.contains(LOCKUP[0][1]);
-            if shown > 0 {
+            if shown {
                 assert!(
                     dropped_at.is_none(),
-                    "the ledger came back at {region} rows:\n{block}"
+                    "the jobs row came back at {region} rows:\n{block}"
                 );
-                assert!(lockup, "a ledger without the lockup at {region}:\n{block}");
+                assert!(
+                    lockup,
+                    "a jobs row without the lockup at {region}:\n{block}"
+                );
             } else if dropped_at.is_none() {
                 dropped_at = Some(region);
             }
@@ -4513,8 +4576,8 @@ mod tests {
             assert!(rows.contains(&"Good morning.".to_string()), "{block}");
             assert!(rows.contains(&"nothing queued".to_string()), "{block}");
         }
-        // Twelve rows hold the whole group; eight the lockup and the lines.
-        assert_eq!(dropped_at, Some(11));
+        // Ten rows hold the whole group; eight the lockup and the lines.
+        assert_eq!(dropped_at, Some(9));
         assert_eq!(lockup_gone_at, Some(7));
     }
 
@@ -4522,7 +4585,7 @@ mod tests {
     /// the header and one blank row closes it.
     #[test]
     fn with_no_height_the_greeting_starts_one_row_down() {
-        let block = greeting_screen("Working late.", 120, None, &[], 0);
+        let block = greeting_screen("Working late.", 120, None, None, 0);
         let rows = trimmed(&block);
         assert_eq!(rows.len(), 10, "{block}");
         assert_eq!(rows[0], "", "{block}");
@@ -4536,7 +4599,7 @@ mod tests {
     /// too long for the pane is clipped with `…` rather than wrapped.
     #[test]
     fn a_narrow_pane_drops_the_lockup_and_clips_the_greeting() {
-        let block = greeting_screen("Good morning, Bartholomew.", 20, None, &[], 0);
+        let block = greeting_screen("Good morning, Bartholomew.", 20, None, None, 0);
         assert!(!block.contains(LOCKUP[0][1]), "{block}");
         let rows = trimmed(&block);
         assert_eq!(rows[1], " Good morning, Bar…", "{block}");
@@ -4544,25 +4607,17 @@ mod tests {
         assert!(rows.iter().all(|row| row.chars().count() < 20), "{block}");
     }
 
-    /// A pane too narrow for the lockup draws no ledger either, however many
-    /// rows it has: the ledger only ever stands under the lockup.
+    /// A pane too narrow for the lockup draws no jobs row either, however
+    /// many rows it has: the jobs row only ever stands under the lockup.
     #[test]
-    fn a_narrow_pane_drops_the_ledger_with_the_lockup() {
-        let ledger = jobs_ledger(&two_jobs(), 0);
+    fn a_narrow_pane_drops_the_jobs_row_with_the_lockup() {
         let lockup_width = LOCKUP[0].iter().map(|l| l.chars().count()).max().unwrap();
         let pane = lockup_width - 1;
-        let block = greeting_screen("Good morning.", pane, Some(30), &ledger, 0);
+        let row = jobs_row(&two_jobs(), pane - 2);
+        let block = greeting_screen("Good morning.", pane, Some(30), row.as_deref(), 0);
         assert!(!block.contains(LOCKUP[0][1]), "{block}");
-        let rows: Vec<String> = trimmed(&block)
-            .iter()
-            .map(|r| r.trim().to_string())
-            .collect();
-        assert!(rows.contains(&"nothing queued".to_string()), "{block}");
-        for line in &ledger {
-            let line = strip_ansi(line).trim().to_string();
-            assert!(!rows.contains(&line), "{line:?} drawn:\n{block}");
-        }
-        assert!(!block.contains("2 active"), "{block}");
+        assert!(block.contains("nothing queued"), "{block}");
+        assert!(!block.contains("nightly-audit"), "{block}");
     }
 
     /// The empty board's header row is the busy board's, right-aligned one
@@ -4612,17 +4667,39 @@ mod tests {
         assert_eq!(tokens_k(1_240_000), "1.2M");
     }
 
-    /// The footer is one line per agent profile, its slots and nothing else
-    /// — the spend moved onto the board itself, as a total line closing each
-    /// group.
+    /// A pane wide enough that no footer row in these tests is cut.
+    const WIDE: usize = 200;
+
+    /// The slots row's parts, one per profile: the row less its `slots`
+    /// label, split at the ` · ` between profiles. Empty with no slots row.
+    fn slots_parts(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .find_map(|line| line.strip_prefix("slots  "))
+            .map(|row| row.split(" · ").map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// The one part of the slots row that is `name`'s.
+    fn slots_part(lines: &[String], name: &str) -> String {
+        slots_parts(lines)
+            .into_iter()
+            .find(|part| part.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no {name} on the slots row: {lines:#?}"))
+    }
+
+    /// The footer's slots row gives each agent profile its own figure, and
+    /// nothing else — the spend moved onto the board itself, as a total line
+    /// closing each group.
     ///
-    /// Which profiles get a line is the other half: one this project's
+    /// Which profiles get a figure is the other half: one this project's
     /// pipelines actually name, and then only if it has a cap or something
     /// live. The builtin pipelines name `claude` and `pi`, so those two
     /// appear; `codex` is named by no step here and stays off a board that
-    /// can never start a lane on it.
+    /// can never start a lane on it. Fails before the change: each profile
+    /// drew a line of its own.
     #[test]
-    fn each_agent_profile_gets_its_own_footer_line_of_slots_alone() {
+    fn each_agent_profile_gets_its_own_figure_on_the_slots_row() {
         let (repo, _root_guard) = fixture("footer-split");
         let pipelines = Pipelines::builtin();
         let mut used: BTreeMap<&str, usize> = BTreeMap::new();
@@ -4637,19 +4714,16 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
-        assert_eq!(lines.len(), 2, "{lines:#?}");
-
-        let line = |name: &str| lines.iter().find(|l| l.starts_with(name)).unwrap().clone();
-        // Fresh profiles assert no harness cap, including Claude.
-        assert!(line("claude").contains("slots 1/∞"), "{lines:#?}");
-        // No cap either side: the model names no `slots` and the profile no
-        // `concurrency`, so the ceiling is what zero has always meant.
-        assert!(line("pi").contains("slots 1/\u{221e}"), "{lines:#?}");
-        assert!(!lines.iter().any(|l| l.starts_with("codex")), "{lines:#?}");
+        // Fresh profiles assert no harness cap, including Claude. No cap
+        // either side for `pi` either: the model names no `slots` and the
+        // profile no `concurrency`, so the ceiling is what zero has always
+        // meant. `codex` is left off.
+        assert_eq!(lines, ["slots  claude 1/∞ · pi 1/∞"], "{lines:#?}");
     }
 
     /// The `config changed:` notice names kinds, each read from the list it
@@ -4717,12 +4791,15 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
         assert!(
-            !quiet.iter().any(|l| l.starts_with("unreferenced")),
+            !slots_parts(&quiet)
+                .iter()
+                .any(|p| p.starts_with("unreferenced")),
             "{quiet:#?}"
         );
 
@@ -4739,14 +4816,12 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
-        assert!(
-            live.iter().any(|l| l.starts_with("unreferenced")),
-            "{live:#?}"
-        );
+        assert_eq!(slots_part(&live, "unreferenced"), "unreferenced 1/1");
     }
 
     /// A failing hook draws nothing on the board: `spoolway doctor` and the
@@ -4765,6 +4840,7 @@ mod tests {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &[],
+                WIDE,
             )
             .iter()
             .map(|l| strip(l))
@@ -4831,29 +4907,25 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let line = |name: &str| lines.iter().find(|l| l.starts_with(name)).unwrap().clone();
-        // `pi` draws one line: its own figure (1 live lane against no cap of
-        // its own) and the pool's (the same lane, against the model's own
-        // 1/1) beside it.
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
-        assert!(pi_lines[0].contains("slots 1/\u{221e}"), "{lines:#?}");
-        assert!(
-            pi_lines[0].contains("small-local") && pi_lines[0].contains("1/1"),
-            "{lines:#?}"
-        );
+        // `pi` draws its own figure (1 live lane against no cap of its own)
+        // and the pool's (the same lane, against the model's own 1/1) after
+        // it.
+        assert_eq!(slots_part(&lines, "pi"), "pi 1/∞ small-local 1/1");
         // A profile whose live lanes name no model with its own `slots` is
         // unaffected: its usual `used`/`concurrency` reading stands.
-        assert!(line("claude").contains("slots 0/1"), "{lines:#?}");
+        assert_eq!(slots_part(&lines, "claude"), "claude 0/1");
     }
 
     /// Under `reserve`, a cap with a slot held for a started group reads
-    /// `<live>/<cap> · <n> held`, and one with none reads as it always has.
+    /// `<live>/<cap> (<n> held)`, and one with none reads as it always has.
+    /// Fails before the change: the hold read ` · 1 held`, the separator the
+    /// slots row now puts between profiles.
     #[test]
     fn a_held_slot_is_counted_beside_its_profiles_figure() {
         let (mut repo, _root_guard) = fixture("footer-held");
@@ -4870,6 +4942,7 @@ mod tests {
                 &BTreeMap::new(),
                 held,
                 &[],
+                WIDE,
             )
             .iter()
             .map(|l| strip(l))
@@ -4878,10 +4951,12 @@ mod tests {
 
         let held = BTreeMap::from([(crate::dispatch::Cap::Profile("claude".into()), 1)]);
         let lines = draw(&held);
-        let claude = lines.iter().find(|l| l.starts_with("claude")).unwrap();
-        assert!(claude.ends_with("slots 1/2 · 1 held"), "{lines:#?}");
+        assert_eq!(slots_part(&lines, "claude"), "claude 1/2 (1 held)");
         assert_eq!(
-            lines.iter().filter(|l| l.contains("held")).count(),
+            slots_parts(&lines)
+                .iter()
+                .filter(|p| p.contains("held"))
+                .count(),
             1,
             "{lines:#?}"
         );
@@ -4915,24 +4990,23 @@ mod tests {
             &agent_model,
             &held,
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let pi = lines.iter().find(|l| l.starts_with("pi")).unwrap();
-        assert!(
-            pi.contains("slots 1/\u{221e}") && !pi.contains("1/\u{221e} · "),
-            "{lines:#?}"
-        );
-        assert!(pi.ends_with("small-local   0/1 · 1 held"), "{lines:#?}");
+        assert_eq!(slots_part(&lines, "pi"), "pi 1/∞ small-local 0/1 (1 held)");
     }
 
-    /// The footer is drawn unclipped under a rule of up to 60 columns. With a
-    /// held figure on a profile and on a model's own row, each line still
-    /// fits inside that rule, so it does not run past it or wrap.
+    /// With a held figure on two profiles and on a model's own row, the
+    /// slots row reads as drawn on a wide pane, and on a pane too narrow for
+    /// it, each row is cut with `…` one column short of the pane's right
+    /// edge, after the one-column margin the board prints before it, so it
+    /// does not wrap. Fails before the change: each profile took a line,
+    /// and nothing was cut to the pane.
     #[test]
-    fn a_held_footer_line_fits_under_the_rule() {
+    fn a_held_slots_row_is_cut_at_the_panes_edge() {
         let (mut repo, _root_guard) = fixture("footer-held-narrow");
         repo.config.agents.get_mut("claude").unwrap().concurrency = 2;
         repo.config.agents.get_mut("pi").unwrap().concurrency = 2;
@@ -4950,29 +5024,40 @@ mod tests {
             (crate::dispatch::Cap::Profile("pi".into()), 1),
             (crate::dispatch::Cap::Model("small-local".into()), 1),
         ]);
-
         let pipelines = Pipelines::builtin();
-        let lines: Vec<String> = footer(
-            &repo,
-            &pipelines,
-            &used,
-            &BTreeMap::new(),
-            &agent_model,
-            &held,
-            &[],
-        )
-        .iter()
-        .map(|l| strip(l))
-        .collect();
+        let soon = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_hours(6);
+        let jobs = [crate::jobs::ActiveJob {
+            name: "a-job-with-a-long-name-indeed".to_string(),
+            next: Some(soon),
+        }];
+        let draw = |pane: usize| -> Vec<String> {
+            footer(
+                &repo,
+                &pipelines,
+                &used,
+                &BTreeMap::new(),
+                &agent_model,
+                &held,
+                &jobs,
+                pane,
+            )
+            .iter()
+            .map(|l| strip(l))
+            .collect()
+        };
 
         assert_eq!(
-            lines.iter().filter(|l| l.contains("held")).count(),
-            2,
-            "{lines:#?}"
+            draw(WIDE)[0],
+            "slots  claude 1/2 (1 held) · pi 1/2 (1 held) small-local 0/1 (1 held)"
         );
-        // Under 60, for the one column of margin the board prints before
-        // every footer line.
-        assert!(lines.iter().all(|l| l.chars().count() < 60), "{lines:#?}");
+        let pane = 40;
+        let lines = draw(pane);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        for line in &lines {
+            assert_eq!(line.chars().count(), pane - 2, "{line:?}");
+            assert!(line.ends_with('…'), "{line:?}");
+        }
+        assert_eq!(lines[0], "slots  claude 1/2 (1 held) · pi 1/2 (…");
     }
 
     /// A profile running one lane on a step naming a pooled model and one on
@@ -5008,26 +5093,21 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
         // The profile's own figure counts both lanes against its own cap,
-        // and the pool's figure — on the same line — counts only the one
-        // against its own.
-        assert!(pi_lines[0].contains("slots 2/3"), "{lines:#?}");
-        assert!(
-            pi_lines[0].contains("Ornith-1.5-35B-A3B") && pi_lines[0].contains("1/2"),
-            "{lines:#?}"
-        );
+        // and the pool's figure after it counts only the one against its
+        // own.
+        assert_eq!(slots_part(&lines, "pi"), "pi 2/3 Ornith-1.5-35B-A3B 1/2");
     }
 
     /// A profile whose steps name two different pooled models draws one
-    /// line still — its own figure, then each pool's own model and figure
-    /// appended after it, in the order first seen.
+    /// part of the slots row still — its own figure, then each pool's own
+    /// model and figure after it, in the order first seen.
     #[test]
     fn a_profile_naming_two_pooled_models_appends_both_to_its_one_line() {
         let (mut repo, _root_guard) = fixture("footer-two-pools");
@@ -5063,37 +5143,24 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        // `claude` also draws a line here — its own `concurrency` is nonzero
-        // — so `pi`'s own line is the one that starts with its name.
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
-        assert!(pi_lines[0].contains("slots 0/\u{221e}"), "{lines:#?}");
-        assert!(
-            pi_lines[0].contains("ornith/Ornith-1.5-35B-A3B") && pi_lines[0].contains("0/3"),
-            "{lines:#?}"
-        );
-        assert!(
-            pi_lines[0].contains("qwen/Qwen3.6-35B-A3B") && pi_lines[0].contains("1/3"),
-            "{lines:#?}"
-        );
         // The first pool's model comes before the second's, the order their
         // steps were first seen in.
-        let ornith_at = pi_lines[0].find("ornith/Ornith-1.5-35B-A3B").unwrap();
-        let qwen_at = pi_lines[0].find("qwen/Qwen3.6-35B-A3B").unwrap();
-        assert!(ornith_at < qwen_at, "{lines:#?}");
+        assert_eq!(
+            slots_part(&lines, "pi"),
+            "pi 0/∞ ornith/Ornith-1.5-35B-A3B 0/3 qwen/Qwen3.6-35B-A3B 1/3"
+        );
     }
 
     /// Two model names matching the same `[models."<glob>"]` entry draw one
     /// pool figure, not two — the pool is the config entry, not the literal
-    /// name a step happens to spell. Every profile draws exactly one line
-    /// now whatever it carries (see the single-line footer shape above), so
-    /// the property worth pinning is that the *alias* never earns a pool
-    /// entry of its own, not the line count.
+    /// name a step happens to spell. The property worth pinning is that the
+    /// *alias* never earns a pool entry of its own.
     #[test]
     fn two_names_resolving_to_the_same_pool_draw_one_pool_figure() {
         let (mut repo, _root_guard) = fixture("footer-shared-glob");
@@ -5126,21 +5193,19 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
         // The alias never earns a pool entry of its own — if the dedupe on
-        // `row_setting` broke, this line would carry a second, undeduped
+        // `row_setting` broke, this part would carry a second, undeduped
         // `0/3` figure for it.
-        assert!(
-            !pi_lines[0].contains("ornith/Ornith-1.5-35B-A3B-alias"),
-            "{lines:#?}"
+        assert_eq!(
+            slots_part(&lines, "pi"),
+            "pi 0/∞ ornith/Ornith-1.5-35B-A3B 2/3"
         );
-        assert_eq!(pi_lines[0].matches("2/3").count(), 1, "{lines:#?}");
     }
 
     /// Two models whose most literal row sets no `slots` still draw one pool
@@ -5181,17 +5246,15 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
-        assert_eq!(pi_lines[0].matches("1/1").count(), 1, "{lines:#?}");
         // Keyed on the most literal row, `claude-haiku-4-5` would draw a pool
         // of its own, `0/1`, beside `claude-haiku-5-5`'s.
-        assert!(!pi_lines[0].contains("claude-haiku-4-5"), "{lines:#?}");
+        assert_eq!(slots_part(&lines, "pi"), "pi 0/∞ claude-haiku-5-5 1/1");
     }
 
     /// Two spellings of one model reached only through the suffix fallback —
@@ -5229,157 +5292,73 @@ mod tests {
             &agent_model,
             &BTreeMap::new(),
             &[],
+            WIDE,
         )
         .iter()
         .map(|l| strip(l))
         .collect();
 
-        let pi_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("pi")).collect();
-        assert_eq!(pi_lines.len(), 1, "{lines:#?}");
-        // "Ornith-1.5-35B-A3B" is a substring of the qualified
-        // "ornith/Ornith-1.5-35B-A3B" the pool figure prints, so a broken
-        // dedupe that also printed the bare name's own undeduped entry
-        // would push this count to 2, not 1.
+        // A broken dedupe that also printed the bare name's own undeduped
+        // entry would add a second `Ornith-1.5-35B-A3B` figure after this.
         assert_eq!(
-            pi_lines[0].matches("Ornith-1.5-35B-A3B").count(),
-            1,
-            "{lines:#?}"
+            slots_part(&lines, "pi"),
+            "pi 0/∞ ornith/Ornith-1.5-35B-A3B 2/3"
         );
-        assert_eq!(pi_lines[0].matches("2/3").count(), 1, "{lines:#?}");
     }
 
-    /// Every enabled job draws one row on the job ledger, below the whole
-    /// slots block and after a blank line, ordered by next firing and naming
-    /// each one's local date, time and countdown. An empty list draws
-    /// nothing.
+    /// The jobs row sits under the slots row and names the job that fires
+    /// soonest, whatever order the jobs arrive in, and counts the others
+    /// that fire. A job that never fires is neither named nor counted, the
+    /// count is left off when no other job fires, and no jobs row is drawn
+    /// when none fires at all, or when no job is enabled. Fails before the
+    /// change: the board drew `jobs   <n> active`, a line per job, and a
+    /// `will never fire` line for a job with no next firing.
     #[test]
     fn every_enabled_job_draws_one_row_under_the_slots() {
         let (repo, _root_guard) = fixture("footer-jobs-ledger");
         let pipelines = Pipelines::builtin();
         let mut used: BTreeMap<&str, usize> = BTreeMap::new();
         used.insert("claude", 1);
-
-        let quiet: Vec<String> = footer(
-            &repo,
-            &pipelines,
-            &used,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &[],
-        )
-        .iter()
-        .map(|l| strip(l))
-        .collect();
-        assert!(
-            !quiet.iter().any(|l| l.contains("jobs")),
-            "no ledger without an enabled job: {quiet:#?}"
-        );
-
-        let soon = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_hours(6);
-        let jobs = [
-            crate::jobs::ActiveJob {
-                name: "nightly-audit".to_string(),
-                next: Some(soon.clone()),
-            },
-            crate::jobs::ActiveJob {
-                name: "broken".to_string(),
-                next: None,
-            },
-        ];
-        let lines: Vec<String> = footer(
-            &repo,
-            &pipelines,
-            &used,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &jobs,
-        )
-        .iter()
-        .map(|l| strip(l))
-        .collect();
-
-        let at = lines
+        let draw = |jobs: &[crate::jobs::ActiveJob]| -> Vec<String> {
+            footer(
+                &repo,
+                &pipelines,
+                &used,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                jobs,
+                WIDE,
+            )
             .iter()
-            .position(|l| l.starts_with("jobs") && l.contains("2 active"))
-            .unwrap_or_else(|| panic!("no ledger header: {lines:#?}"));
-        // Below the whole slots block, with a blank line between.
-        assert!(
-            lines[..at].iter().any(|l| l.contains("slots")),
-            "the slots block comes first: {lines:#?}"
-        );
-        assert_eq!(lines[at - 1], "", "a blank line separates it: {lines:#?}");
-        assert!(
-            lines[at + 1].contains("nightly-audit")
-                && lines[at + 1].contains(&soon.strftime("%a %-d %b %H:%M").to_string()),
-            "the first row names the job and its next firing: {lines:#?}"
-        );
-        assert!(
-            lines[at + 2].contains("broken") && lines[at + 2].contains("run `spoolway doctor`"),
-            "a job with no future firing stays visible with the doctor guidance: {lines:#?}"
-        );
-    }
+            .map(|l| strip(l))
+            .collect()
+        };
+        // Half a minute short of the hour, so `until` reads the same however
+        // long the test takes to reach it.
+        let job = |name: &str, hours: Option<i64>| crate::jobs::ActiveJob {
+            name: name.to_string(),
+            next: hours.map(|h| {
+                jiff::ZonedDateTime::now() + jiff::SignedDuration::from_hours(h)
+                    - jiff::SignedDuration::from_secs(30)
+            }),
+        };
+        let slots = "slots  claude 1/∞";
 
-    /// "jobs" is four columns wide — wider than `pi`, the shortest shipped
-    /// profile name. The ledger's header and rows still have to start in the
-    /// very same column the slots lines do, so the width they all share has
-    /// to fit whichever label is wider, not just the profile names.
-    #[test]
-    fn a_short_profile_name_still_lines_up_under_the_jobs_label() {
-        let (repo, _root_guard) = fixture("footer-jobs-narrow-profile");
-        let pipelines = Pipelines::builtin();
-        let mut used: BTreeMap<&str, usize> = BTreeMap::new();
-        used.insert("pi", 1);
-
-        let jobs = [crate::jobs::ActiveJob {
-            name: "nightly".to_string(),
-            next: None,
-        }];
-        let lines: Vec<String> = footer(
-            &repo,
-            &pipelines,
-            &used,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &jobs,
-        )
-        .iter()
-        .map(|l| strip(l))
-        .collect();
-
-        let slots_line = lines
-            .iter()
-            .find(|l| l.starts_with("pi"))
-            .unwrap_or_else(|| panic!("no slots line: {lines:#?}"));
-        let jobs_line = lines
-            .iter()
-            .find(|l| l.starts_with("jobs"))
-            .unwrap_or_else(|| panic!("no ledger header: {lines:#?}"));
-        let job_row = lines
-            .iter()
-            .find(|l| l.contains('○'))
-            .unwrap_or_else(|| panic!("no job row: {lines:#?}"));
-        // Four columns for "jobs", plus the three-space gutter every column
-        // boundary here uses — see `GUTTER` — is where the figure after "pi"
-        // and the count after "jobs" both have to start, and where the
-        // row's own bullet has to land.
-        let column = 4 + GUTTER.chars().count();
+        assert_eq!(draw(&[]), [slots]);
+        assert_eq!(draw(&[job("broken", None)]), [slots]);
         assert_eq!(
-            slots_line.find("slots"),
-            Some(column),
-            "the pi slots line: {slots_line:?}"
+            draw(&[job("broken", None), job("nightly-audit", Some(6))]),
+            [slots, "jobs   next nightly-audit in 6h"]
         );
         assert_eq!(
-            jobs_line.find(char::is_numeric),
-            Some(column),
-            "the jobs ledger header: {jobs_line:?}"
-        );
-        assert_eq!(
-            job_row.find('○'),
-            Some(column),
-            "the job row's own bullet: {job_row:?}"
+            draw(&[
+                job("weekly-deps", Some(30)),
+                job("broken", None),
+                job("nightly-audit", Some(6)),
+                job("release", Some(50)),
+            ]),
+            [slots, "jobs   next nightly-audit in 6h · 2 more active"]
         );
     }
 
@@ -6115,10 +6094,11 @@ mod tests {
 
     /// The panel opens on a blank row and a dim label naming the task in
     /// bold, runs a dim rail down the left of every field line, and closes
-    /// on a dim corner with the right side left open.
+    /// on a dim corner with the right side left open. A pane too narrow for
+    /// two columns draws one field to a line.
     #[test]
     fn the_task_panel_is_a_dim_open_bracket_around_a_bold_name() {
-        let drawn = task_panel("cart-totals", None, 140);
+        let drawn = task_panel("cart-totals", None, NARROW);
         let lines: Vec<&str> = drawn.lines().collect();
         assert_eq!(lines.len(), 8, "{drawn}");
         assert_eq!(lines[0], "");
@@ -6164,13 +6144,17 @@ mod tests {
         }
     }
 
-    /// The panel's field lines alone, colour taken out.
+    /// A 64-column pane, too narrow for the panel's two columns.
+    const NARROW: usize = 64;
+
+    /// The panel's field lines alone, colour taken out: every line between
+    /// the label line and the closing corner.
     fn fields(details: &TaskDetails, pane: usize) -> Vec<String> {
-        strip(&task_panel("eval-keep-rows", Some(details), pane))
-            .lines()
-            .skip(2)
-            .take(5)
-            .map(str::to_string)
+        let drawn = strip(&task_panel("eval-keep-rows", Some(details), pane));
+        let lines: Vec<&str> = drawn.lines().collect();
+        lines[2..lines.len() - 1]
+            .iter()
+            .map(|line| line.to_string())
             .collect()
     }
 
@@ -6179,7 +6163,7 @@ mod tests {
     #[test]
     fn a_running_step_fills_every_field_line() {
         assert_eq!(
-            fields(&reviewing(), 140),
+            fields(&reviewing(), NARROW),
             [
                 " │  pipeline    impl_ui 1.3",
                 " │  model       claude-opus-5-5 · effort high",
@@ -6196,7 +6180,7 @@ mod tests {
             ..reviewing()
         };
         assert_eq!(
-            fields(&skilled, 140)[2],
+            fields(&skilled, NARROW)[2],
             " │  skills      code-review, spoolway-doctor"
         );
     }
@@ -6215,7 +6199,10 @@ mod tests {
             }),
             ..reviewing()
         };
-        assert_eq!(fields(&details, 140)[1], " │  model       claude-haiku-5-5");
+        assert_eq!(
+            fields(&details, NARROW)[1],
+            " │  model       claude-haiku-5-5"
+        );
     }
 
     /// A command step's second line is `run` and its command, in place of
@@ -6230,7 +6217,7 @@ mod tests {
             ..reviewing()
         };
         assert_eq!(
-            fields(&gate("scripts/gate.sh"), 140)[1],
+            fields(&gate("scripts/gate.sh"), NARROW)[1],
             " │  run         scripts/gate.sh"
         );
         let long = fields(
@@ -6252,10 +6239,10 @@ mod tests {
             }),
             ..reviewing()
         };
-        let drawn = strip(&task_panel("cart-totals", Some(&details), 140));
+        let drawn = strip(&task_panel("cart-totals", Some(&details), NARROW));
         assert_eq!(drawn.lines().count(), 8, "{drawn}");
         assert_eq!(
-            fields(&details, 140)[1],
+            fields(&details, NARROW)[1],
             " │  run         set -e; cargo build; scripts/gate.sh"
         );
     }
@@ -6274,13 +6261,13 @@ mod tests {
             complexity: None,
             ..reviewing()
         };
-        let drawn = task_panel("checkout-charge", Some(&details), 140);
+        let drawn = task_panel("checkout-charge", Some(&details), NARROW);
         assert!(
             drawn.contains(&format!("model       {DIM}{NOTHING}{RESET}")),
             "{drawn:?}"
         );
         assert_eq!(
-            fields(&details, 140),
+            fields(&details, NARROW),
             [
                 " │  pipeline    impl_ui 1.3",
                 " │  model       —",
@@ -6301,7 +6288,118 @@ mod tests {
             step: None,
             ..reviewing()
         };
-        assert_eq!(fields(&details, 140)[0], " │  pipeline    gone");
+        assert_eq!(fields(&details, NARROW)[0], " │  pipeline    gone");
+    }
+
+    /// The details the board's own panel is drawn with: a running agent
+    /// step with two skills, a stop and a complexity.
+    fn totalling() -> TaskDetails {
+        TaskDetails {
+            pipeline: "impl_ui".into(),
+            version: Some("1.2".into()),
+            step: Some(RunningStep {
+                runs: Runs::Agent {
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                },
+                skills: vec!["rust".into(), "testing".into()],
+            }),
+            stops: Some(Stops {
+                blocked: 1,
+                paused: 0,
+            }),
+            complexity: Some(42),
+            planned: false,
+        }
+    }
+
+    /// On a pane wide enough for both columns the panel is its label line,
+    /// three field lines and its closing corner: `stops` and `complexity`
+    /// sit to the right of `pipeline` and `model`, their names in one
+    /// column three spaces past the longer value on the left.
+    #[test]
+    fn a_wide_pane_sets_the_panel_in_two_columns() {
+        let drawn = strip(&task_panel("cart-totals", Some(&totalling()), 120));
+        assert_eq!(
+            drawn,
+            "\n ╭─ details current selected task · cart-totals\n \
+             │  pipeline  impl_ui 1.2          stops       blocked 1× · paused 0×\n \
+             │  model     opus · effort high   complexity  42 / 100\n \
+             │  skills    rust, testing\n \
+             ╰─\n"
+        );
+        let blank = strip(&task_panel("cart-totals", None, 120));
+        assert_eq!(
+            blank,
+            "\n ╭─ details current selected task · cart-totals\n \
+             │  pipeline  —   stops       —\n \
+             │  model     —   complexity  —\n \
+             │  skills    —\n \
+             ╰─\n"
+        );
+    }
+
+    /// A pane one column short of two columns draws one field to a line,
+    /// the panel of the narrow pane, and the narrowest pane that fits both
+    /// draws two.
+    #[test]
+    fn a_pane_too_narrow_for_two_columns_keeps_one() {
+        assert_eq!(
+            fields(&totalling(), NARROW),
+            [
+                " │  pipeline    impl_ui 1.2",
+                " │  model       opus · effort high",
+                " │  skills      rust, testing",
+                " │  stops       blocked 1× · paused 0×",
+                " │  complexity  42 / 100",
+            ]
+        );
+        assert_eq!(fields(&totalling(), PANEL_TWO_COLUMNS - 1).len(), 5);
+        let both = fields(&totalling(), PANEL_TWO_COLUMNS);
+        assert_eq!(both.len(), 3, "{both:#?}");
+        assert!(
+            both.iter()
+                .all(|line| line.chars().count() <= PANEL_TWO_COLUMNS),
+            "{both:#?}"
+        );
+    }
+
+    /// A command too long for the left column ends in `…` there, the right
+    /// column keeps its room, and the panel keeps its height, so the table
+    /// above it does not move as the cursor reaches a command step.
+    #[test]
+    fn a_long_command_is_cut_to_the_left_column_and_keeps_the_height() {
+        let gate = TaskDetails {
+            step: Some(RunningStep {
+                runs: Runs::Command(format!("cargo test --locked {}", "x".repeat(200))),
+                skills: Vec::new(),
+            }),
+            ..totalling()
+        };
+        let drawn = strip(&task_panel("cart-totals", Some(&gate), 120));
+        assert_eq!(
+            drawn.lines().count(),
+            strip(&task_panel("cart-totals", Some(&totalling()), 120))
+                .lines()
+                .count(),
+            "{drawn}"
+        );
+        let lines = fields(&gate, 120);
+        assert!(
+            lines[1].starts_with(" │  run       cargo test"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].ends_with("complexity  42 / 100"), "{lines:#?}");
+        assert!(lines[1].contains("… "), "{lines:#?}");
+        assert!(
+            lines[0].ends_with("stops       blocked 1× · paused 0×"),
+            "{lines:#?}"
+        );
+        let column = |line: &str, name: &str| line.find(name).map(|at| line[..at].chars().count());
+        assert_eq!(column(&lines[0], "stops"), column(&lines[1], "complexity"));
+        for line in &lines {
+            assert!(line.chars().count() <= 120, "{line}");
+        }
     }
 
     /// A name too long for the pane is cut to it, ending in `…`, so the

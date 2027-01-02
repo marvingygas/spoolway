@@ -1,6 +1,6 @@
 ---
 domain: dispatcher
-covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs", "src/collapsed_groups.rs"]
+covers: ["src/dispatch.rs", "src/mux.rs", "src/lane_alias.rs", "src/headless.rs", "src/editor.rs", "src/browser.rs", "src/lock.rs", "src/status/**", "src/tips.rs", "assets/tips.txt", "src/prompt.rs", "src/teardown.rs", "src/archive_index.rs", "src/runfiles.rs", "src/claim.rs", "src/pipeline_snapshot.rs", "src/file_stamp.rs", "src/reload.rs", "src/cut.rs", "src/claude_trust.rs", "src/collapsed_groups.rs", "src/board_view.rs"]
 ---
 
 # The dispatcher
@@ -437,7 +437,7 @@ every row.
 
 | Key | On a collapsed row |
 |---|---|
-| `o` | Opens the group's own [options menu](#options-menu), when any of its tasks sets `plan:`. Does nothing otherwise, and `[o] options` is left off the key line. |
+| `o` | Opens the group's own [options menu](#options-menu), when any of its tasks sets `plan:`. Does nothing otherwise, and `[o] group options` is left off the key line. |
 | `r` and `k` | Act on the lead task, wherever its NEXT names `[r]` or `[k]`. `[r] resume` shows only where `r` would act. |
 | `f` | Does nothing, and `[f] focus` is left off the key line. |
 
@@ -449,6 +449,7 @@ When the queue has more rows than the pane can show, the task table scrolls unde
 `spoolway dispatch` and in the dispatch tab alike. [The task panel](#the-task-panel) keeps its
 rows under the table, and so do the wordmark, the column header, the slots, the jobs and the key
 line. The table takes every row left between the column header and the panel.
+`d` hides the panel, the slots and the jobs, and the table takes their rows too. See [Keys](#keys).
 
 The panel is never cut short. On a pane too short for the table to show the cursor's row and its
 marker beside the panel, the panel is left off whole, with no bracket line drawn. The table then
@@ -489,20 +490,18 @@ The greeting follows the local hour and ends in a full stop.
 
 The greeting adds a comma and the first word of `git config user.name` for the board's repo. With no git, no name set or a blank value, it reads `Good afternoon.` instead. The board draws its first frame without the name and adds it within about a second. It reads the name once, when it opens.
 
-While a dispatcher holds the lock and at least one job is enabled, the job ledger follows `nothing queued`, after one blank row. It uses the busy board's own words and order, and is centred as one block. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running lists no jobs. When a job fires and queues its routine, the board switches back to the busy layout by itself.
+While a dispatcher holds the lock and at least one job will fire, the busy board's [jobs row](#footer) follows `nothing queued`, after one blank row, centred. Jobs fire only inside a dispatcher's pass, so a board with no dispatcher running draws no jobs row. When a job fires and queues its routine, the board switches back to the busy layout by itself.
 
 ```
 Good evening, Marvin.
 nothing queued
 
-jobs   2 active
-       ○ nightly-audit   Sun 11 Oct 03:00   (in 5h 12m)
-       ○ weekly-deps     Mon 12 Oct 09:00   (in 1d 11h)
+jobs   next nightly-audit in 5h 12m · 1 more active
 ```
 
-An empty board draws none of the following, and each returns once a task is on the board: the rule, the slots lines and the parse warning. The keys that act on a row are left off the key line. The [`config changed` line](#the-config-changed-line) still shows while a reload has something to load, and [the tip row](#the-tip-row) shows otherwise while `dispatch.tips` is on. The wordmark turns while a dispatcher is running, and holds still otherwise.
+An empty board draws none of the following, and each returns once a task is on the board: the rule, the slots row and the parse warning. The keys that act on a row are left off the key line. The [`config changed` line](#the-config-changed-line) still shows while a reload has something to load, and [the tip row](#the-tip-row) shows otherwise while `dispatch.tips` is on. The wordmark turns while a dispatcher is running, and holds still otherwise.
 
-An empty board draws no task panel, whether a dispatcher is running or not, because no task is under the cursor. The wordmark, the two lines and the job ledger are centred together. A pane too short for all of them drops the whole job ledger first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the job ledger stays gone.
+An empty board draws no task panel, whether a dispatcher is running or not, because no task is under the cursor. The wordmark, the two lines and the jobs row are centred together. A pane too short for all of them drops the jobs row first, then the wordmark, and always keeps the two lines. Once the wordmark is gone the jobs row stays gone.
 
 ### Columns
 
@@ -566,7 +565,29 @@ stateDiagram-v2
 
 Under the table, the board describes the task the `▸` cursor is on. The panel moves with the
 cursor, so `↑` and `↓` change the task it names. On a collapsed group's row it describes the
-group's lead task.
+group's lead task. `d` hides the panel, with the slots and jobs rows, and `d` again shows it. See
+[Keys](#keys).
+
+```
+ ╭─ details current selected task · cart-totals
+ │  pipeline  impl_ui 1.2          stops       blocked 1× · paused 0×
+ │  model     opus · effort high   complexity  42 / 100
+ │  skills    rust, testing
+ ╰─
+```
+
+The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
+a short corner closes it. The bracket and the label are dim. The right side is left open, so the
+panel does not look like one of the board's popups, which are full boxes.
+
+The fields sit in two columns, so the panel takes five lines and leaves the rest to the table.
+`stops` and `complexity` sit in the right column, beside `pipeline` and `model`. A value too long
+for its column ends in `…`.
+
+The two columns need a board 77 columns wide. `spoolway dispatch` gives the board the whole pane,
+so it needs a pane 77 columns wide. The dispatch tab of bare `spoolway` draws the board in a box
+with a margin on each side, which take four columns, so it needs a pane 81 columns wide. On a
+narrower pane the panel draws one field to a line, in seven lines:
 
 ```
  ╭─ details current selected task · cart-totals
@@ -578,9 +599,8 @@ group's lead task.
  ╰─
 ```
 
-The panel opens on a label line with the task's name in bold. A rail runs down its left edge, and
-a short corner closes it. The bracket and the label are dim. The right side is left open, so the
-panel does not look like one of the board's popups, which are full boxes.
+Only the pane's width decides the layout. The panel keeps its height as the cursor moves, so the
+table above it does not jump.
 
 Each field line reads as follows. A value the board cannot show reads a dim dash.
 
@@ -661,16 +681,20 @@ line names the `commands/` path. `retention_days` deletes copies older than that
 
 ### Keys
 
-The key line under the board reads `[enter] start dispatching   [o] options   [q] quit`. It
+The key line under the board reads `[enter] start dispatching   [o] task options   [q] quit`. It
 reads `stop dispatching` while the dispatcher is running, and `q` shows only inside the dispatch
-tab. `[r] resume` joins it, between the `enter` pair and `[o] options`, only while the `▸`
-cursor sits on a row it can resume. `[f] focus` follows it, between `[r] resume` and `[o] options`,
-only while the cursor's row has a pane `f` can bring forward. `[o] options` is left off while the
-cursor is on a collapsed group none of whose tasks sets `plan:`. `[c] collapse all` follows
-`[o] options` while the board has a named group, and reads `[c] expand all` while every named
-group is collapsed. `[u] update config` joins it, after those and before `[q] quit`, only while a
-dispatcher holds the lock and the `config changed` line is up. On an empty board it sits between
-`enter` and `q`. It is drawn in normal text, and every other pair on the line is dim.
+tab. The `o` pair names the row its menu acts on. It reads `[o] task options` on a task row and
+`[o] group options` on a collapsed group's row. `[r] resume` joins the line, between the `enter`
+pair and the `o` pair, only while the `▸` cursor sits on a row it can resume. `[f] focus` follows
+it, between `[r] resume` and the `o` pair, only while the cursor's row has a pane `f` can bring
+forward. `[o] group options` is left off while the cursor is on a collapsed group none of whose
+tasks sets `plan:`. `[c] collapse all` follows the `o` pair while the board has a named group,
+and reads `[c] expand all` while every named group is collapsed. `[d] hide details` follows the
+`c` pair while the board has a task, and reads `[d] show details` while the details are hidden.
+An empty board leaves it off.
+`[u] update config` joins the line, after those and before `[q] quit`, only while a dispatcher
+holds the lock and the `config changed` line is up. On an empty board it sits between `enter` and
+`q`. It is drawn in normal text, and every other pair on the line is dim.
 
 The `enter` pair shows only while `enter` would start or stop dispatching. While a menu, a panel
 or a popup that reads keys is open, such as the stop popup, `enter` answers that instead, so the
@@ -684,6 +708,7 @@ been asked to stop, `enter` does nothing until it has gone, so the pair is off t
 | `↑` `↓` | Move the cursor. It starts on the first row of the first group and walks every row the board draws, done ones included. If its row leaves the board, such as its group finishing, the cursor falls back to the first row with no key pressed. |
 | `←` `→` | Collapse the cursor's group into one row, or expand the collapsed group under the cursor again. `↑` and `↓` stop once on a collapsed row. See [Reading the state](#reading-the-state). |
 | `c` | Collapse every named group into one row, or expand them all when every one is already collapsed. A cursor on a task row of a named group moves onto that group's collapsed row. A cursor in the `no group` block stays where it is. See [Reading the state](#reading-the-state). |
+| `d` | Hide [the task panel](#the-task-panel), the slots row and the jobs row, or show them again. The rule stays to close the table, and the table takes the rows they leave. The board saves the choice in `~/.spoolway/<project>/board-view.json`. Bare `spoolway` and `spoolway dispatch` read and write the same file, so the choice holds when spoolway restarts. A missing, empty or unreadable file shows the details. Does nothing on an empty board, or while a menu or a panel is open. |
 | `o` | Open the options menu of the row under the cursor, or of the collapsed group under it. See [Options menu](#options-menu). |
 | `f` | Bring the pane of the row under the cursor in front of you. Does nothing while `[f] focus` is not on the key line. See [Focus](#focus). |
 | `r` | Open the resume picker for a paused or blocked row whose dependencies have finished. The picker lists every step the task runs, preselects the natural next step, and `enter` resumes the task there. A row parked before it ever started resumes at once with no picker. A `hook_failed` row also resumes at once and runs its hook again. See [Resume picker](#resume-picker). |
@@ -1126,26 +1151,29 @@ When anything the panel drew has changed since it opened, `enter` redraws the pa
 
 ### Footer
 
-A board with at least one task ends with a footer. One line per agent profile: `<profile>   slots <live>/<cap>`. A model with its own `slots` gets
-its own figure appended after the profile's, model name then `<live>/<cap>`, so a profile
-running a pooled model reads `pi   slots 2/3   Ornith-1.5-35B-A3B   1/2`.
+A board with at least one task ends with a footer of two rows under the rule: a slots row and a jobs row.
+`d` hides both rows, with [the task panel](#the-task-panel), and `d` again shows them. The rule stays
+to close the table. See [Keys](#keys).
 
-Under `dispatch.priority = "reserve"`, a cap that has a held slot ends its figure with `· <n> held`. A model's own figure carries its own count, and the profile's figure does not count it:
+The slots row gives every agent profile its figure, `<profile> <live>/<cap>`, with ` · ` between profiles. A model with its own `slots` gets its own figure after its profile's, model name then `<live>/<cap>`. A profile with no cap reads `∞` as its cap. A profile running a pooled model reads `pi 2/3 Ornith-1.5-35B-A3B 1/2`.
 
-```
-claude   slots 0/1 · 1 held
-pi   slots 1/∞   small-local   0/1 · 1 held
-```
-
-The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no footer line shows `held`.
-
-The job ledger lists every enabled job with its next firing:
+Under `dispatch.priority = "reserve"`, a cap that has a held slot ends its figure with `(<n> held)`. A model's own figure carries its own count, and the profile's figure does not count it:
 
 ```
-jobs    2 active
-        ○ nightly-audit       Sat 12 Sep 03:00   (in 6h 48m)
-        ○ release-readiness   Mon 14 Sep 08:00   (in 2d 12h)
+slots  claude 0/1 (1 held) · pi 1/∞ small-local 0/1 (1 held)
 ```
+
+The count is the number of slots started groups hold on that cap. On a running board, the NEXT column names the group. Under `group` and `any`, no figure shows `held`.
+
+The jobs row names the enabled job that fires next and its countdown, then how many other enabled jobs will fire:
+
+```
+jobs   next nightly-audit in 6h 48m · 1 more active
+```
+
+With no other job to fire, the row ends after the countdown. A job whose schedule never comes round is left off the row and not counted; `spoolway doctor` names it. With no job to fire, the board draws no jobs row.
+
+On a pane too narrow for a row, the row is cut with `…` one column short of the pane's right edge, as the header is, so it never wraps.
 
 `spoolway queue list` prints the same table from another terminal, and `spoolway lane <lane>`
 shows what one lane is doing.
@@ -1179,8 +1207,7 @@ grey teal, 256-colour 109, a colour no task state uses. The label and its `·` a
 board's dim grey.
 
 ```
-jobs     2 active
-         ○ nightly-audit   Tue 20 Oct 03:00   (in 5h 22m)
+jobs   next nightly-audit in 5h 22m
 
 tip: queue · "edit pipeline" moves a pending task to another pipeline.
 ```

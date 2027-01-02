@@ -155,7 +155,7 @@ nothing queued
 next: nightly-audit, Mon 8 Sep 03:00  (in 5h 48m)
 ```
 
-The board shows the greeting and `nothing queued`, and under them the job ledger: every enabled job and when it next fires. See
+The board shows the greeting and `nothing queued`, and under them the jobs row: the job that fires next, its countdown, and how many more jobs are active. See
 [The empty board](dispatcher.md#the-empty-board).
 With no job enabled and both stores parsing, an empty queue stops the run as usual. See
 [When it stops](dispatcher.md#when-it-stops).
@@ -213,7 +213,7 @@ folder inside a routine, or outside `.spoolway/routines/`. A name too long for t
 
 The row's details show the job's schedule, pipeline, scope, next firing, last firing and name,
 then why it never fires. The row takes no tick, so `space` and `enter` do nothing on it, and
-`←` and `→` do nothing either. Its key line is `[o] options   [q] quit`.
+`←` and `→` do nothing either. Its key line is `[o] job options   [q] quit`.
 
 Its options menu offers one item:
 

@@ -536,7 +536,7 @@ else
   tail -20 "$E2E_DISPATCH_LOG" | sed 's/^/        /'
 fi
 # The board says the same thing the pass does. Its footer counts the hold
-# beside the cap, and `late`'s NEXT names the group that holds the slot. A
+# beside the cap, on its one slots row, and `late`'s NEXT names the group that holds the slot. A
 # board of its own takes the dispatcher over for the look, since the screen
 # stops the resident one on opening: `held`'s command step is a detached
 # process and `held`'s lane is a task on disk, so the hold outlives the swap.
@@ -547,7 +547,7 @@ board_text() { screen_last_frame | sed -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g'; }
 board_says_hold() {
   local frame
   frame=$(board_text)
-  grep -qE 'pi +slots [0-9]+/1 · 1 held' <<<"$frame" \
+  grep -qE 'slots .*pi [0-9]+/1 \(1 held\)' <<<"$frame" \
     && grep -qF 'pi slot held for group held-group' <<<"$frame"
 }
 if poll_until 30 board_says_hold; then

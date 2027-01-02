@@ -565,7 +565,7 @@ must "retention back to the default" "$SPOOLWAY" config set housekeeping.retenti
 # one — see docs/dispatcher.md's own accounting for what "slots" counts. The
 # board used to single out a `local = true` model with a standing line saying
 # manually started sessions are not considered by the slots pool; it draws no
-# such line any more, flagged or not — the pooled-slots line for the model
+# such line any more, flagged or not — the pooled-slots figure for the model
 # itself is a separate thing and is unaffected.
 #
 # covers: models.<glob>.local — the board never renders the retired manual-session warning, whether or not a queued task's model is flagged local
@@ -587,8 +587,8 @@ fi
 screen_stop
 
 # Flagged local, and given a pool of its own, `pi` — the profile
-# `localnote`'s `implement` step names — still earns a slots line on the
-# frame, with no lane of its own ever started: `slots_used` widens
+# `localnote`'s `implement` step names — still earns a figure on the slots
+# row of the frame, with no lane of its own ever started: `slots_used` widens
 # `agent_model` over every queued task's whole pipeline, not only its live
 # lanes. That accounting is untouched by this task; only the warning beside
 # it is gone.
@@ -598,36 +598,38 @@ BEFORE=$(wc -l < "$BOARD_LOG" 2>/dev/null || echo 0)
 screen_start "$BOARD_LOG"
 screen_board
 if poll_until 20 screen_drew_since "$BEFORE" "$LOCAL_MODEL"; then
-  ok "the board still names the pooled model's own slots line"
+  ok "the board still names the pooled model on its slots row"
 else
-  bad "the board still names the pooled model's own slots line"
+  bad "the board still names the pooled model on its slots row"
   tail -n +"$((BEFORE + 1))" "$BOARD_LOG" | sed 's/^/        /'
 fi
 tail -n +"$((BEFORE + 1))" "$BOARD_LOG" > "$LIVE/local-pool.out"
-# `pi`'s line carries two figures: the profile's own (`slots n/∞`, since
-# `pi` has no `concurrency` of its own) and, after it, the pool's model and
-# its figure against the model's own cap (`fake-local   n/3`). Neither live
-# count is asserted — `localnote`'s hung `implement` lane may or may not have
-# been dispatched yet by this point, and either way is beside what this case
-# is about: the `/3` cap is there at all, beside the model it belongs to, off
-# the queued pipeline's own step, whether or not a lane is live.
+# `pi`'s figure on the slots row carries two parts: the profile's own
+# (`pi n/∞`, since `pi` has no `concurrency` of its own) and, after it, the
+# pool's model and its figure against the model's own cap (`fake-local n/3`).
+# Neither live count is asserted — `localnote`'s hung `implement` lane may or
+# may not have been dispatched yet by this point, and either way is beside
+# what this case is about: the `/3` cap is there at all, beside the model it
+# belongs to, off the queued pipeline's own step, whether or not a lane is
+# live.
 if python3 - "$LIVE/local-pool.out" "$LOCAL_MODEL" <<'PY'
 import re
 import sys
 
 data = open(sys.argv[1], "rb").read()
+data = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", data)
 model = sys.argv[2].encode()
-pool_line = re.compile(
-    rb"\x1b\[1mpi\s*\x1b\[0m {3}\x1b\[2mslots\x1b\[0m \d+/(?:\d+|\xe2\x88\x9e) {3}"
+pool = re.compile(
+    rb"slots {2}.*\bpi \d+/(?:\d+|\xe2\x88\x9e) "
     + re.escape(model)
-    + rb" {3}\d+/3\b"
+    + rb" \d+/3\b"
 )
-sys.exit(0 if pool_line.search(data) else 1)
+sys.exit(0 if pool.search(data) else 1)
 PY
 then
-  ok "the pooled slots line names the flagged model"
+  ok "the pooled slots row names the flagged model"
 else
-  bad "the pooled slots line names the flagged model"
+  bad "the pooled slots row names the flagged model"
   sed 's/^/        /' "$LIVE/local-pool.out"
 fi
 if grep -qF "not considered by the slots pool" "$LIVE/local-pool.out"; then

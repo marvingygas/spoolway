@@ -372,7 +372,7 @@ has "the routines tab's right pane is titled details" "─ details ─" "$LAST"
 has "beside the focused list's bracketed title" "─ [routines] ─" "$LAST"
 has "a routine with no job says its schedule is none" "schedule:    none" "$LAST"
 has "and the list's key line names no tab, nor enter with nothing ticked" \
-  "[space] select   [o] options   [q] quit" "$LAST"
+  "[space] select   [o] routine options   [q] quit" "$LAST"
 lacks "nor any tab pair" "[tab]" "$LAST"
 lacks "a routine row carries no task count" "1 task" "$LAST"
 on_screen '3jj' "$DETAILS"
@@ -382,14 +382,15 @@ has "a routine with a job draws the job's schedule" "schedule:    0 3 * * 1-5" "
 has "and names the job" "job:         release" "$LAST"
 
 # `→` moves focus, and the brackets with it, onto the details pane, and `←`
-# from the list wraps round to it too. The key line stays the list's.
+# from the list wraps round to it too. The key line's `o` pair then names the
+# task under the details pane's cursor.
 on_screen '3\x1b[C' "$DETAILS"
 awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$DETAILS" |
   sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
 has "→ brackets the details pane's title" "─ [details] ─" "$LAST"
 has "and leaves the list's plain" "─ routines ─" "$LAST"
-has "under the same key line, naming no tab" \
-  "[space] select   [o] options   [q] quit" "$LAST"
+has "under a key line naming the task's options and no tab" \
+  "[space] select   [o] task options   [q] quit" "$LAST"
 on_screen '3\x1b[D' "$DETAILS"
 awk 'BEGIN { RS = "\033\\[\\?2026h\033\\[H" } { last = $0 } END { print last }' "$DETAILS" |
   sed 's/\x1b\[[0-9;]*m//g' >"$LAST"
@@ -449,7 +450,7 @@ has "its details say it never fires" "never, its routine is missing" "$ORPHAN.pl
 # openings are matched.
 has "and why" "no routine nightly" "$ORPHAN.plain"
 has "and what to do" "press o to point" "$ORPHAN.plain"
-has "its key line is options and quit" "[o] options   [q] quit" "$ORPHAN.plain"
+has "its key line is job options and quit" "[o] job options   [q] quit" "$ORPHAN.plain"
 
 # The row takes no tick and queues nothing: `space` ticks `archived-reuse`,
 # `jjj` moves onto the job's row, and `space` and `enter` there do nothing,

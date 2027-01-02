@@ -1384,7 +1384,7 @@ pub struct StayingUp {
     pub next: Option<(String, ZonedDateTime)>,
 }
 
-/// One row of the dispatcher board's job ledger: an enabled job's name and
+/// An enabled job as the dispatcher board's jobs row reads it: its name and
 /// its next local firing — `None` when its schedule parses but never comes
 /// round, the same fact `doctor`'s own "schedule fires" check names.
 #[derive(Debug, Clone)]
@@ -1415,13 +1415,13 @@ pub fn keeps_dispatcher_up(repo: &Repo) -> bool {
     load(repo).map_or(true, |jobs| jobs.iter().any(|job| job.spec.enabled))
 }
 
-/// Every enabled job across both stores, ordered by next firing — the
-/// dispatcher board's job ledger, shown on every frame of a busy board, and
+/// Every enabled job across both stores, ordered by next firing — what the
+/// dispatcher board's jobs row reads, on every frame of a busy board, and
 /// of an empty one while a dispatcher holds the lock. A job whose schedule
-/// will never come round sorts last, carrying `next: None`, rather than
-/// being dropped: a person still needs to see it is there and broken. A
-/// store that will not load draws no rows here; the dispatcher stays up on it
-/// all the same and names the parse error each pass (see
+/// will never come round sorts last, carrying `next: None`. The jobs row
+/// leaves it off, and `spoolway doctor`'s "schedule fires" check names it. A
+/// store that will not load draws no rows here; the dispatcher stays up on
+/// it all the same and names the parse error each pass (see
 /// [`keeps_dispatcher_up`]).
 pub fn active_jobs(repo: &Repo) -> Vec<ActiveJob> {
     let Ok(jobs) = load(repo) else {
@@ -1492,8 +1492,8 @@ pub fn staying_up(repo: &Repo) -> StayingUp {
 /// The two lines the plain run prints on an empty queue kept resident by a
 /// job: `nothing queued`, then which job fires next and when — or that none
 /// ever will. The board says `nothing queued` under its own greeting instead,
-/// and under that draws the busy board's job ledger, every enabled job and
-/// its next firing, while a dispatcher holds the lock — see
+/// and under that draws the busy board's jobs row, the next job to fire and
+/// how many more are active, while a dispatcher holds the lock — see
 /// `crate::status::view::greeting_screen`. Assumes at least one job is
 /// enabled.
 pub fn staying_up_lines(jobs: &StayingUp) -> Vec<String> {
@@ -1967,8 +1967,8 @@ mod tests {
         assert_eq!(names, vec!["b"]);
     }
 
-    /// The dispatcher board's job ledger: every enabled job, ordered by next
-    /// firing, and an inactive one left off entirely.
+    /// What the dispatcher board's jobs row reads: every enabled job, ordered
+    /// by next firing, and an inactive one left off entirely.
     #[test]
     fn active_jobs_orders_by_next_firing_and_omits_an_inactive_one() {
         let (repo, _root_guard) = fixture("jobs-active");

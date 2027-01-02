@@ -187,9 +187,10 @@ after the path reads again.
 
 The key line under the screen names `space`, `enter` and `o` only while each would act, and names
 it again as soon as it would. `space` shows over a group it can tick, `enter` once a group is
-selected, and `o` while the focused pane has a row under its cursor. An empty queue's key line
-starts at `[f] search`. A search that hides every group still shows `enter` while a group is
-selected, because `enter` queues it anyway.
+selected, and `o` while the focused pane has a row under its cursor. The `o` pair names that row:
+`[o] group options` while the groups pane is focused, and `[o] task options` while the tasks pane
+is. An empty queue's key line starts at `[f] search`. A search that hides every group still shows
+`enter` while a group is selected, because `enter` queues it anyway.
 
 Queueing deletes the group's pending tasks from the pending directory. A sibling task
 already in the queue or the archive is left exactly where it is. A
@@ -400,7 +401,7 @@ and `←` and `→` move the brackets to the other pane.
 │                          │       description: chore(deps): review and merge open Dependabot pull │
 │                          │                    requests                                           │
 ╰──────────────────────────┴───────────────────────────────────────────────────────────────────────╯
- [space] select   [o] options   [q] quit
+ [space] select   [o] routine options   [q] quit
 ```
 
 What the job rows say depends on how many jobs point at the routine:
@@ -434,8 +435,9 @@ without a key.
 
 The key line names `space`, `enter` and `o` only while each would act. `space` shows over a
 routine, from either pane. `enter` shows once a routine is ticked and the cursor is not on a job
-row. `o` shows while the focused pane has a row under its cursor, so a job row's key line is
-`[o] options` and `[q] quit` alone.
+row. `o` shows while the focused pane has a row under its cursor, and names that row. It reads
+`[o] routine options` on a routine, `[o] job options` on a job row, and `[o] task options` on a
+task in the details pane. A job row's key line is `[o] job options` and `[q] quit` alone.
 
 The options menu follows focus the same way it does on the queue screen, and is titled with the
 highlighted row's name:

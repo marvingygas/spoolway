@@ -9,6 +9,7 @@ mod agent;
 mod archive_index;
 mod ask;
 mod assets;
+mod board_view;
 mod browser;
 mod claim;
 mod claude_trust;
