@@ -50,14 +50,26 @@ is settled out loud.**
   Anything that traces to neither is asked, or removed.
 - **2–3 concrete options per question**, each a real route with its own consequence — "What do
   you think?" is a delay, not a question. **Ask in batches**, up to four per call.
-- **A choice between two shapes gets drawn**, in the option previews.
+- **Every option that produces something shows it in its preview**: the figure, page section,
+  file or output it leads to. A question about the session's own next step, such as *Write the
+  plan page?*, carries none. Never set `multiSelect`.
 - **A free-text answer that asks or doubts is not a pick.** When a person types a question, or
   shows uncertainty, instead of choosing an option, never read it as a choice and never jump to a
-  conclusion. In the same turn, write a clear, concise explanation of the topic they questioned in
-  the session output, then ask that same question again through **AskUserQuestion**, with the
-  options revised if the explanation changed them. Answers picked for the other questions in that
-  batch stand. A free-text statement that is not a question gets one line saying how you read it
-  and what it changes.
+  conclusion. Write a clear, concise explanation of the topic they questioned, and end the turn on
+  that text with no dialog, because a dialog covers text printed in the same turn. The same holds
+  for any turn with text the person must read, answer or do. Close on this line, word for word:
+  "Reply with your pick, or ask more. The open questions come back as a dialog after that." A reply
+  that settles the point counts as the pick, and the remaining questions come back as a dialog,
+  with the options revised if the explanation changed them. A reply that asks more gets another
+  explanation, and the turn ends again. Answers picked for the other questions in that batch
+  stand. A free-text statement that is not a question gets one line saying how you read it and
+  what it changes.
+- **Only when the person asks for several scenarios or mockups to compare, the page comes first.**
+  Write the page before you ask. Draw every scenario with the blocks the page already has, laid
+  out however fits. Then ask the questions and the pick with **AskUserQuestion** after the page. Step 3's *Write the plan page?* is not asked. The pick is a
+  revision, so it goes through step 5. Once the pick is confirmed, nothing is moved or deleted.
+  Tag each scenario figure's bar `picked` or `not picked`, and say the same in its heading in
+  the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 
@@ -169,8 +181,8 @@ tree of its own.
    in one pass once the rest of the page is done, never mirrored slot by slot as you go.
 
 5. **Revising an existing plan is a proposal, not an edit.** Read the file first, then, before
-   touching it: **summarise the change**, section by section, two or three lines each, not a
-   diff; **ask whatever it raises**, through AskUserQuestion; and **wait for the person to
+   touching it: **ask whatever it raises**, through AskUserQuestion, and write no summary of the
+   change first; and **wait for the person to
    confirm** — "Apply it" or equivalent authorises the edit. `assets/page.md`'s "Revising a
    plan" has the rest: Edits only, the proof block re-run, and what to say when a breakdown has
    already been cut from the shape being revised. Rewrite the plan block too, the same pass, per

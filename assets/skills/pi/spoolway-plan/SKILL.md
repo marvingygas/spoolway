@@ -65,6 +65,12 @@ assumed answer.
   with the options revised if the explanation changed them. Answers picked for the other questions
   in that batch stand. A free-text statement that is not a question gets one line saying how you
   read it and what it changes.
+- **Only when the person asks for several scenarios or mockups to compare, the page comes first.**
+  Write the page before you ask. Draw every scenario with the blocks the page already has, laid
+  out however fits. Print the questions and the pick, then end the turn after the page. Step 3's *Write the plan page?* is not asked. The pick is a
+  revision, so it goes through step 5. Once the pick is confirmed, nothing is moved or deleted.
+  Tag each scenario figure's bar `picked` or `not picked`, and say the same in its heading in
+  the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 

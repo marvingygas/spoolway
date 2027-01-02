@@ -182,6 +182,9 @@ A figure argues the decision; the prose around it only says what to look at.
   The markup half is only this: a thing that does not run yet names the bound it was drawn to
   hold in a `<span class="tag">` in the panel's bar, where a real artifact would have carried
   its path.
+- **A scenario figure, once the pick is confirmed, is tagged, never moved or deleted.** Its bar
+  holds `<span class="tag">picked</span>` or `<span class="tag">not picked</span>`. The same
+  word goes in the scenario's heading in the plan block.
 - Source is welcome as supporting material under a figure that has already said what the code is
   for — a `<pre>` inside the same `.mock`, or beside it — never as the first thing in a record.
 
