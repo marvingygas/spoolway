@@ -52,20 +52,21 @@ is settled out loud.** A comparison is the one exception, below.
   you think?" is a delay, not a question. **Ask in batches**, up to four per call.
 - **A choice between two shapes gets drawn**, in the option previews.
 - **A free-text answer that asks or doubts is not a pick.** Never read a typed question or a doubt
-  as a choice. Explain it, and end the turn on that text with no dialog, because a dialog covers
-  text printed in the same turn. Any turn with text to read, answer or do ends this way. Close on
-  this line, word for word: "Reply with your pick, or ask more. The open questions come back as a
-  dialog after that." A reply that settles the point counts as the pick, and the remaining questions
-  come back as a dialog, with the options revised if the explanation changed them. A reply that asks
-  more gets another explanation, and the turn ends again. Other answers in the batch stand. A
-  free-text statement that is not a question gets one line on how you read it and what it changes.
+  as a choice. Explain the topic they asked about. End the turn on that text, with no dialog: a
+  dialog covers text printed in the same turn. Any turn that leaves the person something to read,
+  answer or do ends this way. Close on this line, word for word: "Reply with your pick, or ask more.
+  The open questions come back as a dialog after that." A reply that settles the point counts as the
+  pick. The remaining questions then come back as a dialog, with the options revised if the
+  explanation changed them. A reply that asks more gets another explanation, and the turn ends
+  again. Other answers in the batch stand. A free-text statement that is not a question gets one
+  line on how you read it and what it changes.
 - **Only when the person asks to compare several scenarios or mockups, the page comes first.** Write
   it before you ask, with every scenario drawn from the blocks the page already has, laid out
   however fits. Open it and say step 6's line. Then ask the questions and the pick with
   **request_user_input**, in place of step 6's question. Step 3's *Write the plan page?* is not
-  asked. The pick is a revision, so it goes through step 5, and step 6's question returns once it
-  lands. Once the pick is confirmed, nothing is moved or deleted. Tag each scenario figure's bar
-  `picked` or `not picked`, and say the same in its heading in the plan block.
+  asked. The pick is a revision, so it goes through step 5. Step 6's question returns once the pick
+  is applied. Once the pick is confirmed, nothing is moved or deleted. Tag each scenario figure's
+  bar `picked` or `not picked`, and say the same in its heading in the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 
@@ -176,13 +177,12 @@ tree of its own.
    covers it — the `<script type="text/markdown" id="plan">` block at the page's foot, written
    in one pass once the rest of the page is done, never mirrored slot by slot as you go.
 
-5. **Revising an existing plan is a proposal, not an edit.** Read the file first, then, before
-   touching it: **ask whatever it raises**, through request_user_input, and write no summary of the
-   change first; and **wait for the person to
-   confirm** — "Apply it" or equivalent authorises the edit. `assets/page.md`'s "Revising a
-   plan" has the rest: Edits only, the proof block re-run, and what to say when a breakdown has
-   already been cut from the shape being revised. Rewrite the plan block too, the same pass, per
-   "The machine copy". A new plan's first copy skips all of this.
+5. **Revising an existing plan is a proposal, not an edit.** Read the file first. Before touching
+   it, **ask whatever it raises** through request_user_input, without summarising the change. Then
+   **wait for the person to confirm**: "Apply it" or equivalent authorises the edit.
+   `assets/page.md`'s "Revising a plan" has the rest: Edits only, the proof block re-run, and what
+   to say when a breakdown has already been cut from the shape being revised. Rewrite the plan block
+   too, the same pass, per "The machine copy". A new plan's first copy skips all of this.
 
 6. **Open it, say one line, and ask.** After a new plan's first fill, open the page. Use
    `open` on macOS, `wslview` on WSL, and `xdg-open` on other Linux. You are on WSL when

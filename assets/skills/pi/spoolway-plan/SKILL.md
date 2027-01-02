@@ -69,9 +69,9 @@ assumed answer.
   it before you ask, with every scenario drawn from the blocks the page already has, laid out
   however fits. Open it and say step 6's line. Print the questions and the pick, then end the turn,
   in place of step 6's question. Step 3's *Write the plan page?* is not asked. The pick is a
-  revision, so it goes through step 5, and step 6's question returns once it lands. Once the pick is
-  confirmed, nothing is moved or deleted. Tag each scenario figure's bar `picked` or `not picked`,
-  and say the same in its heading in the plan block.
+  revision, so it goes through step 5. Step 6's question returns once the pick is applied. Once the
+  pick is confirmed, nothing is moved or deleted. Tag each scenario figure's bar `picked` or `not
+  picked`, and say the same in its heading in the plan block.
 - **The page is the output; the session is not.** Once it exists, chat output is one line plus
   step 6's question — a chat copy goes stale the moment the page is revised.
 
