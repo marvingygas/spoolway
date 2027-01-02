@@ -6153,9 +6153,9 @@ mod tests {
     }
 
     /// The panel opens on a blank row and a dim label naming the task in
-    /// bold pastel blue, runs a dim rail down the left of every field line, and closes
-    /// on a dim corner with the right side left open. A pane too narrow for
-    /// two columns draws one field to a line.
+    /// bold pastel blue, runs a dim rail down the left of every field line,
+    /// and closes on a dim corner with the right side left open. A pane too
+    /// narrow for two columns draws one field to a line.
     #[test]
     fn the_task_panel_is_a_dim_open_bracket_around_a_bold_pastel_blue_name() {
         let drawn = task_panel("cart-totals", None, NARROW);
