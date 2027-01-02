@@ -170,7 +170,7 @@ steps:
     description: Check the diff against the acceptance criteria and project standards.
     agent: claude
     prompt: reviewer
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     effort: high
     session: true
     on_pass: document
@@ -187,7 +187,7 @@ steps:
     description: Push the branch and open its pull request.
     agent: claude
     prompt: create-pr
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     on_pass: done
 ```
 
@@ -287,7 +287,7 @@ add_dirs = []                # extra folders given to every claude and codex lan
 max_output_tokens = 0        # output-token ceiling for a run with nobody watching; 0 is none
 max_cost_usd = 0.0           # dollar ceiling for the same run; 0 is none
 blocked_agent = "claude"     # who staffs `blocked` when nobody is at the keyboard
-blocked_model = "claude-opus-5-5" # blank after init; set it before the first run
+blocked_model = "claude-opus-5-6" # blank after init; set it before the first run
 blocked_effort = ""
 blocked_session = true       # the unblocker carries its own earlier session forward
 blocked_prompt = "unblocker"
